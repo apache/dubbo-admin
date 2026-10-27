@@ -44,6 +44,8 @@ type AdminConfig struct {
 	Observability *observability.Config `json:"observability" yaml:"observability"`
 	// Console configuration
 	Console *console.Config `json:"console" yaml:"console"`
+	// MCP exposes published Dubbo operations as business tools when enabled.
+	MCP *MCPConfig `json:"mcp,omitempty" yaml:"mcp,omitempty"`
 	// Store configuration
 	Store *store.Config `json:"store" yaml:"store"`
 	// Discovery configuration
@@ -57,6 +59,12 @@ type AdminConfig struct {
 	// RuleVersioning records lightweight audit history for governor-managed traffic rules.
 	// Live rule state remains in ResourceManager/registry.
 	RuleVersioning *versioning.Config `json:"ruleVersioning,omitempty" yaml:"ruleVersioning,omitempty"`
+}
+
+type MCPConfig struct {
+	Enabled       bool   `json:"enabled" yaml:"enabled"`
+	OAuthIssuer   string `json:"oauthIssuer,omitempty" yaml:"oauthIssuer"`
+	OAuthAudience string `json:"oauthAudience,omitempty" yaml:"oauthAudience"`
 }
 
 var _ = &AdminConfig{}
