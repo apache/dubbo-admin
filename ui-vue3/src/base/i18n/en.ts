@@ -693,6 +693,13 @@ const words: I18nType = {
     copyFailed: 'Copy failed'
   },
   debugDomain: {
+    mode: 'Invocation mode',
+    directMode: 'Direct (false)',
+    undeclared: 'Undeclared',
+    invalidMode: 'Unsupported invocation mode',
+    modeUnknown: 'The instance has not declared a generic mode. Support is unconfirmed.',
+    modeMismatch: 'The selected mode differs from the instance declaration.',
+    directLimit: 'Direct non-IDL calls support only methods with no arguments or non-null java.lang.String arguments.',
     methodList: 'Methods',
     filterMethodPlaceholder: 'Filter methods...',
     noMatchedMethod: 'No matching methods',

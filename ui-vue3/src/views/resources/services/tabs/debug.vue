@@ -84,6 +84,13 @@
             </div>
 
             <div class="toolbar-controls">
+              <span class="toolbar-label">{{ t('debugDomain.mode') }}</span>
+              <a-select
+                v-model:value="generic"
+                :options="genericOptions"
+                :aria-label="t('debugDomain.mode')"
+                style="min-width: 150px"
+              />
               <div class="timeout-control">
                 <span class="toolbar-label">{{ $t('debugDomain.timeout') }}</span>
                 <a-input-number
@@ -115,6 +122,13 @@
                 {{ $t('debugDomain.sendRequest') }}
               </a-button>
             </div>
+            <div v-if="selectedProvider" class="provider-info">
+              <span>generic: {{ selectedProvider.generic || t('debugDomain.undeclared') }}</span>
+              <span>serialization: {{ selectedProvider.serialization || t('debugDomain.undeclared') }}</span>
+              <span>preferSerialization: {{ selectedProvider.preferSerialization || t('debugDomain.undeclared') }}</span>
+              <span v-if="providerHint">{{ providerHint }}</span>
+            </div>
+            <span v-if="generic === 'false'" class="toolbar-label">{{ t('debugDomain.directLimit') }}</span>
           </header>
 
           <!-- Request / Response Split Panes -->
@@ -231,6 +245,11 @@
                   </div>
                 </div>
 
+                <div v-if="invocationInfo" class="invocation-info">
+                  <span>{{ t('debugDomain.mode') }} · generic={{ invocationInfo.generic }}</span>
+                  <span v-if="invocationInfo.protocol">protocol={{ invocationInfo.protocol }}</span>
+                  <span v-if="invocationInfo.serialization">serialization={{ invocationInfo.serialization }}</span>
+                </div>
                 <div v-show="responsePaneTab === 'body'" class="editor-body">
                   <a-spin :spinning="loadingInvoke">
                     <div
@@ -314,9 +333,11 @@ import {
   getServiceProviderInstancesAPI,
   getServiceMethodsAPI,
   getServiceMethodDetailAPI,
-  serviceGenericInvokeAPI
+  serviceGenericInvokeAPI,
+  type ServiceGenericMode
 } from '@/api/service/service'
 import { useMeshStore } from '@/stores/mesh'
+import type { ProviderInstance } from '@/types/api'
 
 defineOptions({
   name: 'ServiceDebugTab'
@@ -347,12 +368,6 @@ interface MethodDetail {
   parameters: ParameterDef[]
   returnType: string
   types: TypeDef[]
-}
-
-interface ProviderInstance {
-  name: string
-  appName: string
-  ip: string
 }
 
 const route = useRoute()
@@ -386,6 +401,27 @@ const requestPaneTab = ref<'body' | 'schema'>('body')
 const responsePaneTab = ref<'body' | 'schema'>('body')
 
 const timeout = ref(3000)
+const generic = ref<ServiceGenericMode>('true')
+const genericOptions = computed(() => [
+  { value: 'true', label: 'Map (true)' },
+  { value: 'gson', label: 'Gson' },
+  { value: 'bean', label: 'Bean' },
+  { value: 'protobuf-json', label: 'Protobuf JSON' },
+  { value: 'false', label: t('debugDomain.directMode') }
+])
+const selectedProvider = computed(() =>
+  providerInstances.value.find((instance) => instance.name === instanceName.value)
+)
+const providerHint = computed(() => {
+  const declared = selectedProvider.value?.generic?.trim().toLowerCase()
+  if (!declared) return t('debugDomain.modeUnknown')
+  return declared === generic.value ? '' : t('debugDomain.modeMismatch')
+})
+const invocationInfo = ref<{
+  generic: ServiceGenericMode
+  protocol?: string
+  serialization?: string
+} | null>(null)
 
 const attachmentsModalOpen = ref(false)
 const attachmentsList = ref<{ key: string; value: string }[]>([])
@@ -641,6 +677,7 @@ async function loadMethodDetail(method: MethodSummary) {
   loadingDetail.value = true
   currentMethodDetail.value = null
   responseValue.value = ''
+  invocationInfo.value = null
   elapsedMs.value = 0
   invokeStatus.value = 'idle'
   requestPaneTab.value = 'body'
@@ -728,6 +765,11 @@ async function handleInvoke() {
     return
   }
 
+  if (!genericOptions.value.some((option) => option.value === generic.value)) {
+    message.error(t('debugDomain.invalidMode'))
+    return
+  }
+  const requestedGeneric = generic.value
   const attachments: Record<string, string> = {}
   attachmentsList.value.forEach((a) => {
     if (a.key) attachments[a.key] = a.value
@@ -737,6 +779,7 @@ async function handleInvoke() {
   responseValue.value = ''
   elapsedMs.value = 0
   const startedAt = performance.now()
+  invocationInfo.value = { generic: requestedGeneric }
   try {
     const res = await serviceGenericInvokeAPI({
       mesh: meshStore.mesh,
@@ -747,11 +790,17 @@ async function handleInvoke() {
       args,
       group: group.value || undefined,
       version: version.value || undefined,
+      generic: requestedGeneric,
       timeoutMs: timeout.value > 0 ? timeout.value : undefined,
       attachments: Object.keys(attachments).length > 0 ? attachments : undefined
     })
     invokeStatus.value = 'success'
     if (res.data && typeof res.data === 'object') {
+      invocationInfo.value = {
+        generic: requestedGeneric,
+        protocol: res.data.protocol,
+        serialization: res.data.serialization
+      }
       elapsedMs.value = res.data.elapsedMs ?? Math.round(performance.now() - startedAt)
       const rawResult = res.data.rawResult
       responseValue.value = rawResult === undefined ? 'null' : JSON.stringify(rawResult, null, 2)
@@ -760,8 +809,13 @@ async function handleInvoke() {
       responseValue.value = res.data === undefined ? 'null' : JSON.stringify(res.data, null, 2)
     }
   } catch (e: any) {
+    invocationInfo.value = {
+      generic: requestedGeneric,
+      protocol: e?.data?.protocol,
+      serialization: e?.data?.serialization
+    }
     invokeStatus.value = 'error'
-    elapsedMs.value = Math.round(performance.now() - startedAt)
+    elapsedMs.value = e?.data?.elapsedMs ?? Math.round(performance.now() - startedAt)
     responseValue.value = JSON.stringify(e || { error: t('debugDomain.invokeFailed') }, null, 2)
   } finally {
     loadingInvoke.value = false
@@ -779,6 +833,7 @@ function removeAttachment(idx: number) {
 async function loadPageData() {
   responseValue.value = ''
   invokeStatus.value = 'idle'
+  invocationInfo.value = null
   if (!isMeshSelected.value) {
     return
   }
@@ -799,6 +854,7 @@ watch(
     instanceName.value = ''
     requestValue.value = '[]'
     responseValue.value = ''
+    invocationInfo.value = null
     elapsedMs.value = 0
     invokeStatus.value = 'idle'
     void loadPageData()
@@ -956,6 +1012,24 @@ watch(
   padding: 12px 16px;
   background: #fafbfc;
   border-bottom: 1px solid #eef0f4;
+}
+
+.provider-info,
+.invocation-info {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  font-size: 12px;
+  color: #475569;
+  overflow-wrap: anywhere;
+}
+
+.provider-info {
+  flex-basis: 100%;
+}
+
+.invocation-info {
+  padding: 8px 12px;
 }
 
 .toolbar-instance {
