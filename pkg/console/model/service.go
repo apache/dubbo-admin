@@ -191,12 +191,26 @@ type ServiceGenericInvokeReq struct {
 	InstanceName string            `json:"instanceName"`
 	MethodName   string            `json:"methodName"`
 	Signature    string            `json:"signature"`
+	Generic      string            `json:"generic"`
 	Args         []json.RawMessage `json:"args"`
 	TimeoutMs    int64             `json:"timeoutMs"`
 	Attachments  map[string]string `json:"attachments"`
 }
 
 func (s *ServiceGenericInvokeReq) Validate() error {
+	s.Generic = strings.ToLower(strings.TrimSpace(s.Generic))
+	switch s.Generic {
+	case "":
+		s.Generic = "true"
+	case "true", "false", "gson", "bean", "protobuf-json", "protobuf":
+		// Keep legacy protobuf inputs compatible with the SDK.
+	default:
+		return &ServiceGenericInvokeValidationError{
+			Field: "generic", Expected: "true, false, gson, bean, protobuf-json or protobuf", Actual: s.Generic,
+			Message: fmt.Sprintf("unsupported generic mode %q", s.Generic),
+		}
+	}
+
 	s.Mesh = strings.TrimSpace(s.Mesh)
 	if strutil.IsBlank(s.Mesh) {
 		return &ServiceGenericInvokeValidationError{
