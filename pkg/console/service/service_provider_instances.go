@@ -29,7 +29,7 @@ import (
 )
 
 // GetServiceProviderInstances returns all provider instances for a service so the caller can build a full selector.
-func GetServiceProviderInstances(ctx consolectx.Context, req model.BaseServiceReq) ([]*model.SearchInstanceResp, error) {
+func GetServiceProviderInstances(ctx consolectx.Context, req model.BaseServiceReq) ([]*model.ServiceProviderInstanceResp, error) {
 	metadataList, err := listProviderMeta(ctx, req)
 	if err != nil {
 		logger.Errorf("list service provider metadata failed, service=%s, mesh=%s, cause: %v", req.ServiceName, req.Mesh, err)
@@ -44,7 +44,7 @@ func GetServiceProviderInstances(ctx consolectx.Context, req model.BaseServiceRe
 		return emptyServiceProviderInstancesResult(), nil
 	}
 
-	responses := make([]*model.SearchInstanceResp, 0)
+	responses := make([]*model.ServiceProviderInstanceResp, 0)
 	seen := make(map[string]struct{})
 	for _, providerAppName := range providerAppNames {
 		instanceList, err := manager.ListByIndexes[*meshresource.InstanceResource](
@@ -69,7 +69,13 @@ func GetServiceProviderInstances(ctx consolectx.Context, req model.BaseServiceRe
 				continue
 			}
 			seen[key] = struct{}{}
-			resp := model.NewSearchInstanceResp().FromInstanceResource(instance, ctx.Config())
+			resp := &model.ServiceProviderInstanceResp{
+				SearchInstanceResp: model.NewSearchInstanceResp().FromInstanceResource(instance, ctx.Config()),
+			}
+			if rpc, err := findRPCInstanceByInstance(ctx, instance); err == nil {
+				resp.Serialization = rpc.Spec.Serialization
+				resp.PreferSerialization = rpc.Spec.PreferSerialization
+			}
 			for _, metadata := range metadataList {
 				if metadata != nil && metadata.Spec != nil && metadata.Spec.ProviderAppName == providerAppName {
 					resp.Generic = metadata.Spec.GetParameters()["generic"]
@@ -117,6 +123,6 @@ func collectProviderAppNames(metadataList []*meshresource.ServiceProviderMetadat
 	return providerAppNames
 }
 
-func emptyServiceProviderInstancesResult() []*model.SearchInstanceResp {
-	return []*model.SearchInstanceResp{}
+func emptyServiceProviderInstancesResult() []*model.ServiceProviderInstanceResp {
+	return []*model.ServiceProviderInstanceResp{}
 }

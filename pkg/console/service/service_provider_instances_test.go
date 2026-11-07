@@ -31,7 +31,7 @@ import (
 
 func TestProviderInstancesExposeInvocationMetadata(t *testing.T) {
 	stores := map[coremodel.ResourceKind]store.ResourceStore{}
-	for _, kind := range []coremodel.ResourceKind{meshresource.InstanceKind, meshresource.ServiceProviderMetadataKind} {
+	for _, kind := range []coremodel.ResourceKind{meshresource.InstanceKind, meshresource.RPCInstanceKind, meshresource.ServiceProviderMetadataKind} {
 		memoryStore := memoryst.NewMemoryResourceStore(kind)
 		require.NoError(t, memoryStore.Init(nil))
 		stores[kind] = memoryStore
@@ -45,8 +45,12 @@ func TestProviderInstancesExposeInvocationMetadata(t *testing.T) {
 	instance := meshresource.NewInstanceResourceWithAttributes("instance", "mesh")
 	instance.Spec.Name = "instance"
 	instance.Spec.AppName = "app"
-	instance.Spec.Serialization = "hessian2"
-	instance.Spec.PreferSerialization = "fastjson2,hessian2"
+	instance.Spec.Serialization = "fastjson2"
+	instance.Spec.Ip, instance.Spec.RpcPort = "127.0.0.1", 20880
+	rpc := meshresource.NewRPCInstanceResourceWithAttributes(meshresource.BuildInstanceResName("app", "127.0.0.1", 20880), "mesh")
+	rpc.Spec.Serialization = "hessian2"
+	rpc.Spec.PreferSerialization = "fastjson2,hessian2"
+	require.NoError(t, stores[meshresource.RPCInstanceKind].Add(rpc))
 	require.NoError(t, stores[meshresource.InstanceKind].Add(instance))
 	responses, err := GetServiceProviderInstances(ctx, model.BaseServiceReq{Mesh: "mesh", ServiceName: "Echo"})
 	require.NoError(t, err)

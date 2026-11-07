@@ -47,6 +47,8 @@ import (
 const genericInvokeInstanceName = "dubbo-admin-generic-invoke"
 
 type genericInvocation struct {
+	Generic        string
+	onInvoke       func()
 	URL            string
 	Protocol       string
 	Serialization  string
@@ -68,6 +70,7 @@ type genericInvokeTarget struct {
 
 type genericServiceCreateResult struct {
 	svc     *dubbogeneric.GenericService
+	conn    *client.Connection
 	cleanup func()
 	err     error
 }
@@ -106,6 +109,9 @@ var invokeGenericServiceRPC = func(callCtx context.Context, invocation genericIn
 		return nil, fmt.Errorf("unsupported invoke protocol %s", invocation.Protocol)
 	}
 
+	if invocation.Generic == "" {
+		invocation.Generic = "true"
+	}
 	referenceOpts := []client.ReferenceOption{
 		client.WithURL(invocation.URL),
 		client.WithVersion(invocation.Version),
@@ -113,6 +119,8 @@ var invokeGenericServiceRPC = func(callCtx context.Context, invocation genericIn
 		client.WithProtocol(invocation.Protocol),
 		client.WithSerialization(invocation.Serialization),
 		client.WithClusterFailFast(),
+		client.WithGenericType(invocation.Generic),
+		client.WithIDL(dubboconstant.NONIDL),
 	}
 	if timeout > 0 {
 		clientOpts = append(clientOpts, client.WithClientRequestTimeout(timeout))
@@ -124,31 +132,41 @@ var invokeGenericServiceRPC = func(callCtx context.Context, invocation genericIn
 		return nil, err
 	}
 
-	svc, cleanup, err := newGenericServiceWithContext(rpcCtx, cli, invocation.ServiceName, referenceOpts...)
+	ref, err := newGenericServiceWithContext(rpcCtx, cli, invocation.ServiceName, invocation.Generic == "false", referenceOpts...)
 	if err != nil {
 		return nil, err
 	}
-	if cleanup != nil {
-		defer cleanup()
-	}
+	defer ref.cleanup()
 
 	remainingTimeout, err := resolveGenericInvokeTimeout(rpcCtx, invocation)
 	if err != nil {
 		return nil, err
 	}
-	invokeCtx := applyGenericInvokeTimeoutAttachment(rpcCtx, remainingTimeout)
-
-	return svc.Invoke(invokeCtx, invocation.MethodName, invocation.ParameterTypes, invocation.Args)
+	invokeCtx := applyGenericInvokeAttachments(rpcCtx, remainingTimeout, invocation.Generic)
+	if invocation.onInvoke != nil {
+		invocation.onInvoke()
+	}
+	if ref.conn != nil {
+		args := make([]any, len(invocation.Args))
+		for i, arg := range invocation.Args {
+			args[i] = arg
+		}
+		var reply any
+		err = ref.conn.CallUnary(invokeCtx, args, &reply, invocation.MethodName)
+		return reply, err
+	}
+	return ref.svc.Invoke(invokeCtx, invocation.MethodName, invocation.ParameterTypes, invocation.Args)
 }
 
 func newGenericServiceWithContext(
 	ctx context.Context,
 	cli *client.Client,
 	serviceName string,
+	direct bool,
 	opts ...client.ReferenceOption,
-) (*dubbogeneric.GenericService, func(), error) {
+) (*genericServiceCreateResult, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	resultCh := make(chan genericServiceCreateResult)
@@ -181,13 +199,16 @@ func newGenericServiceWithContext(
 			callOpts = append(callOpts, func(refOpts *client.ReferenceOptions) {
 				capturedRefOpts = refOpts
 			})
-			svc, err := cli.NewGenericService(serviceName, callOpts...)
-			if err != nil {
+			if direct {
+				res.conn, res.err = cli.Dial(serviceName, callOpts...)
+			} else {
+				res.svc, res.err = cli.NewGenericService(serviceName, callOpts...)
+			}
+			if res.err != nil {
 				cleanup()
-				res = genericServiceCreateResult{err: err}
 				return
 			}
-			res = genericServiceCreateResult{svc: svc, cleanup: cleanup}
+			res.cleanup = cleanup
 		}()
 
 		select {
@@ -205,15 +226,15 @@ func newGenericServiceWithContext(
 			if res.cleanup != nil {
 				res.cleanup()
 			}
-			return nil, nil, err
+			return nil, err
 		}
-		return res.svc, res.cleanup, res.err
+		return &res, res.err
 	case <-ctx.Done():
-		return nil, nil, ctx.Err()
+		return nil, ctx.Err()
 	}
 }
 
-func applyGenericInvokeTimeoutAttachment(ctx context.Context, timeout time.Duration) context.Context {
+func applyGenericInvokeAttachments(ctx context.Context, timeout time.Duration, mode string) context.Context {
 	existing := ctx.Value(dubboconstant.AttachmentKey)
 	var attachments map[string]any
 	switch raw := existing.(type) {
@@ -234,12 +255,10 @@ func applyGenericInvokeTimeoutAttachment(ctx context.Context, timeout time.Durat
 			attachments[k] = v
 		}
 	default:
-		if timeout <= 0 {
-			return ctx
-		}
 		attachments = make(map[string]any, 1)
 	}
 
+	attachments[dubboconstant.GenericKey] = mode
 	if timeout > 0 {
 		attachments[dubboconstant.TimeoutKey] = timeout.String()
 	}
@@ -380,6 +399,17 @@ func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvoke
 	}
 	var decodedArgs []any
 	if !idl {
+		// CallUnary infers the wire signature from Go values, losing Java type distinctions.
+		if req.Generic == "false" {
+			for i, typ := range parameterTypes {
+				if typ != "java.lang.String" || !strings.HasPrefix(strings.TrimSpace(string(req.Args[i])), `"`) {
+					return nil, &model.ServiceGenericInvokeValidationError{
+						Field: "generic", Expected: "true", Actual: req.Generic,
+						Message: "generic=false only supports no arguments or non-null java.lang.String arguments; use generic=true for other types",
+					}
+				}
+			}
+		}
 		decodedArgs, err = decodeGenericInvokeArgs(parameterTypes, req.Args)
 		if err != nil {
 			return nil, fmt.Errorf(
@@ -424,11 +454,11 @@ func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvoke
 
 	if idl {
 		startedAt := time.Now()
-		result, err := invokeIDLService(callCtx, req, targets, selectedMetadata, resolvedMethod)
-		if err != nil {
-			return nil, err
+		resp, err := invokeIDLService(callCtx, req, targets, selectedMetadata, resolvedMethod)
+		if resp != nil {
+			resp.ElapsedMs = time.Since(startedAt).Milliseconds()
 		}
-		return &model.ServiceGenericInvokeResp{ElapsedMs: time.Since(startedAt).Milliseconds(), RawResult: result}, nil
+		return resp, err
 	}
 
 	hessianArgs := make([]hessian.Object, len(decodedArgs))
@@ -437,7 +467,8 @@ func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvoke
 	}
 
 	startedAt := time.Now()
-	result, err := invokeGenericServiceWithTargets(callCtx, req, targets, genericInvocation{
+	resp, err := invokeGenericServiceWithTargets(callCtx, req, targets, genericInvocation{
+		Generic:        req.Generic,
 		ServiceName:    req.ServiceName,
 		Group:          req.Group,
 		Version:        req.Version,
@@ -446,17 +477,14 @@ func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvoke
 		Args:           hessianArgs,
 		Timeout:        timeout,
 	})
-	elapsedMs := time.Since(startedAt).Milliseconds()
+	resp.ElapsedMs = time.Since(startedAt).Milliseconds()
 	if err != nil {
-		logger.Errorf("generic invoke failed, service=%s, method=%s, instance=%s, cause: %v",
-			req.ServiceName, req.MethodName, req.InstanceName, err)
-		return nil, bizerror.New(bizerror.InternalError, "generic invoke failed, please check server logs")
+		logger.Errorf("service invoke failed, service=%s, method=%s, instance=%s, generic=%s, cause: %v",
+			req.ServiceName, req.MethodName, req.InstanceName, req.Generic, err)
+		return resp, bizerror.New(bizerror.InternalError, "generic invoke failed, please check server logs")
 	}
 
-	return &model.ServiceGenericInvokeResp{
-		ElapsedMs: elapsedMs,
-		RawResult: normalizeJSONValue(reflect.ValueOf(result)),
-	}, nil
+	return resp, nil
 }
 
 func normalizeJSONValue(value reflect.Value) any {
@@ -623,11 +651,12 @@ func invokeGenericServiceWithTargets(
 	req model.ServiceGenericInvokeReq,
 	targets []*genericInvokeTarget,
 	invocation genericInvocation,
-) (any, error) {
+) (*model.ServiceGenericInvokeResp, error) {
+	resp := &model.ServiceGenericInvokeResp{Generic: invocation.Generic}
 	var lastErr error
 	for index, target := range targets {
 		if callCtx.Err() != nil {
-			return nil, callCtx.Err()
+			return resp, callCtx.Err()
 		}
 
 		// Copy the base invocation so each attempt can override transport-specific fields safely.
@@ -636,17 +665,23 @@ func invokeGenericServiceWithTargets(
 		attemptInvocation.Serialization = target.serialization
 		attemptInvocation.URL = fmt.Sprintf("%s://%s:%d", target.protocol, target.instance.Spec.GetIp(), target.port)
 
+		attemptInvocation.onInvoke = func() {
+			resp.Protocol = target.protocol
+			resp.Serialization = target.serialization
+		}
 		result, err := invokeGenericServiceRPC(callCtx, attemptInvocation)
 		if err == nil {
-			return result, nil
+			resp.RawResult = normalizeJSONValue(reflect.ValueOf(result))
+			return resp, nil
 		}
 
 		lastErr = err
 		logger.Warnf(
-			"generic invoke attempt failed, service=%s, method=%s, instance=%s, target=%s, protocol=%s, serialization=%s, attempt=%d/%d, cause: %v",
+			"service invoke attempt failed, service=%s, method=%s, instance=%s, generic=%s, target=%s, protocol=%s, serialization=%s, attempt=%d/%d, cause: %v",
 			req.ServiceName,
 			req.MethodName,
 			req.InstanceName,
+			attemptInvocation.Generic,
 			attemptInvocation.URL,
 			target.protocol,
 			target.serialization,
@@ -655,11 +690,11 @@ func invokeGenericServiceWithTargets(
 			err,
 		)
 		if !isRetryableGenericInvokeError(err) {
-			return nil, err
+			return resp, err
 		}
 	}
 
-	return nil, lastErr
+	return resp, lastErr
 }
 
 func isRetryableGenericInvokeError(err error) bool {

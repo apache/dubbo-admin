@@ -18,10 +18,12 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
 	"github.com/apache/dubbo-admin/pkg/console/model"
 	"github.com/apache/dubbo-admin/pkg/console/service"
@@ -138,7 +140,12 @@ func ServiceGenericInvoke(ctx consolectx.Context) gin.HandlerFunc {
 
 		resp, err := service.InvokeServiceGeneric(ctx, req)
 		if err != nil {
-			writeGenericInvokeError(c, err)
+			var bizErr bizerror.Error
+			if resp != nil && resp.Protocol != "" && errors.As(err, &bizErr) {
+				c.JSON(http.StatusOK, model.NewBizErrorResp(bizErr).WithData(resp))
+			} else {
+				writeGenericInvokeError(c, err)
+			}
 			return
 		}
 

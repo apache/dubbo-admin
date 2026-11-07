@@ -35,5 +35,5 @@ func TestServiceGenericInvokeRejectsUnknownModeBeforeService(t *testing.T) {
 	request.Header.Set("Content-Type", "application/json")
 	router.ServeHTTP(recorder, request)
 	require.Equal(t, http.StatusOK, recorder.Code)
-	require.JSONEq(t, `{"code":"InvalidArgument","message":"unsupported generic mode \"unknown\"","data":{"field":"generic"}}`, recorder.Body.String())
+	require.JSONEq(t, `{"code":"InvalidArgument","message":"unsupported generic mode \"unknown\"","data":null,"field":"generic","actual":"unknown","expected":"true, false, gson, bean, protobuf-json or protobuf"}`, recorder.Body.String())
 }
