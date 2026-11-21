@@ -49,9 +49,11 @@
                 :class="{ active: activeKey === entry.key }"
                 :title="entry.method.signature || entry.method.methodName"
                 :aria-current="activeKey === entry.key ? 'true' : undefined"
-                @click="onTabChange(entry.key)"
+                @click="activeKey = entry.key"
               >
-                <span class="method-name">{{ entry.method.methodName }}</span>
+                <span class="method-name">{{ entry.method.methodName }}({{
+                  (entry.method.parameterTypes || []).join(', ')
+                }})</span>
                 <span class="method-args-badge">
                   {{ entry.method.parameterTypes?.length || 0 }} {{ $t('debugDomain.paramsUnit') }}
                 </span>
@@ -107,7 +109,7 @@
               <a-button
                 type="primary"
                 class="invoke-btn"
-                :disabled="!instanceName || !currentMethodDetail"
+                :disabled="!instanceName || !currentMethodDetail || loadingDetail"
                 :loading="loadingInvoke"
                 @click="handleInvoke"
               >
@@ -161,6 +163,9 @@
                   </div>
                 </div>
 
+                <a-typography-text v-show="requestPaneTab === 'body'" type="secondary">
+                  {{ $t('serviceDomain.integerInputHint') }}
+                </a-typography-text>
                 <div v-show="requestPaneTab === 'body'" class="editor-body">
                   <monaco-editor
                     v-model="requestValue"
@@ -296,6 +301,7 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { applyEdits, format } from 'jsonc-parser'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { copyText } from '@/utils/clipboard'
@@ -359,7 +365,7 @@ const route = useRoute()
 const { t } = useI18n()
 const meshStore = useMeshStore()
 const primaryColor = PRIMARY_COLOR
-let detailRequestSeq = 0
+
 
 const serviceName = computed(() => route.params.pathId as string)
 const group = computed(() => (route.params.group as string) || '')
@@ -421,25 +427,14 @@ function shortType(type: string): string {
 }
 
 function buildTypeMap(types: TypeDef[]): Record<string, TypeDef> {
-  const map: Record<string, TypeDef> = {}
+  const map: Record<string, TypeDef> = Object.create(null)
   types?.forEach((t) => (map[t.type] = t))
   return map
 }
 
 function normalizeParameters(detail: MethodDetail): ParameterDef[] {
-  const explicitParameters = (detail.parameters || [])
-    .map((param, index) => ({
-      name: param.name || `arg${index}`,
-      type: param.type || detail.parameterTypes?.[index] || ''
-    }))
-    .filter((param) => Boolean(param.type))
-
-  if (explicitParameters.length > 0) {
-    return explicitParameters
-  }
-
   return (detail.parameterTypes || []).map((type, index) => ({
-    name: `arg${index}`,
+    name: detail.parameters?.[index]?.name || `arg${index}`,
     type
   }))
 }
@@ -513,39 +508,48 @@ const outputParamType = computed(() => {
   return buildReturnTypeNodes(currentMethodDetail.value.returnType, typeMap)
 })
 
-function generateDefaultValue(type: string, typeMap: Record<string, TypeDef>, depth = 0): any {
-  if (depth > 5) return null
-  const primitives: Record<string, any> = {
-    'java.lang.String': '',
-    String: '',
-    int: 0,
-    'java.lang.Integer': 0,
-    long: 0,
-    'java.lang.Long': 0,
-    double: 0.0,
-    'java.lang.Double': 0.0,
-    float: 0.0,
-    'java.lang.Float': 0.0,
-    boolean: false,
-    'java.lang.Boolean': false,
-    short: 0,
-    'java.lang.Short': 0,
-    byte: 0,
-    'java.lang.Byte': 0,
-    char: 'a',
-    'java.lang.Character': 'a'
-  }
-  if (type in primitives) return primitives[type]
-
-  const typeDef = typeMap[type]
-  if (!typeDef) return null
-  if (typeDef.items?.length > 0) return []
-  if (typeDef.enums?.length > 0) return typeDef.enums[0]
-  const obj: Record<string, any> = {}
-  Object.entries(typeDef.properties || {}).forEach(([k, v]) => {
-    obj[k] = generateDefaultValue(v, typeMap, depth + 1)
-  })
-  return obj
+function generateDefaultValue(
+  type: string,
+  typeMap: Record<string, TypeDef>,
+  parents: string[] = []
+): unknown {
+  if (parents.includes(type)) return null
+  if (type.startsWith('*') && !typeMap[type])
+    return generateDefaultValue(type.slice(1), typeMap, parents)
+  const name = type.replace(/^java\.lang\./, '')
+  if (['long', 'Long', 'int64', 'uint64', 'uint', 'java.math.BigInteger'].includes(name)) return '0'
+  if (['boolean', 'Boolean', 'bool'].includes(name)) return false
+  if (['char', 'Character'].includes(name)) return 'a'
+  if (['String', 'string'].includes(name)) return ''
+  if (
+    /^(u?int(8|16|32)?|rune|Integer|[Bb]yte|[Ss]hort|[Dd]ouble|[Ff]loat|float32|float64)$/.test(
+      name
+    )
+  )
+    return 0
+  const def = typeMap[type]
+  if (def?.enums?.length) return def.enums[0]
+  if (
+    type.startsWith('map[') ||
+    type === 'java.util.Map' ||
+    type === 'java.util.HashMap' ||
+    def?.items?.length === 2
+  )
+    return {}
+  if (
+    type.startsWith('[') ||
+    type.endsWith('[]') ||
+    def?.items?.length === 1 ||
+    ['java.util.List', 'java.util.Collection'].includes(type)
+  )
+    return []
+  if (!def) return null
+  return Object.fromEntries(
+    Object.entries(def.properties || {}).map(([field, fieldType]) => [
+      field,
+      generateDefaultValue(fieldType, typeMap, [...parents, type])
+    ])
+  )
 }
 
 function generateRequestTemplate(detail: MethodDetail): string {
@@ -556,8 +560,10 @@ function generateRequestTemplate(detail: MethodDetail): string {
 
 function formatRequestJson() {
   try {
-    const parsed = JSON.parse(requestValue.value)
-    requestValue.value = JSON.stringify(parsed, null, 2)
+    const source = requestValue.value
+    JSON.parse(source)
+    const edits = format(source, undefined, { insertSpaces: true, tabSize: 2 })
+    requestValue.value = applyEdits(source, edits)
   } catch {
     message.error(t('debugDomain.invalidRequestJson'))
   }
@@ -589,7 +595,7 @@ function syncSelectedInstance() {
   instanceName.value = providerInstances.value[0].name
 }
 
-async function loadProviderInstances() {
+async function loadProviderInstances(page: number) {
   if (!serviceName.value || !isMeshSelected.value) {
     providerInstances.value = []
     instanceName.value = ''
@@ -602,14 +608,15 @@ async function loadProviderInstances() {
       group: group.value || undefined,
       version: version.value || undefined
     })
+    if (page !== pageVersion) return
     providerInstances.value = Array.isArray(res.data) ? res.data : []
     syncSelectedInstance()
   } finally {
-    loadingProviders.value = false
+    if (page === pageVersion) loadingProviders.value = false
   }
 }
 
-async function loadMethods() {
+async function loadMethods(page: number) {
   if (!serviceName.value || !isMeshSelected.value) {
     methodList.value = []
     currentMethodDetail.value = null
@@ -623,62 +630,61 @@ async function loadMethods() {
       group: group.value || undefined,
       version: version.value || undefined
     })
+    if (page !== pageVersion) return
     methodList.value = res.data || []
     if (methodList.value.length > 0) {
       activeKey.value = '0'
-      await loadMethodDetail(methodList.value[0])
     } else {
       currentMethodDetail.value = null
       requestValue.value = '[]'
     }
   } finally {
-    loadingMethods.value = false
+    if (page === pageVersion) loadingMethods.value = false
   }
 }
 
-async function loadMethodDetail(method: MethodSummary) {
-  const reqSeq = ++detailRequestSeq
-  loadingDetail.value = true
+const selectedMethod = computed(() => methodList.value[Number(activeKey.value)])
+const providerApp = computed(
+  () => providerInstances.value.find((p) => p.name === instanceName.value)?.appName
+)
+
+watch([selectedMethod, providerApp], async ([method, app], _, onCleanup) => {
+  let current = true
+  onCleanup(() => {
+    current = false
+  })
   currentMethodDetail.value = null
+  requestValue.value = '[]'
   responseValue.value = ''
   elapsedMs.value = 0
+  loadingDetail.value = Boolean(method)
   invokeStatus.value = 'idle'
   requestPaneTab.value = 'body'
   responsePaneTab.value = 'body'
+  if (!method) return
   try {
     const res = await getServiceMethodDetailAPI({
       serviceName: serviceName.value,
       methodName: method.methodName,
       group: group.value || undefined,
       version: version.value || undefined,
-      signature: method.signature || undefined
+      providerAppName: app,
+      signature: method.signature
     })
-    if (reqSeq !== detailRequestSeq) {
-      return
+    if (current && res.data.signature === method.signature) {
+      currentMethodDetail.value = res.data
+      requestValue.value = generateRequestTemplate(res.data)
     }
-    currentMethodDetail.value = res.data
-    requestValue.value = generateRequestTemplate(res.data)
+  } catch (error) {
+    if (current) responseValue.value = JSON.stringify(error, null, 2)
   } finally {
-    if (reqSeq === detailRequestSeq) {
-      loadingDetail.value = false
-    }
+    if (current) loadingDetail.value = false
   }
-}
-
-async function onTabChange(key: string) {
-  if (key === activeKey.value && currentMethodDetail.value) {
-    return
-  }
-  activeKey.value = key
-  const index = Number(key)
-  const method = methodList.value[index]
-  if (method) {
-    await loadMethodDetail(method)
-  }
-}
+})
 
 async function handleInvoke() {
-  if (!currentMethodDetail.value) return
+  const detail = currentMethodDetail.value
+  if (!detail) return
   responsePaneTab.value = 'body'
   invokeStatus.value = 'idle'
   elapsedMs.value = 0
@@ -708,25 +714,6 @@ async function handleInvoke() {
     )
     return
   }
-  let args: any[]
-  try {
-    args = JSON.parse(requestValue.value)
-    if (!Array.isArray(args)) {
-      args = [args]
-    }
-  } catch (error: any) {
-    message.error(t('debugDomain.invalidRequestJson'))
-    invokeStatus.value = 'error'
-    responseValue.value = JSON.stringify(
-      {
-        error: 'invalid_request_json',
-        message: error?.message || t('debugDomain.invalidRequestJson')
-      },
-      null,
-      2
-    )
-    return
-  }
 
   const attachments: Record<string, string> = {}
   attachmentsList.value.forEach((a) => {
@@ -742,14 +729,15 @@ async function handleInvoke() {
       mesh: meshStore.mesh,
       instanceName: instanceName.value,
       serviceName: serviceName.value,
-      methodName: currentMethodDetail.value.methodName,
-      signature: currentMethodDetail.value.signature,
-      args,
+      methodName: detail.methodName,
+      signature: detail.signature,
+      args: requestValue.value,
       group: group.value || undefined,
       version: version.value || undefined,
       timeoutMs: timeout.value > 0 ? timeout.value : undefined,
       attachments: Object.keys(attachments).length > 0 ? attachments : undefined
     })
+    if (currentMethodDetail.value !== detail) return
     invokeStatus.value = 'success'
     if (res.data && typeof res.data === 'object') {
       elapsedMs.value = res.data.elapsedMs ?? Math.round(performance.now() - startedAt)
@@ -760,9 +748,16 @@ async function handleInvoke() {
       responseValue.value = res.data === undefined ? 'null' : JSON.stringify(res.data, null, 2)
     }
   } catch (e: any) {
+    if (currentMethodDetail.value !== detail) return
     invokeStatus.value = 'error'
     elapsedMs.value = Math.round(performance.now() - startedAt)
-    responseValue.value = JSON.stringify(e || { error: t('debugDomain.invokeFailed') }, null, 2)
+    responseValue.value = JSON.stringify(
+      e instanceof SyntaxError
+        ? { error: 'invalid_request_json', message: e.message }
+        : e || { error: t('debugDomain.invokeFailed') },
+      null,
+      2
+    )
   } finally {
     loadingInvoke.value = false
   }
@@ -776,14 +771,18 @@ function removeAttachment(idx: number) {
   attachmentsList.value.splice(idx, 1)
 }
 
+let pageVersion = 0
 async function loadPageData() {
+  const page = ++pageVersion
   responseValue.value = ''
   invokeStatus.value = 'idle'
   if (!isMeshSelected.value) {
+    loadingMethods.value = false
+    loadingProviders.value = false
     return
   }
   try {
-    await Promise.all([loadProviderInstances(), loadMethods()])
+    await Promise.all([loadProviderInstances(page), loadMethods(page)])
   } catch (error) {
     console.error('load debug page data failed', error)
   }
