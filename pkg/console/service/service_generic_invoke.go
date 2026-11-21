@@ -315,9 +315,9 @@ func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvoke
 	if idl {
 		methodMetadata = selectedMetadata
 	}
-	resolvedMethod := findMethod(methodMetadata, req.MethodName, req.Signature)
+	resolvedMethod, _ := findProviderMethod(methodMetadata, instanceRes.Spec.AppName, req.MethodName, req.Signature)
 	if resolvedMethod == nil {
-		if !idl && findMethod(unboundIDLMetadata, req.MethodName, req.Signature) != nil {
+		if unbound, _ := findProviderMethod(unboundIDLMetadata, "", req.MethodName, req.Signature); !idl && unbound != nil {
 			return nil, bizerror.New(bizerror.InvalidArgument, "IDL provider metadata is not bound to the selected instance")
 		}
 		bizErr := bizerror.New(
