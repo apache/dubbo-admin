@@ -49,6 +49,13 @@ const (
 	tenantHeader           = "X-Scope-OrgID"
 )
 
+const (
+	// relationChildOf marks a blocking dependency: the parent waited for the child.
+	relationChildOf = "child_of"
+	// relationFollowsFrom marks a causal link that does not make the parent wait.
+	relationFollowsFrom = "follows_from"
+)
+
 type jaegerProvider struct {
 	config  observabilitycfg.TraceProviderConfig
 	baseURL *url.URL
@@ -142,12 +149,24 @@ func newJaegerProvider(cfg observabilitycfg.TraceProviderConfig) (*jaegerProvide
 }
 
 func (p *jaegerProvider) GetTraceByID(ctx context.Context, traceID string) (*Trace, error) {
+	raw, startedAt, err := p.fetchJaegerTrace(ctx, traceID)
+	if err != nil {
+		return nil, err
+	}
+	result := normalizeJaegerTrace(raw)
+	logger.Sugar().Infow("trace query completed", "provider", p.config.Name, "engine", p.config.Type, "trace_id", maskedTraceID(traceID), "elapsed_ms", time.Since(startedAt).Milliseconds(), "spans", result.SpanCount, "services", result.ServiceCount, "error_spans", result.ErrorSpanCount, "truncated", result.Truncated)
+	return result, nil
+}
+
+// fetchJaegerTrace reads a single trace by its identifier and returns it in the
+// raw provider shape.
+func (p *jaegerProvider) fetchJaegerTrace(ctx context.Context, traceID string) (jaegerTrace, time.Time, error) {
 	endpoint := *p.baseURL
 	endpoint.Path = strings.TrimRight(endpoint.Path, "/") + "/api/traces/" + traceID
 	startedAt := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create jaeger request: %w", err)
+		return jaegerTrace{}, startedAt, fmt.Errorf("failed to create jaeger request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
 	if p.config.BearerToken != "" {
@@ -165,43 +184,41 @@ func (p *jaegerProvider) GetTraceByID(ctx context.Context, traceID string) (*Tra
 		// reaches the tool result and the model context. The trace identifier is
 		// kept, because the model chose it and has to be able to report which
 		// lookup failed.
-		return nil, fmt.Errorf("jaeger trace query failed for trace %s: %w", traceID, sanitizedTransportError(err))
+		return jaegerTrace{}, startedAt, fmt.Errorf("jaeger trace query failed for trace %s: %w", traceID, sanitizedTransportError(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
 		p.logFailure(traceID, startedAt, resp.StatusCode, "not_found", nil)
-		return nil, fmt.Errorf("trace %s was not found", traceID)
+		return jaegerTrace{}, startedAt, fmt.Errorf("trace %s was not found", traceID)
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxTraceErrorBodyBytes))
 		p.logFailure(traceID, startedAt, resp.StatusCode, "upstream_status", nil)
-		return nil, fmt.Errorf("jaeger trace query failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return jaegerTrace{}, startedAt, fmt.Errorf("jaeger trace query failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	body, err := readTraceBody(resp.Body)
 	if err != nil {
 		p.logFailure(traceID, startedAt, resp.StatusCode, "response_limit", err)
-		return nil, err
+		return jaegerTrace{}, startedAt, err
 	}
 	var upstream jaegerResponse
 	if err := json.Unmarshal(body, &upstream); err != nil {
 		p.logFailure(traceID, startedAt, resp.StatusCode, "decode", err)
-		return nil, fmt.Errorf("failed to decode jaeger response: %w", err)
+		return jaegerTrace{}, startedAt, fmt.Errorf("failed to decode jaeger response: %w", err)
 	}
 	if len(upstream.Errors) > 0 {
 		p.logFailure(traceID, startedAt, resp.StatusCode, "upstream_error", nil)
-		return nil, fmt.Errorf("jaeger trace query failed: %s", upstream.Errors[0].Message)
+		return jaegerTrace{}, startedAt, fmt.Errorf("jaeger trace query failed: %s", upstream.Errors[0].Message)
 	}
 	if len(upstream.Data) == 0 {
 		p.logFailure(traceID, startedAt, resp.StatusCode, "not_found", nil)
-		return nil, fmt.Errorf("trace %s was not found", traceID)
+		return jaegerTrace{}, startedAt, fmt.Errorf("trace %s was not found", traceID)
 	}
 	if len(upstream.Data) != 1 || !strings.EqualFold(upstream.Data[0].TraceID, traceID) {
 		p.logFailure(traceID, startedAt, resp.StatusCode, "inconsistent_response", nil)
-		return nil, fmt.Errorf("jaeger returned an inconsistent response for trace %s", traceID)
+		return jaegerTrace{}, startedAt, fmt.Errorf("jaeger returned an inconsistent response for trace %s", traceID)
 	}
-	result := normalizeJaegerTrace(upstream.Data[0])
-	logger.Sugar().Infow("trace query completed", "provider", p.config.Name, "engine", p.config.Type, "trace_id", maskedTraceID(traceID), "elapsed_ms", time.Since(startedAt).Milliseconds(), "spans", result.SpanCount, "services", result.ServiceCount, "error_spans", result.ErrorSpanCount, "truncated", result.Truncated)
-	return result, nil
+	return upstream.Data[0], startedAt, nil
 }
 
 // SearchTraces discovers candidate traces through the Jaeger v1 query API.
@@ -211,13 +228,14 @@ func (p *jaegerProvider) SearchTraces(ctx context.Context, query TraceSearchQuer
 	if strings.TrimSpace(query.Service) == "" {
 		return nil, fmt.Errorf("service is required for trace search")
 	}
+	if query.TraceID != "" {
+		// A trace identifier turns the query into the lookup of that one trace.
+		return p.searchByTraceID(ctx, query)
+	}
 	values := url.Values{}
 	values.Set("service", query.Service)
 	if query.Operation != "" {
 		values.Set("operation", query.Operation)
-	}
-	if query.TraceID != "" {
-		values.Set("traceID", query.TraceID)
 	}
 	if len(query.Tags) > 0 {
 		encoded, err := json.Marshal(query.Tags)
@@ -297,6 +315,94 @@ func (p *jaegerProvider) SearchTraces(ctx context.Context, query TraceSearchQuer
 	return result, nil
 }
 
+// searchByTraceID resolves the trace the caller named and checks it against the
+// remaining search conditions.
+//
+// The identifier is deliberately not forwarded to the Jaeger search API. As soon
+// as a trace id is present the backend switches to its tracesByIDs branch, which
+// fetches the trace directly and stops applying the service, operation, tag and
+// duration predicates. Sending the identifier together with the filters would
+// therefore answer a different question than the caller asked, for example
+// returning a healthy trace for a search that asked for a failed one.
+//
+// The conditions are applied here instead, so the combined semantics of the tool
+// arguments hold: the identifier selects the trace and the filters decide
+// whether it is part of the result.
+func (p *jaegerProvider) searchByTraceID(ctx context.Context, query TraceSearchQuery) (*TraceSearchResult, error) {
+	raw, startedAt, err := p.fetchJaegerTrace(ctx, query.TraceID)
+	if err != nil {
+		return nil, err
+	}
+	summary, startMicros := summarizeJaegerTrace(raw)
+	result := &TraceSearchResult{Traces: []TraceSummary{}, SourceEngine: "jaeger"}
+	if matchesTraceSearch(summary, startMicros, raw, query) {
+		result.Traces = append(result.Traces, summary)
+		result.Total = 1
+	}
+	logger.Sugar().Infow("trace search completed", "provider", p.config.Name, "engine", p.config.Type, "service", query.Service, "trace_id", maskedTraceID(query.TraceID), "elapsed_ms", time.Since(startedAt).Milliseconds(), "traces", len(result.Traces), "total", result.Total, "truncated", result.Truncated)
+	return result, nil
+}
+
+// matchesTraceSearch applies the search conditions to a trace that was resolved
+// by its identifier.
+//
+// The semantics follow the Jaeger query API: the service and the operation match
+// when the trace holds a span of that service or operation, and the tags match
+// when one span carries all of them.
+func matchesTraceSearch(summary TraceSummary, startMicros int64, raw jaegerTrace, query TraceSearchQuery) bool {
+	if query.MinDuration > 0 && summary.DurationMicros < query.MinDuration.Microseconds() {
+		return false
+	}
+	if startMicros > 0 {
+		startedAt := time.UnixMicro(startMicros)
+		if !query.StartTime.IsZero() && startedAt.Before(query.StartTime) {
+			return false
+		}
+		if !query.EndTime.IsZero() && startedAt.After(query.EndTime) {
+			return false
+		}
+	}
+	serviceMatched := false
+	operationMatched := query.Operation == ""
+	tagsMatched := len(query.Tags) == 0
+	for _, rawSpan := range raw.Spans {
+		process := raw.Processes[rawSpan.ProcessID]
+		if rawSpan.Process != nil {
+			process = *rawSpan.Process
+		}
+		if !serviceMatched && process.ServiceName == query.Service {
+			serviceMatched = true
+		}
+		if !operationMatched && rawSpan.OperationName == query.Operation {
+			operationMatched = true
+		}
+		if !tagsMatched && spanHasTags(rawSpan.Tags, query.Tags) {
+			tagsMatched = true
+		}
+		if serviceMatched && operationMatched && tagsMatched {
+			break
+		}
+	}
+	return serviceMatched && operationMatched && tagsMatched
+}
+
+// spanHasTags reports whether the span carries all of the requested tags.
+func spanHasTags(tags []jaegerKeyValue, wanted map[string]string) bool {
+	for key, value := range wanted {
+		found := false
+		for _, tag := range tags {
+			if strings.EqualFold(tag.Key, key) && formatAttributeValue(tag.Value) == value {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
 // jaegerTraceSummary keeps the numeric start time next to the summary so the result
 // can be ordered on the absolute timeline instead of on the formatted timestamp.
 type jaegerTraceSummary struct {
@@ -312,30 +418,53 @@ func summarizeJaegerTraces(traces []jaegerTrace, limit int) *TraceSearchResult {
 		summary, startMicros := summarizeJaegerTrace(trace)
 		summaries = append(summaries, jaegerTraceSummary{summary: summary, startMicros: startMicros})
 	}
-	sort.SliceStable(summaries, func(i, j int) bool {
-		if summaries[i].startMicros != summaries[j].startMicros {
-			return summaries[i].startMicros < summaries[j].startMicros
-		}
-		return summaries[i].summary.TraceID < summaries[j].summary.TraceID
-	})
 	// The provider was asked for one trace more than the caller wants, so a
 	// result that reached that limit proves that more traces match than were
 	// returned. Without the extra trace a full result would look complete.
 	total := len(traces)
 	if limit > 0 && len(summaries) > limit {
 		result.Truncated = true
-		summaries = summaries[:limit]
+		summaries = newestJaegerTraceSummaries(summaries, limit)
 		total = limit
 	}
 	if len(summaries) > maxSearchTraceSummaries {
-		summaries = summaries[:maxSearchTraceSummaries]
+		summaries = newestJaegerTraceSummaries(summaries, maxSearchTraceSummaries)
 		result.Truncated = true
 	}
+	// The display order is ascending, so the oldest trace is listed first.
+	sort.SliceStable(summaries, func(i, j int) bool {
+		if summaries[i].startMicros != summaries[j].startMicros {
+			return summaries[i].startMicros < summaries[j].startMicros
+		}
+		return summaries[i].summary.TraceID < summaries[j].summary.TraceID
+	})
 	for _, item := range summaries {
 		result.Traces = append(result.Traces, item.summary)
 	}
 	result.Total = total
 	return result
+}
+
+// newestJaegerTraceSummaries keeps the summaries with the most recent start
+// times.
+//
+// The selection has to happen before the ascending display order is applied.
+// Jaeger's own memory backend retains the newest entries when it applies a
+// limit, and an investigation of the most recent request must not lose it to an
+// older one.
+func newestJaegerTraceSummaries(summaries []jaegerTraceSummary, limit int) []jaegerTraceSummary {
+	if limit <= 0 || len(summaries) <= limit {
+		return summaries
+	}
+	ordered := make([]jaegerTraceSummary, len(summaries))
+	copy(ordered, summaries)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i].startMicros != ordered[j].startMicros {
+			return ordered[i].startMicros > ordered[j].startMicros
+		}
+		return ordered[i].summary.TraceID > ordered[j].summary.TraceID
+	})
+	return ordered[:limit]
 }
 
 // summarizeJaegerTrace derives the summary of one trace from all of its raw spans.
@@ -402,7 +531,7 @@ func summarizeJaegerTrace(input jaegerTrace) (TraceSummary, int64) {
 // sampling or by the span limit. The analyzer uses the same rule, so the search
 // summary and the diagnosis agree on the root of a trace.
 func isJaegerRootSpan(rawSpan jaegerSpan, spanIDs map[string]struct{}) bool {
-	parentID := parentSpanID(rawSpan.References)
+	parentID, _ := parentLink(rawSpan.References)
 	if parentID == "" {
 		return true
 	}
@@ -452,7 +581,7 @@ func normalizeJaegerTrace(input jaegerTrace) *Trace {
 		if errorSpan, _ := spanStatus(rawSpan.Tags); errorSpan {
 			result.ErrorSpanCount++
 		}
-		if parentSpanID(rawSpan.References) == "" {
+		if parentID, _ := parentLink(rawSpan.References); parentID == "" {
 			if len(result.RootSpanIDs) < maxTraceRoots {
 				result.RootSpanIDs = append(result.RootSpanIDs, rawSpan.SpanID)
 			} else {
@@ -470,6 +599,10 @@ func normalizeJaegerTrace(input jaegerTrace) *Trace {
 	if len(spans) > maxTraceSpans {
 		spans = spans[:maxTraceSpans]
 		result.Truncated = true
+		// A clipped span can be the parent of a retained one, so the tree the
+		// analyzer builds is incomplete. The retained spans stay candidates, but
+		// no failure can be named as the root cause.
+		result.SpansTruncated = true
 	}
 	for _, rawSpan := range spans {
 		process := input.Processes[rawSpan.ProcessID]
@@ -517,9 +650,11 @@ func normalizeJaegerSpan(input jaegerSpan, process jaegerProcess) Span {
 		}
 		attributes[key] = value
 	}
+	parentID, relation := parentLink(input.References)
 	span := Span{
 		SpanID:         input.SpanID,
-		ParentSpanID:   parentSpanID(input.References),
+		ParentSpanID:   parentID,
+		ParentRelation: relation,
 		ServiceName:    process.ServiceName,
 		OperationName:  input.OperationName,
 		StartTime:      jaegerMicrosTime(input.StartTime),
@@ -541,13 +676,22 @@ func normalizeJaegerSpan(input jaegerSpan, process jaegerProcess) Span {
 	return span
 }
 
+// normalizeKeyValues converts the provider tags into an attribute map.
+//
+// The diagnostic attributes are added first, so they survive the limit even when
+// the provider reported many more tags. Dropping one of them would silently
+// change the diagnosis: the analyzer reads the error classification, the failure
+// status and the generative AI conventions from exactly these attributes.
 func normalizeKeyValues(values []jaegerKeyValue, limit int) (map[string]string, bool) {
 	result := make(map[string]string, min(limit, len(values)))
 	truncated := false
-	for _, item := range values {
+	add := func(item jaegerKeyValue) {
+		if _, exists := result[item.Key]; exists {
+			return
+		}
 		if len(result) >= limit {
 			truncated = true
-			break
+			return
 		}
 		value := formatAttributeValue(item.Value)
 		if truncatedValue, valueTruncated := truncateUTF8(value, maxAttributeValueBytes); valueTruncated {
@@ -556,7 +700,32 @@ func normalizeKeyValues(values []jaegerKeyValue, limit int) (map[string]string, 
 		}
 		result[item.Key] = value
 	}
+	for _, item := range values {
+		if isDiagnosticAttribute(item.Key) {
+			add(item)
+		}
+	}
+	for _, item := range values {
+		if !isDiagnosticAttribute(item.Key) {
+			add(item)
+		}
+	}
 	return result, truncated
+}
+
+// isDiagnosticAttribute reports whether an attribute carries a fact the diagnosis
+// is derived from: the failure status, the error classification or a generative
+// AI convention.
+func isDiagnosticAttribute(key string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(key))
+	switch normalized {
+	case "error", "otel.status_code", "status.code",
+		errorTypeAttribute, errorMessageAttribute,
+		exceptionTypeAttribute, exceptionMessageAttribute,
+		spanEventNameAttribute:
+		return true
+	}
+	return isGenAIAttributeKey(normalized)
 }
 
 func spanStatus(tags []jaegerKeyValue) (bool, string) {
@@ -583,16 +752,30 @@ func spanStatus(tags []jaegerKeyValue) (bool, string) {
 	return errorSpan, status
 }
 
-func parentSpanID(references []jaegerReference) string {
+// parentLink resolves the parent of a span together with the relation type that
+// established the link.
+//
+// The relation type decides whether the child blocks the parent: a CHILD_OF
+// dependency makes the parent wait for the child, a FOLLOWS_FROM link only
+// records a causal relationship. Without the type a background task would be
+// counted as blocking time of the request that triggered it.
+func parentLink(references []jaegerReference) (string, string) {
 	for _, reference := range references {
 		if strings.EqualFold(reference.RefType, "CHILD_OF") {
-			return reference.SpanID
+			return reference.SpanID, relationChildOf
+		}
+	}
+	for _, reference := range references {
+		if strings.EqualFold(reference.RefType, "FOLLOWS_FROM") {
+			return reference.SpanID, relationFollowsFrom
 		}
 	}
 	if len(references) > 0 {
-		return references[0].SpanID
+		// An unknown relation type keeps the conservative reading: the child is
+		// treated as a blocking dependency.
+		return references[0].SpanID, relationChildOf
 	}
-	return ""
+	return "", ""
 }
 
 func formatAttributeValue(value any) string {

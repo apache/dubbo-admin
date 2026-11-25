@@ -65,8 +65,71 @@ type analysisSpan struct {
 	timeValid   bool
 	selfMicros  int64
 	waitMicros  int64
-	parent      *analysisSpan
-	children    []*analysisSpan
+	// serialMicros is the time this span contributes to its parent when the
+	// parent waited for it. Children that run one after another add up, children
+	// that overlap run in parallel and only the slowest one counts.
+	serialMicros int64
+	parent       *analysisSpan
+	children     []*analysisSpan
+}
+
+// isBlockingRelation reports whether the link to the parent is a dependency the
+// parent waited for. A follows_from link only records a causal relationship, so
+// the child must not be counted as blocking time of the parent.
+func isBlockingRelation(relation string) bool {
+	return relation != relationFollowsFrom
+}
+
+// blockingChildren returns the children the parent waited for.
+func blockingChildren(node *analysisSpan) []*analysisSpan {
+	result := make([]*analysisSpan, 0, len(node.children))
+	for _, child := range node.children {
+		if !child.timeValid {
+			continue
+		}
+		if !isBlockingRelation(child.span.ParentRelation) {
+			continue
+		}
+		result = append(result, child)
+	}
+	return result
+}
+
+// childrenRunSerially reports whether the children run one after another instead
+// of overlapping.
+func childrenRunSerially(children []*analysisSpan) bool {
+	ordered := make([]*analysisSpan, len(children))
+	copy(ordered, children)
+	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].startMicros < ordered[j].startMicros })
+	for i := 1; i < len(ordered); i++ {
+		if ordered[i].startMicros < ordered[i-1].endMicros {
+			return false
+		}
+	}
+	return true
+}
+
+// serialSiblings returns the children that run one after another instead of in
+// parallel with the chosen child.
+func serialSiblings(node *analysisSpan, chosen *analysisSpan) []*analysisSpan {
+	if chosen == nil {
+		return nil
+	}
+	result := make([]*analysisSpan, 0, len(node.children))
+	for _, child := range node.children {
+		if child == chosen || !child.timeValid {
+			continue
+		}
+		if !isBlockingRelation(child.span.ParentRelation) {
+			continue
+		}
+		if child.startMicros < chosen.endMicros && chosen.startMicros < child.endMicros {
+			// The two children overlap, so they ran in parallel.
+			continue
+		}
+		result = append(result, child)
+	}
+	return result
 }
 
 // timelineInterval is a half-open interval on the absolute microsecond timeline.
@@ -115,9 +178,11 @@ func BuildTraceAnalysis(trace *Trace) *TraceAnalysis {
 	}
 	analysis.TraceID = trace.TraceID
 	analysis.Truncated = trace.Truncated
+	analysis.SpansTruncated = trace.SpansTruncated
 
 	nodes := buildAnalysisTree(trace.Spans)
 	computeSelfTimes(nodes, analysis)
+	computeSerialDurations(nodes)
 	criticalPath, criticalPathSet := buildCriticalPath(nodes, analysis)
 	analysis.CriticalPath = criticalPath
 
@@ -136,7 +201,7 @@ func BuildTraceAnalysis(trace *Trace) *TraceAnalysis {
 		analysis.SlowSpans = append(analysis.SlowSpans, entry.slow)
 	}
 
-	errorSpans, errorCount := buildErrorSpans(nodes, analysis)
+	errorSpans, errorCount := buildErrorSpans(nodes, analysis, trace.SpansTruncated)
 	analysis.ErrorSpans = errorSpans
 	// The provider already counted errors over the complete trace; that count must not
 	// be hidden by the bounded error span list.
@@ -208,6 +273,11 @@ func computeSelfTimes(nodes []*analysisSpan, analysis *TraceAnalysis) {
 				analysis.Truncated = true
 				continue
 			}
+			if !isBlockingRelation(child.span.ParentRelation) {
+				// A causal link that does not block the parent contributes no
+				// waiting time to it.
+				continue
+			}
 			start := maxInt64(child.startMicros, node.startMicros)
 			end := minInt64(child.endMicros, node.endMicros)
 			if end <= start {
@@ -221,6 +291,57 @@ func computeSelfTimes(nodes []*analysisSpan, analysis *TraceAnalysis) {
 		if node.selfMicros < 0 {
 			node.selfMicros = 0
 		}
+	}
+}
+
+// computeSerialDurations derives the serial time every span contributes to its
+// parent.
+//
+// Children that run one after another add up, because the parent waited for
+// each of them. Children that overlap run in parallel and only the slowest one
+// counts, because the parent waited for the last of them.
+//
+// The traversal is iterative on purpose: a trace can contain a cyclic reference
+// and a recursive walk would not terminate on it.
+func computeSerialDurations(nodes []*analysisSpan) {
+	const (
+		active = 1
+		done   = 2
+	)
+	state := make(map[int]int, len(nodes))
+	var compute func(node *analysisSpan) int64
+	compute = func(node *analysisSpan) int64 {
+		switch state[node.position] {
+		case done:
+			return node.serialMicros
+		case active:
+			// A cyclic reference cannot contribute a serial duration.
+			return node.selfMicros
+		}
+		state[node.position] = active
+		children := blockingChildren(node)
+		serial := node.selfMicros
+		if len(children) > 0 {
+			if childrenRunSerially(children) {
+				for _, child := range children {
+					serial += compute(child)
+				}
+			} else {
+				longest := int64(0)
+				for _, child := range children {
+					if contribution := compute(child); contribution > longest {
+						longest = contribution
+					}
+				}
+				serial += longest
+			}
+		}
+		node.serialMicros = serial
+		state[node.position] = done
+		return serial
+	}
+	for _, node := range nodes {
+		compute(node)
 	}
 }
 
@@ -286,7 +407,14 @@ func buildCriticalPath(nodes []*analysisSpan, analysis *TraceAnalysis) ([]Critic
 			SelfMicros:     current.selfMicros,
 			WaitMicros:     current.waitMicros,
 		})
-		current = selectCriticalChild(current)
+		child := selectCriticalChild(current)
+		// A child that runs one after another instead of in parallel with the
+		// chosen one adds to the latency of the parent, so it belongs to the
+		// critical path even though the chain itself can only follow one of them.
+		for _, sibling := range serialSiblings(current, child) {
+			onPath[sibling.position] = struct{}{}
+		}
+		current = child
 	}
 	return entries, onPath
 }
@@ -326,24 +454,33 @@ func betterCriticalRoot(candidate, current *analysisSpan) bool {
 	return candidate.span.SpanID < current.span.SpanID
 }
 
-// selectCriticalChild picks the child that finishes last, because it is the activity
-// that determined when the parent completed.
+// selectCriticalChild picks the child that determines when the parent completed.
 func selectCriticalChild(node *analysisSpan) *analysisSpan {
-	var best *analysisSpan
-	for _, child := range node.children {
-		if !child.timeValid {
-			// A span without a trustworthy timestamp degrades to a leaf and is not
-			// allowed to extend the chain.
-			continue
-		}
-		if best == nil || betterCriticalChild(child, best) {
+	children := blockingChildren(node)
+	if len(children) == 0 {
+		return nil
+	}
+	// Children that run one after another add up to the latency of the parent,
+	// so the one that consumes the most time decides it. Children that overlap
+	// run in parallel, and then the parent waited for the last of them to
+	// finish.
+	serial := childrenRunSerially(children)
+	best := children[0]
+	for _, child := range children[1:] {
+		if betterCriticalChild(child, best, serial) {
 			best = child
 		}
 	}
 	return best
 }
 
-func betterCriticalChild(candidate, current *analysisSpan) bool {
+func betterCriticalChild(candidate, current *analysisSpan, serial bool) bool {
+	if serial && candidate.serialMicros != current.serialMicros {
+		// In a serial chain the span that consumes the most time is the one that
+		// determines the latency, even when it does not finish last: the last
+		// span of a serial request is usually the shortest one.
+		return candidate.serialMicros > current.serialMicros
+	}
 	if candidate.endMicros != current.endMicros {
 		return candidate.endMicros > current.endMicros
 	}
@@ -481,7 +618,12 @@ type errorSpanEntry struct {
 }
 
 // buildErrorSpans collects the failed spans and marks the root causes.
-func buildErrorSpans(nodes []*analysisSpan, analysis *TraceAnalysis) ([]ErrorSpan, int) {
+//
+// When the span list was clipped the tree can be incomplete, and then no failure
+// is named as the root cause: the deepest failure that survived the clip is not
+// necessarily the origin of the error. The failed spans stay candidates and the
+// agent is told that the verdict is undetermined.
+func buildErrorSpans(nodes []*analysisSpan, analysis *TraceAnalysis, spansTruncated bool) ([]ErrorSpan, int) {
 	failed := make([]*analysisSpan, 0, len(nodes))
 	for _, node := range nodes {
 		if spanFailed(node.span) {
@@ -492,6 +634,10 @@ func buildErrorSpans(nodes []*analysisSpan, analysis *TraceAnalysis) ([]ErrorSpa
 	for _, node := range failed {
 		span := node.span
 		errorType, errorMessage := errorDetails(span)
+		rootCause := !hasFailedDescendant(node)
+		if spansTruncated {
+			rootCause = false
+		}
 		entries = append(entries, errorSpanEntry{
 			span: ErrorSpan{
 				SpanID:        span.SpanID,
@@ -500,7 +646,7 @@ func buildErrorSpans(nodes []*analysisSpan, analysis *TraceAnalysis) ([]ErrorSpa
 				ErrorType:     errorType,
 				ErrorMessage:  errorMessage,
 				Status:        errorStatus(span),
-				RootCause:     !hasFailedDescendant(node),
+				RootCause:     rootCause,
 			},
 			node: node,
 		})
@@ -626,21 +772,25 @@ func errorStatus(span *Span) string {
 
 // hasFailedDescendant reports whether a failed span only propagates an error that
 // happened deeper in the trace.
+//
+// The search stops at a descendant that succeeded. An operation that recovered
+// from its own failure did not pass that failure on, so it cannot explain the
+// failure of its caller: a retried operation that ended successfully is not the
+// cause of a failure that happened after the retry. The failures of the caller
+// and of the recovered operation stay independent candidates.
 func hasFailedDescendant(node *analysisSpan) bool {
-	visited := map[int]struct{}{}
-	stack := make([]*analysisSpan, 0, len(node.children))
-	stack = append(stack, node.children...)
-	for len(stack) > 0 {
-		current := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if _, seen := visited[current.position]; seen {
+	for _, child := range node.children {
+		if !isBlockingRelation(child.span.ParentRelation) {
+			// A causal link that does not block the parent cannot propagate a
+			// failure into it.
 			continue
 		}
-		visited[current.position] = struct{}{}
-		if spanFailed(current.span) {
-			return true
+		if !spanFailed(child.span) {
+			// The operation succeeded, so the failures it contained were
+			// recovered and cannot explain the parent.
+			continue
 		}
-		stack = append(stack, current.children...)
+		return true
 	}
 	return false
 }
@@ -705,14 +855,26 @@ func buildAnalysisSummary(analysis *TraceAnalysis, slowSpans []slowSpanEntry) st
 			formatMicros(slowest.selfMicros), formatMicros(slowest.slow.DurationMicros), slowest.slow.SharePercent)
 	}
 	var rootPart string
+	candidates := make([]ErrorSpan, 0, len(analysis.ErrorSpans))
 	for _, span := range analysis.ErrorSpans {
-		if !span.RootCause {
-			continue
+		if span.RootCause {
+			candidates = append(candidates, span)
 		}
-		rootPart = fmt.Sprintf("; root cause: %s/%s %s %s",
-			sanitizeSummaryText(span.ServiceName), sanitizeSummaryText(span.OperationName),
-			span.Status, sanitizeSummaryText(span.ErrorType))
-		break
+	}
+	switch {
+	case len(candidates) == 1:
+		rootPart = fmt.Sprintf("; root cause: %s", formatRootCauseCandidate(candidates[0]))
+	case len(candidates) > 1:
+		// The evidence does not establish which of the independent failures
+		// caused the outcome, so the summary names them as candidates instead of
+		// asserting one of them.
+		rootPart = fmt.Sprintf("; root cause candidates: %s", formatRootCauseCandidate(candidates[0]))
+		rootPart += fmt.Sprintf(", %s", formatRootCauseCandidate(candidates[1]))
+		if len(candidates) > 2 {
+			rootPart += fmt.Sprintf(" (+%d more)", len(candidates)-2)
+		}
+	case analysis.SpansTruncated:
+		rootPart = "; root cause undetermined: span data truncated"
 	}
 	for _, candidate := range []string{base + slowPart + rootPart, base + rootPart, base} {
 		// The budget counts runes, not bytes: a Chinese service name uses three
@@ -723,6 +885,13 @@ func buildAnalysisSummary(analysis *TraceAnalysis, slowSpans []slowSpanEntry) st
 		}
 	}
 	return truncateRunes(base+slowPart+rootPart, maxAnalysisSummaryChars)
+}
+
+// formatRootCauseCandidate renders one failure candidate for the summary.
+func formatRootCauseCandidate(span ErrorSpan) string {
+	return fmt.Sprintf("%s/%s %s %s",
+		sanitizeSummaryText(span.ServiceName), sanitizeSummaryText(span.OperationName),
+		span.Status, sanitizeSummaryText(span.ErrorType))
 }
 
 // pluralize returns the singular or the plural form depending on the count.

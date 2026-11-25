@@ -64,7 +64,7 @@ func SearchProperties() map[string]common.PropertyDef {
 	return map[string]common.PropertyDef{
 		"service":       {Type: "string", Description: "Service name used as the trace search anchor"},
 		"operation":     {Type: "string", Description: "Optional root operation name filter"},
-		"traceId":       {Type: "string", Description: "Optional Jaeger 64-bit or 128-bit hexadecimal TraceID anchor"},
+		"traceId":       {Type: "string", Description: "Optional Jaeger 64-bit or 128-bit hexadecimal TraceID anchor; it selects a single trace and the other filters still decide whether it is part of the result"},
 		"tags":          {Type: "string", Description: "Optional tag filter formatted as key=value pairs separated by commas"},
 		"startTime":     {Type: "string", Description: "Optional RFC3339 lower bound of the search window"},
 		"endTime":       {Type: "string", Description: "Optional RFC3339 upper bound of the search window"},

@@ -57,7 +57,6 @@ func TestJaegerProviderSearchTracesBuildsRequest(t *testing.T) {
 	result, err := provider.SearchTraces(context.Background(), TraceSearchQuery{
 		Service:     "shop-order",
 		Operation:   "checkout",
-		TraceID:     testSearchTraceID,
 		Tags:        map[string]string{"rpc.system": "apache_dubbo"},
 		StartTime:   start,
 		EndTime:     end,
@@ -79,9 +78,6 @@ func TestJaegerProviderSearchTracesBuildsRequest(t *testing.T) {
 	query := captured.URL.Query()
 	if query.Get("service") != "shop-order" || query.Get("operation") != "checkout" {
 		t.Fatalf("unexpected service filter: %v", query)
-	}
-	if query.Get("traceID") != testSearchTraceID {
-		t.Fatalf("unexpected trace id filter: %v", query)
 	}
 	if query.Get("tags") != `{"rpc.system":"apache_dubbo"}` {
 		t.Fatalf("unexpected tags filter: %v", query)

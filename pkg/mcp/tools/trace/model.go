@@ -33,12 +33,22 @@ type Trace struct {
 	Spans             []Span   `json:"spans"`
 	SourceEngine      string   `json:"sourceEngine"`
 	Truncated         bool     `json:"truncated"`
+	// SpansTruncated reports that the span list itself was clipped. The
+	// parent/child relations of the retained spans can then be incomplete, so
+	// the analyzer must not draw conclusions that depend on the whole tree.
+	SpansTruncated bool `json:"spansTruncated,omitempty"`
 }
 
 // Span contains the diagnostic fields needed to reconstruct latency and error propagation.
 type Span struct {
-	SpanID         string            `json:"spanId"`
-	ParentSpanID   string            `json:"parentSpanId,omitempty"`
+	SpanID       string `json:"spanId"`
+	ParentSpanID string `json:"parentSpanId,omitempty"`
+	// ParentRelation records how the link to the parent was established.
+	// "child_of" is a blocking dependency: the parent waited for the child.
+	// "follows_from" is a causal link that does not make the parent wait, so the
+	// child must not be counted as blocking time of the parent. An empty value
+	// means the relation is unknown and is treated as a blocking dependency.
+	ParentRelation string            `json:"parentRelation,omitempty"`
 	ServiceName    string            `json:"serviceName"`
 	OperationName  string            `json:"operationName"`
 	StartTime      string            `json:"startTime"`
@@ -212,4 +222,8 @@ type TraceAnalysis struct {
 	Dependencies     []DependencyEdge    `json:"dependencies,omitempty"`
 	GenAI            *GenAISummary       `json:"genai,omitempty"`
 	Truncated        bool                `json:"truncated"`
+	// SpansTruncated reports that the span list the analysis was built from was
+	// clipped. The parent/child relations can then be incomplete, so the analyzer
+	// does not name a root cause: the failed spans stay candidates instead.
+	SpansTruncated bool `json:"spansTruncated,omitempty"`
 }
