@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"reflect"
 )
 
 // RedactingHandler applies the baseline Sanitizer to every AI log attribute.
@@ -93,6 +94,9 @@ func (h *RedactingHandler) sanitizeAttr(attr slog.Attr) slog.Attr {
 		return slog.String(attr.Key, h.sanitizer.SanitizeText(attr.Value.String()).Value)
 	case slog.KindAny:
 		value := attr.Value.Any()
+		if isNilValue(value) {
+			return slog.Any(attr.Key, nil)
+		}
 		switch typed := value.(type) {
 		case error:
 			return slog.String(attr.Key, h.sanitizer.SanitizeText(typed.Error()).Value)
@@ -116,6 +120,19 @@ func (h *RedactingHandler) sanitizeAttr(attr slog.Attr) slog.Attr {
 		return slog.Any(attr.Key, clean.Value)
 	default:
 		return attr
+	}
+}
+
+func isNilValue(value any) bool {
+	if value == nil {
+		return true
+	}
+	reflected := reflect.ValueOf(value)
+	switch reflected.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return reflected.IsNil()
+	default:
+		return false
 	}
 }
 

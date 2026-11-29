@@ -32,6 +32,14 @@ import (
 
 const testSecret = "correct-horse-battery-staple"
 
+type nilReceiverError struct {
+	message string
+}
+
+func (e *nilReceiverError) Error() string {
+	return e.message
+}
+
 func TestSanitizeTextCoversSecretVariants(t *testing.T) {
 	encoded := base64.StdEncoding.EncodeToString([]byte("password=" + testSecret))
 	tests := []string{
@@ -738,6 +746,19 @@ func TestRedactingHandlerHandlesNilURL(t *testing.T) {
 	logger.Info("request", "url", nilURL)
 	if strings.Contains(output.String(), testSecret) {
 		t.Fatalf("log output leaked secret: %s", output.String())
+	}
+}
+
+func TestRedactingHandlerHandlesTypedNilError(t *testing.T) {
+	var output bytes.Buffer
+	logger := slog.New(NewRedactingHandler(slog.NewTextHandler(&output, nil)))
+	var nilError *nilReceiverError
+
+	logger.Error("request failed", "error", nilError)
+	logger.With("error", nilError).Error("request failed")
+
+	if strings.Count(output.String(), "error=<nil>") != 2 {
+		t.Fatalf("typed nil errors were not logged as nil: %s", output.String())
 	}
 }
 
