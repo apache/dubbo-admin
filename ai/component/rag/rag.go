@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"log/slog"
 
+	"dubbo-admin-ai/component/rag/indexers"
 	"dubbo-admin-ai/component/rag/loaders"
 	"dubbo-admin-ai/component/rag/mergers"
 	"dubbo-admin-ai/component/rag/query"
@@ -107,8 +108,6 @@ type Components struct {
 	QueryProcessor QueryProcessor
 }
 
-var indexDataPolicy = security.NewKnowledgeIndexPolicy()
-
 // Split splits documents into chunks.
 func (r *RAG) Split(ctx context.Context, docs []*schema.Document) ([]*schema.Document, error) {
 	if r.logger != nil {
@@ -159,7 +158,11 @@ func (r *RAG) Index(ctx context.Context, namespace string, docs []*schema.Docume
 		}
 		return nil, err
 	}
-	prepared, err := prepareIndexDocuments(docs)
+	all := opts
+	if namespace != "" {
+		all = append([]indexer.Option{WithIndexerNamespace(namespace)}, opts...)
+	}
+	prepared, err := indexers.PrepareDocuments(docs)
 	if err != nil {
 		if r.logger != nil {
 			r.logger.WarnContext(ctx, "RAG.Index: rejected sensitive document", "error_type", fmt.Sprintf("%T", err))
@@ -167,11 +170,12 @@ func (r *RAG) Index(ctx context.Context, namespace string, docs []*schema.Docume
 		return nil, err
 	}
 	var ids []string
-	if namespace == "" {
-		ids, err = r.Indexer.Store(ctx, prepared, opts...)
+	if preparedIndexer, ok := r.Indexer.(indexers.PreparedIndexer); ok {
+		// The concrete indexer separates validation from the backend write,
+		// so the documents are not scanned a second time.
+		ids, err = preparedIndexer.StorePrepared(ctx, prepared, all...)
 	} else {
-		all := append([]indexer.Option{WithIndexerNamespace(namespace)}, opts...)
-		ids, err = r.Indexer.Store(ctx, prepared, all...)
+		ids, err = r.Indexer.Store(ctx, prepared.Documents(), all...)
 	}
 	if err != nil {
 		if r.logger != nil {
@@ -189,32 +193,6 @@ func (r *RAG) Index(ctx context.Context, namespace string, docs []*schema.Docume
 		)
 	}
 	return ids, nil
-}
-
-func prepareIndexDocuments(docs []*schema.Document) ([]*schema.Document, error) {
-	prepared := make([]*schema.Document, 0, len(docs))
-	for index, doc := range docs {
-		if doc == nil {
-			return nil, fmt.Errorf("index document is nil")
-		}
-		idFindings, idErr := indexDataPolicy.ValidateIdentifier(doc.ID)
-		if idErr != nil {
-			return nil, fmt.Errorf("index document at position %d rejected by rule %s: %w", index, firstRuleID(idFindings), idErr)
-		}
-		metadata, findings, err := indexDataPolicy.Prepare(doc.Content, doc.MetaData)
-		if err != nil {
-			return nil, fmt.Errorf("index document at position %d rejected by rule %s: %w", index, firstRuleID(findings), err)
-		}
-		prepared = append(prepared, &schema.Document{ID: doc.ID, Content: doc.Content, MetaData: metadata})
-	}
-	return prepared, nil
-}
-
-func firstRuleID(findings []security.Finding) string {
-	if len(findings) == 0 {
-		return "unknown"
-	}
-	return findings[0].RuleID
 }
 
 // RetrieveV2 performs retrieval with query understanding, multi-path retrieval, and reranking.
@@ -387,7 +365,7 @@ func (r *RAG) retrieveFromPaths(ctx context.Context, queries []string, req *Retr
 		}
 
 		// Retrieve for each query (use first query for simplicity)
-		docs, err := path.Retriever.Retrieve(ctx, queries[0], retriever.WithTopK(pathTopK))
+		docs, err := path.Retriever.Retrieve(ctx, sanitizedModelInput(queries[0]), retriever.WithTopK(pathTopK))
 		if err != nil {
 			if r.logger != nil {
 				r.logger.WarnContext(ctx, "RAG.retrieveFromPaths: path retrieval failed",
@@ -465,7 +443,7 @@ func (r *RAG) retrieveSingle(ctx context.Context, query string, req *RetrieveReq
 			"top_k", topK,
 		)
 	}
-	docs, err := r.Retriever.Retrieve(ctx, query, retriever.WithTopK(topK))
+	docs, err := r.Retriever.Retrieve(ctx, sanitizedModelInput(query), retriever.WithTopK(topK))
 	if err != nil {
 		if r.logger != nil {
 			r.logger.ErrorContext(ctx, "RAG.retrieveSingle: ERROR",
@@ -512,7 +490,7 @@ func (r *RAG) rerank(ctx context.Context, query string, docs []*schema.Document,
 			"top_k", topK,
 		)
 	}
-	reranked, err := r.Reranker.Rerank(ctx, query, docs, rerankers.WithTopN(topK))
+	reranked, err := r.Reranker.Rerank(ctx, sanitizedModelInput(query), sanitizedDocuments(docs), rerankers.WithTopN(topK))
 	if err != nil {
 		if r.logger != nil {
 			r.logger.ErrorContext(ctx, "RAG.rerank: ERROR",
@@ -602,7 +580,7 @@ func (r *RAG) Retrieve(ctx context.Context, namespace string, queries []string, 
 		}
 
 		// Retrieve
-		docs, err := r.Retriever.Retrieve(ctx, processedQuery, retrieveOpts...)
+		docs, err := r.Retriever.Retrieve(ctx, sanitizedModelInput(processedQuery), retrieveOpts...)
 		if err != nil {
 			return nil, fmt.Errorf("failed to retrieve query: %w", err)
 		}
@@ -643,7 +621,7 @@ func (r *RAG) applyReranker(ctx context.Context, query string, results []*Retrie
 		})
 	}
 
-	reranked, err := r.Reranker.Rerank(ctx, query, docs, opts...)
+	reranked, err := r.Reranker.Rerank(ctx, sanitizedModelInput(query), sanitizedDocuments(docs), opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -741,4 +719,40 @@ func buildRetrievalMeta(docs []*schema.Document) map[string]any {
 	meta["source_counts"] = sources
 
 	return meta
+}
+
+// sanitizedModelInput returns the ephemeral provider view of a query. The RAG
+// orchestration layer applies it before every retriever and reranker call so
+// custom provider implementations receive the same boundary as the built-in
+// ones, which also sanitize defensively.
+func sanitizedModelInput(value string) string {
+	return security.DefaultSanitizer().ModelInput(value)
+}
+
+// sanitizedDocuments returns ephemeral copies of provider inputs. The canonical
+// documents are never modified.
+func sanitizedDocuments(docs []*schema.Document) []*schema.Document {
+	clean := make([]*schema.Document, len(docs))
+	for i, doc := range docs {
+		if doc == nil {
+			continue
+		}
+		clone := *doc
+		clone.Content = security.DefaultSanitizer().ModelInput(doc.Content)
+		clone.MetaData = sanitizedMetadata(doc.MetaData)
+		clean[i] = &clone
+	}
+	return clean
+}
+
+func sanitizedMetadata(metadata map[string]any) map[string]any {
+	if metadata == nil {
+		return nil
+	}
+	result := security.DefaultSanitizer().SanitizeStructured(metadata)
+	clean, ok := result.Value.(map[string]any)
+	if !ok {
+		return nil
+	}
+	return clean
 }

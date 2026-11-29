@@ -64,11 +64,16 @@ func NewLocalIndexer(g *genkit.Genkit, embedderModel string, targetIndex string,
 }
 
 func (idx *LocalIndexer) Store(ctx context.Context, docs []*schema.Document, opts ...indexer.Option) ([]string, error) {
-	prepared, err := prepareDocuments(docs)
+	prepared, err := PrepareDocuments(docs)
 	if err != nil {
 		return nil, err
 	}
-	docs = prepared
+	return idx.StorePrepared(ctx, prepared, opts...)
+}
+
+// StorePrepared writes documents that already passed PrepareDocuments.
+func (idx *LocalIndexer) StorePrepared(ctx context.Context, prepared PreparedDocuments, opts ...indexer.Option) ([]string, error) {
+	docs := prepared.docs
 	implOpts := indexer.GetImplSpecificOptions(&CommonIndexerOptions{}, opts...)
 	_ = implOpts.Namespace
 	effectiveTarget := idx.target

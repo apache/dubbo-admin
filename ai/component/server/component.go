@@ -49,34 +49,24 @@ type ServerComponent struct {
 	readTimeout    int
 	writeTimeout   int
 	authentication AuthenticationSpec
+	auth           AuthSpec
+	jwtVerifier    *engine.JWTVerifier
 	features       config.FeatureFlags
 }
 
-func NewServerComponent(
-	port int,
-	host string,
-	debug bool,
-	corsOrigins []string,
-	timeouts ...int,
-) (runtime.Component, error) {
-	readTimeout := 30
-	writeTimeout := 30
-	if len(timeouts) > 0 {
-		readTimeout = timeouts[0]
-	}
-	if len(timeouts) > 1 {
-		writeTimeout = timeouts[1]
-	}
-	authentication := DefaultServerSpec().Auth
+func NewServerComponent(spec ServerSpec) (runtime.Component, error) {
+	spec.Auth.applyDefaults()
+	spec.Authentication.applyDefaults()
 	return &ServerComponent{
-		port:           port,
-		host:           normalizeHost(host),
-		debug:          debug,
-		corsOrigins:    corsOrigins,
-		readTimeout:    readTimeout,
-		writeTimeout:   writeTimeout,
-		authentication: authentication,
-		features:       config.DefaultFeatureFlags(),
+		port:           spec.Port,
+		host:           normalizeHost(spec.Host),
+		debug:          spec.Debug,
+		corsOrigins:    spec.CORSOrigins,
+		readTimeout:    spec.ReadTimeout,
+		writeTimeout:   spec.WriteTimeout,
+		auth:           spec.Auth,
+		authentication: spec.Authentication,
+		features:       spec.Features,
 	}, nil
 }
 
@@ -91,13 +81,11 @@ func NewServerComponentWithAuthentication(
 	writeTimeout int,
 	authentication AuthenticationSpec,
 ) (runtime.Component, error) {
-	authentication.applyDefaults()
-	component, err := NewServerComponent(port, host, debug, corsOrigins, readTimeout, writeTimeout)
-	if err != nil {
-		return nil, err
-	}
-	component.(*ServerComponent).authentication = authentication
-	return component, nil
+	return NewServerComponent(ServerSpec{
+		Port: port, Host: host, Debug: debug, CORSOrigins: corsOrigins,
+		ReadTimeout: readTimeout, WriteTimeout: writeTimeout,
+		Authentication: authentication,
+	})
 }
 
 // Name returns the component name
@@ -125,17 +113,20 @@ func (s *ServerComponent) Validate() error {
 	if s.writeTimeout <= 0 {
 		return fmt.Errorf("write_timeout must be greater than 0")
 	}
-	if s.features.ProductionAuth && !s.authentication.Enabled {
-		return fmt.Errorf("production_auth requires jwt authentication")
+	if err := s.auth.Validate(); err != nil {
+		return err
 	}
-	if !s.authentication.Enabled && (s.authentication.TenantID == "" || s.authentication.UserID == "") {
+	if s.auth.Enabled {
+		return nil
+	}
+	if s.authentication.Mode != "static" {
+		return fmt.Errorf("unsupported authentication mode %q", s.authentication.Mode)
+	}
+	if s.authentication.TenantID == "" || s.authentication.UserID == "" {
 		return fmt.Errorf("authentication tenant_id and user_id are required")
 	}
-	if !s.authentication.Enabled && !s.authentication.AllowInsecureStaticAuth && !isLoopbackHost(s.host) {
+	if !s.authentication.AllowInsecureStaticAuth && !isLoopbackHost(s.host) {
 		return fmt.Errorf("static authentication may only bind to a loopback host unless allow_insecure_static_auth is true")
-	}
-	if s.authentication.Enabled {
-		return s.authentication.Validate()
 	}
 	return nil
 }
@@ -159,6 +150,11 @@ func normalizeHost(host string) string {
 
 func (s *ServerComponent) Init(rt *runtime.Runtime) error {
 	s.rt = rt
+	if s.auth.Enabled {
+		s.jwtVerifier = engine.NewJWTVerifier(engine.JWTAuthConfig{
+			JWKSURL: s.auth.JWKSURL, Issuer: s.auth.Issuer, Audience: s.auth.Audience, TenantID: s.auth.TenantID,
+		}, nil)
+	}
 	rt.GetLogger().Info("Server component initialized",
 		"port", s.port,
 		"host", s.host)
@@ -171,6 +167,17 @@ func (s *ServerComponent) Start() error {
 	if s.srv != nil {
 		s.rt.GetLogger().Info("Server already running", "addr", fmt.Sprintf("%s:%d", s.host, s.port))
 		return nil
+	}
+	if s.auth.Enabled {
+		if s.jwtVerifier == nil {
+			return fmt.Errorf("JWT verifier is not initialized")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := s.jwtVerifier.Preload(ctx)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("preload Admin JWKS: %w", err)
+		}
 	}
 
 	// Retrieve Agent component from Runtime
@@ -216,29 +223,29 @@ func (s *ServerComponent) Start() error {
 	}
 
 	var authenticator security.Authenticator
-	var subject security.Subject
-	if s.authentication.Enabled {
-		authenticator, err = engine.NewJWTVerifier(engine.JWTAuthConfig{
-			JWKSURL: s.authentication.JWKSURL, Issuer: s.authentication.Issuer, Audience: s.authentication.Audience, TenantID: s.authentication.TenantID,
-		}, nil)
-		if err != nil {
-			return fmt.Errorf("failed to configure jwt authenticator: %w", err)
-		}
+	var authMiddleware []gin.HandlerFunc
+	if s.auth.Enabled {
+		authenticator = engine.JWTRequestAuthenticator{}
+		authMiddleware = append(authMiddleware, s.jwtVerifier.Middleware())
 	} else {
-		subject = security.Subject{TenantID: s.authentication.TenantID, UserID: s.authentication.UserID, Roles: append([]string(nil), s.authentication.Roles...), Scopes: append([]string(nil), s.authentication.Scopes...), AuthMethod: security.AuthMethodStatic}
+		subject := security.Subject{
+			TenantID:   s.authentication.TenantID,
+			UserID:     s.authentication.UserID,
+			Roles:      append([]string(nil), s.authentication.Roles...),
+			Scopes:     append([]string(nil), s.authentication.Scopes...),
+			AuthMethod: security.AuthMethodStatic,
+		}
 		authenticator, err = security.NewStaticAuthenticator(subject)
 		if err != nil {
 			return fmt.Errorf("failed to configure authenticator: %w", err)
 		}
-	}
 
-	// Create router with AI interface
-	if !s.authentication.Enabled {
+		// Create router with AI interface
 		if err := adoptLegacySessions(context.Background(), maintenanceStore, s.authentication.AdoptLegacySessions, subject); err != nil {
 			return fmt.Errorf("failed to adopt legacy sessions: %w", err)
 		}
 	}
-	router, err := engine.NewRouterWithLifecycle(agentComponent.Agent, conversationStore, maintenanceStore, authenticator, s.corsOrigins, memoryComponent.GetLifecyclePolicy())
+	router, err := engine.NewRouterWithLifecycle(agentComponent.Agent, conversationStore, maintenanceStore, authenticator, s.corsOrigins, memoryComponent.GetLifecyclePolicy(), authMiddleware...)
 	if err != nil {
 		return fmt.Errorf("failed to create AI router: %w", err)
 	}
