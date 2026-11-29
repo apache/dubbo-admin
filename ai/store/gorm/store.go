@@ -22,6 +22,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -127,48 +128,28 @@ func (s *GormStore) Migrate(ctx context.Context) error {
 	case !errors.Is(err, gorm.ErrRecordNotFound):
 		return err
 	}
-	// Claim the migration in its own short transaction. Other replicas either
-	// see the committed marker at the fast path or fail the insert with a
-	// duplicate key; neither waits for the long backfill to finish (and no
-	// replica can hit a lock-wait timeout because of it).
-	claimed := false
-	if err := db.Transaction(func(tx *gorm.DB) error {
-		var err error
-		claimed, err = claimUsageBackfill(tx)
-		return err
-	}); err != nil {
-		return err
-	}
-	if !claimed {
-		return nil
-	}
-	// Run the backfill separately so a failure can release the claim and let a
-	// later start retry instead of leaving counters half-rebuilt.
-	if err := db.Transaction(func(tx *gorm.DB) error {
-		return s.backfillUsage(tx)
-	}); err != nil {
-		// Release even when the failure was cancellation; otherwise a shutdown
-		// would strand the marker and permanently skip the retry.
-		releaseDB := s.db.WithContext(context.WithoutCancel(normalizeContext(ctx)))
-		if releaseErr := releaseDB.Where("name = ?", usageBackfillMigration).Delete(&SchemaMigrationModel{}).Error; releaseErr != nil {
-			return fmt.Errorf("usage backfill failed: %w (release claim: %v)", err, releaseErr)
+	// Claim and backfill in one transaction. The marker means "applied", not
+	// merely "started": a crash or cancellation rolls it back together with
+	// every counter update. A concurrent replica waits on the unique marker and
+	// can only skip after the winning transaction has committed successfully.
+	return db.Transaction(func(tx *gorm.DB) error {
+		claimed, err := claimUsageBackfill(tx)
+		if err != nil || !claimed {
+			return err
 		}
-		return err
-	}
-	return nil
+		return s.backfillUsage(tx)
+	})
 }
 
 // claimUsageBackfill reports whether this replica should run the one-time
 // counter repair. Losing the unique-key race is a normal "someone else
 // claimed it" result, not an error.
 func claimUsageBackfill(tx *gorm.DB) (bool, error) {
-	if err := tx.Create(&SchemaMigrationModel{Name: usageBackfillMigration, AppliedAt: time.Now()}).Error; err != nil {
-		if isDuplicateKeyError(tx, err) {
-			return false, nil
-		}
-		return false, err
+	result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&SchemaMigrationModel{Name: usageBackfillMigration, AppliedAt: time.Now()})
+	if result.Error != nil {
+		return false, result.Error
 	}
-	return true, nil
+	return result.RowsAffected == 1, nil
 }
 
 func (s *GormStore) migrateLegacyRows(tx *gorm.DB) error {
@@ -217,22 +198,59 @@ func (s *GormStore) migrateLegacyRows(tx *gorm.DB) error {
 }
 
 func (s *GormStore) backfillUsage(tx *gorm.DB) error {
-	var sessions []SessionModel
-	sessionQuery := tx
-	// Lock live rows so concurrent quota updates either land before the
-	// recomputation or apply on top of it after this transaction commits.
-	if supportsRowLock(tx) {
-		sessionQuery = sessionQuery.Clauses(clause.Locking{Strength: "UPDATE"})
-	}
-	if err := sessionQuery.Find(&sessions).Error; err != nil {
+	// Freeze each pre-existing tenant's usage row before scanning its Sessions.
+	// Create, message persistence, completion, and cleanup all update this row,
+	// so their writes either commit before this lock (and are included below) or
+	// wait and apply after the repaired absolute values commit. Tenants created
+	// after this snapshot already start with correct counters and are excluded.
+	tenantSet := make(map[string]struct{})
+	var sessionTenants []sql.NullString
+	if err := tx.Model(&SessionModel{}).Distinct("tenant_id").Pluck("tenant_id", &sessionTenants).Error; err != nil {
 		return err
 	}
+	for _, tenantID := range sessionTenants {
+		tenantSet[tenantID.String] = struct{}{}
+	}
+	var usageTenants []string
+	if err := tx.Model(&TenantUsageModel{}).Distinct("tenant_id").Pluck("tenant_id", &usageTenants).Error; err != nil {
+		return err
+	}
+	for _, tenantID := range usageTenants {
+		tenantSet[tenantID] = struct{}{}
+	}
+	tenantIDs := make([]string, 0, len(tenantSet))
+	for tenantID := range tenantSet {
+		tenantIDs = append(tenantIDs, tenantID)
+	}
+	sort.Strings(tenantIDs)
+	if len(tenantIDs) == 0 {
+		return nil
+	}
+	for _, tenantID := range tenantIDs {
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&TenantUsageModel{TenantID: tenantID}).Error; err != nil {
+			return err
+		}
+	}
 	var usages []TenantUsageModel
-	usageQuery := tx
+	usageQuery := tx.Where("tenant_id IN ?", tenantIDs).Order("tenant_id ASC")
 	if supportsRowLock(tx) {
 		usageQuery = usageQuery.Clauses(clause.Locking{Strength: "UPDATE"})
 	}
 	if err := usageQuery.Find(&usages).Error; err != nil {
+		return err
+	}
+	var sessions []SessionModel
+	sessionQuery := tx.Where("tenant_id IN ?", tenantIDs)
+	if _, includesLegacyOwner := tenantSet[""]; includesLegacyOwner {
+		sessionQuery = tx.Where("tenant_id IN ? OR tenant_id IS NULL", tenantIDs)
+	}
+	sessionQuery = sessionQuery.Order("tenant_id ASC, id ASC")
+	// Lock Session rows after usage rows. Once both are held, persisted message
+	// and result totals cannot change underneath the grouped byte queries.
+	if supportsRowLock(tx) {
+		sessionQuery = sessionQuery.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	if err := sessionQuery.Find(&sessions).Error; err != nil {
 		return err
 	}
 	// Read the byte totals in two grouped queries instead of two queries per
@@ -262,14 +280,8 @@ func (s *GormStore) backfillUsage(tx *gorm.DB) error {
 		current.bytes += storedBytes
 		byTenant[sessions[i].TenantID] = current
 	}
-	if err := tx.Model(&TenantUsageModel{}).Where("1 = 1").Updates(map[string]any{"session_count": 0, "stored_bytes": 0}).Error; err != nil {
-		return err
-	}
-	for tenantID, current := range byTenant {
-		model := TenantUsageModel{TenantID: tenantID}
-		if err := tx.Where("tenant_id = ?", tenantID).FirstOrCreate(&model).Error; err != nil {
-			return err
-		}
+	for _, tenantID := range tenantIDs {
+		current := byTenant[tenantID]
 		if err := tx.Model(&TenantUsageModel{}).Where("tenant_id = ?", tenantID).Updates(map[string]any{"session_count": current.sessions, "stored_bytes": current.bytes}).Error; err != nil {
 			return err
 		}

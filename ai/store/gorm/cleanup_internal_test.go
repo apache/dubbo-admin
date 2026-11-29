@@ -215,10 +215,10 @@ func TestClaimUsageBackfillSkipsExistingMarker(t *testing.T) {
 	}
 }
 
-// TestMigrateReleasesUsageBackfillClaimOnFailure injects a failure into the
-// one-time backfill and verifies that the claim is released so a later start
-// can retry instead of being skipped forever by the fast path.
-func TestMigrateReleasesUsageBackfillClaimOnFailure(t *testing.T) {
+// TestMigrateRollsBackUsageBackfillMarkerOnFailure injects a failure into the
+// one-time backfill and verifies that its marker rolls back with the counter
+// updates so a later start can safely retry.
+func TestMigrateRollsBackUsageBackfillMarkerOnFailure(t *testing.T) {
 	db := openCleanupTestDB(t)
 	ctx := context.Background()
 	store, err := NewGormStore(db)
