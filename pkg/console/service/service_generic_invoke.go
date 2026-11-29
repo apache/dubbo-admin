@@ -31,6 +31,7 @@ import (
 	dubbo "dubbo.apache.org/dubbo-go/v3"
 	"dubbo.apache.org/dubbo-go/v3/client"
 	dubboconstant "dubbo.apache.org/dubbo-go/v3/common/constant"
+	dubbogeneric "dubbo.apache.org/dubbo-go/v3/filter/generic"
 	_ "dubbo.apache.org/dubbo-go/v3/imports"
 	protocolbase "dubbo.apache.org/dubbo-go/v3/protocol/base"
 
@@ -65,10 +66,25 @@ type genericInvokeTarget struct {
 	serialization string
 }
 
+type genericServiceCreateResult struct {
+	svc *dubbogeneric.GenericService
+	err error
+}
+
 var invokeGenericServiceRPC = func(callCtx context.Context, invocation genericInvocation) (any, error) {
+	if callCtx == nil {
+		callCtx = context.Background()
+	}
 	timeout, err := resolveGenericInvokeTimeout(callCtx, invocation)
 	if err != nil {
 		return nil, err
+	}
+
+	rpcCtx := callCtx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		rpcCtx, cancel = context.WithTimeout(callCtx, timeout)
+		defer cancel()
 	}
 
 	// TODO: Cache generic invoke clients to avoid recreating the Dubbo instance/client on every call.
@@ -95,6 +111,7 @@ var invokeGenericServiceRPC = func(callCtx context.Context, invocation genericIn
 		client.WithGroup(invocation.Group),
 		client.WithProtocol(invocation.Protocol),
 		client.WithSerialization(invocation.Serialization),
+		client.WithClusterFailFast(),
 	}
 	if timeout > 0 {
 		clientOpts = append(clientOpts, client.WithClientRequestTimeout(timeout))
@@ -106,12 +123,85 @@ var invokeGenericServiceRPC = func(callCtx context.Context, invocation genericIn
 		return nil, err
 	}
 
-	svc, err := cli.NewGenericService(invocation.ServiceName, referenceOpts...)
+	svc, err := newGenericServiceWithContext(rpcCtx, cli, invocation.ServiceName, referenceOpts...)
 	if err != nil {
 		return nil, err
 	}
 
-	return svc.Invoke(callCtx, invocation.MethodName, invocation.ParameterTypes, invocation.Args)
+	remainingTimeout, err := resolveGenericInvokeTimeout(rpcCtx, invocation)
+	if err != nil {
+		return nil, err
+	}
+	invokeCtx := applyGenericInvokeTimeoutAttachment(rpcCtx, remainingTimeout)
+
+	return svc.Invoke(invokeCtx, invocation.MethodName, invocation.ParameterTypes, invocation.Args)
+}
+
+func newGenericServiceWithContext(
+	ctx context.Context,
+	cli *client.Client,
+	serviceName string,
+	opts ...client.ReferenceOption,
+) (*dubbogeneric.GenericService, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	resultCh := make(chan genericServiceCreateResult, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				resultCh <- genericServiceCreateResult{
+					err: fmt.Errorf("create generic service %s panicked: %v", serviceName, r),
+				}
+			}
+		}()
+		svc, err := cli.NewGenericService(serviceName, opts...)
+		resultCh <- genericServiceCreateResult{svc: svc, err: err}
+	}()
+
+	select {
+	case res := <-resultCh:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return res.svc, res.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func applyGenericInvokeTimeoutAttachment(ctx context.Context, timeout time.Duration) context.Context {
+	existing := ctx.Value(dubboconstant.AttachmentKey)
+	var attachments map[string]any
+	switch raw := existing.(type) {
+	case map[string]any:
+		attachments = make(map[string]any, len(raw)+1)
+		for k, v := range raw {
+			if strings.EqualFold(strings.TrimSpace(k), dubboconstant.TimeoutKey) {
+				continue
+			}
+			attachments[k] = v
+		}
+	case map[string]string:
+		attachments = make(map[string]any, len(raw)+1)
+		for k, v := range raw {
+			if strings.EqualFold(strings.TrimSpace(k), dubboconstant.TimeoutKey) {
+				continue
+			}
+			attachments[k] = v
+		}
+	default:
+		if timeout <= 0 {
+			return ctx
+		}
+		attachments = make(map[string]any, 1)
+	}
+
+	if timeout > 0 {
+		attachments[dubboconstant.TimeoutKey] = timeout.String()
+	}
+	return context.WithValue(ctx, dubboconstant.AttachmentKey, attachments)
 }
 
 func resolveGenericInvokeTimeout(callCtx context.Context, invocation genericInvocation) (time.Duration, error) {
@@ -280,9 +370,14 @@ func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvoke
 	if len(req.Attachments) > 0 {
 		attachmentValues := make(map[string]any, len(req.Attachments))
 		for key, value := range req.Attachments {
+			if strings.EqualFold(strings.TrimSpace(key), dubboconstant.TimeoutKey) {
+				continue
+			}
 			attachmentValues[key] = value
 		}
-		callCtx = context.WithValue(callCtx, dubboconstant.AttachmentKey, attachmentValues)
+		if len(attachmentValues) > 0 {
+			callCtx = context.WithValue(callCtx, dubboconstant.AttachmentKey, attachmentValues)
+		}
 	}
 
 	if idl {
