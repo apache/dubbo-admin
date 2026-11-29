@@ -119,6 +119,7 @@
                             <a-radio-group
                               v-model:value="tagItem.scope.type"
                               :options="matchConditionTypeOptions"
+                              @change="ensureLabelRow(tagItem)"
                             />
                           </a-form-item>
                           <a-space align="start" style="width: 100%" direction="horizontal">
@@ -234,7 +235,13 @@ import { getTagRuleDetailAPI, updateTagRuleAPI } from '@/api/service/traffic'
 import { isNil } from 'lodash'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
 import { HTTP_STATUS } from '@/base/http/constants'
-import { formItemToTag, tagToFormItem } from '../tagFormItem'
+import {
+  ensureLabelRow,
+  formItemToTag,
+  hasIncompleteLabel,
+  INCOMPLETE_LABEL_ERROR,
+  tagToFormItem
+} from '../tagFormItem'
 
 const TAB_STATE = inject(PROVIDE_INJECT_KEY.TAB_LAYOUT_STATE) as any
 
@@ -362,11 +369,11 @@ const matchConditionTypeOptions = ref([
   {
     label: 'labels',
     value: 'labels'
+  },
+  {
+    label: 'addresses',
+    value: 'addresses'
   }
-  // {
-  //   label: 'addresses',
-  //   value: 'addresses'
-  // }
 ])
 
 const labelConditionOptions = ref([
@@ -499,6 +506,10 @@ const getTagRuleDetail = async () => {
 }
 
 const updateTagRule = async () => {
+  if (hasIncompleteLabel(tagList.value)) {
+    message.error(INCOMPLETE_LABEL_ERROR)
+    return
+  }
   loading.value = true
   try {
     const {

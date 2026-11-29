@@ -16,7 +16,13 @@
  */
 
 import { describe, expect, it } from 'vitest'
-import { formItemToTag, tagToFormItem, type Tag } from './tagFormItem'
+import {
+  ensureLabelRow,
+  formItemToTag,
+  hasIncompleteLabel,
+  tagToFormItem,
+  type Tag
+} from './tagFormItem'
 
 describe('tag rule form mapping', () => {
   it('keeps the addresses of a tag across an edit round-trip', () => {
@@ -56,5 +62,42 @@ describe('tag rule form mapping', () => {
 
   it('omits addresses that were not filled in', () => {
     expect(formItemToTag(tagToFormItem({ name: 'gray' }))).toEqual({ name: 'gray', match: [] })
+  })
+})
+
+describe('incomplete tags', () => {
+  it('loads a match without a value instead of throwing', () => {
+    const item = tagToFormItem({
+      name: 'gray',
+      match: [
+        { key: 'env' },
+        { key: 'zone', value: null },
+        { key: 'app', value: { exact: 'demo' } }
+      ]
+    })
+    expect(item.scope.labels).toEqual([
+      { myKey: 'env', condition: '', value: '' },
+      { myKey: 'zone', condition: '', value: '' },
+      { myKey: 'app', condition: 'exact', value: 'demo' }
+    ])
+    expect(hasIncompleteLabel([item])).toBe(true)
+  })
+
+  it('gives a labels form item without labels a row to fill in', () => {
+    const item = tagToFormItem({ name: 'gray', addresses: ['10.0.0.1:20880'] })
+    expect(item.scope.type).toBe('addresses')
+    item.scope.type = 'labels'
+    ensureLabelRow(item)
+    expect(item.scope.labels).toEqual([{ myKey: '', condition: 'exact', value: '' }])
+    ensureLabelRow(item)
+    expect(item.scope.labels).toHaveLength(1)
+  })
+
+  it('leaves unused placeholder labels out of the saved tag', () => {
+    const item = tagToFormItem({ name: 'gray', addresses: ['10.0.0.1:20880'] })
+    item.scope.type = 'labels'
+    ensureLabelRow(item)
+    expect(formItemToTag(item)).toEqual({ name: 'gray', match: [], addresses: ['10.0.0.1:20880'] })
+    expect(hasIncompleteLabel([item])).toBe(false)
   })
 })

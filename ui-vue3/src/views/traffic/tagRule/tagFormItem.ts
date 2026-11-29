@@ -17,7 +17,8 @@
 
 export interface TagMatch {
   key: string
-  value: Record<string, string>
+  // A match read from the backend or typed in the YAML tab can lack a value.
+  value?: Record<string, string> | null
 }
 
 export interface Tag {
@@ -45,8 +46,9 @@ export interface TagFormItem {
 // selects addresses opens with the address editor.
 export const tagToFormItem = (tag: Tag): TagFormItem => {
   const labels = (tag.match ?? []).map((m) => {
-    const condition = Object.keys(m.value)[0]
-    return { myKey: m.key, condition, value: m.value[condition] }
+    const value = m?.value && typeof m.value === 'object' ? m.value : {}
+    const condition = Object.keys(value)[0] ?? ''
+    return { myKey: m?.key ?? '', condition, value: condition ? value[condition] : '' }
   })
   const addresses = tag.addresses ?? []
   return {
@@ -62,9 +64,12 @@ export const tagToFormItem = (tag: Tag): TagFormItem => {
 // formItemToTag maps an edit form item back to a tag. Addresses are kept when
 // present. Labels are kept unless the form selects by address: deleting the
 // last label switches to the address editor and only hides that label, and a
-// label match would take precedence over the addresses.
+// label match would take precedence over the addresses. Label rows without a
+// key are unused placeholders and are left out.
 export const formItemToTag = (item: TagFormItem): Tag => {
-  const labels = item.scope.type === 'labels' ? item.scope.labels : []
+  const labels = (item.scope.type === 'labels' ? item.scope.labels : []).filter((l) =>
+    l.myKey?.trim()
+  )
   const tag: Tag = {
     name: item.tagName,
     match: labels.map((l) => ({ key: l.myKey, value: { [l.condition]: l.value } }))
@@ -78,3 +83,21 @@ export const formItemToTag = (item: TagFormItem): Tag => {
   }
   return tag
 }
+
+// ensureLabelRow gives a form item that selects by labels an empty label row to
+// fill in when it has none, for example a tag that only had addresses.
+export const ensureLabelRow = (item: TagFormItem): void => {
+  if (item.scope.type === 'labels' && item.scope.labels.length === 0) {
+    item.scope.labels.push({ myKey: '', condition: 'exact', value: '' })
+  }
+}
+
+// hasIncompleteLabel reports whether a form item that selects by labels has a
+// label with a key but no condition, which cannot be saved as a match.
+export const hasIncompleteLabel = (items: TagFormItem[]): boolean =>
+  items.some(
+    (item) =>
+      item.scope.type === 'labels' && item.scope.labels.some((l) => l.myKey?.trim() && !l.condition)
+  )
+
+export const INCOMPLETE_LABEL_ERROR = '请为每个标签匹配条件选择匹配方式'
