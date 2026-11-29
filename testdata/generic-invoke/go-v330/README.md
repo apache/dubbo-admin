@@ -37,4 +37,4 @@ if ((docker inspect -f '{{index .Config.Labels "generic-invoke-fixture"}}' $id) 
 docker rm -f $id
 ```
 
-Shell cleanup: stop your Provider process, then `bash testdata/generic-invoke/go-v330/zookeeper.sh stop`. Scripts never start Docker from `go test`. See [the invocation guide](../../../../docs/generic-invoke.md) for L2/L3, authentication and cleanup.
+Shell cleanup: stop your Provider process, then `bash testdata/generic-invoke/go-v330/zookeeper.sh stop`. Scripts never start Docker from `go test`. See [the invocation guide](../../../docs/generic-invoke.md) for L2/L3, authentication and cleanup.

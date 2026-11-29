@@ -13,7 +13,7 @@ RUN_DUBBO_GO_E2E=1 go test -mod=readonly -p 1 -count=1 -v -run 'GenericInvoke.*G
 
 The first command skips Go E2E by default and starts no containers. Once enabled, unreachable Provider/observation endpoints fail the tests. Run packages sequentially (`-p 1`) because count assertions require an isolated Provider. Environment overrides: `GO_PROVIDER_DUBBO_ADDR=127.0.0.1:20880`, `GO_PROVIDER_TRIPLE_ADDR=127.0.0.1:50051`, `GO_PROVIDER_OBSERVATION_URL=http://127.0.0.1:18090`. These also work with loopback Kubernetes port-forwards. Neither test changes metadata to hide a failing protocol.
 
-Both layers assert Dubbo and Triple string/integer/nested-integer/no-argument/array values, inbound attachments, signature rejection with unchanged Provider count, and timeout with an observed Provider request. Large-integer overflow, nested-integer overflow, and fine-grained business exception classification are deferred in the current suite and marked with TODO placeholders in the tests.
+By default, `RUN_DUBBO_GO_E2E=1` verifies Dubbo string/integer/nested-integer/no-argument/array echo, inbound attachments, and signature rejection with an unchanged Provider count in both layers. Because released `dubbo-go v3.3.0` does not implement the Triple `$invoke` generic handler, the `tri` subtest is explicitly skipped unless `RUN_DUBBO_GO_E2E_TRIPLE=1` is set to probe it. Likewise, the `timeout` subtest (`delay(1000)` with `timeoutMs=100`) is explicitly skipped until per-request Dubbo timeout propagation is enabled (set `RUN_DUBBO_GO_E2E_TIMEOUT=1` to run the strict assertion). Large-integer overflow, nested-integer overflow, and fine-grained business exception classification remain marked with TODO placeholders in the tests.
 
 PowerShell:
 
