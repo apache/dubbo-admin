@@ -88,6 +88,11 @@ import yaml from 'js-yaml'
 import { isNil } from 'lodash'
 import { message } from 'ant-design-vue'
 import { HTTP_STATUS } from '@/base/http/constants'
+import {
+  CONDITION_RULE_TARGET_ERROR,
+  conditionRuleName,
+  isValidConditionRuleTarget
+} from '../conditionRuleName'
 
 const TAB_STATE = inject(PROVIDE_INJECT_KEY.TAB_LAYOUT_STATE) as any
 
@@ -140,12 +145,16 @@ const changeEditor = (val: string) => {
 }
 
 const addRoutingRule = async () => {
-  const data = yaml.load(YAMLValue.value)
-  const { configVersion, scope, key, runtime, force, conditions } = data
+  const data = yaml.load(YAMLValue.value) as any
+  const { configVersion, scope, key, runtime, force, conditions } = data ?? {}
+  if (!isValidConditionRuleTarget(scope, key)) {
+    message.error(CONDITION_RULE_TARGET_ERROR)
+    return
+  }
   let ruleName = ''
 
-  if (key == 'application') {
-    ruleName = `${key}.condition-router`
+  if (scope === 'application') {
+    ruleName = conditionRuleName(scope, key)
   } else {
     if (!isNil(TAB_STATE.addConditionRuleSate)) {
       const { version, group } = TAB_STATE.addConditionRuleSate
@@ -153,7 +162,7 @@ const addRoutingRule = async () => {
         message.error('请先填写版本和分组字段')
         return
       }
-      ruleName = `${key}:${version}:${group}.condition-router`
+      ruleName = conditionRuleName(scope, key, version, group)
     } else {
       message.error('请先填写版本和分组字段')
       return
