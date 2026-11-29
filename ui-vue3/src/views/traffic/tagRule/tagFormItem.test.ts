@@ -20,6 +20,9 @@ import {
   ensureLabelRow,
   formItemToTag,
   hasIncompleteLabel,
+  INCOMPLETE_LABEL_ERROR,
+  tagsShapeError,
+  tagsSubmitError,
   tagToFormItem,
   type Tag
 } from './tagFormItem'
@@ -55,7 +58,7 @@ describe('tag rule form mapping', () => {
 
   it('drops the labels hidden by the address editor', () => {
     const item = tagToFormItem({ name: 'gray', match: [{ key: 'env', value: { exact: 'gray' } }] })
-    item.scope.type = 'addresses' // what deleting the last label does
+    item.scope.type = 'addresses' // the user switched to the address editor
     item.scope.addresses.addressesStr = '10.0.0.1:20880'
     expect(formItemToTag(item)).toEqual({ name: 'gray', match: [], addresses: ['10.0.0.1:20880'] })
   })
@@ -99,5 +102,48 @@ describe('incomplete tags', () => {
     ensureLabelRow(item)
     expect(formItemToTag(item)).toEqual({ name: 'gray', match: [], addresses: ['10.0.0.1:20880'] })
     expect(hasIncompleteLabel([item])).toBe(false)
+  })
+})
+
+describe('tag structure checks', () => {
+  it('names the tag whose addresses are not a list', () => {
+    const tags = [
+      { name: 'gray', addresses: ['10.0.0.1:20880'] },
+      { name: 'blue', addresses: '10.0.0.1:20880' }
+    ]
+    expect(tagsShapeError(tags)).toBe('标签【2】blue 的 addresses 需要是数组')
+  })
+
+  it('accepts tags that fit the form', () => {
+    expect(tagsShapeError(undefined)).toBe('')
+    expect(tagsShapeError([{ name: 'gray', match: [{ key: 'env' }] }])).toBe('')
+  })
+
+  it('reports a non-list match and non-list tags', () => {
+    expect(tagsShapeError([{ name: 'gray', match: { key: 'env' } }])).toBe(
+      '标签【1】gray 的 match 需要是数组'
+    )
+    expect(tagsShapeError({ name: 'gray' })).toBe('tags 需要是数组')
+  })
+
+  it('keeps only the key of a label without a condition', () => {
+    const item = tagToFormItem({ name: 'gray' })
+    item.scope.labels = [{ myKey: 'env', condition: '', value: '' }]
+    expect(formItemToTag(item)).toEqual({ name: 'gray', match: [{ key: 'env' }] })
+  })
+
+  it('rejects YAML matches without a condition like the form does', () => {
+    expect(tagsSubmitError([{ name: 'gray', match: [{ key: 'env' }] }])).toBe(
+      INCOMPLETE_LABEL_ERROR
+    )
+    expect(tagsSubmitError([{ name: 'gray', match: [{ key: 'env', value: { '': '' } }] }])).toBe(
+      INCOMPLETE_LABEL_ERROR
+    )
+    expect(
+      tagsSubmitError([{ name: 'gray', match: [{ key: 'env', value: { exact: 'gray' } }] }])
+    ).toBe('')
+    expect(tagsSubmitError([{ name: 'gray', addresses: '10.0.0.1:20880' }])).toBe(
+      '标签【1】gray 的 addresses 需要是数组'
+    )
   })
 })

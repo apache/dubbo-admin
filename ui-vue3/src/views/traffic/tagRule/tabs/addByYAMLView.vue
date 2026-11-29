@@ -87,6 +87,8 @@ import yaml from 'js-yaml'
 import { isNil } from 'lodash'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
 import { HTTP_STATUS } from '@/base/http/constants'
+import { message } from 'ant-design-vue'
+import { tagsSubmitError } from '../tagFormItem'
 
 const TAB_STATE = inject(PROVIDE_INJECT_KEY.TAB_LAYOUT_STATE) as any
 
@@ -127,6 +129,11 @@ const changeEditor = (val: string) => {
 
 const updateTagRule = async () => {
   const data = yaml.load(YAMLValue.value)
+  const tagsError = tagsSubmitError(data?.tags)
+  if (tagsError) {
+    message.error(tagsError)
+    return
+  }
   const {
     configVersion,
     scope: ruleGranularity,

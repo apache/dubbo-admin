@@ -62,17 +62,19 @@ export const tagToFormItem = (tag: Tag): TagFormItem => {
 }
 
 // formItemToTag maps an edit form item back to a tag. Addresses are kept when
-// present. Labels are kept unless the form selects by address: deleting the
-// last label switches to the address editor and only hides that label, and a
-// label match would take precedence over the addresses. Label rows without a
-// key are unused placeholders and are left out.
+// present. Labels are kept unless the form selects by address, where a label
+// match would take precedence over the addresses. Label rows without a key are
+// unused placeholders and are left out; a label without a condition keeps only
+// its key, so the save checks report it instead of saving an empty condition.
 export const formItemToTag = (item: TagFormItem): Tag => {
   const labels = (item.scope.type === 'labels' ? item.scope.labels : []).filter((l) =>
     l.myKey?.trim()
   )
   const tag: Tag = {
     name: item.tagName,
-    match: labels.map((l) => ({ key: l.myKey, value: { [l.condition]: l.value } }))
+    match: labels.map((l) =>
+      l.condition ? { key: l.myKey, value: { [l.condition]: l.value } } : { key: l.myKey }
+    )
   }
   const addresses = item.scope.addresses.addressesStr
     .split(/[,，]/)
@@ -101,3 +103,47 @@ export const hasIncompleteLabel = (items: TagFormItem[]): boolean =>
   )
 
 export const INCOMPLETE_LABEL_ERROR = '请为每个标签匹配条件选择匹配方式'
+
+const isObject = (v: unknown): v is Record<string, any> =>
+  !!v && typeof v === 'object' && !Array.isArray(v)
+
+// tagsShapeError describes the first tag whose structure the form cannot edit,
+// for example addresses written as a single string in the YAML tab. It returns
+// an empty string when every tag fits the form.
+export const tagsShapeError = (tags: unknown): string => {
+  if (tags == null) {
+    return ''
+  }
+  if (!Array.isArray(tags)) {
+    return 'tags 需要是数组'
+  }
+  for (const [i, tag] of tags.entries()) {
+    const name = `标签【${i + 1}】${isObject(tag) && typeof tag.name === 'string' ? tag.name : ''}`
+    if (!isObject(tag)) {
+      return `${name} 需要是对象`
+    }
+    if (tag.match != null && !(Array.isArray(tag.match) && tag.match.every(isObject))) {
+      return `${name} 的 match 需要是数组`
+    }
+    if (
+      tag.addresses != null &&
+      !(Array.isArray(tag.addresses) && tag.addresses.every((a: unknown) => typeof a === 'string'))
+    ) {
+      return `${name} 的 addresses 需要是数组`
+    }
+  }
+  return ''
+}
+
+// tagsSubmitError checks tags submitted from the YAML tab with the same rules
+// as the form: the structure fits the form and every match has a condition.
+export const tagsSubmitError = (tags: unknown): string => {
+  const shapeError = tagsShapeError(tags)
+  if (shapeError) {
+    return shapeError
+  }
+  const incomplete = ((tags as Tag[] | undefined) ?? []).some((tag) =>
+    (tag.match ?? []).some((m) => !isObject(m.value) || !Object.keys(m.value).some((k) => k))
+  )
+  return incomplete ? INCOMPLETE_LABEL_ERROR : ''
+}

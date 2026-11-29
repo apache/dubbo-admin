@@ -73,6 +73,13 @@
               </a-card>
             </a-row>
 
+            <a-alert
+              v-if="loadError"
+              type="error"
+              show-icon
+              :message="loadError"
+              description="请在 YAML 页修正后再使用表单"
+            />
             <a-card title="标签列表" style="width: 100%" class="_detail">
               <a-card v-for="(tagItem, tagItemIndex) in tagList" :key="tagItemIndex">
                 <template #title>
@@ -178,7 +185,7 @@
                 </a-form>
               </a-card>
             </a-card>
-            <a-button @click="addTag" type="primary"> 增加标签</a-button>
+            <a-button @click="addTag" type="primary" :disabled="!!loadError"> 增加标签</a-button>
           </a-space>
         </a-card>
       </a-col>
@@ -213,7 +220,7 @@
     <a-affix :offset-bottom="10">
       <div class="bottom-action-footer">
         <a-space align="center" size="large">
-          <a-button type="primary" @click="addTagRule"> 确认</a-button>
+          <a-button type="primary" :disabled="!!loadError" @click="addTagRule"> 确认</a-button>
           <a-button> 取消</a-button>
         </a-space>
       </div>
@@ -246,6 +253,7 @@ import {
   formItemToTag,
   hasIncompleteLabel,
   INCOMPLETE_LABEL_ERROR,
+  tagsShapeError,
   tagToFormItem
 } from '../tagFormItem'
 
@@ -258,7 +266,7 @@ onMounted(() => {
     baseInfo.objectOfAction = key
     baseInfo.ruleGranularity = scope
     baseInfo.runtime = runtime
-    tagList.value = (tags ?? []).map(tagToFormItem)
+    loadTags(tags)
   }
 })
 const {
@@ -449,9 +457,25 @@ const labelsColumns = ref([
 // tag list
 const tagList = ref<any[]>([])
 
+// loadError is set when the tags of the rule do not fit the form. The form then
+// keeps the YAML draft untouched and blocks saving until the draft is fixed.
+const loadError = ref('')
+
+const loadTags = (tags: any) => {
+  loadError.value = tagsShapeError(tags)
+  if (loadError.value) {
+    message.error(loadError.value)
+    return
+  }
+  tagList.value = (tags ?? []).map(tagToFormItem)
+}
+
 watch(
   tagList,
   (newVal) => {
+    if (loadError.value) {
+      return
+    }
     TAB_STATE.tagRule = {
       ...TAB_STATE.tagRule,
       tags: newVal.map(formItemToTag)
@@ -464,11 +488,12 @@ watch(
 )
 
 const deleteLabelItem = (tagItemIndex: number, labelItemIndex: number) => {
-  if (tagList.value[tagItemIndex].scope.labels.length === 1) {
-    tagList.value[tagItemIndex].scope.type = 'addresses'
-    return
+  const scope = tagList.value[tagItemIndex].scope
+  scope.labels.splice(labelItemIndex, 1)
+  // A tag without labels selects by addresses.
+  if (scope.labels.length === 0) {
+    scope.type = 'addresses'
   }
-  tagList.value[tagItemIndex].scope.labels.splice(labelItemIndex, 1)
 }
 
 const addLabelItem = (tagItemIndex: number) => {
@@ -504,6 +529,10 @@ const deleteTagItem = (tagItemIndex: number) => {
 }
 
 const addTagRule = async () => {
+  if (loadError.value) {
+    message.error(loadError.value)
+    return
+  }
   if (hasIncompleteLabel(tagList.value)) {
     message.error(INCOMPLETE_LABEL_ERROR)
     return
