@@ -67,15 +67,61 @@
           "type": "object",
           "additionalProperties": false,
           "default": {
+            "enabled": false
+          },
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "jwks_url": {
+              "type": "string",
+              "format": "uri",
+              "pattern": "^https?://"
+            },
+            "issuer": {
+              "type": "string",
+              "minLength": 1
+            },
+            "audience": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "enabled": {
+                    "const": true
+                  }
+                },
+                "required": ["enabled"]
+              },
+              "then": {
+                "required": ["jwks_url", "issuer", "audience"]
+              }
+            }
+          ]
+        },
+        "authentication": {
+          "type": "object",
+          "additionalProperties": false,
+          "default": {
+            "mode": "static",
             "tenant_id": "default",
             "user_id": "local-user",
             "roles": ["user"],
             "scopes": [],
             "allow_insecure_static_auth": false,
-            "adopt_legacy_sessions": false,
-            "enabled": false
+            "adopt_legacy_sessions": false
           },
           "properties": {
+            "mode": {
+              "type": "string",
+              "enum": ["static"],
+              "default": "static"
+            },
             "tenant_id": {
               "type": "string",
               "minLength": 1,
@@ -107,35 +153,8 @@
               "type": "boolean",
               "default": false,
               "description": "Run the one-time migration for sessions where both tenant and owner are absent."
-            },
-            "enabled": {
-              "type": "boolean",
-              "default": false
-            },
-            "jwks_url": {
-              "type": "string",
-              "pattern": "^https?://"
-            },
-            "issuer": {
-              "type": "string",
-              "minLength": 1
-            },
-            "audience": {
-              "type": "string",
-              "minLength": 1
             }
-          },
-          "allOf": [
-            {
-              "if": {
-                "properties": {"enabled": {"const": true}},
-                "required": ["enabled"]
-              },
-              "then": {
-                "required": ["jwks_url", "issuer", "audience"]
-              }
-            }
-          ]
+          }
         }
       }
     }

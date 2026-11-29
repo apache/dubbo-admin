@@ -21,86 +21,48 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
-	"dubbo-admin-ai/security"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"dubbo-admin-ai/security"
+	memorystore "dubbo-admin-ai/store/memory"
+
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 )
 
-func TestJWTVerifierTrustedIdentity(t *testing.T) {
+func TestJWTVerifierMiddlewareProtectsOtherRouteGroups(t *testing.T) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(jwksForTest(map[string]*rsa.PublicKey{"test": &key.PublicKey}))
+	jwksServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(jwksForTest(map[string]*rsa.PublicKey{"key": &key.PublicKey}))
 	}))
-	defer server.Close()
-	verifier, err := NewJWTVerifier(JWTAuthConfig{JWKSURL: server.URL, Issuer: "admin", Audience: "ai", TenantID: "deployment"}, server.Client())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		name     string
-		mutate   func(*Claims)
-		rejected bool
-		tenant   string
-	}{
-		{name: "deployment tenant", tenant: "deployment"},
-		{name: "signed tenant", tenant: "signed", mutate: func(c *Claims) { c.TenantID = "signed" }},
-		{name: "missing subject", rejected: true, mutate: func(c *Claims) { c.Subject = " " }},
-		{name: "missing expiry", rejected: true, mutate: func(c *Claims) { c.ExpiresAt = nil }},
-		{name: "missing issued at", rejected: true, mutate: func(c *Claims) { c.IssuedAt = nil }},
-		{name: "future issued at", rejected: true, mutate: func(c *Claims) { c.IssuedAt = jwt.NewNumericDate(time.Now().Add(time.Hour)) }},
-		{name: "future not before", rejected: true, mutate: func(c *Claims) { c.NotBefore = jwt.NewNumericDate(time.Now().Add(time.Hour)) }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			claims := Claims{RegisteredClaims: jwt.RegisteredClaims{Issuer: "admin", Audience: jwt.ClaimStrings{"ai"}, Subject: "user", IssuedAt: jwt.NewNumericDate(time.Now()), ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Minute))}, Roles: []string{"admin"}, Scopes: []string{"sessions:read"}}
-			if tc.mutate != nil {
-				tc.mutate(&claims)
-			}
-			token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
-			token.Header["kid"] = "test"
-			signed, err := token.SignedString(key)
-			if err != nil {
-				t.Fatal(err)
-			}
-			req := httptest.NewRequest(http.MethodGet, "/any-route", nil)
-			req.Header.Set("Authorization", "Bearer "+signed)
-			req.Header.Set("X-Tenant-ID", "untrusted")
-			access, err := verifier.Authenticate(req)
-			if tc.rejected {
-				if err == nil {
-					t.Fatal("invalid claims accepted")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if access.Subject.TenantID != tc.tenant || access.Subject.UserID != "user" || len(access.Subject.Scopes) != 1 || access.Subject.Scopes[0] != "sessions:read" || access.Subject.AuthMethod != security.AuthMethodJWT {
-				t.Fatalf("trusted identity = %+v", access)
-			}
-			if access.IsSystem() || access.CanAccessOwner(tc.tenant, "another-user") {
-				t.Fatal("admin role granted an unsigned scope or system capability")
-			}
-		})
-	}
-	// Middleware must protect future routes outside today's AI prefix too.
+	defer jwksServer.Close()
+	verifier := NewJWTVerifier(JWTAuthConfig{JWKSURL: jwksServer.URL, Issuer: "admin", Audience: "ai"}, jwksServer.Client())
 	router := gin.New()
-	router.Use(verifier.Middleware())
-	router.GET("/any-route", func(c *gin.Context) { c.Status(http.StatusNoContent) })
-	assertAIStatus(t, router, http.MethodGet, "/any-route", "", http.StatusUnauthorized)
+	protected := router.Group("/api/v2/ai", verifier.Middleware())
+	protected.GET("/sessions", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+
+	resp := assertAIStatus(t, router, http.MethodGet, "/api/v2/ai/sessions", "", http.StatusUnauthorized)
+	if got := resp.Header().Get("WWW-Authenticate"); got != "Bearer" {
+		t.Fatalf("WWW-Authenticate = %q, want Bearer", got)
+	}
+	assertAIStatus(t, router, http.MethodGet, "/api/v2/ai/sessions", "Bearer invalid", http.StatusUnauthorized)
+	token := signAITestToken(t, key, "key", "admin", "ai", "user", time.Now().Add(time.Minute), time.Now())
+	assertAIStatus(t, router, http.MethodGet, "/api/v2/ai/sessions", "Bearer "+token, http.StatusNoContent)
 }
 
 func TestJWTVerifierMiddlewareAndKeyRotation(t *testing.T) {
@@ -118,17 +80,14 @@ func TestJWTVerifierMiddlewareAndKeyRotation(t *testing.T) {
 	}))
 	defer jwksServer.Close()
 
-	verifier, err := NewJWTVerifier(JWTAuthConfig{JWKSURL: jwksServer.URL, Issuer: "dubbo-admin", Audience: "dubbo-admin-ai"}, jwksServer.Client())
-	if err != nil {
-		t.Fatal(err)
-	}
+	verifier := NewJWTVerifier(JWTAuthConfig{JWKSURL: jwksServer.URL, Issuer: "dubbo-admin", Audience: "dubbo-admin-ai"}, jwksServer.Client())
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	router.Use(corsMiddleware(nil), verifier.Middleware())
 	router.GET("/health", func(c *gin.Context) { c.Status(http.StatusNoContent) })
 	router.GET("/api/v1/ai/test", func(c *gin.Context) {
-		claims, ok := ClaimsFromContext(c)
-		if !ok || claims.Subject == "" {
+		access, err := security.AccessContextFromContext(c.Request.Context())
+		if err != nil || access.Subject.UserID == "" {
 			c.Status(http.StatusInternalServerError)
 			return
 		}
@@ -158,9 +117,125 @@ func TestJWTVerifierMiddlewareAndKeyRotation(t *testing.T) {
 	}
 }
 
+// The optional JWT gate must compose with ownership enforcement on real routes.
+func TestSessionRoutesWithJWTGate(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwksServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(jwksForTest(map[string]*rsa.PublicKey{"key": &key.PublicKey}))
+	}))
+	defer jwksServer.Close()
+	verifier := NewJWTVerifier(JWTAuthConfig{JWKSURL: jwksServer.URL, Issuer: "admin", Audience: "ai"}, jwksServer.Client())
+	token := "Bearer " + signAITestToken(t, key, "key", "admin", "ai", "jwt-user", time.Now().Add(time.Minute), time.Now())
+	store := memorystore.NewMemoryStore()
+	routes, err := NewRouterWithCORS(nil, store, store, JWTRequestAuthenticator{}, []string{"http://trusted.example"}, verifier.Middleware())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = routes.Close() })
+	router := routes.GetEngine()
+	digest := sha256.Sum256([]byte("login-A"))
+	cookieToken := signAITestToken(t, key, "key", "admin", "ai", "jwt-user", time.Now().Add(time.Minute), time.Now(), hex.EncodeToString(digest[:]))
+	for _, tc := range []struct {
+		name, session, site, marker string
+		status                      int
+	}{
+		{"active login", "login-A", "same-origin", "1", 200},
+		{"logged out", "", "same-origin", "1", 401},
+		{"account switched", "login-B", "same-origin", "1", 401},
+		{"foreign origin", "login-A", "cross-site", "1", 403},
+		{"missing request header", "login-A", "same-origin", "", 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/ai/sessions", nil)
+			req.AddCookie(&http.Cookie{Name: "dubbo_ai", Value: cookieToken})
+			if tc.session != "" {
+				req.AddCookie(&http.Cookie{Name: "session", Value: tc.session})
+			}
+			req.Header.Set("Sec-Fetch-Site", tc.site)
+			req.Header.Set("X-AI-Cookie", tc.marker)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != tc.status {
+				t.Fatalf("status %d, want %d", rec.Code, tc.status)
+			}
+		})
+	}
+	router.GET("/health", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	for _, route := range []struct{ method, path string }{
+		{http.MethodPost, "/api/v1/ai/sessions"},
+		{http.MethodGet, "/api/v1/ai/sessions"},
+		{http.MethodGet, "/api/v1/ai/sessions/missing"},
+		{http.MethodDelete, "/api/v1/ai/sessions/missing"},
+		{http.MethodPost, "/api/v1/ai/chat/stream"},
+	} {
+		for _, authorization := range []string{"", "Bearer invalid"} {
+			response := assertAIStatus(t, router, route.method, route.path, authorization, http.StatusUnauthorized)
+			var body Response
+			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if body.Code != "AUTHENTICATION_REQUIRED" || body.Message != "Authentication required" || body.RequestID == "" || body.Timestamp == 0 {
+				t.Fatalf("unexpected authentication error: %+v", body)
+			}
+			wantChallenge := "Bearer"
+			if authorization != "" {
+				wantChallenge = `Bearer error="invalid_token"`
+			}
+			if response.Header().Get("WWW-Authenticate") != wantChallenge {
+				t.Fatal("missing Bearer challenge")
+			}
+		}
+	}
+	created := assertAIStatus(t, router, http.MethodPost, "/api/v1/ai/sessions", token, http.StatusOK)
+	var body struct {
+		Data struct {
+			SessionID string `json:"session_id"`
+			TenantID  string `json:"tenant_id"`
+			OwnerID   string `json:"owner_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(created.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Data.TenantID != "admin" || body.Data.OwnerID != "jwt-user" {
+		t.Fatalf("ownership changed: %+v", body.Data)
+	}
+	path := "/api/v1/ai/sessions/" + body.Data.SessionID
+	assertAIStatus(t, router, http.MethodGet, path, token, http.StatusOK)
+	other := "Bearer " + signAITestToken(t, key, "key", "admin", "ai", "other-user", time.Now().Add(time.Minute), time.Now())
+	list := assertAIStatus(t, router, http.MethodGet, "/api/v1/ai/sessions", other, http.StatusOK)
+	if strings.Contains(list.Body.String(), body.Data.SessionID) {
+		t.Fatal("foreign session in list")
+	}
+	assertAIStatus(t, router, http.MethodGet, path, other, http.StatusNotFound)
+	assertAIStatus(t, router, http.MethodDelete, path, other, http.StatusNotFound)
+	assertAIStatus(t, router, http.MethodGet, path, token, http.StatusOK)
+	assertAIStatus(t, router, http.MethodGet, "/health", "", http.StatusNoContent)
+	for _, method := range []string{http.MethodOptions, http.MethodGet} {
+		req := httptest.NewRequest(method, "/api/v1/ai/sessions", nil)
+		req.Header.Set("Origin", "http://trusted.example")
+		req.Header.Set("Access-Control-Request-Headers", "authorization")
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		want := http.StatusUnauthorized
+		if method == http.MethodOptions {
+			want = http.StatusNoContent
+		}
+		if response.Code != want || response.Header().Get("Access-Control-Allow-Origin") != "http://trusted.example" {
+			t.Fatalf("CORS response: %d %v", response.Code, response.Header())
+		}
+		if method == http.MethodGet && !strings.Contains(strings.ToLower(response.Header().Get("Access-Control-Expose-Headers")), "www-authenticate") {
+			t.Fatal("browser cannot read Bearer challenge to refresh the token")
+		}
+	}
+}
+
 func expireJWKSWindow(v *JWTVerifier) {
 	v.mu.Lock()
-	v.nextRefresh = time.Time{}
+	v.nextRefreshAt = time.Time{}
 	v.mu.Unlock()
 }
 
@@ -178,10 +253,7 @@ func TestJWKSRefreshWindowAndFailure(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(jwksForTest(map[string]*rsa.PublicKey{"known": &key.PublicKey}))
 	}))
 	defer server.Close()
-	v, err := NewJWTVerifier(JWTAuthConfig{JWKSURL: server.URL}, server.Client())
-	if err != nil {
-		t.Fatal(err)
-	}
+	v := NewJWTVerifier(JWTAuthConfig{JWKSURL: server.URL}, server.Client())
 	for _, wantRequests := range []int32{1, 2} {
 		if wantRequests == 2 {
 			expireJWKSWindow(v)
@@ -205,83 +277,8 @@ func TestJWKSRefreshWindowAndFailure(t *testing.T) {
 	}
 	token := jwt.New(jwt.SigningMethodRS256)
 	token.Header["kid"] = "known"
-	if _, err := v.keyForToken(context.Background(), token); err == nil {
-		t.Fatal("expired cached key accepted after refresh failure")
-	}
-}
-
-func TestJWKSRefreshSurvivesRequestCancellation(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	started := make(chan struct{})
-	release := make(chan struct{})
-	var startOnce sync.Once
-	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if requests.Add(1) == 1 {
-			_ = json.NewEncoder(w).Encode(jwksForTest(map[string]*rsa.PublicKey{"known": &key.PublicKey}))
-			return
-		}
-		startOnce.Do(func() { close(started) })
-		select {
-		case <-release:
-		case <-r.Context().Done():
-			return
-		}
-		_ = json.NewEncoder(w).Encode(jwksForTest(map[string]*rsa.PublicKey{"known": &key.PublicKey}))
-	}))
-	defer server.Close()
-	v, err := NewJWTVerifier(JWTAuthConfig{JWKSURL: server.URL, Issuer: "admin", Audience: "ai"}, server.Client())
-	if err != nil {
-		t.Fatal(err)
-	}
-	router := gin.New()
-	router.Use(v.Middleware())
-	router.GET("/api/v1/ai/test", func(c *gin.Context) { c.Status(http.StatusNoContent) })
-
-	expireJWKSWindow(v)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/ai/test", nil).WithContext(ctx)
-	// A parseable unverified header is sufficient to reach the key lookup.
-	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","kid":"unknown"}`))
-	req.Header.Set("Authorization", "Bearer "+header+".e30.AA")
-	done := make(chan struct{})
-	recorder := httptest.NewRecorder()
-	go func() { router.ServeHTTP(recorder, req); close(done) }()
-
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("fetch not started")
-	}
-	// A concurrent waiter can cancel independently without affecting the shared
-	// refresh.
-	waitCtx, cancelWait := context.WithCancel(context.Background())
-	cancelWait()
-	if err := v.refresh(waitCtx); err != context.Canceled {
-		t.Fatalf("wait cancellation: %v", err)
-	}
-	// The initiator disconnects. The shared refresh must keep going and must not
-	// poison the cache or start a cooldown for every other caller.
-	cancel()
-	close(release)
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("cancelled request did not finish")
-	}
-	if recorder.Code != http.StatusUnauthorized || recorder.Header().Get("WWW-Authenticate") != "Bearer" {
-		t.Fatalf("unexpected response: %d", recorder.Code)
-	}
-
-	// A valid token must work immediately, without waiting out a 30s cooldown.
-	valid := signAITestToken(t, key, "known", "admin", "ai", "user", time.Now().Add(time.Minute), time.Now())
-	assertAIStatus(t, router, http.MethodGet, "/api/v1/ai/test", "Bearer "+valid, http.StatusNoContent)
-	if got := requests.Load(); got != 2 {
-		t.Fatalf("JWKS requests = %d, want initial load and one shared refresh", got)
+	if _, err := v.keyForToken(context.Background(), token); err != nil {
+		t.Fatalf("cached key rejected during refresh failure grace period: %v", err)
 	}
 }
 
@@ -291,10 +288,7 @@ func TestJWTVerifierRejectsInvalidClaims(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(jwksForTest(map[string]*rsa.PublicKey{"key-1": &key.PublicKey}))
 	}))
 	defer jwksServer.Close()
-	verifier, err := NewJWTVerifier(JWTAuthConfig{JWKSURL: jwksServer.URL, Issuer: "dubbo-admin", Audience: "dubbo-admin-ai"}, jwksServer.Client())
-	if err != nil {
-		t.Fatal(err)
-	}
+	verifier := NewJWTVerifier(JWTAuthConfig{JWKSURL: jwksServer.URL, Issuer: "dubbo-admin", Audience: "dubbo-admin-ai"}, jwksServer.Client())
 	router := gin.New()
 	router.Use(verifier.Middleware())
 	router.GET("/api/v1/ai/test", func(c *gin.Context) { c.Status(http.StatusNoContent) })
@@ -358,7 +352,8 @@ func TestJWKSExpiryRevokesRemovedKey(t *testing.T) {
 	stage.Store(2)
 	now = now.Add(jwksRefreshInterval)
 	for i := 0; i < 5; i++ {
-		assertAIStatus(t, r, http.MethodGet, "/api/v1/ai/test", "Bearer "+newToken, http.StatusUnauthorized)
+		assertAIStatus(t, r, http.MethodGet, "/api/v1/ai/test", "Bearer "+newToken, http.StatusNoContent)
+		assertAIStatus(t, r, http.MethodGet, "/api/v1/ai/test", "Bearer "+oldToken, http.StatusServiceUnavailable)
 	}
 	if calls.Load() != 3 {
 		t.Fatalf("JWKS calls = %d", calls.Load())
@@ -389,7 +384,8 @@ func TestJWKSRejectsAmbiguousAndInvalidKeys(t *testing.T) {
 			}
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(doc) }))
 			defer s.Close()
-			if _, err := NewJWTVerifier(JWTAuthConfig{JWKSURL: s.URL}, s.Client()); err == nil {
+			v := NewJWTVerifier(JWTAuthConfig{JWKSURL: s.URL}, s.Client())
+			if err := v.refresh(context.Background()); err == nil {
 				t.Fatal("invalid JWKS accepted")
 			}
 		})
@@ -410,11 +406,14 @@ func assertAIStatus(t *testing.T, router http.Handler, method, path, authorizati
 	return recorder
 }
 
-func signAITestToken(t *testing.T, key *rsa.PrivateKey, kid, issuer, audience, subject string, expires, issuedAt time.Time) string {
+func signAITestToken(t *testing.T, key *rsa.PrivateKey, kid, issuer, audience, subject string, expires, issuedAt time.Time, binding ...string) string {
 	t.Helper()
-	claims := Claims{TenantID: "default", RegisteredClaims: jwt.RegisteredClaims{
+	claims := Claims{RegisteredClaims: jwt.RegisteredClaims{
 		Issuer: issuer, Subject: subject, Audience: jwt.ClaimStrings{audience}, ExpiresAt: jwt.NewNumericDate(expires), IssuedAt: jwt.NewNumericDate(issuedAt),
 	}}
+	if len(binding) > 0 {
+		claims.SessionHash = binding[0]
+	}
 	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
 	token.Header["kid"] = kid
 	signed, err := token.SignedString(key)

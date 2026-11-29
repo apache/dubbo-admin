@@ -20,7 +20,9 @@ package engine
 import (
 	"context"
 	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/big"
@@ -35,16 +37,15 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
-const jwtClaimsContextKey = "dubbo-admin-ai.jwt-claims"
-
 const (
-	// Cache lifetime after success and retry cooldown after failure.
 	jwksRefreshInterval = 30 * time.Second
-	// A shared refresh must not hang forever, but it must outlive the request
-	// that triggered it. Otherwise one client disconnecting would abort the
-	// fetch and start the failure cooldown for every other caller.
-	jwksFetchTimeout = 10 * time.Second
+	jwksRetryInterval   = 5 * time.Second
+	// Only failed refreshes may reuse the last successful keys, for a bounded time.
+	jwksStaleGracePeriod = 2 * time.Minute
+	jwksFetchTimeout     = 10 * time.Second
 )
+
+var errJWKSUnavailable = errors.New("verification keys temporarily unavailable")
 
 type jwksRefresh struct {
 	done chan struct{}
@@ -55,15 +56,13 @@ type JWTAuthConfig struct {
 	JWKSURL  string
 	Issuer   string
 	Audience string
-	// TenantID is the trusted deployment tenant for tokens without tenant_id.
-	// Leave empty to require a signed tenant_id claim.
-	TenantID string
 }
 
 type Claims struct {
+	// SessionHash binds the AI cookie to the Admin session that requested it.
+	// This lets AI reject a stale cookie delivered after logout or an account switch.
+	SessionHash string `json:"session_hash,omitempty"`
 	jwt.RegisteredClaims
-	TenantID string   `json:"tenant_id"`
-	Scopes   []string `json:"scopes"`
 	Username string   `json:"username"`
 	Email    string   `json:"email"`
 	Groups   []string `json:"groups"`
@@ -73,107 +72,83 @@ type Claims struct {
 }
 
 type JWTVerifier struct {
-	config      JWTAuthConfig
-	client      *JWKSClient
-	mu          sync.RWMutex
-	keys        map[string]*rsa.PublicKey
-	nextRefresh time.Time
-	now         func() time.Time
-	refreshing  *jwksRefresh
+	config         JWTAuthConfig
+	client         *JWKSClient
+	mu             sync.RWMutex
+	keys           map[string]*rsa.PublicKey
+	nextRefreshAt  time.Time
+	lastRefreshErr error
+	staleUntil     time.Time
+	now            func() time.Time
+	refreshing     *jwksRefresh
 }
 
-// NewJWTVerifier deliberately fails startup if Admin JWKS is unavailable.
-// Subsequent requests share the bounded refresh cache and cooldown.
-func NewJWTVerifier(config JWTAuthConfig, client *http.Client) (*JWTVerifier, error) {
-	verifier := &JWTVerifier{config: config, client: NewJWKSClient(config.JWKSURL, client), keys: map[string]*rsa.PublicKey{}}
-	if err := verifier.refresh(context.Background()); err != nil {
-		return nil, fmt.Errorf("load remote JWKS: %w", err)
-	}
-	return verifier, nil
-}
-
-// Authenticate implements the router's trusted identity boundary.
-func (v *JWTVerifier) Authenticate(r *http.Request) (security.AccessContext, error) {
-	claims, err := v.verify(r)
-	if err != nil {
-		return security.AccessContext{}, err
-	}
-	return v.accessContext(claims)
-}
-
-func (v *JWTVerifier) verify(r *http.Request) (*Claims, error) {
-	if v == nil || r == nil {
-		return nil, security.ErrAuthenticationRequired
-	}
-	parts := strings.Fields(r.Header.Get("Authorization"))
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-		return nil, security.ErrAuthenticationRequired
-	}
-	claims := &Claims{}
-	token, err := jwt.ParseWithClaims(parts[1], claims, func(token *jwt.Token) (any, error) {
-		return v.keyForToken(r.Context(), token)
-	}, jwt.WithValidMethods([]string{jwt.SigningMethodRS256.Alg()}),
-		jwt.WithIssuer(v.config.Issuer), jwt.WithAudience(v.config.Audience),
-		jwt.WithExpirationRequired(), jwt.WithIssuedAt(), jwt.WithLeeway(30*time.Second))
-	if err != nil || token == nil || !token.Valid || strings.TrimSpace(claims.Subject) == "" || claims.IssuedAt == nil {
-		return nil, security.ErrAuthenticationRequired
-	}
-	return claims, nil
-}
-
-func (v *JWTVerifier) accessContext(claims *Claims) (security.AccessContext, error) {
-	tenantID := claims.TenantID
-	if tenantID == "" {
-		tenantID = v.config.TenantID
-	}
-	return security.NewAccessContext(security.Subject{TenantID: tenantID, UserID: claims.Subject,
-		Roles: claims.Roles, Scopes: claims.Scopes, AuthMethod: security.AuthMethodJWT})
-}
-
-// isPublicProbe reports the explicit unauthenticated health probes. Every other
-// path, including future routes outside the AI prefix, requires authentication.
-func isPublicProbe(path string) bool {
-	switch path {
-	case "/health", "/healthz", "/readyz":
-		return true
-	default:
-		return false
-	}
+func NewJWTVerifier(config JWTAuthConfig, client *http.Client) *JWTVerifier {
+	return &JWTVerifier{config: config, client: NewJWKSClient(config.JWKSURL, client)}
 }
 
 func (v *JWTVerifier) Middleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if isPublicProbe(c.Request.URL.Path) {
+		if c.Request.Method == http.MethodOptions || c.Request.URL.Path == "/health" {
 			c.Next()
 			return
 		}
-		if c.Request.Method == http.MethodOptions {
-			c.Next()
+		header := c.GetHeader("Authorization")
+		var raw, sessionHash string
+		if header != "" {
+			if len(header) < 8 || !strings.EqualFold(header[:7], "Bearer ") {
+				abortUnauthorized(c, "Bearer")
+				return
+			}
+			raw = strings.TrimSpace(header[7:])
+		} else {
+			cookie, err := c.Request.Cookie("dubbo_ai")
+			session, sessionErr := c.Request.Cookie("session")
+			if err != nil || sessionErr != nil {
+				abortUnauthorized(c, "Bearer")
+				return
+			}
+			digest := sha256.Sum256([]byte(session.Value))
+			sessionHash = hex.EncodeToString(digest[:])
+			raw = cookie.Value
+			if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
+				if c.GetHeader("X-AI-Cookie") != "1" || (c.GetHeader("Sec-Fetch-Site") != "" && c.GetHeader("Sec-Fetch-Site") != "same-origin") {
+					c.AbortWithStatus(http.StatusForbidden)
+					return
+				}
+			}
+		}
+		claims := &Claims{}
+		token, err := jwt.ParseWithClaims(raw, claims, func(token *jwt.Token) (any, error) {
+			return v.keyForToken(c.Request.Context(), token)
+		},
+			jwt.WithValidMethods([]string{jwt.SigningMethodRS256.Alg()}),
+			jwt.WithIssuer(v.config.Issuer), jwt.WithAudience(v.config.Audience),
+			jwt.WithExpirationRequired(), jwt.WithIssuedAt(), jwt.WithLeeway(30*time.Second),
+		)
+		if errors.Is(err, errJWKSUnavailable) {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": errJWKSUnavailable.Error()})
 			return
 		}
-		claims, err := v.verify(c.Request)
+		if err != nil || !token.Valid || claims.Subject == "" || claims.IssuedAt == nil || claims.SessionHash != sessionHash {
+			abortUnauthorized(c, `Bearer error="invalid_token"`)
+			return
+		}
+		access, err := security.NewAccessContext(security.Subject{TenantID: claims.Issuer, UserID: claims.Subject, AuthMethod: "jwt"})
 		if err != nil {
-			abortUnauthorized(c)
+			abortUnauthorized(c, `Bearer error="invalid_token"`)
 			return
 		}
-		access, err := v.accessContext(claims)
-		if err != nil {
-			abortUnauthorized(c)
-			return
-		}
-		c.Set(jwtClaimsContextKey, claims)
 		c.Request = c.Request.WithContext(security.WithAccessContext(c.Request.Context(), access))
 		c.Next()
 	}
 }
 
-func ClaimsFromContext(c *gin.Context) (*Claims, bool) {
-	value, ok := c.Get(jwtClaimsContextKey)
-	if !ok {
-		return nil, false
-	}
-	claims, ok := value.(*Claims)
-	return claims, ok
+// JWTRequestAuthenticator retrieves the identity established by JWT verification.
+type JWTRequestAuthenticator struct{}
+
+func (JWTRequestAuthenticator) Authenticate(r *http.Request) (security.AccessContext, error) {
+	return security.AccessContextFromContext(r.Context())
 }
 
 func (v *JWTVerifier) keyForToken(ctx context.Context, token *jwt.Token) (any, error) {
@@ -184,28 +159,23 @@ func (v *JWTVerifier) keyForToken(ctx context.Context, token *jwt.Token) (any, e
 	if !ok || kid == "" {
 		return nil, errors.New("JWT kid is missing")
 	}
-	v.mu.RLock()
-	key := v.keys[kid]
-	fresh := v.clock().Before(v.nextRefresh)
-	v.mu.RUnlock()
-	if fresh {
-		if key == nil {
-			return nil, errors.New("JWT kid is unknown")
-		}
-		return key, nil
-	}
-	if err := v.refresh(ctx); err != nil {
+	// Refresh errors may fall back to the last successful keys, but cancellation
+	// belongs to this caller and must never allow it to continue authentication.
+	refreshErr := v.refresh(ctx)
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	v.mu.RLock()
-	key = v.keys[kid]
-	fresh = v.clock().Before(v.nextRefresh)
-	v.mu.RUnlock()
-	if !fresh {
-		return nil, errors.New("JWKS cache expired")
+	defer v.mu.RUnlock()
+	if !v.clock().Before(v.staleUntil) {
+		return nil, errJWKSUnavailable
 	}
+	key := v.keys[kid]
 	if key == nil {
-		return nil, fmt.Errorf("JWT kid %q is unknown", kid)
+		if refreshErr != nil {
+			return nil, errJWKSUnavailable
+		}
+		return nil, errors.New("JWT kid is unknown")
 	}
 	return key, nil
 }
@@ -222,44 +192,54 @@ func (v *JWTVerifier) refresh(ctx context.Context) error {
 		return err
 	}
 	v.mu.Lock()
-	if flight := v.refreshing; flight != nil {
-		v.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-flight.done:
-			return flight.err
+	flight := v.refreshing
+	if flight == nil {
+		if v.clock().Before(v.nextRefreshAt) {
+			err := v.lastRefreshErr
+			v.mu.Unlock()
+			return err
 		}
+		flight = &jwksRefresh{done: make(chan struct{})}
+		v.refreshing = flight
+		// A shared fetch outlives individual callers, but always has its own deadline,
+		// including when an injected HTTP client has no timeout.
+		go func() {
+			fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), jwksFetchTimeout)
+			defer cancel()
+			keys, err := v.fetchKeys(fetchCtx)
+			v.mu.Lock()
+			defer v.mu.Unlock()
+			now := v.clock()
+			if err == nil {
+				// Publish a complete snapshot. Keys removed by a successful refresh must
+				// never be restored by the stale fallback.
+				v.keys = keys
+				v.nextRefreshAt = now.Add(jwksRefreshInterval)
+				v.staleUntil = v.nextRefreshAt.Add(jwksStaleGracePeriod)
+			} else {
+				v.nextRefreshAt = now.Add(jwksRetryInterval)
+				// Failure must not extend the last successful snapshot's hard expiry.
+			}
+			v.lastRefreshErr = err
+			flight.err = err
+			v.refreshing = nil
+			close(flight.done)
+		}()
 	}
-	if v.clock().Before(v.nextRefresh) {
-		v.mu.Unlock()
-		return nil // Use the cache, or reject if a failed refresh left it empty.
+	v.mu.Unlock()
+	// The initiator and every subsequent caller cancel only their own wait.
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-flight.done:
+		return flight.err
 	}
-	flight := &jwksRefresh{done: make(chan struct{})}
-	v.refreshing = flight
-	// Expired keys must not remain usable when refreshing fails.
-	v.keys = nil
-	v.mu.Unlock()
-
-	// All concurrent misses share this attempt. Detach the fetch from the
-	// initiating request: a client disconnect must not abort the shared refresh
-	// or start a cooldown that rejects valid tokens for every other caller.
-	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), jwksFetchTimeout)
-	defer cancel()
-	err := v.fetchKeys(fetchCtx)
-	v.mu.Lock()
-	flight.err = err
-	v.nextRefresh = v.clock().Add(jwksRefreshInterval)
-	v.refreshing = nil
-	close(flight.done)
-	v.mu.Unlock()
-	return err
 }
 
-func (v *JWTVerifier) fetchKeys(ctx context.Context) error {
+func (v *JWTVerifier) fetchKeys(ctx context.Context) (map[string]*rsa.PublicKey, error) {
 	document, err := v.client.Fetch(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	keys := make(map[string]*rsa.PublicKey)
 	for _, item := range document.Keys {
@@ -267,36 +247,33 @@ func (v *JWTVerifier) fetchKeys(ctx context.Context) error {
 			continue
 		}
 		if _, exists := keys[item.KeyID]; exists {
-			return errors.New("JWKS contains duplicate kid")
+			return nil, errors.New("JWKS contains duplicate kid")
 		}
 		modulus, err := base64.RawURLEncoding.DecodeString(item.Modulus)
 		if err != nil || len(modulus) == 0 {
-			return fmt.Errorf("invalid JWKS modulus for %q", item.KeyID)
+			return nil, fmt.Errorf("invalid JWKS modulus for %q", item.KeyID)
 		}
 		exponent, err := base64.RawURLEncoding.DecodeString(item.Exponent)
 		if err != nil || len(exponent) == 0 {
-			return fmt.Errorf("invalid JWKS exponent for %q", item.KeyID)
+			return nil, fmt.Errorf("invalid JWKS exponent for %q", item.KeyID)
 		}
 		e := new(big.Int).SetBytes(exponent)
 		if !e.IsInt64() || e.Int64() < 3 || e.Bit(0) == 0 || e.Int64() > int64(^uint(0)>>1) {
-			return fmt.Errorf("invalid JWKS exponent for %q", item.KeyID)
+			return nil, fmt.Errorf("invalid JWKS exponent for %q", item.KeyID)
 		}
 		n := new(big.Int).SetBytes(modulus)
 		if n.BitLen() < 2048 || n.Bit(0) == 0 {
-			return errors.New("invalid JWKS RSA modulus")
+			return nil, errors.New("invalid JWKS RSA modulus")
 		}
 		keys[item.KeyID] = &rsa.PublicKey{N: n, E: int(e.Int64())}
 	}
 	if len(keys) == 0 {
-		return errors.New("JWKS contains no usable RS256 signing keys")
+		return nil, errors.New("JWKS contains no usable RS256 signing keys")
 	}
-	v.mu.Lock()
-	v.keys = keys
-	v.mu.Unlock()
-	return nil
+	return keys, nil
 }
 
-func abortUnauthorized(c *gin.Context) {
-	c.Header("WWW-Authenticate", "Bearer")
-	c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing bearer token"})
+func abortUnauthorized(c *gin.Context, challenge string) {
+	c.Header("WWW-Authenticate", challenge)
+	c.AbortWithStatusJSON(http.StatusUnauthorized, NewAPIErrorResponse("AUTHENTICATION_REQUIRED", "Authentication required"))
 }
