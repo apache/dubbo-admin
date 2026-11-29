@@ -16,7 +16,11 @@
  */
 
 import { describe, expect, it } from 'vitest'
-import { CONDITION_RULE_SUFFIX, conditionRuleName } from './conditionRuleName'
+import {
+  CONDITION_RULE_SUFFIX,
+  conditionRuleName,
+  isValidConditionRuleTarget
+} from './conditionRuleName'
 
 describe('conditionRuleName', () => {
   it('names an application-scope rule after the application', () => {
@@ -35,6 +39,25 @@ describe('conditionRuleName', () => {
       conditionRuleName('service', 's', '', '')
     ]) {
       expect(name.endsWith(CONDITION_RULE_SUFFIX)).toBe(true)
+    }
+  })
+})
+
+describe('isValidConditionRuleTarget', () => {
+  it('accepts an application or service scope with a key', () => {
+    expect(isValidConditionRuleTarget('application', 'demo-server')).toBe(true)
+    expect(isValidConditionRuleTarget('service', 'greet.GreetService')).toBe(true)
+  })
+
+  it('rejects a missing or unknown scope', () => {
+    for (const scope of ['', undefined, null, 'instance']) {
+      expect(isValidConditionRuleTarget(scope, 'demo-server')).toBe(false)
+    }
+  })
+
+  it('rejects a missing or blank key', () => {
+    for (const key of ['', '   ', undefined, null, 1]) {
+      expect(isValidConditionRuleTarget('application', key)).toBe(false)
     }
   })
 })

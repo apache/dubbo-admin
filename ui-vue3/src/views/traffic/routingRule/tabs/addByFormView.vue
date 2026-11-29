@@ -154,7 +154,11 @@ import { isNil } from 'lodash'
 import { HTTP_STATUS } from '@/base/http/constants'
 import useRoutingRule from '../composables/useRoutingRule'
 import RoutingRuleList from '../components/RoutingRuleList.vue'
-import { conditionRuleName } from '../conditionRuleName'
+import {
+  CONDITION_RULE_TARGET_ERROR,
+  conditionRuleName,
+  isValidConditionRuleTarget
+} from '../conditionRuleName'
 import { useI18n } from 'vue-i18n'
 
 const { t } = useI18n()
@@ -293,6 +297,10 @@ const addRoutingRule = async () => {
     group
   } = baseInfo
 
+  if (!isValidConditionRuleTarget(ruleGranularity, objectOfAction)) {
+    message.error(CONDITION_RULE_TARGET_ERROR)
+    return
+  }
   const ruleName = conditionRuleName(ruleGranularity, objectOfAction, version, group)
 
   const data = {

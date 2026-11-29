@@ -88,7 +88,11 @@ import yaml from 'js-yaml'
 import { isNil } from 'lodash'
 import { message } from 'ant-design-vue'
 import { HTTP_STATUS } from '@/base/http/constants'
-import { conditionRuleName } from '../conditionRuleName'
+import {
+  CONDITION_RULE_TARGET_ERROR,
+  conditionRuleName,
+  isValidConditionRuleTarget
+} from '../conditionRuleName'
 
 const TAB_STATE = inject(PROVIDE_INJECT_KEY.TAB_LAYOUT_STATE) as any
 
@@ -141,8 +145,12 @@ const changeEditor = (val: string) => {
 }
 
 const addRoutingRule = async () => {
-  const data = yaml.load(YAMLValue.value)
-  const { configVersion, scope, key, runtime, force, conditions } = data
+  const data = yaml.load(YAMLValue.value) as any
+  const { configVersion, scope, key, runtime, force, conditions } = data ?? {}
+  if (!isValidConditionRuleTarget(scope, key)) {
+    message.error(CONDITION_RULE_TARGET_ERROR)
+    return
+  }
   let ruleName = ''
 
   if (scope === 'application') {

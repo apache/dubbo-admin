@@ -24,3 +24,13 @@ export const conditionRuleName = (scope: string, key: string, version = '', grou
   scope === 'service'
     ? `${key}:${version}:${group}${CONDITION_RULE_SUFFIX}`
     : `${key}${CONDITION_RULE_SUFFIX}`
+
+// CONDITION_RULE_TARGET_ERROR is shown when a condition rule has no valid scope
+// or key, before its name is built.
+export const CONDITION_RULE_TARGET_ERROR = '请选择规则粒度（application 或 service）并填写作用对象'
+
+// isValidConditionRuleTarget reports whether scope is application or service and
+// key is a nonblank string. The backend accepts any name with the suffix, so an
+// empty scope or key would otherwise be saved as an unusable rule.
+export const isValidConditionRuleTarget = (scope: unknown, key: unknown): boolean =>
+  (scope === 'application' || scope === 'service') && typeof key === 'string' && key.trim() !== ''
