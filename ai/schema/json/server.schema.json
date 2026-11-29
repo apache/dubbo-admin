@@ -49,10 +49,6 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "production_auth": {
-              "type": "boolean",
-              "default": false
-            },
             "usage_persistence": {
               "type": "boolean",
               "default": true

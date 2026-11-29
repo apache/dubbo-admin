@@ -59,9 +59,7 @@ func newUsageAuditRegistration(store conversationstore.UsageAuditStore, logger *
 		logger = slog.Default()
 	}
 	return newUsageAuditRegistrationWithSink(store, logger, snapshot, func(ctx context.Context, record usageAuditRecord) {
-		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), usageAuditPersistenceTimeout)
-		defer cancel()
-		record.persist(persistCtx, store, logger)
+		record.persist(context.WithoutCancel(ctx), store, logger, usageAuditPersistenceTimeout)
 	})
 }
 
@@ -119,7 +117,7 @@ func newUsageAuditRecord(state State, options UsageAuditOptions, access security
 	}
 	record := usageAuditRecord{access: access, event: state.Event}
 	if options.AuditEvents {
-		record.audit = &conversationstore.AuditEvent{ID: uuid.NewString(), SchemaVersion: options.SchemaVersion, TenantID: access.Subject.TenantID, UserID: access.Subject.UserID, SessionID: state.SessionID, InteractionID: state.InteractionID, CallID: state.CallID, ToolCallID: state.ToolCallID, EventType: string(state.Event), Status: status, ReasonCode: state.ReasonCode(), PolicyVersion: options.PolicyVersion, ComponentVersion: options.ComponentVersion, CreatedAt: now}
+		record.audit = &conversationstore.AuditEvent{ID: uuid.NewString(), SchemaVersion: options.SchemaVersion, TenantID: access.Subject.TenantID, UserID: access.Subject.UserID, SessionID: state.SessionID, InteractionID: state.InteractionID, CallID: state.CallID, ToolCallID: conversationstore.FingerprintToolCallID(state.InteractionID, state.ToolCallID), EventType: string(state.Event), Status: status, ReasonCode: state.ReasonCode(), PolicyVersion: options.PolicyVersion, ComponentVersion: options.ComponentVersion, CreatedAt: now}
 	}
 	if options.UsagePersistence && state.Event == EventModelCallEnd {
 		usage := conversationstore.UsageEvent{ID: uuid.NewString(), SchemaVersion: options.SchemaVersion, TenantID: access.Subject.TenantID, UserID: access.Subject.UserID, SessionID: state.SessionID, InteractionID: state.InteractionID, CallID: state.CallID, CallType: conversationstore.UsageCallModel, Model: state.Model, PolicyVersion: options.PolicyVersion, AmountSource: conversationstore.UsageAmountUnknown, CostStatus: conversationstore.UsageCostUnknown, Status: status, ReasonCode: state.ReasonCode(), CreatedAt: now}

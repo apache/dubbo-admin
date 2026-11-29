@@ -14,9 +14,10 @@ Accepted for Phase 1 PR4.
    `auth.tenant_id` (default `default`, for the single-tenant Admin issuer).
    There is no `tenant` alias or request-header/body identity fallback. Roles
    do not imply scopes or internal system capabilities.
-2. Static authentication remains loopback-only development support. Enabling
-   the `production_auth` flag requires `auth.enabled: true`. One `auth` block
-   configures both modes; there is no parallel `authentication` block.
+2. `auth.enabled` is the single production-authentication switch and configures
+   the Admin-issued JWT/JWKS verifier. The separate `authentication` block
+   configures loopback-only static development identity when production auth is
+   disabled. Usage and audit rollout flags do not alter authentication mode.
 3. Usage and audit records contain identifiers, lifecycle status, reason codes,
    model/provider metadata, versions, and token counts. They never contain
    complete prompts, model responses, tool arguments, or tool results.
@@ -25,8 +26,10 @@ Accepted for Phase 1 PR4.
    records would duplicate them. Iteration, stage, and call-start details remain
    in tracing. Usage is written once per model call, on call end.
    Model call audits retain the same CallID as Usage; tool call audits retain
-   ToolCallID from the tool request. Interaction-level events leave call IDs empty.
-   ToolCallID is interpreted within its interaction, not as a global identifier.
+   a fixed-length, interaction-scoped SHA-256 fingerprint of ToolCallID from the
+   tool request; raw Provider-controlled references are never queued or stored.
+   Interaction-level events leave call IDs empty. ToolCallID fingerprints are
+   interpreted within their interaction, not as global identifiers.
 4. Missing provider usage or pricing is represented by a missing value or
    `unknown`; it is never converted to zero. OpenAI-compatible HTTP middleware
    observes the nullable usage object before Genkit allocates a zero value,
@@ -59,8 +62,9 @@ Accepted for Phase 1 PR4.
 
 ## Consequences
 
-Deployments configure `auth.jwks_url`, `auth.issuer`, `auth.audience`, and the
-trusted fallback tenant. Invalid configuration is a startup configuration error,
+Deployments configure `auth.jwks_url`, `auth.issuer`, and `auth.audience` for
+production authentication. Static development identity is configured under
+`authentication`. Invalid configuration is a startup configuration error,
 distinct from a request authentication failure. Startup fails if Admin JWKS
 cannot be loaded. The shared JWKS cache and failed-refresh cooldown are 30
 seconds; failed refreshes reject expired keys. Publish a new public key at least

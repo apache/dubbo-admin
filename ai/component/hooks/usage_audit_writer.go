@@ -32,18 +32,30 @@ type usageAuditRecord struct {
 	flushed chan struct{}
 }
 
-func (r usageAuditRecord) persist(ctx context.Context, store conversationstore.UsageAuditStore, logger *slog.Logger) {
+func (r usageAuditRecord) persist(base context.Context, store conversationstore.UsageAuditStore, logger *slog.Logger, timeout time.Duration) {
+	base = security.WithAccessContext(base, r.access)
 	if r.audit != nil {
+		ctx, cancel := context.WithTimeout(base, timeout)
 		if err := store.RecordAudit(ctx, *r.audit); err != nil {
 			logger.Warn("failed to record AI audit event", "event", r.event, "error_type", ErrorType(err))
 		}
+		cancel()
 	}
 	if r.usage != nil {
+		ctx, cancel := context.WithTimeout(base, timeout)
 		if err := store.RecordUsage(ctx, *r.usage); err != nil {
 			logger.Warn("failed to record AI usage event", "event", r.event, "error_type", ErrorType(err))
 		}
+		cancel()
 	}
 }
+
+type UsageAuditStats struct {
+	DroppedQueueFull uint64
+	DroppedStopped   uint64
+}
+
+func (s UsageAuditStats) Dropped() uint64 { return s.DroppedQueueFull + s.DroppedStopped }
 
 // usageAuditWriter decouples metadata persistence from the request path. A
 // single worker preserves event order and keeps capacity-row contention to one
@@ -56,8 +68,13 @@ type usageAuditWriter struct {
 	done   chan struct{}
 	start  sync.Once
 	close  sync.Once
-	// dropped counts records discarded because the bounded queue was full.
-	dropped atomic.Uint64
+	// enqueueMu makes the stopped transition an acceptance barrier: after Close
+	// takes it, no sender can leave work behind a worker that has exited.
+	enqueueMu          sync.Mutex
+	stopped            atomic.Bool
+	droppedQueueFull   atomic.Uint64
+	droppedStopped     atomic.Uint64
+	persistenceTimeout time.Duration
 }
 
 func newUsageAuditWriter(store conversationstore.UsageAuditStore, logger *slog.Logger, queueSize int) *usageAuditWriter {
@@ -68,11 +85,12 @@ func newUsageAuditWriter(store conversationstore.UsageAuditStore, logger *slog.L
 		queueSize = usageAuditQueueSize
 	}
 	return &usageAuditWriter{
-		store:  store,
-		logger: logger,
-		queue:  make(chan usageAuditRecord, queueSize),
-		stop:   make(chan struct{}),
-		done:   make(chan struct{}),
+		store:              store,
+		logger:             logger,
+		queue:              make(chan usageAuditRecord, queueSize),
+		stop:               make(chan struct{}),
+		done:               make(chan struct{}),
+		persistenceTimeout: usageAuditPersistenceTimeout,
 	}
 }
 
@@ -83,20 +101,31 @@ func (w *usageAuditWriter) Start() {
 	w.start.Do(func() { go w.run() })
 }
 
-func (w *usageAuditWriter) Enqueue(record usageAuditRecord) {
+func (w *usageAuditWriter) Enqueue(record usageAuditRecord) bool {
 	if w == nil {
-		return
+		return false
 	}
 	w.Start()
+	w.enqueueMu.Lock()
+	defer w.enqueueMu.Unlock()
+	if w.stopped.Load() {
+		w.recordDrop(record, "writer_stopped", &w.droppedStopped)
+		return false
+	}
 	select {
 	case w.queue <- record:
+		return true
 	default:
-		dropped := w.dropped.Add(1)
-		// Avoid one log line per dropped event during a Store outage; the counter
-		// still exposes the total for operators and tests.
-		if dropped == 1 || dropped%100 == 0 {
-			w.logger.Warn("usage audit queue full; dropping record", "event", record.event, "dropped_total", dropped)
-		}
+		w.recordDrop(record, "queue_full", &w.droppedQueueFull)
+		return false
+	}
+}
+
+func (w *usageAuditWriter) recordDrop(record usageAuditRecord, reason string, counter *atomic.Uint64) {
+	reasonTotal := counter.Add(1)
+	total := w.Dropped()
+	if reasonTotal == 1 || reasonTotal%100 == 0 {
+		w.logger.Warn("usage audit record dropped", "event", record.event, "reason", reason, "reason_total", reasonTotal, "dropped_total", total)
 	}
 }
 
@@ -107,11 +136,19 @@ func (w *usageAuditWriter) Flush(ctx context.Context) error {
 	}
 	w.Start()
 	ack := make(chan struct{})
+	w.enqueueMu.Lock()
+	if w.stopped.Load() {
+		w.enqueueMu.Unlock()
+		return nil
+	}
 	select {
 	case w.queue <- usageAuditRecord{flushed: ack}:
+		w.enqueueMu.Unlock()
 	case <-w.done:
+		w.enqueueMu.Unlock()
 		return nil
 	case <-ctx.Done():
+		w.enqueueMu.Unlock()
 		return ctx.Err()
 	}
 	select {
@@ -134,7 +171,12 @@ func (w *usageAuditWriter) Close() {
 	// A writer may be closed after a failed Init without ever handling an event;
 	// start the worker so it can observe the stop signal and exit.
 	w.Start()
-	w.close.Do(func() { close(w.stop) })
+	w.close.Do(func() {
+		w.stopped.Store(true)
+		w.enqueueMu.Lock()
+		close(w.stop)
+		w.enqueueMu.Unlock()
+	})
 	<-w.done
 }
 
@@ -142,7 +184,14 @@ func (w *usageAuditWriter) Dropped() uint64 {
 	if w == nil {
 		return 0
 	}
-	return w.dropped.Load()
+	return w.Stats().Dropped()
+}
+
+func (w *usageAuditWriter) Stats() UsageAuditStats {
+	if w == nil {
+		return UsageAuditStats{}
+	}
+	return UsageAuditStats{DroppedQueueFull: w.droppedQueueFull.Load(), DroppedStopped: w.droppedStopped.Load()}
 }
 
 func (w *usageAuditWriter) run() {
@@ -188,7 +237,5 @@ func (w *usageAuditWriter) handle(record usageAuditRecord, drainCtx context.Cont
 	if drainCtx != nil {
 		base = drainCtx
 	}
-	ctx, cancel := context.WithTimeout(security.WithAccessContext(base, record.access), usageAuditPersistenceTimeout)
-	defer cancel()
-	record.persist(ctx, w.store, w.logger)
+	record.persist(base, w.store, w.logger, w.persistenceTimeout)
 }

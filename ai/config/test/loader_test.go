@@ -24,6 +24,11 @@ func repoSchemaDir(t *testing.T) string {
 	return filepath.Join(root, "schema", "json")
 }
 
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	return filepath.Dir(filepath.Dir(repoSchemaDir(t)))
+}
+
 func copySchemaDir(t *testing.T, dst string) {
 	t.Helper()
 	src := repoSchemaDir(t)
@@ -106,6 +111,24 @@ func TestLoader_Component_Parse(t *testing.T) {
 			_, err := loader.Load()
 			mustContain(t, err, "parse error")
 		})
+	}
+}
+
+func TestLoader_RepositoryServerConfig(t *testing.T) {
+	root := repoRoot(t)
+	t.Setenv("SCHEMA_DIR", repoSchemaDir(t))
+	loader := config.NewLoader(filepath.Join(root, "config.yaml"))
+
+	cfg, err := loader.LoadComponent("component/server/server.yaml")
+	if err != nil {
+		t.Fatalf("load repository server config: %v", err)
+	}
+	component, err := server.ServerFactory(&cfg.Spec)
+	if err != nil {
+		t.Fatalf("create server from repository config: %v", err)
+	}
+	if err := component.Validate(); err != nil {
+		t.Fatalf("validate repository server config: %v", err)
 	}
 }
 

@@ -99,9 +99,27 @@ func TestAuditCallIdentifiersSurviveWithoutUsage(t *testing.T) {
 		t.Fatalf("usage/audit = %d/%d", len(recorder.usage), len(recorder.audit))
 	}
 	for i, audit := range recorder.audit {
-		if audit.InteractionID != "interaction" || audit.CallID != states[i].CallID || audit.ToolCallID != states[i].ToolCallID {
+		wantToolCallID := conversationstore.FingerprintToolCallID("interaction", states[i].ToolCallID)
+		if audit.InteractionID != "interaction" || audit.CallID != states[i].CallID || audit.ToolCallID != wantToolCallID {
 			t.Fatalf("audit %d lost call identity: %+v", i, audit)
 		}
+	}
+}
+
+func TestAuditToolCallIDIsBoundedFingerprint(t *testing.T) {
+	const secret = "token=provider-secret"
+	raw := strings.Repeat("x", 4096) + secret
+	first := newUsageAuditRecord(State{Event: EventToolCallEnd, InteractionID: "one", ToolCallID: raw}, UsageAuditOptions{AuditEvents: true}, usageAuditTestAccess())
+	same := newUsageAuditRecord(State{Event: EventToolCallEnd, InteractionID: "one", ToolCallID: raw}, UsageAuditOptions{AuditEvents: true}, usageAuditTestAccess())
+	other := newUsageAuditRecord(State{Event: EventToolCallEnd, InteractionID: "two", ToolCallID: raw}, UsageAuditOptions{AuditEvents: true}, usageAuditTestAccess())
+	if first.audit == nil || same.audit == nil || other.audit == nil {
+		t.Fatal("missing audit record")
+	}
+	if got := first.audit.ToolCallID; got != same.audit.ToolCallID || got == other.audit.ToolCallID || len(got) > 64 || strings.Contains(got, secret) {
+		t.Fatalf("unsafe tool call fingerprint %q", got)
+	}
+	if err := conversationstore.ValidateAuditToolCallID(first.audit.ToolCallID); err != nil {
+		t.Fatalf("invalid generated fingerprint: %v", err)
 	}
 }
 
@@ -201,6 +219,31 @@ func TestUsageAuditPersistenceRetainsIdentityWithIndependentDeadline(t *testing.
 	}
 	if recorder.calls != 2 {
 		t.Fatalf("writes = %d, want 2", recorder.calls)
+	}
+}
+
+type independentDeadlineRecorder struct {
+	auditExpired bool
+	usageFresh   bool
+}
+
+func (r *independentDeadlineRecorder) RecordUsage(ctx context.Context, _ conversationstore.UsageEvent) error {
+	r.usageFresh = ctx.Err() == nil
+	return nil
+}
+
+func (r *independentDeadlineRecorder) RecordAudit(ctx context.Context, _ conversationstore.AuditEvent) error {
+	<-ctx.Done()
+	r.auditExpired = true
+	return ctx.Err()
+}
+
+func TestUsageAuditWritesHaveIndependentDeadlines(t *testing.T) {
+	recorder := &independentDeadlineRecorder{}
+	record := newUsageAuditRecord(State{Event: EventModelCallEnd}, DefaultUsageAuditOptions(), usageAuditTestAccess())
+	record.persist(context.Background(), recorder, slog.Default(), 10*time.Millisecond)
+	if !recorder.usageFresh || !recorder.auditExpired {
+		t.Fatalf("usage fresh/audit expired = %v/%v", recorder.usageFresh, recorder.auditExpired)
 	}
 }
 
@@ -416,4 +459,54 @@ func TestUsageAuditWriterFlushWaitsForQueuedRecords(t *testing.T) {
 		t.Fatalf("audit records = %d after Flush, want 1", len(recorder.audit))
 	}
 	writer.Close()
+}
+
+func TestUsageAuditWriterRejectsRecordsAfterClose(t *testing.T) {
+	recorder := &usageAuditRecorder{}
+	writer := newUsageAuditWriter(recorder, nil, 1)
+	writer.Close()
+	record := newUsageAuditRecord(State{Event: EventInteractionEnd}, UsageAuditOptions{AuditEvents: true}, usageAuditTestAccess())
+	if writer.Enqueue(record) {
+		t.Fatal("closed writer accepted a record")
+	}
+	stats := writer.Stats()
+	if stats.DroppedStopped != 1 || stats.Dropped() != 1 || len(recorder.audit) != 0 {
+		t.Fatalf("stats/audit = %+v/%d", stats, len(recorder.audit))
+	}
+}
+
+func TestUsageAuditWriterCloseIsAnAcceptanceBarrier(t *testing.T) {
+	const senders = 100
+	recorder := &usageAuditRecorder{}
+	writer := newUsageAuditWriter(recorder, nil, senders)
+	record := newUsageAuditRecord(State{Event: EventInteractionEnd}, UsageAuditOptions{AuditEvents: true}, usageAuditTestAccess())
+	start := make(chan struct{})
+	var accepted atomic.Uint64
+	var wg sync.WaitGroup
+	for range senders {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if writer.Enqueue(record) {
+				accepted.Add(1)
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		writer.Close()
+	}()
+	close(start)
+	wg.Wait()
+
+	stats := writer.Stats()
+	if got := uint64(len(recorder.audit)); got != accepted.Load() {
+		t.Fatalf("persisted/accepted = %d/%d", got, accepted.Load())
+	}
+	if stats.DroppedQueueFull != 0 || accepted.Load()+stats.DroppedStopped != senders {
+		t.Fatalf("accepted/stats = %d/%+v", accepted.Load(), stats)
+	}
 }

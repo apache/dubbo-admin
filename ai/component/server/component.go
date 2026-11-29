@@ -115,9 +115,6 @@ func (s *ServerComponent) Validate() error {
 	if err := s.auth.Validate(); err != nil {
 		return err
 	}
-	if s.features.ProductionAuth && !s.auth.Enabled {
-		return fmt.Errorf("production_auth requires jwt authentication")
-	}
 	if s.auth.Enabled {
 		return nil
 	}

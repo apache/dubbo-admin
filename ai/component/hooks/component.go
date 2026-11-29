@@ -228,6 +228,13 @@ func (c *Component) FlushUsageAudit(ctx context.Context) error {
 	return c.usageWriter.Flush(ctx)
 }
 
+func (c *Component) UsageAuditStats() UsageAuditStats {
+	if c == nil || c.usageWriter == nil {
+		return UsageAuditStats{}
+	}
+	return c.usageWriter.Stats()
+}
+
 func stopTracerProvider(provider tracerProviderLifecycle, timeout time.Duration) error {
 	flushCtx, cancelFlush := context.WithTimeout(context.Background(), timeout)
 	flushErr := provider.ForceFlush(flushCtx)

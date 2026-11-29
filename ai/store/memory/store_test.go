@@ -38,8 +38,8 @@ func TestAuditRecordsRetainCallIdentifiers(t *testing.T) {
 		{EventType: "interaction.start"},
 		{EventType: "model_call.end", CallID: "model-1"},
 		{EventType: "model_call.end", CallID: "model-2", Status: "error"},
-		{EventType: "tool_call.end", ToolCallID: "tool-1"},
-		{EventType: "tool_call.end", ToolCallID: "tool-2", Status: "error"},
+		{EventType: "tool_call.end", ToolCallID: conversationstore.FingerprintToolCallID("interaction", "tool-1")},
+		{EventType: "tool_call.end", ToolCallID: conversationstore.FingerprintToolCallID("interaction", "tool-2"), Status: "error"},
 	}
 	for _, event := range events {
 		event.TenantID, event.InteractionID = "tenant", "interaction"
@@ -57,6 +57,16 @@ func TestAuditRecordsRetainCallIdentifiers(t *testing.T) {
 			t.Fatalf("audit %d lost call identity: %+v", i, stored)
 		}
 		element = element.Next()
+	}
+}
+
+func TestAuditRejectsRawToolCallID(t *testing.T) {
+	s := NewMemoryStore()
+	access := security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "owner", AuthMethod: security.AuthMethodJWT})
+	ctx := security.WithAccessContext(context.Background(), access)
+	err := s.RecordAudit(ctx, conversationstore.AuditEvent{TenantID: "tenant", ToolCallID: "token=secret"})
+	if !errors.Is(err, conversationstore.ErrInvalidAuditMetadata) {
+		t.Fatalf("RecordAudit() error = %v", err)
 	}
 }
 

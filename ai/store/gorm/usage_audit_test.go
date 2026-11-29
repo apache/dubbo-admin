@@ -100,7 +100,7 @@ func TestUsageAuditComponentPersistsCanceledEndEventsWithVersions(t *testing.T) 
 					if audit.CallID != "call" || audit.ToolCallID != "" {
 						t.Fatalf("model audit identity = %+v", audit)
 					}
-				} else if audit.ToolCallID != "tool-call" || audit.CallID != "" {
+				} else if audit.ToolCallID != conversationstore.FingerprintToolCallID("interaction", "tool-call") || audit.CallID != "" {
 					t.Fatalf("tool audit identity = %+v", audit)
 				}
 			}
@@ -112,6 +112,16 @@ func TestUsageAuditComponentPersistsCanceledEndEventsWithVersions(t *testing.T) 
 				t.Fatalf("usage = %+v", usage)
 			}
 		})
+	}
+}
+
+func TestAuditRejectsRawToolCallID(t *testing.T) {
+	s := newSQLiteStore(t, filepath.Join(t.TempDir(), "audit.db"))
+	access := testutils.TestAccess()
+	ctx := security.WithAccessContext(context.Background(), access)
+	err := s.RecordAudit(ctx, conversationstore.AuditEvent{TenantID: access.Subject.TenantID, ToolCallID: "token=secret"})
+	if !errors.Is(err, conversationstore.ErrInvalidAuditMetadata) {
+		t.Fatalf("RecordAudit() error = %v", err)
 	}
 }
 
@@ -149,8 +159,8 @@ func TestAuditCallIdentifierMigrationPreservesExistingEvents(t *testing.T) {
 	events := []conversationstore.AuditEvent{
 		{ID: "model-1", CallID: "call-1", EventType: "model_call.end"},
 		{ID: "model-2", CallID: "call-2", EventType: "model_call.end"},
-		{ID: "tool-1", ToolCallID: "tool-call-1", EventType: "tool_call.end"},
-		{ID: "tool-2", ToolCallID: "tool-call-2", EventType: "tool_call.end"},
+		{ID: "tool-1", ToolCallID: conversationstore.FingerprintToolCallID("interaction", "tool-call-1"), EventType: "tool_call.end"},
+		{ID: "tool-2", ToolCallID: conversationstore.FingerprintToolCallID("interaction", "tool-call-2"), EventType: "tool_call.end"},
 	}
 	for _, event := range events {
 		event.TenantID, event.InteractionID = legacy.TenantID, legacy.InteractionID

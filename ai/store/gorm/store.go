@@ -1818,6 +1818,9 @@ func (s *GormStore) RecordAudit(ctx context.Context, event conversationstore.Aud
 	if err != nil || access.ValidateBusiness() != nil || event.TenantID == "" || event.TenantID != access.Subject.TenantID || (event.UserID != "" && event.UserID != access.Subject.UserID) {
 		return security.ErrResourceNotAccessible
 	}
+	if err := conversationstore.ValidateAuditToolCallID(event.ToolCallID); err != nil {
+		return err
+	}
 	event.UserID = access.Subject.UserID
 	if event.ID == "" {
 		event.ID = uuid.NewString()
