@@ -53,9 +53,12 @@ func (r usageAuditRecord) persist(base context.Context, store conversationstore.
 type UsageAuditStats struct {
 	DroppedQueueFull uint64
 	DroppedStopped   uint64
+	DroppedShutdown  uint64
 }
 
-func (s UsageAuditStats) Dropped() uint64 { return s.DroppedQueueFull + s.DroppedStopped }
+func (s UsageAuditStats) Dropped() uint64 {
+	return s.DroppedQueueFull + s.DroppedStopped + s.DroppedShutdown
+}
 
 // usageAuditWriter decouples metadata persistence from the request path. A
 // single worker preserves event order and keeps capacity-row contention to one
@@ -74,7 +77,13 @@ type usageAuditWriter struct {
 	stopped            atomic.Bool
 	droppedQueueFull   atomic.Uint64
 	droppedStopped     atomic.Uint64
+	droppedShutdown    atomic.Uint64
 	persistenceTimeout time.Duration
+	shutdownTimeout    time.Duration
+	workerCtx          context.Context
+	workerCancel       context.CancelFunc
+	shutdownCtx        context.Context
+	shutdownCancel     context.CancelFunc
 }
 
 func newUsageAuditWriter(store conversationstore.UsageAuditStore, logger *slog.Logger, queueSize int) *usageAuditWriter {
@@ -84,6 +93,7 @@ func newUsageAuditWriter(store conversationstore.UsageAuditStore, logger *slog.L
 	if queueSize <= 0 {
 		queueSize = usageAuditQueueSize
 	}
+	workerCtx, workerCancel := context.WithCancel(context.Background())
 	return &usageAuditWriter{
 		store:              store,
 		logger:             logger,
@@ -91,6 +101,9 @@ func newUsageAuditWriter(store conversationstore.UsageAuditStore, logger *slog.L
 		stop:               make(chan struct{}),
 		done:               make(chan struct{}),
 		persistenceTimeout: usageAuditPersistenceTimeout,
+		shutdownTimeout:    usageAuditShutdownTimeout,
+		workerCtx:          workerCtx,
+		workerCancel:       workerCancel,
 	}
 }
 
@@ -172,12 +185,18 @@ func (w *usageAuditWriter) Close() {
 	// start the worker so it can observe the stop signal and exit.
 	w.Start()
 	w.close.Do(func() {
+		w.shutdownCtx, w.shutdownCancel = context.WithTimeout(context.Background(), w.shutdownTimeout)
+		context.AfterFunc(w.shutdownCtx, w.workerCancel)
 		w.stopped.Store(true)
 		w.enqueueMu.Lock()
 		close(w.stop)
 		w.enqueueMu.Unlock()
 	})
 	<-w.done
+	w.workerCancel()
+	if w.shutdownCancel != nil {
+		w.shutdownCancel()
+	}
 }
 
 func (w *usageAuditWriter) Dropped() uint64 {
@@ -191,7 +210,11 @@ func (w *usageAuditWriter) Stats() UsageAuditStats {
 	if w == nil {
 		return UsageAuditStats{}
 	}
-	return UsageAuditStats{DroppedQueueFull: w.droppedQueueFull.Load(), DroppedStopped: w.droppedStopped.Load()}
+	return UsageAuditStats{
+		DroppedQueueFull: w.droppedQueueFull.Load(),
+		DroppedStopped:   w.droppedStopped.Load(),
+		DroppedShutdown:  w.droppedShutdown.Load(),
+	}
 }
 
 func (w *usageAuditWriter) run() {
@@ -201,25 +224,30 @@ func (w *usageAuditWriter) run() {
 		// constant stream of events.
 		select {
 		case <-w.stop:
-			w.drain()
+			w.drain(w.shutdownCtx)
 			return
 		default:
 		}
 		select {
 		case <-w.stop:
-			w.drain()
+			w.drain(w.shutdownCtx)
 			return
 		case record := <-w.queue:
-			w.handle(record, nil)
+			w.handle(record, w.workerCtx)
 		}
 	}
 }
 
-func (w *usageAuditWriter) drain() {
-	ctx, cancel := context.WithTimeout(context.Background(), usageAuditShutdownTimeout)
-	defer cancel()
+func (w *usageAuditWriter) drain(ctx context.Context) {
 	for {
+		if ctx.Err() != nil {
+			w.dropQueuedAtShutdown()
+			return
+		}
 		select {
+		case <-ctx.Done():
+			w.dropQueuedAtShutdown()
+			return
 		case record := <-w.queue:
 			w.handle(record, ctx)
 		default:
@@ -228,14 +256,25 @@ func (w *usageAuditWriter) drain() {
 	}
 }
 
-func (w *usageAuditWriter) handle(record usageAuditRecord, drainCtx context.Context) {
+func (w *usageAuditWriter) dropQueuedAtShutdown() {
+	for {
+		select {
+		case record := <-w.queue:
+			if record.flushed != nil {
+				close(record.flushed)
+				continue
+			}
+			w.recordDrop(record, "shutdown_deadline", &w.droppedShutdown)
+		default:
+			return
+		}
+	}
+}
+
+func (w *usageAuditWriter) handle(record usageAuditRecord, base context.Context) {
 	if record.flushed != nil {
 		close(record.flushed)
 		return
-	}
-	base := context.Background()
-	if drainCtx != nil {
-		base = drainCtx
 	}
 	record.persist(base, w.store, w.logger, w.persistenceTimeout)
 }

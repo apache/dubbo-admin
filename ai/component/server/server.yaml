@@ -8,6 +8,7 @@ spec:
   write_timeout: 30 # Write timeout in seconds
   auth:
     enabled: false
+    tenant_id: default # Trusted deployment tenant; JWT issuer is not a tenant identifier
     # jwks_url: "http://dubbo-admin:8888/api/v1/auth/jwks"
     # issuer: "dubbo-admin"
     # audience: "dubbo-admin-ai"

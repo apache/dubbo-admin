@@ -9,11 +9,12 @@ Accepted for Phase 1 PR4.
 1. Production HTTP traffic uses PR #1600's Admin-issued RS256 bearer tokens and
    JWKS verifier. PR #1600 is a prerequisite of this PR; its Admin endpoints,
    key ring and frontend token lifecycle are reused. The verifier validates
-   signature, issuer, audience, expiry, issued-at and subject. A signed
-   `tenant_id` selects the tenant; tokens without it use the trusted deployment
-   `auth.tenant_id` (default `default`, for the single-tenant Admin issuer).
-   There is no `tenant` alias or request-header/body identity fallback. Roles
-   do not imply scopes or internal system capabilities.
+   signature, issuer, audience, expiry, issued-at and subject. Phase 1 is
+   explicitly single-tenant: the trusted deployment setting `auth.tenant_id`
+   (default `default`) selects the tenant. JWT issuer identifies the signer and
+   is never used as a tenant identifier. There is no token, request-header, or
+   request-body tenant override. Roles do not imply scopes or internal system
+   capabilities.
 2. `auth.enabled` is the single production-authentication switch and configures
    the Admin-issued JWT/JWKS verifier. The separate `authentication` block
    configures loopback-only static development identity when production auth is
@@ -54,17 +55,19 @@ Accepted for Phase 1 PR4.
    wait for Store I/O. Each write uses an independent five-second persistence
    deadline, so model cancellation does not cancel final accounting. The queue
    holds at most 1024 records; when it is full, records are dropped and counted
-   instead of blocking the interaction, and shutdown drains the queue within a
-   five-second budget. Writes remain best effort on storage failure or capacity
+   instead of blocking the interaction. One five-second shutdown deadline covers
+   the active write and the remaining queue; records left when it expires are
+   dropped and counted. Writes remain best effort on storage failure or capacity
    exhaustion. Schema revision is `v1`, metadata/ownership policy revision is
    `subject-owned-metadata-v1`, and recorder implementation revision is
    `usage-audit-recorder-v1`. These identify contracts, not the model version.
 
 ## Consequences
 
-Deployments configure `auth.jwks_url`, `auth.issuer`, and `auth.audience` for
-production authentication. Static development identity is configured under
-`authentication`. Invalid configuration is a startup configuration error,
+Deployments configure `auth.jwks_url`, `auth.issuer`, `auth.audience`, and the
+trusted single-tenant `auth.tenant_id` for production authentication. Static
+development identity is configured under `authentication`. Invalid
+configuration is a startup configuration error,
 distinct from a request authentication failure. Startup fails if Admin JWKS
 cannot be loaded. The shared JWKS cache and failed-refresh cooldown are 30
 seconds; failed refreshes reject expired keys. Publish a new public key at least

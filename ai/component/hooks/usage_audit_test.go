@@ -475,6 +475,57 @@ func TestUsageAuditWriterRejectsRecordsAfterClose(t *testing.T) {
 	}
 }
 
+type shutdownDeadlineRecorder struct {
+	auditStarted chan struct{}
+	usageErr     chan error
+}
+
+func (r *shutdownDeadlineRecorder) RecordAudit(ctx context.Context, _ conversationstore.AuditEvent) error {
+	close(r.auditStarted)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (r *shutdownDeadlineRecorder) RecordUsage(ctx context.Context, _ conversationstore.UsageEvent) error {
+	r.usageErr <- ctx.Err()
+	return ctx.Err()
+}
+
+func TestUsageAuditWriterCloseBoundsActiveWriteAndQueue(t *testing.T) {
+	recorder := &shutdownDeadlineRecorder{auditStarted: make(chan struct{}), usageErr: make(chan error, 1)}
+	writer := newUsageAuditWriter(recorder, nil, 2)
+	writer.persistenceTimeout = time.Second
+	writer.shutdownTimeout = 20 * time.Millisecond
+	active := newUsageAuditRecord(State{Event: EventModelCallEnd}, DefaultUsageAuditOptions(), usageAuditTestAccess())
+	queued := newUsageAuditRecord(State{Event: EventInteractionEnd}, UsageAuditOptions{AuditEvents: true}, usageAuditTestAccess())
+	if !writer.Enqueue(active) || !writer.Enqueue(queued) {
+		t.Fatal("failed to enqueue shutdown test records")
+	}
+	select {
+	case <-recorder.auditStarted:
+	case <-time.After(time.Second):
+		t.Fatal("writer never started the active audit write")
+	}
+
+	started := time.Now()
+	writer.Close()
+	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+		t.Fatalf("Close() exceeded the shutdown budget: %v", elapsed)
+	}
+	select {
+	case err := <-recorder.usageErr:
+		if err == nil {
+			t.Fatal("usage write received a fresh context after shutdown deadline")
+		}
+	default:
+		t.Fatal("active model record did not attempt its usage write")
+	}
+	stats := writer.Stats()
+	if stats.DroppedShutdown != 1 || stats.Dropped() != 1 {
+		t.Fatalf("shutdown drop stats = %+v", stats)
+	}
+}
+
 func TestUsageAuditWriterCloseIsAnAcceptanceBarrier(t *testing.T) {
 	const senders = 100
 	recorder := &usageAuditRecorder{}

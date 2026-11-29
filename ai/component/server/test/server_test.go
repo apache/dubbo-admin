@@ -49,6 +49,7 @@ func TestAuthSpecValidate(t *testing.T) {
 		{name: "invalid JWKS URL", auth: compServer.AuthSpec{Enabled: true, JWKSURL: "not-a-url", Issuer: "issuer", Audience: "audience"}, want: "jwks_url"},
 		{name: "missing issuer", auth: compServer.AuthSpec{Enabled: true, JWKSURL: "https://admin.example/jwks", Audience: "audience"}, want: "issuer"},
 		{name: "missing audience", auth: compServer.AuthSpec{Enabled: true, JWKSURL: "https://admin.example/jwks", Issuer: "issuer"}, want: "audience"},
+		{name: "missing tenant", auth: compServer.AuthSpec{Enabled: true, JWKSURL: "https://admin.example/jwks", Issuer: "issuer", Audience: "audience"}, want: "tenant_id"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if err := tt.auth.Validate(); err == nil || !strings.Contains(err.Error(), tt.want) {
@@ -56,7 +57,7 @@ func TestAuthSpecValidate(t *testing.T) {
 			}
 		})
 	}
-	if err := (compServer.AuthSpec{Enabled: true, JWKSURL: "https://admin.example/jwks", Issuer: "issuer", Audience: "audience"}).Validate(); err != nil {
+	if err := (compServer.AuthSpec{Enabled: true, JWKSURL: "https://admin.example/jwks", Issuer: "issuer", Audience: "audience", TenantID: "tenant"}).Validate(); err != nil {
 		t.Fatalf("valid auth rejected: %v", err)
 	}
 }

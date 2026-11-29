@@ -29,6 +29,15 @@ type AuthSpec struct {
 	JWKSURL  string `yaml:"jwks_url"`
 	Issuer   string `yaml:"issuer"`
 	Audience string `yaml:"audience"`
+	TenantID string `yaml:"tenant_id"`
+}
+
+const defaultTenantID = "default"
+
+func (a *AuthSpec) applyDefaults() {
+	if a.TenantID == "" {
+		a.TenantID = defaultTenantID
+	}
 }
 
 func (a AuthSpec) Validate() error {
@@ -44,6 +53,9 @@ func (a AuthSpec) Validate() error {
 	}
 	if strings.TrimSpace(a.Audience) == "" {
 		return fmt.Errorf("auth audience is required")
+	}
+	if strings.TrimSpace(a.TenantID) == "" {
+		return fmt.Errorf("auth tenant_id is required")
 	}
 	return nil
 }
@@ -83,6 +95,7 @@ func DefaultServerSpec() *ServerSpec {
 		CORSOrigins:  []string{},
 		ReadTimeout:  30,
 		WriteTimeout: 30,
+		Auth:         AuthSpec{TenantID: defaultTenantID},
 		Features:     config.DefaultFeatureFlags(),
 		Authentication: AuthenticationSpec{
 			Mode:     "static",

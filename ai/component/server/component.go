@@ -55,6 +55,7 @@ type ServerComponent struct {
 }
 
 func NewServerComponent(spec ServerSpec) (runtime.Component, error) {
+	spec.Auth.applyDefaults()
 	spec.Authentication.applyDefaults()
 	return &ServerComponent{
 		port:           spec.Port,
@@ -151,7 +152,7 @@ func (s *ServerComponent) Init(rt *runtime.Runtime) error {
 	s.rt = rt
 	if s.auth.Enabled {
 		s.jwtVerifier = engine.NewJWTVerifier(engine.JWTAuthConfig{
-			JWKSURL: s.auth.JWKSURL, Issuer: s.auth.Issuer, Audience: s.auth.Audience,
+			JWKSURL: s.auth.JWKSURL, Issuer: s.auth.Issuer, Audience: s.auth.Audience, TenantID: s.auth.TenantID,
 		}, nil)
 	}
 	rt.GetLogger().Info("Server component initialized",
@@ -166,6 +167,17 @@ func (s *ServerComponent) Start() error {
 	if s.srv != nil {
 		s.rt.GetLogger().Info("Server already running", "addr", fmt.Sprintf("%s:%d", s.host, s.port))
 		return nil
+	}
+	if s.auth.Enabled {
+		if s.jwtVerifier == nil {
+			return fmt.Errorf("JWT verifier is not initialized")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := s.jwtVerifier.Preload(ctx)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("preload Admin JWKS: %w", err)
+		}
 	}
 
 	// Retrieve Agent component from Runtime
@@ -213,9 +225,6 @@ func (s *ServerComponent) Start() error {
 	var authenticator security.Authenticator
 	var authMiddleware []gin.HandlerFunc
 	if s.auth.Enabled {
-		if s.jwtVerifier == nil {
-			return fmt.Errorf("JWT verifier is not initialized")
-		}
 		authenticator = engine.JWTRequestAuthenticator{}
 		authMiddleware = append(authMiddleware, s.jwtVerifier.Middleware())
 	} else {
