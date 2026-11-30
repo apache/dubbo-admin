@@ -88,6 +88,7 @@ import { isNil } from 'lodash'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
 import { message } from 'ant-design-vue'
 import { HTTP_STATUS } from '@/base/http/constants'
+import { tagsSubmitError } from '../tagFormItem'
 
 const TAB_STATE = inject(PROVIDE_INJECT_KEY.TAB_LAYOUT_STATE) as any
 
@@ -145,6 +146,10 @@ const updateTagRule = async () => {
   loading.value = true
   try {
     const data = parseYAMLObject()
+    const tagsError = tagsSubmitError(data.tags)
+    if (tagsError) {
+      throw new Error(tagsError)
+    }
     const res = await updateTagRuleAPI(route.params?.ruleName as string, data)
     if (res.code === HTTP_STATUS.SUCCESS) {
       message.success('update success')

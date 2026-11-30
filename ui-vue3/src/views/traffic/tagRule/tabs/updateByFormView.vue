@@ -77,6 +77,13 @@
               </a-card>
             </a-row>
 
+            <a-alert
+              v-if="loadError"
+              type="error"
+              show-icon
+              :message="loadError"
+              description="请在 YAML 页修正后再使用表单"
+            />
             <a-card title="标签列表" style="width: 100%" class="_detail">
               <a-card v-for="(tagItem, tagItemIndex) in tagList" :key="tagItemIndex">
                 <template #title>
@@ -119,6 +126,7 @@
                             <a-radio-group
                               v-model:value="tagItem.scope.type"
                               :options="matchConditionTypeOptions"
+                              @change="ensureLabelRow(tagItem)"
                             />
                           </a-form-item>
                           <a-space align="start" style="width: 100%" direction="horizontal">
@@ -181,7 +189,7 @@
                 </a-form>
               </a-card>
             </a-card>
-            <a-button @click="addTag" type="primary"> 增加标签</a-button>
+            <a-button @click="addTag" type="primary" :disabled="!!loadError"> 增加标签</a-button>
           </a-space>
         </a-card>
       </a-col>
@@ -216,7 +224,14 @@
     <a-affix :offset-bottom="10">
       <div class="bottom-action-footer">
         <a-space align="center" size="large">
-          <a-button type="primary" :loading="loading" @click="updateTagRule"> 确认</a-button>
+          <a-button
+            type="primary"
+            :loading="loading"
+            :disabled="!!loadError"
+            @click="updateTagRule"
+          >
+            确认</a-button
+          >
           <a-button> 取消</a-button>
         </a-space>
       </div>
@@ -234,6 +249,14 @@ import { getTagRuleDetailAPI, updateTagRuleAPI } from '@/api/service/traffic'
 import { isNil } from 'lodash'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
 import { HTTP_STATUS } from '@/base/http/constants'
+import {
+  ensureLabelRow,
+  formItemToTag,
+  hasIncompleteLabel,
+  INCOMPLETE_LABEL_ERROR,
+  tagsShapeError,
+  tagToFormItem
+} from '../tagFormItem'
 
 const TAB_STATE = inject(PROVIDE_INJECT_KEY.TAB_LAYOUT_STATE) as any
 
@@ -256,35 +279,7 @@ onMounted(async () => {
     baseInfo.objectOfAction = key
     baseInfo.ruleGranularity = scope
     baseInfo.runtime = runtime
-    console.log('tags', tags)
-    tags &&
-      tags.length &&
-      tags.forEach((tagItem: any, tagIndex: number) => {
-        tagList.value.push({
-          tagName: tagItem.name,
-          scope: {
-            type: 'labels',
-            labels: [],
-            addresses: {
-              condition: '=',
-              addressesStr: ''
-            }
-          }
-        })
-
-        const { match } = tagItem
-        let formatLabels: any[] = []
-        match.forEach((matchItem: any) => {
-          formatLabels.push({
-            myKey: matchItem.key,
-            condition: Object.keys(matchItem.value)[0],
-            value: matchItem.value[Object.keys(matchItem.value)[0]]
-          })
-        })
-        if (tagList.value[tagIndex] && tagList.value[tagIndex].scope) {
-          tagList.value[tagIndex].scope.labels = formatLabels
-        }
-      })
+    loadTags(tags)
   } else {
     await getTagRuleDetail()
   }
@@ -350,8 +345,7 @@ const generateDescription = (tagItem: any, serviceName: string): string => {
       }
     })
   } else if (tagItem.scope?.type === 'addresses' && tagItem.scope.addresses?.addressesStr) {
-    const addrCondition = tagItem.scope.addresses.condition === '=' ? '等于' : '不等于'
-    conditions.push(`地址 ${addrCondition} [${tagItem.scope.addresses.addressesStr}]`)
+    conditions.push(`地址 等于 [${tagItem.scope.addresses.addressesStr}]`)
   }
 
   if (conditions.length === 0) {
@@ -390,11 +384,11 @@ const matchConditionTypeOptions = ref([
   {
     label: 'labels',
     value: 'labels'
+  },
+  {
+    label: 'addresses',
+    value: 'addresses'
   }
-  // {
-  //   label: 'addresses',
-  //   value: 'addresses'
-  // }
 ])
 
 const labelConditionOptions = ref([
@@ -424,14 +418,11 @@ const labelConditionOptions = ref([
   }
 ])
 
+// Tag rule addresses select instances; they have no exclusion operator.
 const conditionOptions = ref([
   {
     label: '=',
     value: '='
-  },
-  {
-    label: '!=',
-    value: '!='
   }
 ])
 
@@ -461,50 +452,41 @@ const labelsColumns = ref([
 // tag list
 const tagList = ref<any[]>([])
 
+// loadError is set when the tags of the rule do not fit the form. The form then
+// keeps the YAML draft untouched and blocks saving until the draft is fixed.
+const loadError = ref('')
+
+const loadTags = (tags: any) => {
+  loadError.value = tagsShapeError(tags)
+  if (loadError.value) {
+    message.error(loadError.value)
+    return
+  }
+  tagList.value = (tags ?? []).map(tagToFormItem)
+}
+
 watch(
   tagList,
   (newVal) => {
-    console.log(newVal)
-    const tags: any[] = []
-    newVal.forEach((tagItem) => {
-      const { tagName, scope } = tagItem
-      const labels = scope.labels
-
-      const newTagItem = {
-        name: tagName,
-        match: [] as any[]
-      }
-
-      if (labels && labels.length > 0) {
-        labels.forEach((labelItem: any) => {
-          newTagItem.match.push({
-            key: labelItem.myKey,
-            value: {
-              [labelItem.condition]: labelItem.value
-            }
-          })
-        })
-      }
-      tags.push(newTagItem)
-    })
-
-    // console.log("tags",tags)
+    if (loadError.value) {
+      return
+    }
     TAB_STATE.tagRule = {
       ...TAB_STATE.tagRule,
-      tags
+      tags: newVal.map(formItemToTag)
     }
-    console.log('watch tagList', TAB_STATE.tagRule)
   },
   {
     deep: true
   }
 )
 const deleteLabelItem = (tagItemIndex: number, labelItemIndex: number) => {
-  if (tagList.value[tagItemIndex].scope.labels.length === 1) {
-    tagList.value[tagItemIndex].scope.type = 'addresses'
-    return
+  const scope = tagList.value[tagItemIndex].scope
+  scope.labels.splice(labelItemIndex, 1)
+  // A tag without labels selects by addresses.
+  if (scope.labels.length === 0) {
+    scope.type = 'addresses'
   }
-  tagList.value[tagItemIndex].scope.labels.splice(labelItemIndex, 1)
 }
 
 const addLabelItem = (tagItemIndex: number) => {
@@ -528,7 +510,7 @@ const addTag = () => {
         }
       ],
       addresses: {
-        condition: '',
+        condition: '=',
         addressesStr: ''
       }
     }
@@ -551,37 +533,19 @@ const getTagRuleDetail = async () => {
     baseInfo.runtime = runtime
     baseInfo.ruleGranularity = scope
     baseInfo.objectOfAction = key
-    tagList.value = []
-    tags.forEach((tagItem: any, tagIndex: number) => {
-      tagList.value.push({
-        tagName: tagItem.name,
-        scope: {
-          type: 'labels',
-          labels: [],
-          addresses: {
-            condition: '=',
-            addressesStr: ''
-          }
-        }
-      })
-
-      const { match } = tagItem
-      let formatLabels: any[] = []
-      match.forEach((matchItem: any) => {
-        formatLabels.push({
-          myKey: matchItem.key,
-          condition: Object.keys(matchItem.value)[0],
-          value: matchItem.value[Object.keys(matchItem.value)[0]]
-        })
-      })
-      if (tagList.value[tagIndex] && tagList.value[tagIndex].scope) {
-        tagList.value[tagIndex].scope.labels = formatLabels
-      }
-    })
+    loadTags(tags)
   }
 }
 
 const updateTagRule = async () => {
+  if (loadError.value) {
+    message.error(loadError.value)
+    return
+  }
+  if (hasIncompleteLabel(tagList.value)) {
+    message.error(INCOMPLETE_LABEL_ERROR)
+    return
+  }
   loading.value = true
   try {
     const {
@@ -601,23 +565,8 @@ const updateTagRule = async () => {
       enabled: enable,
       force: faultTolerantProtection,
       runtime,
-      tags: [] as any[]
+      tags: tagList.value.map(formItemToTag)
     }
-    tagList.value.forEach((tagItem: any) => {
-      const tag = {
-        name: tagItem.tagName,
-        match: [] as any[]
-      }
-      tagItem.scope.labels.forEach((labelItem: any) => {
-        const matchItem = {
-          key: labelItem.myKey,
-          value: {} as Record<string, any>
-        }
-        matchItem.value[labelItem.condition] = labelItem.value
-        tag.match.push(matchItem)
-      })
-      data.tags.push(tag)
-    })
     const res = await updateTagRuleAPI(route.params?.ruleName as string, data)
     if (res.code === HTTP_STATUS.SUCCESS) {
       message.success('update success')
