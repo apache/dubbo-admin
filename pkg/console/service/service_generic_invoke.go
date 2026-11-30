@@ -247,7 +247,7 @@ func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvoke
 		if err != nil {
 			return nil, err
 		}
-		return &model.ServiceGenericInvokeResp{ElapsedMs: time.Since(startedAt).Milliseconds(), RawResult: result}, nil
+		return &model.ServiceGenericInvokeResp{ElapsedMs: time.Since(startedAt).Milliseconds(), RawResult: result, ResultKind: "typed", TargetType: resolvedMethod.GetReturnType()}, nil
 	}
 
 	hessianArgs := make([]hessian.Object, len(decodedArgs))
@@ -268,12 +268,17 @@ func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvoke
 	if err != nil {
 		logger.Errorf("generic invoke failed, service=%s, method=%s, instance=%s, cause: %v",
 			req.ServiceName, req.MethodName, req.InstanceName, err)
-		return nil, bizerror.New(bizerror.InternalError, "generic invoke failed, please check server logs")
+		if callCtx.Err() != nil {
+			err = fmt.Errorf("%w: %w", err, callCtx.Err())
+		}
+		return nil, fmt.Errorf("%w: %w", bizerror.New(bizerror.InternalError, "generic invoke failed, please check server logs"), classifyGenericInvokeError(err))
 	}
 
 	return &model.ServiceGenericInvokeResp{
-		ElapsedMs: elapsedMs,
-		RawResult: normalizeJSONValue(reflect.ValueOf(result)),
+		ElapsedMs:  elapsedMs,
+		RawResult:  normalizeJSONValue(reflect.ValueOf(result)),
+		ResultKind: genericInvokeResultKind(result),
+		TargetType: resolvedMethod.GetReturnType(),
 	}, nil
 }
 

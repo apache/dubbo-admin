@@ -258,8 +258,10 @@ func (s *ServiceGenericInvokeReq) Validate() error {
 }
 
 type ServiceGenericInvokeResp struct {
-	ElapsedMs int64 `json:"elapsedMs"`
-	RawResult any   `json:"rawResult"`
+	ElapsedMs  int64  `json:"elapsedMs"`
+	RawResult  any    `json:"rawResult"`
+	ResultKind string `json:"resultKind"`
+	TargetType string `json:"targetType,omitempty"`
 }
 
 type ServiceDetailReq struct {
