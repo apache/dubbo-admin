@@ -63,6 +63,50 @@ func TestIndexRejectsCookieAndSingleQuotedYAMLCredentialsBeforeBackend(t *testin
 	}
 }
 
+func TestIndexRejectsBracketDelimitedCredentialsBeforeBackend(t *testing.T) {
+	const secret = "rag-bracket-secret"
+	for _, content := range []string{
+		"password=[" + secret + "]",
+		"DB_PASSWORD={" + secret + "}",
+		"password: [" + secret + ",other]",
+		"password=abc[" + secret + "]",
+	} {
+		backend := &recordingIndexer{}
+		engine, err := NewRAG(&Components{Indexer: backend})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = engine.Index(context.Background(), "", []*schema.Document{{ID: "doc", Content: content}})
+		if !errors.Is(err, security.ErrSensitiveDerivedData) {
+			t.Fatalf("Index() error = %v for %q, want ErrSensitiveDerivedData", err, content)
+		}
+		if backend.called {
+			t.Fatalf("index backend was reached for %q", content)
+		}
+	}
+}
+
+func TestIndexRejectsYAMLBlockScalarCredentialsBeforeBackend(t *testing.T) {
+	const secret = "rag-yaml-block-secret"
+	for _, content := range []string{
+		"password: |\n  " + secret + "\nuser: bob",
+		"DB_PASSWORD: >-\n  " + secret + "\n",
+	} {
+		backend := &recordingIndexer{}
+		engine, err := NewRAG(&Components{Indexer: backend})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = engine.Index(context.Background(), "", []*schema.Document{{ID: "doc", Content: content}})
+		if !errors.Is(err, security.ErrSensitiveDerivedData) {
+			t.Fatalf("Index() error = %v for %q, want ErrSensitiveDerivedData", err, content)
+		}
+		if backend.called {
+			t.Fatalf("index backend was reached for %q", content)
+		}
+	}
+}
+
 // preparedRecordingIndexer implements both entry points. RAG.Index must use
 // StorePrepared for concrete indexers so documents are validated only once.
 type preparedRecordingIndexer struct {
@@ -133,7 +177,7 @@ func (r *recordingReranker) Rerank(_ context.Context, query string, docs any, _ 
 func TestProviderCallsReceiveSanitizedEphemeralInputs(t *testing.T) {
 	const secret = "provider-boundary-secret"
 	source := []*schema.Document{{
-		ID:       "doc",
+		ID:       "password=" + secret,
 		Content:  "password=" + secret,
 		MetaData: map[string]any{"api_key": secret, "source": "docs/guide.md"},
 	}}
@@ -148,7 +192,7 @@ func TestProviderCallsReceiveSanitizedEphemeralInputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertProviderInputsSanitized(t, secret, retrieverRec.query, rerankerRec.query, rerankerRec.docs)
-	if source[0].Content != "password="+secret || source[0].MetaData["api_key"] != secret {
+	if source[0].ID != "password="+secret || source[0].Content != "password="+secret || source[0].MetaData["api_key"] != secret {
 		t.Fatalf("canonical retriever document was mutated: %#v", source[0])
 	}
 }
@@ -186,6 +230,9 @@ func assertProviderInputsSanitized(t *testing.T, secret, retrieverQuery, reranke
 	}
 	if len(rerankerDocs) != 1 {
 		t.Fatalf("reranker input documents = %d, want 1", len(rerankerDocs))
+	}
+	if strings.Contains(rerankerDocs[0].ID, secret) {
+		t.Fatalf("reranker received raw document ID: %q", rerankerDocs[0].ID)
 	}
 	if strings.Contains(rerankerDocs[0].Content, secret) {
 		t.Fatalf("reranker received raw content: %q", rerankerDocs[0].Content)
