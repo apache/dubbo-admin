@@ -32,7 +32,7 @@ import (
 )
 
 const (
-	SanitizerRuleVersion = "2026-11-28.v4"
+	SanitizerRuleVersion = "2026-11-30.v1"
 	redactedValue        = "[REDACTED]"
 	maxStructuredBytes   = 1 << 20
 	maxStructuredDepth   = 32
@@ -74,19 +74,25 @@ const (
 	// The unquoted branch must start with a non-whitespace character: without
 	// this, a value such as "password: 'secret" would match only the space and
 	// leave the secret visible. Once started, spaces are part of the value.
-	// The unquoted branch also excludes the opening brackets of a JSON object
-	// or array. Otherwise "password":[a,b] would consume only the '[' and leave
-	// the array elements visible. Balanced JSON is handled structurally before
-	// the text rules run.
-	unquotedValueExpr = `[^\s\r\n,;&"'\]\}\[\{，。！？、；][^\r\n,;&"'\]\}\[\{，。！？、；]*`
+	// The first character excludes brackets so a JSON object or array opening
+	// is not consumed partially; brackets later in the value are allowed so
+	// "password=abc[def]" is redacted through the record separator instead of
+	// leaking the bracketed tail.
+	unquotedValueExpr = `[^\s\r\n,;&"'\]\}\[\{，。！？、；][^\r\n,;&"'，。！？、；]*`
+	// bracketValueExpr handles an unquoted value that starts with a bracket.
+	// Valid JSON is inspected structurally first; this branch is the
+	// fail-closed fallback for YAML flow values, non-JSON text, and brackets
+	// the JSON parser rejects. It must stay after the marker alternative so
+	// "password=[REDACTED]" remains idempotent.
+	bracketValueExpr = `[\[\{\]\}][^\r\n]*`
 	// credentialValueExpr consumes a quoted scalar (escape-aware), an
-	// unterminated quote to end of line, an unquoted scalar, or an already
-	// redacted marker. The marker alternative is matched here (instead of the
-	// unquoted branch, which excludes '[') so an incomplete marker followed by
-	// more content is still redacted rather than silently accepted. The
-	// unquoted branch stops at record separators and sentence punctuation so
-	// prose after a credential is preserved.
-	credentialValueExpr = doubleQuotedValueExpr + `|` + singleQuotedValueExpr + `|` + unterminatedQuotedValueExpr + `|` + `\[REDACTED[^\]\r\n]*\]?` + `|` + unquotedValueExpr
+	// unterminated quote to end of line, an unquoted scalar, a bracketed value,
+	// or an already redacted marker. The marker alternative is matched here
+	// (instead of the unquoted branch, which excludes brackets) so an
+	// incomplete marker followed by more content is still redacted rather than
+	// silently accepted. The unquoted branch stops at record separators and
+	// sentence punctuation so prose after a credential is preserved.
+	credentialValueExpr = doubleQuotedValueExpr + `|` + singleQuotedValueExpr + `|` + unterminatedQuotedValueExpr + `|` + `\[REDACTED[^\]\r\n]*\]?` + `|` + bracketValueExpr + `|` + unquotedValueExpr
 )
 
 var (
@@ -122,6 +128,13 @@ var (
 	cookieAssignmentPattern = regexp.MustCompile(`(?i)\b(set[-_]?cookie|cookie)\b(\s*["']?\s*(?:=|%3[dD])\s*)(?:[^&\r\n]*)`)
 	// URL userinfo carries credentials in plain text, outside *url.URL values.
 	urlUserInfoPattern = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.\-]*://[^/\s:@]*:)([^/\s@]+)(@)`)
+	// YAML block scalars (for example "password: |") carry their value on
+	// indented following lines, which the assignment regexes cannot see.
+	// Matching the indicator line lets redactYAMLBlockScalars remove the whole
+	// block. Capture 1 is the full header prefix, capture 2 the leading
+	// indentation (including an optional sequence marker), and capture 3 the
+	// indicator.
+	yamlBlockScalarHeader = regexp.MustCompile(`(?i)^(([ \t]*(?:-[ \t]+)?)(?:["']?(?:` + strongCredentialKeyExpr + `|` + weakCredentialKeyExpr + `)["']?[ \t]*:[ \t]*))([|>](?:[1-9][+-]?|[+-][1-9]?)?)[ \t]*(?:#.*)?\r?$`)
 )
 
 // Finding describes a match without retaining the matched secret.
@@ -188,7 +201,7 @@ func (s *Sanitizer) SanitizeJSONPart(value string) SanitizedText {
 	if len(value) > maxStructuredBytes {
 		return redactedSanitizedText()
 	}
-	clean, findings, ok := s.sanitizeJSONText(value, "$", 0, true)
+	clean, findings, ok := s.sanitizeStrictJSONText(value, "$", 0, true, newJSONScanBudget())
 	if !ok {
 		return redactedSanitizedText()
 	}
@@ -307,11 +320,11 @@ func (s *Sanitizer) SanitizeStructured(value any) SanitizedValue {
 			Findings:    []Finding{{RuleID: RuleSensitiveField, Path: "$", Count: 1}},
 		}
 	}
-	clean, findings := s.sanitizeValue(decoded, "$", 0)
+	clean, findings := s.sanitizeValue(decoded, "$", 0, newJSONScanBudget())
 	return SanitizedValue{Value: clean, RuleVersion: SanitizerRuleVersion, Findings: findings}
 }
 
-func (s *Sanitizer) sanitizeValue(value any, path string, depth int) (any, []Finding) {
+func (s *Sanitizer) sanitizeValue(value any, path string, depth int, budget *jsonScanBudget) (any, []Finding) {
 	if depth >= maxStructuredDepth {
 		return redactedValue, []Finding{{RuleID: RuleSensitiveField, Path: path, Count: 1}}
 	}
@@ -335,7 +348,7 @@ func (s *Sanitizer) sanitizeValue(value any, path string, depth int) (any, []Fin
 				if _, isString := typed[key].(string); !isString && isWeakPassKey(key) {
 					// Test-result style fields such as {"pass": true} are not
 					// credentials. Still recurse in case the value hides one.
-					child, childFindings := s.sanitizeValue(typed[key], childPath, depth+1)
+					child, childFindings := s.sanitizeValue(typed[key], childPath, depth+1, budget)
 					clean[key] = child
 					findings = mergeFindings(findings, childFindings)
 					continue
@@ -352,7 +365,7 @@ func (s *Sanitizer) sanitizeValue(value any, path string, depth int) (any, []Fin
 				findings = appendFinding(findings, RuleSensitiveField, childPath, 1)
 				continue
 			}
-			child, childFindings := s.sanitizeValue(typed[key], childPath, depth+1)
+			child, childFindings := s.sanitizeValue(typed[key], childPath, depth+1, budget)
 			clean[cleanKey] = child
 			findings = mergeFindings(findings, childFindings)
 		}
@@ -361,7 +374,7 @@ func (s *Sanitizer) sanitizeValue(value any, path string, depth int) (any, []Fin
 		clean := make([]any, len(typed))
 		var findings []Finding
 		for i := range typed {
-			child, childFindings := s.sanitizeValue(typed[i], fmt.Sprintf("%s[%d]", path, i), depth+1)
+			child, childFindings := s.sanitizeValue(typed[i], fmt.Sprintf("%s[%d]", path, i), depth+1, budget)
 			clean[i] = child
 			findings = mergeFindings(findings, childFindings)
 		}
@@ -369,21 +382,27 @@ func (s *Sanitizer) sanitizeValue(value any, path string, depth int) (any, []Fin
 	case string:
 		// Nested JSON text (for example an MCP result[].text payload) must be
 		// inspected structurally before the text rules see it.
-		return s.sanitizeStringValue(typed, path, depth, true)
+		return s.sanitizeStringValue(typed, path, depth, true, budget)
 	default:
 		return value, nil
 	}
 }
 
 func (s *Sanitizer) sanitizeText(value, path string, inspectEncoded, parseJSON bool) (string, []Finding) {
+	return s.sanitizeTextAt(value, path, 0, inspectEncoded, parseJSON, newJSONScanBudget())
+}
+
+// sanitizeTextAt is sanitizeText with an explicit recursion depth and a shared
+// fragment budget. Nested JSON strings must not be able to reset either bound.
+func (s *Sanitizer) sanitizeTextAt(value, path string, depth int, inspectEncoded, parseJSON bool, budget *jsonScanBudget) (string, []Finding) {
 	if parseJSON {
-		if cleaned, findings, ok := s.sanitizeJSONText(value, path, 0, inspectEncoded); ok {
+		if cleaned, findings, ok := s.sanitizeJSONText(value, path, depth, inspectEncoded, budget); ok {
 			return cleaned, findings
 		}
 		// Mixed text (an error line, NDJSON, or a shell-quoted JSON argument)
 		// cannot be parsed as one document. Sanitize the balanced JSON fragments
 		// structurally first, then apply the text rules to the rest.
-		if cleaned, findings, ok := s.sanitizeEmbeddedJSON(value, path, inspectEncoded); ok {
+		if cleaned, findings, ok := s.sanitizeEmbeddedJSON(value, path, depth, inspectEncoded, budget); ok {
 			textCleaned, textFindings := s.sanitizeTextRules(cleaned, path, inspectEncoded)
 			return textCleaned, mergeFindings(findings, textFindings)
 		}
@@ -393,19 +412,113 @@ func (s *Sanitizer) sanitizeText(value, path string, inspectEncoded, parseJSON b
 
 // sanitizeStringValue sanitizes a string that may itself contain a JSON
 // document. JSON is inspected first so the text rules cannot damage its
-// structure; non-JSON strings fall through to the text rules.
-func (s *Sanitizer) sanitizeStringValue(value, path string, depth int, inspectEncoded bool) (string, []Finding) {
+// structure. Mixed text is scanned for embedded JSON fragments before the text
+// rules run, so a prefix such as "Error: ..." cannot hide a sensitive subtree
+// from the structural pass.
+func (s *Sanitizer) sanitizeStringValue(value, path string, depth int, inspectEncoded bool, budget *jsonScanBudget) (string, []Finding) {
 	if depth < maxStructuredDepth {
-		if cleaned, findings, ok := s.sanitizeJSONText(value, path, depth+1, inspectEncoded); ok {
-			return cleaned, findings
-		}
+		return s.sanitizeTextAt(value, path, depth+1, inspectEncoded, true, budget)
 	}
 	return s.sanitizeTextRules(value, path, inspectEncoded)
+}
+
+// redactYAMLBlockScalars replaces a sensitive YAML block scalar header and its
+// indented content with the redaction marker. A block scalar's extent is
+// defined by indentation, so this is a line scan rather than a regex over the
+// whole value. Blank lines between content lines are consumed; blank lines
+// after the last content line are preserved.
+func (s *Sanitizer) redactYAMLBlockScalars(value, path string, findings []Finding) (string, []Finding) {
+	if !strings.ContainsAny(value, "|>") {
+		return value, findings
+	}
+	lines := strings.SplitAfter(value, "\n")
+	var builder strings.Builder
+	builder.Grow(len(value))
+	changed := 0
+	for i := 0; i < len(lines); {
+		line := lines[i]
+		content := strings.TrimRight(line, "\r\n")
+		match := yamlBlockScalarHeader.FindStringSubmatch(content)
+		if match == nil {
+			builder.WriteString(line)
+			i++
+			continue
+		}
+		prefix, indentPart, indicator := match[1], match[2], match[3]
+		// Block content indentation is relative to the key column, not the
+		// line start, so a sequence item ("- password: |") works too.
+		keyIndent := len(indentPart)
+		blockIndent := 0
+		if explicit := explicitBlockIndent(indicator); explicit > 0 {
+			blockIndent = keyIndent + explicit
+		}
+		lastContent := i + 1
+		for j := i + 1; j < len(lines); j++ {
+			next := strings.TrimRight(lines[j], "\r\n")
+			if strings.TrimSpace(next) == "" {
+				continue
+			}
+			indent := leadingIndent(next)
+			if indent <= keyIndent {
+				break
+			}
+			if blockIndent == 0 {
+				blockIndent = indent
+			}
+			if indent < blockIndent {
+				break
+			}
+			lastContent = j + 1
+		}
+		builder.WriteString(prefix)
+		builder.WriteString(redactedValue)
+		builder.WriteString(lineEnding(line))
+		i = lastContent
+		changed++
+	}
+	if changed == 0 {
+		return value, findings
+	}
+	return builder.String(), appendFinding(findings, RuleCredentialAssignment, path, changed)
+}
+
+func leadingIndent(line string) int {
+	i := 0
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	return i
+}
+
+func lineEnding(line string) string {
+	switch {
+	case strings.HasSuffix(line, "\r\n"):
+		return "\r\n"
+	case strings.HasSuffix(line, "\n"):
+		return "\n"
+	default:
+		return ""
+	}
+}
+
+// explicitBlockIndent returns the YAML indentation indicator (the digit in
+// "|2" or "|-2"), or 0 when the content indentation is inferred.
+func explicitBlockIndent(indicator string) int {
+	for i := 0; i < len(indicator); i++ {
+		if indicator[i] >= '1' && indicator[i] <= '9' {
+			return int(indicator[i] - '0')
+		}
+	}
+	return 0
 }
 
 func (s *Sanitizer) sanitizeTextRules(value, path string, inspectEncoded bool) (string, []Finding) {
 	clean := value
 	var findings []Finding
+	// YAML block scalars depend on line indentation, which the assignment
+	// regexes cannot track. Redact the header and its indented content before
+	// the text rules see the indicator.
+	clean, findings = s.redactYAMLBlockScalars(clean, path, findings)
 	clean, findings = replaceMatches(clean, privateKeyPattern, RulePrivateKey, path, findings, func(string) string { return redactedValue })
 	clean, findings = replaceMatches(clean, authorizationHeaderPattern, RuleAuthorization, path, findings, redactCredentialValue(authorizationHeaderPattern))
 	clean, findings = replaceMatches(clean, cookieHeaderPattern, RuleCredentialAssignment, path, findings, redactCredentialValue(cookieHeaderPattern))
@@ -439,17 +552,29 @@ func (s *Sanitizer) sanitizeTextRules(value, path string, inspectEncoded bool) (
 	return clean, findings
 }
 
-// sanitizeJSONText structurally inspects a complete JSON document. It keeps
-// the original bytes and key order when nothing changed and re-encodes with
-// the original member order when a value is redacted.
-func (s *Sanitizer) sanitizeJSONText(value, path string, depth int, inspectEncoded bool) (string, []Finding, bool) {
+// sanitizeJSONText structurally inspects a complete JSON document. It only
+// attempts a parse when the input looks like a JSON document, so ordinary
+// prose is left to the text rules.
+func (s *Sanitizer) sanitizeJSONText(value, path string, depth int, inspectEncoded bool, budget *jsonScanBudget) (string, []Finding, bool) {
+	return s.parseJSONText(value, path, depth, inspectEncoded, budget, false)
+}
+
+// sanitizeStrictJSONText parses a value the caller declared to be JSON. It
+// skips the mixed-text first-byte heuristic, so valid scalar documents such as
+// 42, true, and null are preserved instead of being redacted as unparseable.
+func (s *Sanitizer) sanitizeStrictJSONText(value, path string, depth int, inspectEncoded bool, budget *jsonScanBudget) (string, []Finding, bool) {
+	return s.parseJSONText(value, path, depth, inspectEncoded, budget, true)
+}
+
+func (s *Sanitizer) parseJSONText(value, path string, depth int, inspectEncoded bool, budget *jsonScanBudget, strict bool) (string, []Finding, bool) {
 	trimmed := strings.TrimSpace(value)
 	if len(trimmed) == 0 || len(trimmed) > maxStructuredBytes {
 		return "", nil, false
 	}
 	// A top-level JSON string can itself contain an encoded JSON document,
 	// for example `"{\"password\":\"...\"}"` or a shell-quoted curl body.
-	if trimmed[0] != '{' && trimmed[0] != '[' && trimmed[0] != '"' {
+	// The declared-JSON entry point skips this heuristic so scalars parse.
+	if !strict && trimmed[0] != '{' && trimmed[0] != '[' && trimmed[0] != '"' {
 		return "", nil, false
 	}
 	decoder := json.NewDecoder(strings.NewReader(trimmed))
@@ -462,7 +587,7 @@ func (s *Sanitizer) sanitizeJSONText(value, path string, depth int, inspectEncod
 	if _, err := decoder.Token(); err != io.EOF {
 		return "", nil, false
 	}
-	clean, findings := s.sanitizeJSONNode(original, path, depth, inspectEncoded)
+	clean, findings := s.sanitizeJSONNode(original, path, depth, inspectEncoded, budget)
 	if reflect.DeepEqual(original, clean) {
 		return value, findings, true
 	}
@@ -473,40 +598,48 @@ func (s *Sanitizer) sanitizeJSONText(value, path string, depth int, inspectEncod
 }
 
 // maxJSONFragmentAttempts bounds how many embedded JSON candidates are parsed
-// for one text value, so a pathological input cannot make sanitization
-// quadratic.
+// for one top-level value, including fragments nested inside JSON strings, so
+// a pathological input cannot make sanitization quadratic or exponential.
 const maxJSONFragmentAttempts = 256
+
+// jsonScanBudget is shared by every nested JSON parse of one sanitizer call.
+// A fresh budget is created per top-level entry point only.
+type jsonScanBudget struct{ fragments int }
+
+func newJSONScanBudget() *jsonScanBudget {
+	return &jsonScanBudget{fragments: maxJSONFragmentAttempts}
+}
 
 // sanitizeEmbeddedJSON finds balanced JSON values inside mixed text and
 // sanitizes each structurally. It handles prefixed errors ("Error: {...}"),
 // NDJSON, and JSON documents quoted as shell arguments. The returned bool is
 // false when no JSON fragment was found, letting the caller fall back to the
 // text rules.
-func (s *Sanitizer) sanitizeEmbeddedJSON(value, path string, inspectEncoded bool) (string, []Finding, bool) {
+func (s *Sanitizer) sanitizeEmbeddedJSON(value, path string, depth int, inspectEncoded bool, budget *jsonScanBudget) (string, []Finding, bool) {
 	var builder strings.Builder
 	builder.Grow(len(value))
 	var findings []Finding
 	last := 0
 	found := false
-	for i, attempts := 0, 0; i < len(value); {
+	for i := 0; i < len(value); {
 		if !startsJSONFragment(value, i) {
 			i++
 			continue
 		}
-		if attempts >= maxJSONFragmentAttempts {
-			// A JSON candidate remains but the parse budget is exhausted.
-			// Falling back to the text rules would leave arrays and objects
-			// uninspected, so fail closed for the whole value.
+		if budget == nil || budget.fragments <= 0 {
+			// A JSON candidate remains but the shared parse budget is
+			// exhausted. Falling back to the text rules would leave arrays and
+			// objects uninspected, so fail closed for the whole value.
 			return redactedValue, appendFinding(findings, RuleSensitiveField, path, 1), true
 		}
-		attempts++
+		budget.fragments--
 		window := value[i:]
 		truncated := false
 		if len(window) > maxStructuredBytes {
 			window = window[:maxStructuredBytes]
 			truncated = true
 		}
-		cleaned, consumed, fragmentFindings, err := s.sanitizeJSONFragment(window, path, inspectEncoded)
+		cleaned, consumed, fragmentFindings, err := s.sanitizeJSONFragment(window, path, depth, inspectEncoded, budget)
 		if err != nil {
 			if truncated && (errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, errJSONDepth)) {
 				// The candidate may be a valid JSON document that is larger
@@ -534,8 +667,29 @@ func (s *Sanitizer) sanitizeEmbeddedJSON(value, path string, inspectEncoded bool
 
 func startsJSONFragment(value string, i int) bool {
 	switch value[i] {
-	case '{', '[':
-		return true
+	case '{':
+		j := i + 1
+		for j < len(value) && isJSONSpace(value[j]) {
+			j++
+		}
+		// A JSON object's first token is either the closing brace or a string
+		// key. Rejecting other bytes keeps ordinary code braces and runs of
+		// '{' from consuming the fragment budget.
+		return j < len(value) && (value[j] == '"' || value[j] == '}')
+	case '[':
+		j := i + 1
+		for j < len(value) && isJSONSpace(value[j]) {
+			j++
+		}
+		if j >= len(value) {
+			return false
+		}
+		switch value[j] {
+		case ']', '{', '[', '"', '-', 't', 'f', 'n':
+			return true
+		default:
+			return value[j] >= '0' && value[j] <= '9'
+		}
 	case '"':
 		// A JSON document encoded as a JSON/shell string: "{\"...\"}".
 		return i+1 < len(value) && (value[i+1] == '{' || value[i+1] == '[')
@@ -544,9 +698,13 @@ func startsJSONFragment(value string, i int) bool {
 	}
 }
 
+func isJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
 // sanitizeJSONFragment parses one JSON value at the start of value and returns
 // the cleaned fragment plus the number of bytes it consumed.
-func (s *Sanitizer) sanitizeJSONFragment(value, path string, inspectEncoded bool) (string, int, []Finding, error) {
+func (s *Sanitizer) sanitizeJSONFragment(value, path string, depth int, inspectEncoded bool, budget *jsonScanBudget) (string, int, []Finding, error) {
 	if len(value) > maxStructuredBytes {
 		return "", 0, nil, fmt.Errorf("JSON fragment exceeds %d bytes", maxStructuredBytes)
 	}
@@ -560,7 +718,7 @@ func (s *Sanitizer) sanitizeJSONFragment(value, path string, inspectEncoded bool
 	if consumed <= 0 || consumed > len(value) {
 		return "", 0, nil, fmt.Errorf("invalid JSON fragment length %d", consumed)
 	}
-	clean, findings := s.sanitizeJSONNode(node, path, 0, inspectEncoded)
+	clean, findings := s.sanitizeJSONNode(node, path, depth, inspectEncoded, budget)
 	if reflect.DeepEqual(node, clean) {
 		return value[:consumed], consumed, findings, nil
 	}
@@ -570,7 +728,7 @@ func (s *Sanitizer) sanitizeJSONFragment(value, path string, inspectEncoded bool
 	return builder.String(), consumed, findings, nil
 }
 
-func (s *Sanitizer) sanitizeJSONNode(node *jsonNode, path string, depth int, inspectEncoded bool) (*jsonNode, []Finding) {
+func (s *Sanitizer) sanitizeJSONNode(node *jsonNode, path string, depth int, inspectEncoded bool, budget *jsonScanBudget) (*jsonNode, []Finding) {
 	if depth >= maxStructuredDepth {
 		return redactedJSONNode(), []Finding{{RuleID: RuleSensitiveField, Path: path, Count: 1}}
 	}
@@ -589,7 +747,7 @@ func (s *Sanitizer) sanitizeJSONNode(node *jsonNode, path string, depth int, ins
 				if member.value.kind != jsonStringKind && isWeakPassKey(member.key) {
 					// Test-result style fields such as {"pass": true} are not
 					// credentials. Still recurse in case the value hides one.
-					child, childFindings := s.sanitizeJSONNode(member.value, childPath, depth+1, inspectEncoded)
+					child, childFindings := s.sanitizeJSONNode(member.value, childPath, depth+1, inspectEncoded, budget)
 					clean.obj = append(clean.obj, jsonMember{key: member.key, value: child})
 					findings = mergeFindings(findings, childFindings)
 					continue
@@ -606,7 +764,7 @@ func (s *Sanitizer) sanitizeJSONNode(node *jsonNode, path string, depth int, ins
 				findings = appendFinding(findings, RuleSensitiveField, childPath, 1)
 				continue
 			}
-			child, childFindings := s.sanitizeJSONNode(member.value, childPath, depth+1, inspectEncoded)
+			child, childFindings := s.sanitizeJSONNode(member.value, childPath, depth+1, inspectEncoded, budget)
 			clean.obj = append(clean.obj, jsonMember{key: cleanKey, value: child})
 			findings = mergeFindings(findings, childFindings)
 		}
@@ -615,7 +773,7 @@ func (s *Sanitizer) sanitizeJSONNode(node *jsonNode, path string, depth int, ins
 		clean := &jsonNode{kind: jsonArrayKind, arr: make([]*jsonNode, len(node.arr))}
 		var findings []Finding
 		for i, child := range node.arr {
-			cleanChild, childFindings := s.sanitizeJSONNode(child, fmt.Sprintf("%s[%d]", path, i), depth+1, inspectEncoded)
+			cleanChild, childFindings := s.sanitizeJSONNode(child, fmt.Sprintf("%s[%d]", path, i), depth+1, inspectEncoded, budget)
 			clean.arr[i] = cleanChild
 			findings = mergeFindings(findings, childFindings)
 		}
@@ -623,7 +781,7 @@ func (s *Sanitizer) sanitizeJSONNode(node *jsonNode, path string, depth int, ins
 	case jsonStringKind:
 		// This covers values such as an escaped MCP result payload:
 		// "{\"password\":\"...\"}" is decoded here and inspected structurally.
-		clean, findings := s.sanitizeStringValue(node.str, path, depth, inspectEncoded)
+		clean, findings := s.sanitizeStringValue(node.str, path, depth, inspectEncoded, budget)
 		return &jsonNode{kind: jsonStringKind, str: clean}, findings
 	default:
 		return node, nil

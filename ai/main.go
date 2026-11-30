@@ -54,8 +54,13 @@ func main() {
 	flag.Parse()
 
 	// Install baseline redaction before any component (or startup failure) can
-	// write an unprotected log line.
-	slog.SetDefault(slog.New(security.NewRedactingHandler(slog.Default().Handler())))
+	// write an unprotected log line. Do not wrap slog.Default().Handler(): it is
+	// a *slog.defaultHandler that calls log.Output, while slog.SetDefault installs
+	// a handlerWriter around the new handler. Reporting a startup error would then
+	// re-acquire the log mutex on the same goroutine and deadlock.
+	slog.SetDefault(slog.New(security.NewRedactingHandler(
+		slog.NewTextHandler(os.Stderr, nil),
+	)))
 
 	rt, err := runtime.Bootstrap(*configPath, registerFactorys)
 	if err != nil {

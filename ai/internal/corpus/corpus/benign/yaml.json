@@ -1,0 +1,14 @@
+[
+  {
+    "name": "description-block",
+    "input": "description: |\n  hello\n  world\nuser: bob"
+  },
+  {
+    "name": "list-config",
+    "input": "config:\n  - name: test\n    value: 1"
+  },
+  {
+    "name": "folded-notes",
+    "input": "notes: >\n  multi line\n  text"
+  }
+]
