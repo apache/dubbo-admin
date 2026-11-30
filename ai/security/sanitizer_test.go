@@ -551,13 +551,35 @@ func TestSanitizeTextPreservesPathPrefixForEncodedSecrets(t *testing.T) {
 }
 
 func TestSanitizeTextFailsClosedWhenJSONFragmentBudgetExhausted(t *testing.T) {
-	input := strings.Repeat("{", maxJSONFragmentAttempts) + `{"password":["` + testSecret + `"]}`
+	// Only JSON-looking fragments consume the shared parse budget; ordinary
+	// brace runs are rejected by the start prefilter and stay intact.
+	input := strings.Repeat(`{"x":1}`, maxJSONFragmentAttempts) + `{"password":["` + testSecret + `"]}`
 	result := DefaultSanitizer().SanitizeText(input)
 	if len(result.Findings) == 0 || strings.Contains(result.Value, testSecret) {
 		t.Fatalf("budget exhaustion leaked: value=%q findings=%#v", result.Value, result.Findings)
 	}
 	if result.Value != redactedValue {
 		t.Fatalf("budget exhaustion did not fail closed: %q", result.Value)
+	}
+}
+
+func TestSanitizeTextPreservesBenignBrackets(t *testing.T) {
+	benign := map[string]string{
+		"brace run":      strings.Repeat("{", 300),
+		"markdown links": strings.Repeat("[x](y)", 300),
+		"java source":    "class A {\n" + strings.Repeat("  void f() { int x = 1; }\n", 300) + "}\n",
+		"go source":      "package p\n" + strings.Repeat("func f() { println(1) }\n", 300),
+	}
+	for name, input := range benign {
+		t.Run(name, func(t *testing.T) {
+			result := DefaultSanitizer().SanitizeText(input)
+			if result.Value != input || len(result.Findings) != 0 {
+				t.Fatalf("benign content was modified: findings=%#v", result.Findings)
+			}
+			if _, findings, err := NewKnowledgeIndexPolicy().Prepare(input, nil); err != nil || len(findings) != 0 {
+				t.Fatalf("benign content was rejected for indexing: err=%v findings=%#v", err, findings)
+			}
+		})
 	}
 }
 
@@ -822,6 +844,9 @@ func TestRedactingHandlerSanitizesMessagesAttributesAndErrors(t *testing.T) {
 	logger.Warn("quoted cookie", "header", `Cookie: "theme=dark"; JSESSIONID=`+testSecret)
 	logger.Info("YAML escaped quote", "body", `'password': 'ab''`+testSecret+`'`)
 	logger.Info("encoded JSON key", "body", `{"%70assword":"`+testSecret+`"}`)
+	logger.Info("bracketed value", "body", "password=["+testSecret+"]")
+	logger.Info("braced value", "body", "DB_PASSWORD={"+testSecret+"}")
+	logger.Info("YAML block scalar", "body", "password: |\n  "+testSecret+"\nuser: bob")
 	if strings.Contains(output.String(), testSecret) {
 		t.Fatalf("log output leaked secret: %s", output.String())
 	}
@@ -868,6 +893,116 @@ func TestSanitizeTextRedactsNestedEscapedJSON(t *testing.T) {
 
 	if _, findings, err := NewKnowledgeIndexPolicy().Prepare(inputs[0], nil); !errors.Is(err, ErrSensitiveDerivedData) || len(findings) == 0 {
 		t.Fatalf("nested JSON was accepted by index policy: err=%v findings=%#v", err, findings)
+	}
+}
+
+func TestSanitizeTextRedactsMixedJSONInsideNestedString(t *testing.T) {
+	const secret = "mcp-mixed-text-secret"
+	input := `{"tool_name":"mcp_get_config","result":[{"type":"text","text":"Error: cannot load config\n{\"password\":{\"nested\":\"` + secret + `\"}}"}]}`
+	result := DefaultSanitizer().SanitizeText(input)
+	if len(result.Findings) == 0 || strings.Contains(result.Value, secret) {
+		t.Fatalf("mixed nested JSON leaked: value=%q findings=%#v", result.Value, result.Findings)
+	}
+	if !json.Valid([]byte(result.Value)) {
+		t.Fatalf("mixed nested JSON sanitization produced invalid JSON: %q", result.Value)
+	}
+	if !strings.Contains(result.Value, "Error: cannot load config") {
+		t.Fatalf("mixed text prefix was lost: %q", result.Value)
+	}
+}
+
+func TestSanitizeJSONPartPreservesScalars(t *testing.T) {
+	for _, input := range []string{"42", "-1.5e3", "true", "false", "null", `"plain text"`} {
+		result := DefaultSanitizer().SanitizeJSONPart(input)
+		if result.Value != input {
+			t.Fatalf("SanitizeJSONPart(%q) = %q, want unchanged", input, result.Value)
+		}
+		if len(result.Findings) != 0 {
+			t.Fatalf("SanitizeJSONPart(%q) reported findings: %#v", input, result.Findings)
+		}
+	}
+}
+
+func TestSanitizeTextRedactsBracketDelimitedValues(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "bracketed value", input: "password=[" + testSecret + "]", want: "password=[REDACTED]"},
+		{name: "braced value", input: "password={" + testSecret + "}", want: "password=[REDACTED]"},
+		{name: "prefixed key", input: "DB_PASSWORD=[" + testSecret + "]", want: "DB_PASSWORD=[REDACTED]"},
+		{name: "yaml flow sequence", input: "password: [" + testSecret + ",other]", want: "password: [REDACTED]"},
+		{name: "bracket inside value", input: "password=abc[" + testSecret + "]", want: "password=[REDACTED]"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := DefaultSanitizer().SanitizeText(tt.input)
+			if len(result.Findings) == 0 || strings.Contains(result.Value, testSecret) {
+				t.Fatalf("bracketed credential leaked: value=%q findings=%#v", result.Value, result.Findings)
+			}
+			if result.Value != tt.want {
+				t.Fatalf("SanitizeText() = %q, want %q", result.Value, tt.want)
+			}
+		})
+	}
+}
+
+func TestSanitizeTextKeepsBracketedRedactionMarkerIdempotent(t *testing.T) {
+	for _, input := range []string{
+		"password=[REDACTED]",
+		"password=[REDACTED] host=10.0.0.1",
+	} {
+		result := DefaultSanitizer().SanitizeText(input)
+		if result.Value != input || len(result.Findings) != 0 {
+			t.Fatalf("redaction marker was not idempotent: input=%q value=%q findings=%#v", input, result.Value, result.Findings)
+		}
+	}
+}
+
+func TestSanitizeTextRedactsYAMLBlockScalars(t *testing.T) {
+	const secret = "yaml-block-secret"
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "literal block", input: "password: |\n  " + secret + "\nuser: bob", want: "password: [REDACTED]\nuser: bob"},
+		{name: "folded block", input: "password: >\n  " + secret + "\nuser: bob", want: "password: [REDACTED]\nuser: bob"},
+		{name: "chomping indicator", input: "DB_PASSWORD: |-\n  " + secret + "\n", want: "DB_PASSWORD: [REDACTED]\n"},
+		{name: "explicit indent", input: "api_key: |2\n  " + secret + "\n", want: "api_key: [REDACTED]\n"},
+		{name: "quoted key", input: "'password': |\n  " + secret + "\n", want: "'password': [REDACTED]\n"},
+		{name: "nested key", input: "  password: |\n    " + secret + "\n  user: bob", want: "  password: [REDACTED]\n  user: bob"},
+		{name: "sequence item", input: "credentials:\n  - password: |\n      " + secret + "\n  - user: bob", want: "credentials:\n  - password: [REDACTED]\n  - user: bob"},
+		{name: "weak key", input: "pwd: >\n  " + secret + "\n", want: "pwd: [REDACTED]\n"},
+		{name: "crlf", input: "password: |\r\n  " + secret + "\r\nuser: bob", want: "password: [REDACTED]\r\nuser: bob"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := DefaultSanitizer().SanitizeText(tt.input)
+			if len(result.Findings) == 0 || strings.Contains(result.Value, secret) {
+				t.Fatalf("YAML block scalar leaked: value=%q findings=%#v", result.Value, result.Findings)
+			}
+			if result.Value != tt.want {
+				t.Fatalf("SanitizeText() = %q, want %q", result.Value, tt.want)
+			}
+		})
+	}
+}
+
+func TestSanitizeTextPreservesBenignYAMLBlockScalars(t *testing.T) {
+	input := "description: |\n  hello\n  world\nuser: bob"
+	result := DefaultSanitizer().SanitizeText(input)
+	if result.Value != input || len(result.Findings) != 0 {
+		t.Fatalf("benign YAML block scalar was modified: value=%q findings=%#v", result.Value, result.Findings)
+	}
+}
+
+func TestSanitizeTextKeepsYAMLBlockScalarReplacementIdempotent(t *testing.T) {
+	input := "password: [REDACTED]\nuser: bob"
+	result := DefaultSanitizer().SanitizeText(input)
+	if result.Value != input || len(result.Findings) != 0 {
+		t.Fatalf("YAML block scalar replacement was not idempotent: value=%q findings=%#v", result.Value, result.Findings)
 	}
 }
 

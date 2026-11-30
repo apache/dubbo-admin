@@ -738,6 +738,11 @@ func sanitizedDocuments(docs []*schema.Document) []*schema.Document {
 			continue
 		}
 		clone := *doc
+		// The reranker result is mapped back to the canonical document by slice
+		// index, so the provider copy does not need the ID. Clearing it keeps
+		// identifiers from old indexes or custom retrievers out of provider
+		// requests even when they are not recognizable credential patterns.
+		clone.ID = ""
 		clone.Content = security.DefaultSanitizer().ModelInput(doc.Content)
 		clone.MetaData = sanitizedMetadata(doc.MetaData)
 		clean[i] = &clone

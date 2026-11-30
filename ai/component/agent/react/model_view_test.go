@@ -280,6 +280,26 @@ func TestModelInputViewRedactsEscapedCredentialValues(t *testing.T) {
 	}
 }
 
+func TestModelInputViewRedactsMixedJSONToolOutput(t *testing.T) {
+	const secret = "mcp-mixed-text-secret"
+	input := `{"tool_name":"mcp_get_config","result":[{"type":"text","text":"Error: cannot load config\n{\"password\":{\"nested\":\"` + secret + `\"}}"}]}`
+	canonical := ai.NewMessage(ai.RoleModel, nil, ai.NewJSONPart(input))
+
+	view, err := modelInputView([]*ai.Message{canonical})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(view[0].Content[0].Text, secret) {
+		t.Fatalf("model view leaked mixed JSON secret: %q", view[0].Content[0].Text)
+	}
+	if !json.Valid([]byte(view[0].Content[0].Text)) {
+		t.Fatalf("model view produced invalid JSON: %q", view[0].Content[0].Text)
+	}
+	if canonical.Content[0].Text != input {
+		t.Fatalf("canonical JSON part was changed: %q", canonical.Content[0].Text)
+	}
+}
+
 func TestModelInputViewRedactsNestedEscapedJSONToolOutput(t *testing.T) {
 	const secret = "mcp-secret-123"
 	input := `{"tool_name":"mcp_get_config","result":[{"type":"text","text":"{\"password\":\"` + secret + `\",\"enabled\":true}"}]}`
@@ -294,6 +314,50 @@ func TestModelInputViewRedactsNestedEscapedJSONToolOutput(t *testing.T) {
 	}
 	if canonical.Content[0].Text != input {
 		t.Fatalf("canonical JSON part was changed: %q", canonical.Content[0].Text)
+	}
+}
+
+func TestModelInputViewRedactsBracketDelimitedValues(t *testing.T) {
+	const secret = "bracket-model-secret"
+	inputs := []string{
+		"password=[" + secret + "]",
+		"password={" + secret + "}",
+		"DB_PASSWORD=[" + secret + "]",
+		"password: [" + secret + ",other]",
+		"password=abc[" + secret + "]",
+	}
+	for _, input := range inputs {
+		canonical := ai.NewMessage(ai.RoleUser, nil, ai.NewTextPart(input))
+		view, err := modelInputView([]*ai.Message{canonical})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(view[0].Content[0].Text, secret) {
+			t.Fatalf("model view leaked bracketed credential %q: %q", input, view[0].Content[0].Text)
+		}
+		if canonical.Content[0].Text != input {
+			t.Fatalf("canonical message was changed: %q", canonical.Content[0].Text)
+		}
+	}
+}
+
+func TestModelInputViewRedactsYAMLBlockScalars(t *testing.T) {
+	const secret = "yaml-block-model-secret"
+	input := "password: |\n  " + secret + "\nuser: bob"
+	canonical := ai.NewMessage(ai.RoleUser, nil, ai.NewTextPart(input))
+
+	view, err := modelInputView([]*ai.Message{canonical})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(view[0].Content[0].Text, secret) {
+		t.Fatalf("model view leaked YAML block scalar secret: %q", view[0].Content[0].Text)
+	}
+	if !strings.Contains(view[0].Content[0].Text, "user: bob") {
+		t.Fatalf("model view lost following YAML fields: %q", view[0].Content[0].Text)
+	}
+	if canonical.Content[0].Text != input {
+		t.Fatalf("canonical message was changed: %q", canonical.Content[0].Text)
 	}
 }
 

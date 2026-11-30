@@ -32,8 +32,13 @@ func main() {
 	cmd := parseFlags()
 
 	// Install baseline redaction before configuration or indexing errors can
-	// reach stderr.
-	slog.SetDefault(slog.New(security.NewRedactingHandler(slog.Default().Handler())))
+	// reach stderr. Do not wrap slog.Default().Handler(): it is a
+	// *slog.defaultHandler that calls log.Output, while slog.SetDefault installs
+	// a handlerWriter around the new handler. Reporting a startup error would then
+	// re-acquire the log mutex on the same goroutine and deadlock.
+	slog.SetDefault(slog.New(security.NewRedactingHandler(
+		slog.NewTextHandler(os.Stderr, nil),
+	)))
 
 	if err := validateCommand(cmd); err != nil {
 		slog.Error("Validation error", "error", security.SafeError(err))
