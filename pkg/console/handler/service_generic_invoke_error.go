@@ -29,6 +29,15 @@ import (
 )
 
 func writeGenericInvokeError(c *gin.Context, err error) {
+	var rpcErr *service.GenericInvokeRPCError
+	if errors.As(err, &rpcErr) {
+		c.JSON(http.StatusOK, struct {
+			*model.CommonResp
+			*service.GenericInvokeRPCError
+		}{model.NewBizErrorResp(bizerror.New(bizerror.InternalError, rpcErr.Error())), rpcErr})
+		return
+	}
+
 	var validationErr *model.ServiceGenericInvokeValidationError
 	if errors.As(err, &validationErr) {
 		writeGenericInvokeFieldResponse(
@@ -97,11 +106,13 @@ func writeGenericInvokeFieldResponse(
 	c.JSON(http.StatusOK, struct {
 		*model.CommonResp
 
-		Field    string `json:"field"`
-		Expected string `json:"expected"`
-		Actual   string `json:"actual"`
+		ErrorType string `json:"errorType"`
+		Field     string `json:"field"`
+		Expected  string `json:"expected"`
+		Actual    string `json:"actual"`
 	}{
 		CommonResp: baseResp,
+		ErrorType:  "validation_error",
 		Field:      field,
 		Expected:   expected,
 		Actual:     actual,
