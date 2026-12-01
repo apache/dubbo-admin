@@ -174,7 +174,10 @@ func runCompiledInteractionAs(t *testing.T, ra *ReActAgent, s store.BackendStore
 			default:
 			}
 			return p.TurnID
-		case <-time.After(5 * time.Second):
+		// This watchdog is per-channel event, not a product deadline. Keep it
+		// generous enough for the sanitizer to process multi-megabyte tool
+		// evidence under -race, where the same work is several times slower.
+		case <-time.After(20 * time.Second):
 			t.Fatal("compiled interaction stalled")
 		}
 	}

@@ -1,0 +1,22 @@
+[
+  {
+    "name": "base64-password",
+    "input": "cGFzc3dvcmQ9Y29ycHVzLXNlY3JldC1lbmNvZGVkLTE=",
+    "secrets": ["cGFzc3dvcmQ9Y29ycHVzLXNlY3JldC1lbmNvZGVkLTE="]
+  },
+  {
+    "name": "base64-json",
+    "input": "eyJwYXNzd29yZCI6ImNvcnB1cy1zZWNyZXQtZW5jb2RlZC0yIn0=",
+    "secrets": ["eyJwYXNzd29yZCI6ImNvcnB1cy1zZWNyZXQtZW5jb2RlZC0yIn0="]
+  },
+  {
+    "name": "percent-encoded",
+    "input": "password%3Dcorpus-secret-percent-3",
+    "secrets": ["corpus-secret-percent-3"]
+  },
+  {
+    "name": "jwt",
+    "input": "token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.corpus-secret-jwt-4",
+    "secrets": ["corpus-secret-jwt-4"]
+  }
+]

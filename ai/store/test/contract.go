@@ -460,6 +460,41 @@ func RunStoreContractTests(t *testing.T, newStore func() conversationstore.Backe
 		}
 	})
 
+	t.Run("completed interaction rejects late failure", func(t *testing.T) {
+		ctx := context.Background()
+		s := withAccess(newStore())
+		now := time.Now()
+		session := &conversationstore.Session{ID: "fail-after-complete-session", CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}
+		if err := s.Create(ctx, session); err != nil {
+			t.Fatalf("Create() error = %v", err)
+		}
+		prepared, err := s.BackendStore.PrepareInteraction(ctx, s.access, session.ID, "late-failure-key", "late-failure-hash", time.Minute)
+		if err != nil {
+			t.Fatalf("PrepareInteraction() error = %v", err)
+		}
+		if err := s.BackendStore.AddHistoryToTurn(ctx, s.access, session.ID, prepared.TurnID, ai.NewUserTextMessage("hello")); err != nil {
+			t.Fatalf("AddHistoryToTurn() error = %v", err)
+		}
+		if err := s.BackendStore.CompleteInteraction(ctx, s.access, session.ID, prepared.InteractionID, prepared.TurnID, "answer"); err != nil {
+			t.Fatalf("CompleteInteraction() error = %v", err)
+		}
+
+		if err := s.BackendStore.FailInteraction(ctx, s.access, session.ID, prepared.InteractionID, prepared.TurnID); !errors.Is(err, conversationstore.ErrTurnNotFound) {
+			t.Fatalf("FailInteraction(completed) error = %v, want ErrTurnNotFound", err)
+		}
+		replayed, err := s.BackendStore.PrepareInteraction(ctx, s.access, session.ID, "late-failure-key", "late-failure-hash", time.Minute)
+		if err != nil || !replayed.Replayed || replayed.InteractionID != prepared.InteractionID || replayed.Result != "answer" {
+			t.Fatalf("PrepareInteraction(replay) = %#v, %v, want the retained result", replayed, err)
+		}
+		messages, err := s.AllMemory(ctx, session.ID)
+		if err != nil {
+			t.Fatalf("AllMemory() error = %v", err)
+		}
+		if len(messages) != 1 {
+			t.Fatalf("AllMemory() returned %d messages, want the completed turn to be preserved", len(messages))
+		}
+	})
+
 	for _, expired := range []bool{false, true} {
 		t.Run(fmt.Sprintf("interaction retry respects session lease expired=%t", expired), func(t *testing.T) {
 			ctx := context.Background()
@@ -777,6 +812,53 @@ func RunStoreContractTests(t *testing.T, newStore func() conversationstore.Backe
 		deleted, _, err := s.BackendStore.DeleteExpiredPage(ctx, security.SystemAccessContext(), expiresAt.Add(time.Second), cursor, 10)
 		if err != nil || deleted != 1 {
 			t.Fatalf("future expiry cleanup = %d, %v; want 1", deleted, err)
+		}
+	})
+
+	t.Run("cleanup cursor resets after a partial page", func(t *testing.T) {
+		ctx := context.Background()
+		s := withAccess(newStore())
+		now := time.Now()
+		for _, id := range []string{"partial-cursor-a", "partial-cursor-b"} {
+			if err := s.Create(ctx, &conversationstore.Session{ID: id, CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Delete(ctx, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		deleted, cursor, err := s.BackendStore.DeleteExpiredPage(ctx, security.SystemAccessContext(), now.Add(time.Second), conversationstore.CleanupCursor{}, 10)
+		if err != nil || deleted != 2 {
+			t.Fatalf("DeleteExpiredPage(partial) = %d, %#v, %v; want 2, invalid cursor, nil", deleted, cursor, err)
+		}
+		if cursor.Valid {
+			t.Fatalf("cursor after partial page = %#v, want invalid cursor", cursor)
+		}
+	})
+
+	t.Run("blocked paged cleanup does not count as deleted", func(t *testing.T) {
+		ctx := context.Background()
+		s := withAccess(newStore())
+		now := time.Now()
+		session := &conversationstore.Session{ID: "paged-blocked-session", CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}
+		if err := s.Create(ctx, session); err != nil {
+			t.Fatal(err)
+		}
+		artifact := conversationstore.DerivedArtifact{ID: "paged-blocked-artifact", TenantID: s.access.Subject.TenantID, CanonicalSourceID: "session:" + session.ID, Kind: "test", Locator: "test://blocked"}
+		if err := s.BackendStore.RegisterDerivedArtifact(ctx, security.SystemAccessContext(), artifact); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Delete(ctx, session.ID); err != nil {
+			t.Fatal(err)
+		}
+		if cleaned, _, err := s.BackendStore.DeleteExpiredPage(ctx, security.SystemAccessContext(), now.Add(time.Second), conversationstore.CleanupCursor{}, 10); err != nil || cleaned != 0 {
+			t.Fatalf("blocked DeleteExpiredPage = %d, %v; want 0, nil", cleaned, err)
+		}
+		if err := s.BackendStore.MarkDerivedArtifactDeleted(ctx, security.SystemAccessContext(), artifact.ID); err != nil {
+			t.Fatal(err)
+		}
+		if cleaned, _, err := s.BackendStore.DeleteExpiredPage(ctx, security.SystemAccessContext(), now.Add(2*time.Second), conversationstore.CleanupCursor{}, 10); err != nil || cleaned != 1 {
+			t.Fatalf("unblocked DeleteExpiredPage = %d, %v; want 1, nil", cleaned, err)
 		}
 	})
 

@@ -38,8 +38,8 @@ func TestAuditRecordsRetainCallIdentifiers(t *testing.T) {
 		{EventType: "interaction.start"},
 		{EventType: "model_call.end", CallID: "model-1"},
 		{EventType: "model_call.end", CallID: "model-2", Status: "error"},
-		{EventType: "tool_call.end", ToolCallID: "tool-1"},
-		{EventType: "tool_call.end", ToolCallID: "tool-2", Status: "error"},
+		{EventType: "tool_call.end", ToolCallID: conversationstore.FingerprintToolCallID("interaction", "tool-1")},
+		{EventType: "tool_call.end", ToolCallID: conversationstore.FingerprintToolCallID("interaction", "tool-2"), Status: "error"},
 	}
 	for _, event := range events {
 		event.TenantID, event.InteractionID = "tenant", "interaction"
@@ -57,6 +57,16 @@ func TestAuditRecordsRetainCallIdentifiers(t *testing.T) {
 			t.Fatalf("audit %d lost call identity: %+v", i, stored)
 		}
 		element = element.Next()
+	}
+}
+
+func TestAuditRejectsRawToolCallID(t *testing.T) {
+	s := NewMemoryStore()
+	access := security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "owner", AuthMethod: security.AuthMethodJWT})
+	ctx := security.WithAccessContext(context.Background(), access)
+	err := s.RecordAudit(ctx, conversationstore.AuditEvent{TenantID: "tenant", ToolCallID: "token=secret"})
+	if !errors.Is(err, conversationstore.ErrInvalidAuditMetadata) {
+		t.Fatalf("RecordAudit() error = %v", err)
 	}
 }
 
@@ -123,6 +133,60 @@ func TestMemoryEntityQuotaBoundsInProcessConversationState(t *testing.T) {
 	}
 	if err := store.AddHistoryToTurn(context.Background(), access, session.ID, prepared.TurnID, ai.NewUserTextMessage("over limit")); err != conversationstore.ErrResourceExhausted {
 		t.Fatalf("AddHistoryToTurn() error = %v, want ErrResourceExhausted", err)
+	}
+}
+
+func TestCleanupReclaimsDeletedSessionsFromEntityQuota(t *testing.T) {
+	quota := conversationstore.DefaultQuotaPolicy()
+	quota.MaxInMemoryEntities = 2
+	store := NewMemoryStoreWithPolicy(quota)
+	access := security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "owner", AuthMethod: security.AuthMethodStatic})
+	ctx := context.Background()
+	now := time.Now()
+	for _, id := range []string{"tombstone-1", "tombstone-2", "tombstone-3", "tombstone-4"} {
+		session := &conversationstore.Session{ID: id, TenantID: "tenant", OwnerID: "owner", Version: 1, CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}
+		if err := store.Create(ctx, access, session); err != nil {
+			t.Fatalf("Create(%q) error = %v", id, err)
+		}
+		if err := store.Delete(ctx, access, id); err != nil {
+			t.Fatalf("Delete(%q) error = %v", id, err)
+		}
+		cleaned, err := store.DeleteExpired(ctx, security.SystemAccessContext(), now.Add(time.Second))
+		if err != nil || cleaned != 1 {
+			t.Fatalf("DeleteExpired() after %q = %d, %v; want 1, nil", id, cleaned, err)
+		}
+		if len(store.cleanupJobs) != 0 {
+			t.Fatalf("cleanup jobs retained after finalizing %q: %d", id, len(store.cleanupJobs))
+		}
+	}
+}
+
+func TestCleanupReclaimsPublishedOutboxEvents(t *testing.T) {
+	store := NewMemoryStore()
+	access := security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "owner", AuthMethod: security.AuthMethodStatic})
+	ctx := context.Background()
+	now := time.Now()
+	session := &conversationstore.Session{ID: "outbox-reclaim", TenantID: "tenant", OwnerID: "owner", Version: 1, CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}
+	if err := store.Create(ctx, access, session); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Delete(ctx, access, session.ID); err != nil {
+		t.Fatal(err)
+	}
+	store.mu.Lock()
+	for id, event := range store.outbox {
+		publishedAt := now
+		event.PublishedAt = &publishedAt
+		store.outbox[id] = event
+	}
+	store.mu.Unlock()
+	if cleaned, err := store.DeleteExpired(ctx, security.SystemAccessContext(), now.Add(time.Second)); err != nil || cleaned != 1 {
+		t.Fatalf("DeleteExpired() = %d, %v; want 1, nil", cleaned, err)
+	}
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	if len(store.outbox) != 0 {
+		t.Fatalf("published outbox events retained: %d", len(store.outbox))
 	}
 }
 
