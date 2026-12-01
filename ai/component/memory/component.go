@@ -245,7 +245,6 @@ func (m *MemoryComponent) runCleanupOnce(ctx context.Context, now time.Time, bat
 	if err != nil {
 		return deleted, err
 	}
-	m.cleanupArtifactCursor = nextArtifact
 	cleanedArtifact := false
 	for i := range artifacts {
 		m.cleanupMu.RLock()
@@ -269,6 +268,10 @@ func (m *MemoryComponent) runCleanupOnce(ctx context.Context, now time.Time, bat
 		}
 		cleanedArtifact = true
 	}
+	// Advance only after the whole page was processed. If a mark call fails and
+	// the sweep aborts, the next round must see the unprocessed artifacts again
+	// instead of skipping them until the cursor wraps.
+	m.cleanupArtifactCursor = nextArtifact
 	if !cleanedArtifact {
 		return deleted, nil
 	}

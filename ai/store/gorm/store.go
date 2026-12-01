@@ -1142,7 +1142,7 @@ func (s *GormStore) PrepareInteraction(ctx context.Context, access security.Acce
 			}
 			var existing InteractionModel
 			if lookupErr := tx.Where("tenant_id = ? AND owner_id = ? AND session_id = ? AND idempotency_key = ?", access.Subject.TenantID, access.Subject.UserID, sessionID, idempotencyKey).First(&existing).Error; lookupErr != nil {
-				return err
+				return lookupErr
 			}
 			if existing.RequestHash != requestHash {
 				return conversationstore.ErrIdempotencyConflict
@@ -1154,7 +1154,12 @@ func (s *GormStore) PrepareInteraction(ctx context.Context, access security.Acce
 			if existing.Status == conversationstore.InteractionStatusRunning && existing.LeaseExpiresAt.After(time.Now()) {
 				return conversationstore.ErrInteractionInProgress
 			}
-			return err
+			// The competing request owns the key but left no replayable result
+			// (an expired lease or a failed attempt). Surface a stable retryable
+			// error instead of the raw duplicate-key error: the caller's next
+			// PrepareInteraction enters the main path, which reclaims the record
+			// under the normal expired-lease rules.
+			return conversationstore.ErrInteractionInProgress
 		})
 		if lookupErr != nil {
 			return nil, lookupErr
@@ -1258,7 +1263,12 @@ func (s *GormStore) FailInteraction(ctx context.Context, access security.AccessC
 		if updated.RowsAffected != 1 {
 			return conversationstore.ErrTurnNotFound
 		}
-		if err := s.deleteTurnAndReleaseUsage(tx, access.Subject.TenantID, sessionID, turnID); err != nil {
+		// AddHistoryToTurn removes an empty prepared Turn when its first write
+		// fails, so the Turn may already be gone. Failing the Interaction must
+		// still commit and release the Session; otherwise the record stays
+		// running for the whole lease and every later request sees 409.
+		if err := s.deleteTurnAndReleaseUsage(tx, access.Subject.TenantID, sessionID, turnID); err != nil &&
+			!errors.Is(err, conversationstore.ErrTurnNotFound) {
 			return err
 		}
 		return tx.Model(&SessionModel{}).Where("id = ? AND active_interaction_id = ?", sessionID, interactionID).UpdateColumn("active_interaction_id", nil).Error
