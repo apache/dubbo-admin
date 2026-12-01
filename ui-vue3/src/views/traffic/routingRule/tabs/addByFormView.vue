@@ -225,7 +225,7 @@ const baseInfo = reactive({
   enable: true,
   faultTolerantProtection: false,
   runtime: true,
-  priority: null,
+  priority: null as number | null,
   group: ''
 })
 
@@ -294,6 +294,7 @@ const addRoutingRule = async () => {
     enable,
     faultTolerantProtection,
     runtime,
+    priority,
     group
   } = baseInfo
 
@@ -310,6 +311,7 @@ const addRoutingRule = async () => {
     enabled: enable,
     force: faultTolerantProtection,
     runtime,
+    ...(isNil(priority) ? {} : { priority }),
     conditions: mergeConditions()
   }
   const res = await addConditionRuleAPI(ruleName, data)
