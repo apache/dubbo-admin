@@ -180,7 +180,10 @@ func (s *GormStore) migrateLegacyRows(tx *gorm.DB) error {
 	if err := tx.Where("completed_at IS NULL AND (interaction_id IS NULL OR interaction_id = ?)", "").Delete(&TurnModel{}).Error; err != nil {
 		return err
 	}
-	if err := tx.Model(&TurnModel{}).Where("completed_at IS NOT NULL").Update("status", conversationstore.InteractionStatusCompleted).Error; err != nil {
+	// Restrict the repair to rows that are not already completed. Without this
+	// predicate every restart rewrites the whole table and takes write locks on
+	// rows that need no change.
+	if err := tx.Model(&TurnModel{}).Where("completed_at IS NOT NULL AND status <> ?", conversationstore.InteractionStatusCompleted).Update("status", conversationstore.InteractionStatusCompleted).Error; err != nil {
 		return err
 	}
 	var sessions []SessionModel
@@ -365,8 +368,10 @@ func (s *GormStore) Create(ctx context.Context, access security.AccessContext, s
 		model.ExpiresAt = &expiresAt
 	}
 	return s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
-		usage := TenantUsageModel{TenantID: session.TenantID}
-		if err := tx.Where("tenant_id = ?", session.TenantID).FirstOrCreate(&usage).Error; err != nil {
+		// Concurrent first writes for a tenant must not race on the usage primary
+		// key. ON CONFLICT DO NOTHING makes the create idempotent on every dialect.
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).
+			Create(&TenantUsageModel{TenantID: session.TenantID}).Error; err != nil {
 			return err
 		}
 		reserved := tx.Model(&TenantUsageModel{}).Where("tenant_id = ? AND session_count < ?", session.TenantID, s.quota.MaxSessionsPerTenant).Update("session_count", gorm.Expr("session_count + 1"))
@@ -655,9 +660,13 @@ func cleanupSessionData(tx *gorm.DB, sessionID, tenantID string, now time.Time) 
 		return false, err
 	}
 	if artifactCount > 0 {
-		// A late replica must not reopen a job another replica already
-		// completed for the same canonical source.
-		return false, tx.Model(&CleanupJobModel{}).Where("canonical_source_id = ? AND status <> ?", canonicalID, "completed").Updates(map[string]any{"status": "cleanup_failed", "attempts": gorm.Expr("attempts + 1"), "last_error_code": "HANDLER_REQUIRED", "updated_at": now}).Error
+		// Artifact cleanup owns the job's failure code and retry accounting:
+		// MarkDerivedArtifactCleanupFailed records the real error when the worker
+		// runs and fails. A sweep that is blocked on those artifacts must only
+		// advance the Session, otherwise every round overwrites the last real
+		// failure with HANDLER_REQUIRED and inflates attempts for retries that
+		// never ran.
+		return false, nil
 	}
 	var turns []TurnModel
 	if err := tx.Where("session_id = ?", sessionID).Find(&turns).Error; err != nil {
@@ -946,14 +955,30 @@ func (s *GormStore) AdoptLegacySessions(ctx context.Context, access security.Acc
 	if tenantID == "" || ownerID == "" {
 		return 0, errors.New("legacy session target tenant_id and owner_id are required")
 	}
-	var legacy []SessionModel
-	if err := s.db.WithContext(normalizeContext(ctx)).
-		Where("(tenant_id IS NULL OR tenant_id = ?) AND (owner_id IS NULL OR owner_id = ?)", "", "").
-		Find(&legacy).Error; err != nil {
-		return 0, err
-	}
 	updated := 0
 	err := s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
+		// Lock candidates in a deterministic order. Cleanup acquires a Session
+		// row before its tenant usage row, so adoption must follow the same order
+		// to avoid a lock-order inversion.
+		query := tx.Where("(tenant_id IS NULL OR tenant_id = ?) AND (owner_id IS NULL OR owner_id = ?)", "", "").Order("id ASC")
+		if supportsRowLock(tx) {
+			query = query.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		var legacy []SessionModel
+		if err := query.Find(&legacy).Error; err != nil {
+			return err
+		}
+		if len(legacy) == 0 {
+			return nil
+		}
+		// The destination tenant must own an accounting row before adopted
+		// Sessions write messages or complete interactions. Creating it here means
+		// the move below and later traffic see the same row.
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).
+			Create(&TenantUsageModel{TenantID: tenantID}).Error; err != nil {
+			return err
+		}
+		var movedSessions, movedBytes int64
 		for i := range legacy {
 			version := legacy[i].Version
 			if version == 0 {
@@ -975,9 +1000,33 @@ func (s *GormStore) AdoptLegacySessions(ctx context.Context, access security.Acc
 			if result.Error != nil {
 				return result.Error
 			}
-			updated += int(result.RowsAffected)
+			if result.RowsAffected != 1 {
+				// Another replica won this claim between the scan and the CAS.
+				continue
+			}
+			updated++
+			if legacy[i].Status != conversationstore.SessionStatusDeleted {
+				movedSessions++
+				movedBytes += legacy[i].StoredBytes
+			}
 		}
-		return nil
+		if movedSessions == 0 && movedBytes == 0 {
+			return nil
+		}
+		// Move the claimed counters off the unowned tenant row. A legacy replica
+		// can keep writing rows after the one-time backfill marker, so the source
+		// row can hold less than the claimed amount; clamp instead of failing
+		// startup on that legitimate case.
+		if err := tx.Model(&TenantUsageModel{}).Where("tenant_id = ?", "").Updates(map[string]any{
+			"session_count": gorm.Expr("CASE WHEN session_count >= ? THEN session_count - ? ELSE 0 END", movedSessions, movedSessions),
+			"stored_bytes":  gorm.Expr("CASE WHEN stored_bytes >= ? THEN stored_bytes - ? ELSE 0 END", movedBytes, movedBytes),
+		}).Error; err != nil {
+			return err
+		}
+		return tx.Model(&TenantUsageModel{}).Where("tenant_id = ?", tenantID).Updates(map[string]any{
+			"session_count": gorm.Expr("session_count + ?", movedSessions),
+			"stored_bytes":  gorm.Expr("stored_bytes + ?", movedBytes),
+		}).Error
 	})
 	return updated, err
 }
@@ -1093,7 +1142,7 @@ func (s *GormStore) PrepareInteraction(ctx context.Context, access security.Acce
 			}
 			var existing InteractionModel
 			if lookupErr := tx.Where("tenant_id = ? AND owner_id = ? AND session_id = ? AND idempotency_key = ?", access.Subject.TenantID, access.Subject.UserID, sessionID, idempotencyKey).First(&existing).Error; lookupErr != nil {
-				return err
+				return lookupErr
 			}
 			if existing.RequestHash != requestHash {
 				return conversationstore.ErrIdempotencyConflict
@@ -1105,7 +1154,12 @@ func (s *GormStore) PrepareInteraction(ctx context.Context, access security.Acce
 			if existing.Status == conversationstore.InteractionStatusRunning && existing.LeaseExpiresAt.After(time.Now()) {
 				return conversationstore.ErrInteractionInProgress
 			}
-			return err
+			// The competing request owns the key but left no replayable result
+			// (an expired lease or a failed attempt). Surface a stable retryable
+			// error instead of the raw duplicate-key error: the caller's next
+			// PrepareInteraction enters the main path, which reclaims the record
+			// under the normal expired-lease rules.
+			return conversationstore.ErrInteractionInProgress
 		})
 		if lookupErr != nil {
 			return nil, lookupErr
@@ -1154,19 +1208,24 @@ func (s *GormStore) CompleteInteraction(ctx context.Context, access security.Acc
 			return err
 		}
 		resultBytes := int64(len([]byte(result)))
-		sessionReserved := tx.Model(&SessionModel{}).Where("id = ? AND stored_bytes + ? <= ?", sessionID, resultBytes, s.quota.MaxSessionBytes).UpdateColumn("stored_bytes", gorm.Expr("stored_bytes + ?", resultBytes))
-		if sessionReserved.Error != nil {
-			return sessionReserved.Error
-		}
-		if sessionReserved.RowsAffected != 1 {
-			return conversationstore.ErrResourceExhausted
-		}
-		tenantReserved := tx.Model(&TenantUsageModel{}).Where("tenant_id = ? AND stored_bytes + ? <= ?", access.Subject.TenantID, resultBytes, s.quota.MaxTenantBytes).UpdateColumn("stored_bytes", gorm.Expr("stored_bytes + ?", resultBytes))
-		if tenantReserved.Error != nil {
-			return tenantReserved.Error
-		}
-		if tenantReserved.RowsAffected != 1 {
-			return conversationstore.ErrResourceExhausted
+		// MySQL reports affected rows, not matched rows: adding zero bytes would
+		// return RowsAffected == 0 and be mistaken for an exhausted quota. Skip
+		// the counter updates when there is nothing to reserve.
+		if resultBytes > 0 {
+			sessionReserved := tx.Model(&SessionModel{}).Where("id = ? AND stored_bytes + ? <= ?", sessionID, resultBytes, s.quota.MaxSessionBytes).UpdateColumn("stored_bytes", gorm.Expr("stored_bytes + ?", resultBytes))
+			if sessionReserved.Error != nil {
+				return sessionReserved.Error
+			}
+			if sessionReserved.RowsAffected != 1 {
+				return conversationstore.ErrResourceExhausted
+			}
+			tenantReserved := tx.Model(&TenantUsageModel{}).Where("tenant_id = ? AND stored_bytes + ? <= ?", access.Subject.TenantID, resultBytes, s.quota.MaxTenantBytes).UpdateColumn("stored_bytes", gorm.Expr("stored_bytes + ?", resultBytes))
+			if tenantReserved.Error != nil {
+				return tenantReserved.Error
+			}
+			if tenantReserved.RowsAffected != 1 {
+				return conversationstore.ErrResourceExhausted
+			}
 		}
 		now := time.Now()
 		updated := tx.Model(&InteractionModel{}).Where("id = ? AND session_id = ? AND turn_id = ? AND status = ?", interactionID, sessionID, turnID, conversationstore.InteractionStatusRunning).Updates(map[string]any{"status": conversationstore.InteractionStatusCompleted, "result": result, "updated_at": now, "completed_at": now})
@@ -1204,7 +1263,12 @@ func (s *GormStore) FailInteraction(ctx context.Context, access security.AccessC
 		if updated.RowsAffected != 1 {
 			return conversationstore.ErrTurnNotFound
 		}
-		if err := s.deleteTurnAndReleaseUsage(tx, access.Subject.TenantID, sessionID, turnID); err != nil {
+		// AddHistoryToTurn removes an empty prepared Turn when its first write
+		// fails, so the Turn may already be gone. Failing the Interaction must
+		// still commit and release the Session; otherwise the record stays
+		// running for the whole lease and every later request sees 409.
+		if err := s.deleteTurnAndReleaseUsage(tx, access.Subject.TenantID, sessionID, turnID); err != nil &&
+			!errors.Is(err, conversationstore.ErrTurnNotFound) {
 			return err
 		}
 		return tx.Model(&SessionModel{}).Where("id = ? AND active_interaction_id = ?", sessionID, interactionID).UpdateColumn("active_interaction_id", nil).Error
@@ -1539,6 +1603,11 @@ func (s *GormStore) insertMessages(tx *gorm.DB, access security.AccessContext, s
 		addedBytes += int64(len(payload))
 		nextSequence++
 	}
+	// Nothing to persist after role filtering. Returning early also avoids a
+	// zero-delta UPDATE, which MySQL reports as RowsAffected == 0.
+	if len(models) == 0 {
+		return nil
+	}
 	turnReserved := tx.Model(&TurnModel{}).Where("id = ? AND event_count + ? <= ?", turnID, len(models), s.quota.MaxEventsPerTurn).Updates(map[string]any{"event_count": gorm.Expr("event_count + ?", len(models)), "stored_bytes": gorm.Expr("stored_bytes + ?", addedBytes)})
 	if turnReserved.Error != nil {
 		return turnReserved.Error
@@ -1546,19 +1615,23 @@ func (s *GormStore) insertMessages(tx *gorm.DB, access security.AccessContext, s
 	if turnReserved.RowsAffected != 1 {
 		return conversationstore.ErrResourceExhausted
 	}
-	sessionReserved := tx.Model(&SessionModel{}).Where("id = ? AND stored_bytes + ? <= ?", sessionID, addedBytes, s.quota.MaxSessionBytes).UpdateColumn("stored_bytes", gorm.Expr("stored_bytes + ?", addedBytes))
-	if sessionReserved.Error != nil {
-		return sessionReserved.Error
-	}
-	if sessionReserved.RowsAffected != 1 {
-		return conversationstore.ErrResourceExhausted
-	}
-	tenantReserved := tx.Model(&TenantUsageModel{}).Where("tenant_id = ? AND stored_bytes + ? <= ?", access.Subject.TenantID, addedBytes, s.quota.MaxTenantBytes).UpdateColumn("stored_bytes", gorm.Expr("stored_bytes + ?", addedBytes))
-	if tenantReserved.Error != nil {
-		return tenantReserved.Error
-	}
-	if tenantReserved.RowsAffected != 1 {
-		return conversationstore.ErrResourceExhausted
+	// Reserve byte counters only when they actually change. event_count above
+	// always changes when len(models) > 0, so that update is MySQL-safe.
+	if addedBytes > 0 {
+		sessionReserved := tx.Model(&SessionModel{}).Where("id = ? AND stored_bytes + ? <= ?", sessionID, addedBytes, s.quota.MaxSessionBytes).UpdateColumn("stored_bytes", gorm.Expr("stored_bytes + ?", addedBytes))
+		if sessionReserved.Error != nil {
+			return sessionReserved.Error
+		}
+		if sessionReserved.RowsAffected != 1 {
+			return conversationstore.ErrResourceExhausted
+		}
+		tenantReserved := tx.Model(&TenantUsageModel{}).Where("tenant_id = ? AND stored_bytes + ? <= ?", access.Subject.TenantID, addedBytes, s.quota.MaxTenantBytes).UpdateColumn("stored_bytes", gorm.Expr("stored_bytes + ?", addedBytes))
+		if tenantReserved.Error != nil {
+			return tenantReserved.Error
+		}
+		if tenantReserved.RowsAffected != 1 {
+			return conversationstore.ErrResourceExhausted
+		}
 	}
 	for i := range models {
 		if err := tx.Create(&models[i]).Error; err != nil {
