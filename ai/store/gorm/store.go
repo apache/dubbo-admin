@@ -368,8 +368,10 @@ func (s *GormStore) Create(ctx context.Context, access security.AccessContext, s
 		model.ExpiresAt = &expiresAt
 	}
 	return s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
-		usage := TenantUsageModel{TenantID: session.TenantID}
-		if err := tx.Where("tenant_id = ?", session.TenantID).FirstOrCreate(&usage).Error; err != nil {
+		// Concurrent first writes for a tenant must not race on the usage primary
+		// key. ON CONFLICT DO NOTHING makes the create idempotent on every dialect.
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).
+			Create(&TenantUsageModel{TenantID: session.TenantID}).Error; err != nil {
 			return err
 		}
 		reserved := tx.Model(&TenantUsageModel{}).Where("tenant_id = ? AND session_count < ?", session.TenantID, s.quota.MaxSessionsPerTenant).Update("session_count", gorm.Expr("session_count + 1"))
@@ -1197,19 +1199,24 @@ func (s *GormStore) CompleteInteraction(ctx context.Context, access security.Acc
 			return err
 		}
 		resultBytes := int64(len([]byte(result)))
-		sessionReserved := tx.Model(&SessionModel{}).Where("id = ? AND stored_bytes + ? <= ?", sessionID, resultBytes, s.quota.MaxSessionBytes).UpdateColumn("stored_bytes", gorm.Expr("stored_bytes + ?", resultBytes))
-		if sessionReserved.Error != nil {
-			return sessionReserved.Error
-		}
-		if sessionReserved.RowsAffected != 1 {
-			return conversationstore.ErrResourceExhausted
-		}
-		tenantReserved := tx.Model(&TenantUsageModel{}).Where("tenant_id = ? AND stored_bytes + ? <= ?", access.Subject.TenantID, resultBytes, s.quota.MaxTenantBytes).UpdateColumn("stored_bytes", gorm.Expr("stored_bytes + ?", resultBytes))
-		if tenantReserved.Error != nil {
-			return tenantReserved.Error
-		}
-		if tenantReserved.RowsAffected != 1 {
-			return conversationstore.ErrResourceExhausted
+		// MySQL reports affected rows, not matched rows: adding zero bytes would
+		// return RowsAffected == 0 and be mistaken for an exhausted quota. Skip
+		// the counter updates when there is nothing to reserve.
+		if resultBytes > 0 {
+			sessionReserved := tx.Model(&SessionModel{}).Where("id = ? AND stored_bytes + ? <= ?", sessionID, resultBytes, s.quota.MaxSessionBytes).UpdateColumn("stored_bytes", gorm.Expr("stored_bytes + ?", resultBytes))
+			if sessionReserved.Error != nil {
+				return sessionReserved.Error
+			}
+			if sessionReserved.RowsAffected != 1 {
+				return conversationstore.ErrResourceExhausted
+			}
+			tenantReserved := tx.Model(&TenantUsageModel{}).Where("tenant_id = ? AND stored_bytes + ? <= ?", access.Subject.TenantID, resultBytes, s.quota.MaxTenantBytes).UpdateColumn("stored_bytes", gorm.Expr("stored_bytes + ?", resultBytes))
+			if tenantReserved.Error != nil {
+				return tenantReserved.Error
+			}
+			if tenantReserved.RowsAffected != 1 {
+				return conversationstore.ErrResourceExhausted
+			}
 		}
 		now := time.Now()
 		updated := tx.Model(&InteractionModel{}).Where("id = ? AND session_id = ? AND turn_id = ? AND status = ?", interactionID, sessionID, turnID, conversationstore.InteractionStatusRunning).Updates(map[string]any{"status": conversationstore.InteractionStatusCompleted, "result": result, "updated_at": now, "completed_at": now})
@@ -1582,6 +1589,11 @@ func (s *GormStore) insertMessages(tx *gorm.DB, access security.AccessContext, s
 		addedBytes += int64(len(payload))
 		nextSequence++
 	}
+	// Nothing to persist after role filtering. Returning early also avoids a
+	// zero-delta UPDATE, which MySQL reports as RowsAffected == 0.
+	if len(models) == 0 {
+		return nil
+	}
 	turnReserved := tx.Model(&TurnModel{}).Where("id = ? AND event_count + ? <= ?", turnID, len(models), s.quota.MaxEventsPerTurn).Updates(map[string]any{"event_count": gorm.Expr("event_count + ?", len(models)), "stored_bytes": gorm.Expr("stored_bytes + ?", addedBytes)})
 	if turnReserved.Error != nil {
 		return turnReserved.Error
@@ -1589,19 +1601,23 @@ func (s *GormStore) insertMessages(tx *gorm.DB, access security.AccessContext, s
 	if turnReserved.RowsAffected != 1 {
 		return conversationstore.ErrResourceExhausted
 	}
-	sessionReserved := tx.Model(&SessionModel{}).Where("id = ? AND stored_bytes + ? <= ?", sessionID, addedBytes, s.quota.MaxSessionBytes).UpdateColumn("stored_bytes", gorm.Expr("stored_bytes + ?", addedBytes))
-	if sessionReserved.Error != nil {
-		return sessionReserved.Error
-	}
-	if sessionReserved.RowsAffected != 1 {
-		return conversationstore.ErrResourceExhausted
-	}
-	tenantReserved := tx.Model(&TenantUsageModel{}).Where("tenant_id = ? AND stored_bytes + ? <= ?", access.Subject.TenantID, addedBytes, s.quota.MaxTenantBytes).UpdateColumn("stored_bytes", gorm.Expr("stored_bytes + ?", addedBytes))
-	if tenantReserved.Error != nil {
-		return tenantReserved.Error
-	}
-	if tenantReserved.RowsAffected != 1 {
-		return conversationstore.ErrResourceExhausted
+	// Reserve byte counters only when they actually change. event_count above
+	// always changes when len(models) > 0, so that update is MySQL-safe.
+	if addedBytes > 0 {
+		sessionReserved := tx.Model(&SessionModel{}).Where("id = ? AND stored_bytes + ? <= ?", sessionID, addedBytes, s.quota.MaxSessionBytes).UpdateColumn("stored_bytes", gorm.Expr("stored_bytes + ?", addedBytes))
+		if sessionReserved.Error != nil {
+			return sessionReserved.Error
+		}
+		if sessionReserved.RowsAffected != 1 {
+			return conversationstore.ErrResourceExhausted
+		}
+		tenantReserved := tx.Model(&TenantUsageModel{}).Where("tenant_id = ? AND stored_bytes + ? <= ?", access.Subject.TenantID, addedBytes, s.quota.MaxTenantBytes).UpdateColumn("stored_bytes", gorm.Expr("stored_bytes + ?", addedBytes))
+		if tenantReserved.Error != nil {
+			return tenantReserved.Error
+		}
+		if tenantReserved.RowsAffected != 1 {
+			return conversationstore.ErrResourceExhausted
+		}
 	}
 	for i := range models {
 		if err := tx.Create(&models[i]).Error; err != nil {

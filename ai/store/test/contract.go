@@ -978,6 +978,32 @@ func RunStoreContractTests(t *testing.T, newStore func() conversationstore.Backe
 		}
 	})
 
+	t.Run("empty result completes and replays without byte quota errors", func(t *testing.T) {
+		ctx := context.Background()
+		s := withAccess(newStore())
+		now := time.Now()
+		session := &conversationstore.Session{ID: "empty-result-session", CreatedAt: now, UpdatedAt: now, Status: "active"}
+		if err := s.Create(ctx, session); err != nil {
+			t.Fatalf("Create() error = %v", err)
+		}
+		prepared, err := s.BackendStore.PrepareInteraction(ctx, s.access, session.ID, "empty-result", "empty-result-hash", time.Minute)
+		if err != nil {
+			t.Fatalf("PrepareInteraction() error = %v", err)
+		}
+		// A zero-byte result must not turn into an exhausted byte quota on
+		// dialects that report only changed rows (MySQL).
+		if err := s.BackendStore.CompleteInteraction(ctx, s.access, session.ID, prepared.InteractionID, prepared.TurnID, ""); err != nil {
+			t.Fatalf("CompleteInteraction(empty result) error = %v", err)
+		}
+		replayed, err := s.BackendStore.PrepareInteraction(ctx, s.access, session.ID, "empty-result", "empty-result-hash", time.Minute)
+		if err != nil {
+			t.Fatalf("PrepareInteraction(replay) error = %v", err)
+		}
+		if !replayed.Replayed || replayed.InteractionID != prepared.InteractionID || replayed.Result != "" {
+			t.Fatalf("PrepareInteraction(replay) = %#v", replayed)
+		}
+	})
+
 	t.Run("closed session rejects history writes", func(t *testing.T) {
 		ctx := context.Background()
 		s := withAccess(newStore())
