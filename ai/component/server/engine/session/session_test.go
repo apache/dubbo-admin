@@ -22,6 +22,8 @@ import (
 	"errors"
 	"testing"
 
+	"dubbo-admin-ai/security"
+	conversationstore "dubbo-admin-ai/store"
 	memorystore "dubbo-admin-ai/store/memory"
 	"dubbo-admin-ai/testutils"
 
@@ -58,5 +60,16 @@ func TestManagerUsesSharedStore(t *testing.T) {
 	}
 	if _, err := backingStore.AllMemory(ctx, access, created.ID); !errors.Is(err, ErrSessionNotFound) {
 		t.Fatalf("backing Store AllMemory() error = %v, want ErrSessionNotFound", err)
+	}
+}
+
+func TestNewManagerWithLifecycleFillsZeroDefaults(t *testing.T) {
+	manager := NewManagerWithLifecycle(nil, nil, security.OwnershipPolicy{}, conversationstore.LifecyclePolicy{})
+	// cleanupExpiredSessions would panic on time.NewTicker(0) without defaults.
+	if manager.lifecycle.CleanupInterval <= 0 {
+		t.Fatalf("CleanupInterval = %v, want a positive default", manager.lifecycle.CleanupInterval)
+	}
+	if manager.lifecycle.CleanupBatchSize <= 0 {
+		t.Fatalf("CleanupBatchSize = %d, want a positive default", manager.lifecycle.CleanupBatchSize)
 	}
 }
