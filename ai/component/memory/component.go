@@ -73,12 +73,15 @@ func NewMemoryComponent(historyKey HistoryKey, maxTurns ...int) (runtime.Compone
 }
 
 func (m *MemoryComponent) GetLifecyclePolicy() conversationstore.LifecyclePolicy {
+	// runCleanup feeds CleanupInterval straight into time.NewTicker, which
+	// panics on a non-positive value. Fill defaults so an omitted config cannot
+	// crash the cleanup worker at startup.
 	return conversationstore.LifecyclePolicy{
 		Retention:        time.Duration(m.spec.Lifecycle.RetentionSeconds) * time.Second,
 		CleanupInterval:  time.Duration(m.spec.Lifecycle.CleanupIntervalSeconds) * time.Second,
 		CleanupBatchSize: m.spec.Lifecycle.CleanupBatchSize,
 		InteractionLease: time.Duration(m.spec.Lifecycle.InteractionLeaseSeconds) * time.Second,
-	}
+	}.WithDefaults()
 }
 
 // NewMemoryComponentFromSpec creates a memory component from the complete

@@ -363,6 +363,57 @@ func TestGormStore_AdoptLegacySessionsMigratesTenantUsage(t *testing.T) {
 	}
 }
 
+func TestGormStore_BlockedCleanupPreservesCleanupJobFailure(t *testing.T) {
+	store := newSQLiteStore(t, filepath.Join(t.TempDir(), "cleanup-job.db"))
+	ctx := context.Background()
+	access := testutils.TestAccess()
+	now := time.Now()
+	session := &conversationstore.Session{
+		ID: "cleanup-job-blocked", TenantID: access.Subject.TenantID, OwnerID: access.Subject.UserID,
+		Version: 1, CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive,
+	}
+	if err := store.Create(ctx, access, session); err != nil {
+		t.Fatal(err)
+	}
+	artifact := conversationstore.DerivedArtifact{
+		ID: "cleanup-job-artifact", TenantID: access.Subject.TenantID,
+		CanonicalSourceID: "session:" + session.ID, Kind: "test", Locator: "test://artifact",
+	}
+	if err := store.RegisterDerivedArtifact(ctx, security.SystemAccessContext(), artifact); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Delete(ctx, access, session.ID); err != nil {
+		t.Fatal(err)
+	}
+	if cleaned, err := store.DeleteExpired(ctx, security.SystemAccessContext(), now.Add(time.Second), 10); err != nil || cleaned != 0 {
+		t.Fatalf("blocked DeleteExpired() = %d, %v; want 0, nil", cleaned, err)
+	}
+	canonicalID := "session:" + session.ID
+	var job gormstore.CleanupJobModel
+	if err := store.DB().Where("canonical_source_id = ?", canonicalID).First(&job).Error; err != nil {
+		t.Fatal(err)
+	}
+	if job.Attempts != 0 || job.LastErrorCode != "" {
+		t.Fatalf("blocked sweep mutated cleanup job before artifact failure: %+v", job)
+	}
+
+	failedAt := now.Add(2 * time.Second)
+	if err := store.MarkDerivedArtifactCleanupFailed(ctx, security.SystemAccessContext(), artifact.ID, "CLEANUP_FAILED", failedAt); err != nil {
+		t.Fatal(err)
+	}
+	// Still inside the artifact backoff: the scan must not overwrite the real
+	// failure code or count a retry that never ran.
+	if _, err := store.DeleteExpired(ctx, security.SystemAccessContext(), failedAt.Add(30*time.Second), 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DB().Where("canonical_source_id = ?", canonicalID).First(&job).Error; err != nil {
+		t.Fatal(err)
+	}
+	if job.Attempts != 1 || job.LastErrorCode != "CLEANUP_FAILED" {
+		t.Fatalf("cleanup job after blocked retry = %+v, want attempts=1 code=CLEANUP_FAILED", job)
+	}
+}
+
 func TestGormStore_UsesExactIdentityComparison(t *testing.T) {
 	store := newSQLiteStore(t, filepath.Join(t.TempDir(), "identity.db"))
 	now := time.Now()

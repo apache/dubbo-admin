@@ -660,9 +660,13 @@ func cleanupSessionData(tx *gorm.DB, sessionID, tenantID string, now time.Time) 
 		return false, err
 	}
 	if artifactCount > 0 {
-		// A late replica must not reopen a job another replica already
-		// completed for the same canonical source.
-		return false, tx.Model(&CleanupJobModel{}).Where("canonical_source_id = ? AND status <> ?", canonicalID, "completed").Updates(map[string]any{"status": "cleanup_failed", "attempts": gorm.Expr("attempts + 1"), "last_error_code": "HANDLER_REQUIRED", "updated_at": now}).Error
+		// Artifact cleanup owns the job's failure code and retry accounting:
+		// MarkDerivedArtifactCleanupFailed records the real error when the worker
+		// runs and fails. A sweep that is blocked on those artifacts must only
+		// advance the Session, otherwise every round overwrites the last real
+		// failure with HANDLER_REQUIRED and inflates attempts for retries that
+		// never ran.
+		return false, nil
 	}
 	var turns []TurnModel
 	if err := tx.Where("session_id = ?", sessionID).Find(&turns).Error; err != nil {
