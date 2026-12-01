@@ -180,7 +180,10 @@ func (s *GormStore) migrateLegacyRows(tx *gorm.DB) error {
 	if err := tx.Where("completed_at IS NULL AND (interaction_id IS NULL OR interaction_id = ?)", "").Delete(&TurnModel{}).Error; err != nil {
 		return err
 	}
-	if err := tx.Model(&TurnModel{}).Where("completed_at IS NOT NULL").Update("status", conversationstore.InteractionStatusCompleted).Error; err != nil {
+	// Restrict the repair to rows that are not already completed. Without this
+	// predicate every restart rewrites the whole table and takes write locks on
+	// rows that need no change.
+	if err := tx.Model(&TurnModel{}).Where("completed_at IS NOT NULL AND status <> ?", conversationstore.InteractionStatusCompleted).Update("status", conversationstore.InteractionStatusCompleted).Error; err != nil {
 		return err
 	}
 	var sessions []SessionModel
@@ -946,14 +949,30 @@ func (s *GormStore) AdoptLegacySessions(ctx context.Context, access security.Acc
 	if tenantID == "" || ownerID == "" {
 		return 0, errors.New("legacy session target tenant_id and owner_id are required")
 	}
-	var legacy []SessionModel
-	if err := s.db.WithContext(normalizeContext(ctx)).
-		Where("(tenant_id IS NULL OR tenant_id = ?) AND (owner_id IS NULL OR owner_id = ?)", "", "").
-		Find(&legacy).Error; err != nil {
-		return 0, err
-	}
 	updated := 0
 	err := s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
+		// Lock candidates in a deterministic order. Cleanup acquires a Session
+		// row before its tenant usage row, so adoption must follow the same order
+		// to avoid a lock-order inversion.
+		query := tx.Where("(tenant_id IS NULL OR tenant_id = ?) AND (owner_id IS NULL OR owner_id = ?)", "", "").Order("id ASC")
+		if supportsRowLock(tx) {
+			query = query.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		var legacy []SessionModel
+		if err := query.Find(&legacy).Error; err != nil {
+			return err
+		}
+		if len(legacy) == 0 {
+			return nil
+		}
+		// The destination tenant must own an accounting row before adopted
+		// Sessions write messages or complete interactions. Creating it here means
+		// the move below and later traffic see the same row.
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).
+			Create(&TenantUsageModel{TenantID: tenantID}).Error; err != nil {
+			return err
+		}
+		var movedSessions, movedBytes int64
 		for i := range legacy {
 			version := legacy[i].Version
 			if version == 0 {
@@ -975,9 +994,33 @@ func (s *GormStore) AdoptLegacySessions(ctx context.Context, access security.Acc
 			if result.Error != nil {
 				return result.Error
 			}
-			updated += int(result.RowsAffected)
+			if result.RowsAffected != 1 {
+				// Another replica won this claim between the scan and the CAS.
+				continue
+			}
+			updated++
+			if legacy[i].Status != conversationstore.SessionStatusDeleted {
+				movedSessions++
+				movedBytes += legacy[i].StoredBytes
+			}
 		}
-		return nil
+		if movedSessions == 0 && movedBytes == 0 {
+			return nil
+		}
+		// Move the claimed counters off the unowned tenant row. A legacy replica
+		// can keep writing rows after the one-time backfill marker, so the source
+		// row can hold less than the claimed amount; clamp instead of failing
+		// startup on that legitimate case.
+		if err := tx.Model(&TenantUsageModel{}).Where("tenant_id = ?", "").Updates(map[string]any{
+			"session_count": gorm.Expr("CASE WHEN session_count >= ? THEN session_count - ? ELSE 0 END", movedSessions, movedSessions),
+			"stored_bytes":  gorm.Expr("CASE WHEN stored_bytes >= ? THEN stored_bytes - ? ELSE 0 END", movedBytes, movedBytes),
+		}).Error; err != nil {
+			return err
+		}
+		return tx.Model(&TenantUsageModel{}).Where("tenant_id = ?", tenantID).Updates(map[string]any{
+			"session_count": gorm.Expr("session_count + ?", movedSessions),
+			"stored_bytes":  gorm.Expr("stored_bytes + ?", movedBytes),
+		}).Error
 	})
 	return updated, err
 }
