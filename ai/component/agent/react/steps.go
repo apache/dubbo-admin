@@ -145,6 +145,15 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 	var messages []*ai.Message
 	turnID, _ := ctx.Value(turnIDContextKey).(uint64)
 	if ra.messageStore != nil {
+		access, accessErr := security.AccessContextFromContext(ctx)
+		if accessErr != nil {
+			return false, accessErr
+		}
+		// Revalidate session access and active-turn existence before each model call.
+		// The emptiness result is intentionally ignored; keep using the stable snapshot.
+		if _, err := ra.messageStore.IsTurnEmpty(ctx, access, s.Session, turnID); err != nil {
+			return false, err
+		}
 		messages = state.messages
 	} else {
 		messages = history.WindowMemory(s.Session)
@@ -176,6 +185,7 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 			if err != nil {
 				return false, err
 			}
+			// Legacy HistoryMemory callers may run without interaction state.
 			if state != nil {
 				state.messages = append(state.messages, message)
 			}
