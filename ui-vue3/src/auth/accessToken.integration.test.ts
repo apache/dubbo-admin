@@ -87,12 +87,12 @@ describe('Admin access token requests', () => {
       )
     )
 
-    await expect(aiService.getSessions()).rejects.toBeDefined()
+    await expect(aiService.getSessions!()).rejects.toBeDefined()
     expect(getAuthState().state).not.toBe(true)
     await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/login'))
   })
 
-  it('retries an AI request with a new token after the cached token is rejected', async () => {
+  it('renews the AI cookie and retries after a Bearer challenge', async () => {
     let issuances = 0
     const authorizations: (string | null)[] = []
     server.use(
@@ -113,7 +113,7 @@ describe('Admin access token requests', () => {
       })
     )
 
-    await expect(aiService.getSessions()).resolves.toEqual([])
+    await expect(aiService.getSessions!()).resolves.toEqual([])
     expect(authorizations).toEqual([null, null])
     expect(issuances).toBe(1)
   })

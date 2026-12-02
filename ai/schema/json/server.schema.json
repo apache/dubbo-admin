@@ -45,11 +45,30 @@
           "minimum": 1,
           "default": 30
         },
+        "features": {
+          "type": "object",
+          "additionalProperties": false,
+          "default": {
+            "usage_persistence": true,
+            "audit_events": true
+          },
+          "properties": {
+            "usage_persistence": {
+              "type": "boolean",
+              "default": true
+            },
+            "audit_events": {
+              "type": "boolean",
+              "default": true
+            }
+          }
+        },
         "auth": {
           "type": "object",
           "additionalProperties": false,
           "default": {
-            "enabled": false
+            "enabled": false,
+            "tenant_id": "default"
           },
           "properties": {
             "enabled": {
@@ -68,6 +87,11 @@
             "audience": {
               "type": "string",
               "minLength": 1
+            },
+            "tenant_id": {
+              "type": "string",
+              "minLength": 1,
+              "default": "default"
             }
           },
           "allOf": [

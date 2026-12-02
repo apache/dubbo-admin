@@ -22,9 +22,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"dubbo-admin-ai/runtime"
+	conversationstore "dubbo-admin-ai/store"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -60,6 +62,11 @@ type Component struct {
 	spec         Spec
 	manager      *Manager
 	provider     *sdktrace.TracerProvider
+	usageStore   conversationstore.UsageAuditStore
+	usageOptions UsageAuditOptions
+	usageMu      sync.RWMutex
+	usageWriter  *usageAuditWriter
+	initialized  bool
 }
 
 type tracerProviderLifecycle interface {
@@ -68,7 +75,7 @@ type tracerProviderLifecycle interface {
 }
 
 func NewComponent(spec Spec) *Component {
-	return &Component{spec: spec, manager: NewManager(nil)}
+	return &Component{spec: spec, manager: NewManager(nil), usageOptions: DefaultUsageAuditOptions()}
 }
 
 func (c *Component) Name() string {
@@ -112,6 +119,26 @@ func (c *Component) Init(rt *runtime.Runtime) error {
 		return err
 	}
 	c.manager = NewManager(rt.GetLogger())
+	if c.usageStore == nil {
+		if memoryComponent, err := rt.GetComponent("memory"); err == nil {
+			if provider, ok := memoryComponent.(interface {
+				GetStore() (conversationstore.Store, error)
+			}); ok {
+				if store, storeErr := provider.GetStore(); storeErr == nil {
+					if usageStore, ok := store.(conversationstore.UsageAuditStore); ok {
+						c.usageStore = usageStore
+					}
+				}
+			}
+		}
+	}
+	if c.usageStore != nil {
+		c.usageWriter = newUsageAuditWriter(c.usageStore, rt.GetLogger(), usageAuditQueueSize)
+		if err := c.manager.Register(newAsyncUsageAuditRegistration(c.usageWriter, rt.GetLogger(), c.usageAuditSnapshot)); err != nil {
+			return fmt.Errorf("register usage and audit hook: %w", err)
+		}
+	}
+	c.initialized = true
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
 		propagation.TraceContext{}, propagation.Baggage{},
 	))
@@ -132,6 +159,9 @@ func (c *Component) Init(rt *runtime.Runtime) error {
 				return fmt.Errorf("register tracing hook %q: %w", entry.name, err)
 			}
 		}
+	}
+	if c.usageWriter != nil {
+		c.usageWriter.Start()
 	}
 	return nil
 }
@@ -178,10 +208,31 @@ func newTraceExporter(ctx context.Context, protocol string) (sdktrace.SpanExport
 func (c *Component) Start() error { return nil }
 
 func (c *Component) Stop() error {
-	if c.provider == nil {
+	var errs []error
+	if c.usageWriter != nil {
+		c.usageWriter.Close()
+	}
+	if c.provider != nil {
+		errs = append(errs, stopTracerProvider(c.provider, 5*time.Second))
+	}
+	return errors.Join(errs...)
+}
+
+// FlushUsageAudit waits for queued metadata writes to reach the Store. The
+// recorder is asynchronous by design; callers that need a quiescent view (tests
+// or an orderly shutdown) can use this instead of polling.
+func (c *Component) FlushUsageAudit(ctx context.Context) error {
+	if c == nil || c.usageWriter == nil {
 		return nil
 	}
-	return stopTracerProvider(c.provider, 5*time.Second)
+	return c.usageWriter.Flush(ctx)
+}
+
+func (c *Component) UsageAuditStats() UsageAuditStats {
+	if c == nil || c.usageWriter == nil {
+		return UsageAuditStats{}
+	}
+	return c.usageWriter.Stats()
 }
 
 func stopTracerProvider(provider tracerProviderLifecycle, timeout time.Duration) error {
@@ -196,6 +247,33 @@ func stopTracerProvider(provider tracerProviderLifecycle, timeout time.Duration)
 }
 
 func (c *Component) GetManager() *Manager { return c.manager }
+
+// SetUsageAuditStore connects the privacy-safe recorder to a durable store.
+// It must be called before Init; the runtime owns component initialization.
+func (c *Component) SetUsageAuditStore(store conversationstore.UsageAuditStore) error {
+	if c == nil || c.initialized {
+		return fmt.Errorf("usage store must be configured before hooks Init")
+	}
+	c.usageStore = store
+	return nil
+}
+
+// SetUsageAuditFeatures updates rollout switches without replacing provenance.
+func (c *Component) SetUsageAuditFeatures(usagePersistence, auditEvents bool) {
+	if c == nil {
+		return
+	}
+	c.usageMu.Lock()
+	defer c.usageMu.Unlock()
+	c.usageOptions.UsagePersistence = usagePersistence
+	c.usageOptions.AuditEvents = auditEvents
+}
+
+func (c *Component) usageAuditSnapshot() UsageAuditOptions {
+	c.usageMu.RLock()
+	defer c.usageMu.RUnlock()
+	return c.usageOptions
+}
 
 // GetActiveManager is used by the agent hot path. The component retains its
 // manager for later registrations, but injects nil when no hooks are active.

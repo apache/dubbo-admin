@@ -21,11 +21,13 @@ import (
 	"context"
 	"dubbo-admin-ai/component/hooks"
 	toolEngine "dubbo-admin-ai/component/tools/engine"
+	"dubbo-admin-ai/providerusage"
 	"dubbo-admin-ai/runtime"
 	"dubbo-admin-ai/security"
 	"errors"
 	"fmt"
 	"github.com/firebase/genkit/go/ai"
+	"github.com/google/uuid"
 	"time"
 )
 
@@ -91,6 +93,7 @@ func executeModelCall(
 	opts ...ai.PromptExecuteOption,
 ) (resp *ai.ModelResponse, err error) {
 	startedAt := time.Now()
+	callID := uuid.NewString()
 	startState := hooks.State{
 		Event:         hooks.EventModelCallStart,
 		InteractionID: s.InteractionID,
@@ -98,20 +101,22 @@ func executeModelCall(
 		Iteration:     s.Iteration,
 		Stage:         s.Stage,
 		Model:         s.Model,
+		CallID:        callID,
 		StartedAt:     startedAt,
 	}
 	startState = withHookInput(s.hookManager, hooks.EventModelCallStart, "", startState, func() any {
 		return genAIInputMessages(input)
 	})
 	ctx = emitHook(s.hookManager, ctx, startState)
+	ctx = providerusage.WithObservation(ctx)
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			runtime.GetLogger().Error("model call panicked", "panic_type", fmt.Sprintf("%T", recovered))
 			err = errors.New("model call panicked")
-			emitModelCallEnd(ctx, s, startedAt, resp, err)
+			emitModelCallEnd(ctx, s, callID, startedAt, resp, err)
 			panic(recovered)
 		}
-		emitModelCallEnd(ctx, s, startedAt, resp, err)
+		emitModelCallEnd(ctx, s, callID, startedAt, resp, err)
 	}()
 	resp, err = prompt.Execute(ctx, opts...)
 	if err == nil && resp == nil {
@@ -123,7 +128,7 @@ func executeModelCall(
 	return resp, err
 }
 
-func emitModelCallEnd(ctx context.Context, s *interactionTrace, startedAt time.Time, output any, err error) {
+func emitModelCallEnd(ctx context.Context, s *interactionTrace, callID string, startedAt time.Time, output any, err error) {
 	now := time.Now()
 	// Emit error event if the call failed
 	if err != nil {
@@ -134,6 +139,7 @@ func emitModelCallEnd(ctx context.Context, s *interactionTrace, startedAt time.T
 			Iteration:      s.Iteration,
 			Stage:          s.Stage,
 			Model:          s.Model,
+			CallID:         callID,
 			Error:          hooks.ErrorMessage(err),
 			ErrorType:      hooks.ErrorType(err),
 			FallbackUsed:   s.FallbackUsed,
@@ -151,6 +157,7 @@ func emitModelCallEnd(ctx context.Context, s *interactionTrace, startedAt time.T
 		Iteration:      s.Iteration,
 		Stage:          s.Stage,
 		Model:          s.Model,
+		CallID:         callID,
 		Error:          hooks.ErrorMessage(err),
 		ErrorType:      hooks.ErrorType(err),
 		FallbackUsed:   s.FallbackUsed,
@@ -165,6 +172,14 @@ func emitModelCallEnd(ctx context.Context, s *interactionTrace, startedAt time.T
 		endState.InputTokens = response.Usage.InputTokens
 		endState.OutputTokens = response.Usage.OutputTokens
 		endState.TotalTokens = response.Usage.TotalTokens
+		endState.UsagePresent = true
+	}
+	if tokens, observed := providerusage.FromContext(ctx); observed {
+		endState.UsagePresent = tokens != nil
+		endState.InputTokens, endState.OutputTokens, endState.TotalTokens = 0, 0, 0
+		if tokens != nil {
+			endState.InputTokens, endState.OutputTokens, endState.TotalTokens = tokens.Input, tokens.Output, tokens.Total
+		}
 	}
 	emitHook(s.hookManager, ctx, endState)
 }

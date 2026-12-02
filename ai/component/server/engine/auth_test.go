@@ -51,7 +51,7 @@ func TestJWTVerifierMiddlewareProtectsOtherRouteGroups(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(jwksForTest(map[string]*rsa.PublicKey{"key": &key.PublicKey}))
 	}))
 	defer jwksServer.Close()
-	verifier := NewJWTVerifier(JWTAuthConfig{JWKSURL: jwksServer.URL, Issuer: "admin", Audience: "ai"}, jwksServer.Client())
+	verifier := NewJWTVerifier(JWTAuthConfig{JWKSURL: jwksServer.URL, Issuer: "admin", Audience: "ai", TenantID: "default"}, jwksServer.Client())
 	router := gin.New()
 	protected := router.Group("/api/v2/ai", verifier.Middleware())
 	protected.GET("/sessions", func(c *gin.Context) { c.Status(http.StatusNoContent) })
@@ -80,7 +80,7 @@ func TestJWTVerifierMiddlewareAndKeyRotation(t *testing.T) {
 	}))
 	defer jwksServer.Close()
 
-	verifier := NewJWTVerifier(JWTAuthConfig{JWKSURL: jwksServer.URL, Issuer: "dubbo-admin", Audience: "dubbo-admin-ai"}, jwksServer.Client())
+	verifier := NewJWTVerifier(JWTAuthConfig{JWKSURL: jwksServer.URL, Issuer: "dubbo-admin", Audience: "dubbo-admin-ai", TenantID: "default"}, jwksServer.Client())
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	router.Use(corsMiddleware(nil), verifier.Middleware())
@@ -127,7 +127,7 @@ func TestSessionRoutesWithJWTGate(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(jwksForTest(map[string]*rsa.PublicKey{"key": &key.PublicKey}))
 	}))
 	defer jwksServer.Close()
-	verifier := NewJWTVerifier(JWTAuthConfig{JWKSURL: jwksServer.URL, Issuer: "admin", Audience: "ai"}, jwksServer.Client())
+	verifier := NewJWTVerifier(JWTAuthConfig{JWKSURL: jwksServer.URL, Issuer: "admin", Audience: "ai", TenantID: "default"}, jwksServer.Client())
 	token := "Bearer " + signAITestToken(t, key, "key", "admin", "ai", "jwt-user", time.Now().Add(time.Minute), time.Now())
 	store := memorystore.NewMemoryStore()
 	routes, err := NewRouterWithCORS(nil, store, store, JWTRequestAuthenticator{}, []string{"http://trusted.example"}, verifier.Middleware())
@@ -200,7 +200,7 @@ func TestSessionRoutesWithJWTGate(t *testing.T) {
 	if err := json.Unmarshal(created.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	if body.Data.TenantID != "admin" || body.Data.OwnerID != "jwt-user" {
+	if body.Data.TenantID != "default" || body.Data.OwnerID != "jwt-user" {
 		t.Fatalf("ownership changed: %+v", body.Data)
 	}
 	path := "/api/v1/ai/sessions/" + body.Data.SessionID
@@ -288,7 +288,7 @@ func TestJWTVerifierRejectsInvalidClaims(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(jwksForTest(map[string]*rsa.PublicKey{"key-1": &key.PublicKey}))
 	}))
 	defer jwksServer.Close()
-	verifier := NewJWTVerifier(JWTAuthConfig{JWKSURL: jwksServer.URL, Issuer: "dubbo-admin", Audience: "dubbo-admin-ai"}, jwksServer.Client())
+	verifier := NewJWTVerifier(JWTAuthConfig{JWKSURL: jwksServer.URL, Issuer: "dubbo-admin", Audience: "dubbo-admin-ai", TenantID: "default"}, jwksServer.Client())
 	router := gin.New()
 	router.Use(verifier.Middleware())
 	router.GET("/api/v1/ai/test", func(c *gin.Context) { c.Status(http.StatusNoContent) })
@@ -333,7 +333,7 @@ func TestJWKSExpiryRevokesRemovedKey(t *testing.T) {
 	}))
 	defer server.Close()
 	now := time.Now()
-	v := &JWTVerifier{config: JWTAuthConfig{Issuer: "admin", Audience: "ai"}, client: NewJWKSClient(server.URL, server.Client()), now: func() time.Time { return now }}
+	v := &JWTVerifier{config: JWTAuthConfig{Issuer: "admin", Audience: "ai", TenantID: "default"}, client: NewJWKSClient(server.URL, server.Client()), now: func() time.Time { return now }}
 	if err := v.refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
