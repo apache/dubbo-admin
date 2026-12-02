@@ -48,11 +48,16 @@ func NewModelsComponent(
 	defaultEmbedding string,
 	providers map[string]ProviderConfig,
 ) (runtime.Component, error) {
-	return &ModelsComponent{
+	component := &ModelsComponent{
 		defaultModel:     defaultModel,
 		defaultEmbedding: defaultEmbedding,
 		providers:        providers,
-	}, nil
+	}
+	// The lookup table depends on the configuration alone, so it is built
+	// here rather than waiting for the initialization: the table is what the
+	// agent reads, and it has to be there before the agent starts.
+	component.buildCompatIndex()
+	return component, nil
 }
 
 func (m *ModelsComponent) Name() string {

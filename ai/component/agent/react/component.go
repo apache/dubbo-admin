@@ -104,16 +104,23 @@ func (a *AgentComponent) Init(rt *runtime.Runtime) error {
 		hookManager = component.GetManager()
 	}
 	// Resolve the model's endpoint quirks so every call in the loop spells the
-	// request the way that endpoint expects. Absent models fall back to the
-	// conservative defaults rather than failing the agent.
-	compat := models.ResolveCompat(nil, nil)
-	if modelsComp, modelsErr := rt.GetComponent("models"); modelsErr == nil {
-		if mc, ok := modelsComp.(*models.ModelsComponent); ok {
-			compat = mc.CompatFor(a.spec.Model)
-		} else {
-			return fmt.Errorf("invalid models component type")
-		}
+	// request the way that endpoint expects.
+	//
+	// A missing models component is an error rather than a silent fallback to
+	// the conservative defaults. The quirks decide how the request is spelled,
+	// and a request spelled the wrong way is refused by the endpoint in the
+	// middle of a conversation, long after startup — which is exactly the
+	// failure this component exists to prevent. The memory and tools
+	// dependencies are required for the same reason.
+	modelsComp, err := rt.GetComponent("models")
+	if err != nil {
+		return fmt.Errorf("models component not found: %w", err)
 	}
+	mc, ok := modelsComp.(*models.ModelsComponent)
+	if !ok {
+		return fmt.Errorf("invalid models component type")
+	}
+	compat := mc.CompatFor(a.spec.Model)
 
 	reactAgent, err := NewReActAgentWithStore(rt.GetGenkitRegistry(), messageStore, &a.spec, toolTimeouts, hookManager, toolRefs, compat)
 	if err != nil {
