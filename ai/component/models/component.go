@@ -104,6 +104,12 @@ func (m *ModelsComponent) Validate() error {
 // "<provider>/<name>", matching the default_model format. Models with no
 // config entry fall back to their provider's settings, and then to the
 // conservative defaults, so callers never have to handle a missing entry.
+//
+// The lookup is keyed by the name the model is registered under, which is the
+// key rather than the display name — the two differ for several models (for
+// example qwen3-coder is registered as qwen3-coder-plus) and the agent refers
+// to a model by the name it is registered under. The display name is kept as
+// an alias, so both spellings find the same settings.
 func (m *ModelsComponent) CompatFor(modelName string) ResolvedCompat {
 	if resolved, ok := m.compatByModel[modelName]; ok {
 		return resolved
@@ -118,18 +124,45 @@ func (m *ModelsComponent) CompatFor(modelName string) ResolvedCompat {
 	return ResolveCompat(nil, nil)
 }
 
+// buildCompatIndex fills the lookup table the agent uses to find the
+// compatibility settings of a model.
+//
+// The table is keyed by the name the model is registered under, which is the
+// key rather than the display name: the two differ for several models (for
+// example qwen3-coder is registered as qwen3-coder-plus) and the agent refers
+// to a model by the name it is registered under. Keying by the display name
+// made every model-level override unreachable, because the lookup never hit.
+//
+// The display name is kept as an alias, so both spellings find the same
+// settings.
+func (m *ModelsComponent) buildCompatIndex() {
+	m.compatByModel = make(map[string]ResolvedCompat, len(m.providers))
+	for providerName, cfg := range m.providers {
+		// The registered names come first, so that they always win over an
+		// alias a different model might claim.
+		for _, modelCfg := range cfg.Models {
+			m.compatByModel[fmt.Sprintf("%s/%s", providerName, modelCfg.Key)] =
+				ResolveCompat(cfg.Compat, modelCfg.Compat)
+		}
+		for _, modelCfg := range cfg.Models {
+			if modelCfg.Name == "" || modelCfg.Name == modelCfg.Key {
+				continue
+			}
+			alias := fmt.Sprintf("%s/%s", providerName, modelCfg.Name)
+			if _, taken := m.compatByModel[alias]; taken {
+				continue
+			}
+			m.compatByModel[alias] = ResolveCompat(cfg.Compat, modelCfg.Compat)
+		}
+	}
+}
+
 func (m *ModelsComponent) Init(rt *runtime.Runtime) error {
 	var plugins []api.Plugin
 
 	// Resolve compatibility settings up front so the agent can look them up by
 	// model name without re-reading the config on every model call.
-	m.compatByModel = make(map[string]ResolvedCompat, len(m.providers))
-	for providerName, cfg := range m.providers {
-		for _, modelCfg := range cfg.Models {
-			key := fmt.Sprintf("%s/%s", providerName, modelCfg.Name)
-			m.compatByModel[key] = ResolveCompat(cfg.Compat, modelCfg.Compat)
-		}
-	}
+	m.buildCompatIndex()
 
 	for providerName, cfg := range m.providers {
 		if cfg.APIKey == "" {
