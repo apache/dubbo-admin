@@ -374,6 +374,14 @@ var reservedCompatFields = []struct {
 // The reserved fields are checked last, so a mistake that has a more specific
 // explanation is reported with that explanation rather than with the generic
 // "not implemented yet".
+// Validate checks the fields of this block on their own: the value enums, the
+// sign of the budget, and the reserved fields.
+//
+// The rules that depend on how a provider block and a model block combine are
+// not decided here. A block is a partial description: a model may supply the
+// key a provider leaves out, and a model may turn on a capability the
+// provider leaves off. Those rules live in ResolvedCompat.Validate, which
+// sees the merged view.
 func (c *Compat) Validate(providerName string) error {
 	if c.ThinkingFormat != "" && !containsThinkingFormat(ValidThinkingFormats, c.ThinkingFormat) {
 		return fmt.Errorf(
@@ -410,39 +418,6 @@ func (c *Compat) Validate(providerName string) error {
 			"provider %q: thinking_budget must not be negative, got %d; "+
 				"0 means no cap, a positive value is the cap in tokens",
 			providerName, c.ThinkingBudget)
-	}
-
-	if c.ThinkingBudget > 0 && c.ThinkingBudgetField == "" {
-		return fmt.Errorf(
-			"provider %q: thinking_budget=%d needs thinking_budget_field to say which key "+
-				"carries the cap; valid values are %v "+
-				"(thinking_budget=Qwen/DashScope/SGLang, thinking_token_budget=vLLM, "+
-				"thinking_budget_tokens=llama.cpp)",
-			providerName, c.ThinkingBudget, ValidThinkingBudgetFields)
-	}
-
-	if c.ChatTemplateKey != "" && !isChatTemplateFormat(c.ThinkingFormat) {
-		return fmt.Errorf(
-			"provider %q: chat_template_key only applies to thinking_format %q or %q, got %q",
-			providerName, ThinkingFormatQwenChatTemplate, ThinkingFormatChatTemplate, c.ThinkingFormat)
-	}
-
-	if c.ThinkingFormat == ThinkingFormatChatTemplate && c.ChatTemplateKey == "" {
-		return fmt.Errorf(
-			"provider %q: thinking_format %q needs chat_template_key; "+
-				"vLLM keys the thinking flag per model family (enable_thinking on the Qwen "+
-				"templates, thinking on others), so the inner key has to be chosen. "+
-				"Set providers.%s.compat.chat_template_key",
-			providerName, ThinkingFormatChatTemplate, providerName)
-	}
-
-	if c.ThinkingFormat == ThinkingFormatQwen || c.ThinkingFormat == ThinkingFormatQwenChatTemplate {
-		if boolValue(c.SupportsStrictMode) {
-			return fmt.Errorf(
-				"provider %q: thinking_format %q cannot be combined with supports_strict_mode=true; "+
-					"the Qwen family rejects tool definitions carrying \"strict\"",
-				providerName, c.ThinkingFormat)
-		}
 	}
 
 	return c.validateReserved(providerName)
@@ -524,6 +499,51 @@ type ResolvedCompat struct {
 	RequiresToolResultName               bool
 	RequiresAssistantAfterToolResult     bool
 	BackfillThinkingField                bool
+}
+
+// Validate checks the rules that can only be decided on the merged view of a
+// provider block and a model block.
+//
+// A block on its own is a partial description, so the rules that relate two
+// fields are meaningless until the two levels have been merged: a provider
+// that asks for the chat-template format without naming the key is complete
+// once a model names it, and a provider that names a key becomes illegal once
+// a model moves the format away from the one the key belongs to.
+func (r ResolvedCompat) Validate(providerName string) error {
+	if r.ThinkingBudget > 0 && r.ThinkingBudgetField == "" {
+		return fmt.Errorf(
+			"provider %q: thinking_budget=%d needs thinking_budget_field to say which key "+
+				"carries the cap; valid values are %v "+
+				"(thinking_budget=Qwen/DashScope/SGLang, thinking_token_budget=vLLM, "+
+				"thinking_budget_tokens=llama.cpp)",
+			providerName, r.ThinkingBudget, ValidThinkingBudgetFields)
+	}
+
+	if r.ChatTemplateKey != "" && !isChatTemplateFormat(r.ThinkingFormat) {
+		return fmt.Errorf(
+			"provider %q: chat_template_key only applies to thinking_format %q or %q, got %q",
+			providerName, ThinkingFormatQwenChatTemplate, ThinkingFormatChatTemplate, r.ThinkingFormat)
+	}
+
+	if r.ThinkingFormat == ThinkingFormatChatTemplate && r.ChatTemplateKey == "" {
+		return fmt.Errorf(
+			"provider %q: thinking_format %q needs chat_template_key; "+
+				"vLLM keys the thinking flag per model family (enable_thinking on the Qwen "+
+				"templates, thinking on others), so the inner key has to be chosen. "+
+				"Set providers.%s.compat.chat_template_key",
+			providerName, ThinkingFormatChatTemplate, providerName)
+	}
+
+	if r.ThinkingFormat == ThinkingFormatQwen || r.ThinkingFormat == ThinkingFormatQwenChatTemplate {
+		if r.SupportsStrictMode {
+			return fmt.Errorf(
+				"provider %q: thinking_format %q cannot be combined with supports_strict_mode=true; "+
+					"the Qwen family rejects tool definitions carrying \"strict\"",
+				providerName, r.ThinkingFormat)
+		}
+	}
+
+	return nil
 }
 
 // ResolveCompat merges a provider-level Compat with a model-level one. The

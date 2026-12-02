@@ -560,28 +560,6 @@ func TestValidate(t *testing.T) {
 			wantErr: "thinking_budget must not be negative",
 		},
 		{
-			// The cap has to say which key carries it, or there is nothing to
-			// send it in.
-			name:    "budget without a field name",
-			compat:  Compat{ThinkingBudget: 1024},
-			wantErr: "needs thinking_budget_field",
-		},
-		{
-			name:    "chat template without an inner key",
-			compat:  Compat{ThinkingFormat: ThinkingFormatChatTemplate},
-			wantErr: "needs chat_template_key",
-		},
-		{
-			name:    "chat template key without a chat template format",
-			compat:  Compat{ThinkingFormat: ThinkingFormatQwen, ChatTemplateKey: "enable_thinking"},
-			wantErr: "chat_template_key only applies to",
-		},
-		{
-			name:    "qwen with strict mode",
-			compat:  Compat{ThinkingFormat: ThinkingFormatQwen, SupportsStrictMode: bp(true)},
-			wantErr: "cannot be combined with supports_strict_mode",
-		},
-		{
 			// A reserved field must be refused rather than accepted and
 			// ignored: a configuration that promises a behaviour the request
 			// does not have is worse than one that fails to start.
@@ -606,6 +584,79 @@ func TestValidate(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			err := tc.compat.Validate("dashscope")
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("expected an error containing %q, got nil", tc.wantErr)
+			}
+			if !contains(err.Error(), tc.wantErr) {
+				t.Errorf("error = %q, want it to contain %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+// The rules that relate two fields are decided on the merged view, because a
+// block on its own is only a partial description: a model may supply what a
+// provider leaves out, and a model may change what a provider set.
+func TestValidateResolved(t *testing.T) {
+	tests := []struct {
+		name     string
+		provider Compat
+		model    Compat
+		wantErr  string
+	}{
+		{
+			name:     "a complete configuration is accepted",
+			provider: Compat{ThinkingFormat: ThinkingFormatChatTemplate, ChatTemplateKey: "enable_thinking"},
+		},
+		{
+			// The cap has to say which key carries it, or there is nothing to
+			// send it in.
+			name:     "budget without a field name",
+			provider: Compat{ThinkingBudget: 1024},
+			wantErr:  "needs thinking_budget_field",
+		},
+		{
+			name:     "chat template without an inner key",
+			provider: Compat{ThinkingFormat: ThinkingFormatChatTemplate},
+			wantErr:  "needs chat_template_key",
+		},
+		{
+			name:     "chat template key without a chat template format",
+			provider: Compat{ThinkingFormat: ThinkingFormatQwen, ChatTemplateKey: "enable_thinking"},
+			wantErr:  "chat_template_key only applies to",
+		},
+		{
+			name:     "qwen with strict mode",
+			provider: Compat{ThinkingFormat: ThinkingFormatQwen, SupportsStrictMode: bp(true)},
+			wantErr:  "cannot be combined with supports_strict_mode",
+		},
+		{
+			// A model that names the key completes a provider that asks for
+			// the chat-template format without naming it.
+			name:     "a key supplied by the model completes the provider",
+			provider: Compat{ThinkingFormat: ThinkingFormatChatTemplate},
+			model:    Compat{ChatTemplateKey: "enable_thinking"},
+		},
+		{
+			// Neither level is illegal on its own, but the merged view is:
+			// the provider names a key for the chat-template format and the
+			// model moves the format away from it.
+			name:     "a format the model changes invalidates the provider key",
+			provider: Compat{ThinkingFormat: ThinkingFormatChatTemplate, ChatTemplateKey: "enable_thinking"},
+			model:    Compat{ThinkingFormat: ThinkingFormatOpenAI},
+			wantErr:  "chat_template_key only applies to",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ResolveCompat(&tc.provider, &tc.model).Validate("dashscope")
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)

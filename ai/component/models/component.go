@@ -88,11 +88,24 @@ func (m *ModelsComponent) Validate() error {
 				return err
 			}
 		}
-		for _, model := range provider.Models {
-			if model.Compat == nil {
-				continue
+		// The rules that relate two fields are decided on the merged view, so
+		// every model is checked against the provider block it inherits from.
+		// A provider without models of its own is checked on its own, because
+		// its own block is what its models would resolve to.
+		if len(provider.Models) == 0 {
+			if err := ResolveCompat(provider.Compat, nil).Validate(name); err != nil {
+				return err
 			}
-			if err := model.Compat.Validate(fmt.Sprintf("%s/%s", name, model.Name)); err != nil {
+			continue
+		}
+		for _, model := range provider.Models {
+			modelName := fmt.Sprintf("%s/%s", name, model.Name)
+			if model.Compat != nil {
+				if err := model.Compat.Validate(modelName); err != nil {
+					return err
+				}
+			}
+			if err := ResolveCompat(provider.Compat, model.Compat).Validate(modelName); err != nil {
 				return err
 			}
 		}
