@@ -204,7 +204,7 @@ func (r *exceptionRecorder) release(span trace.Span) {
 // status is therefore left at Error, which is the fallback the GenAI
 // "Recording Errors" document prescribes.
 func recordGenAIException(span trace.Span, state State, exceptions *exceptionRecorder) {
-	if !genAIOperation(state.Event) || !span.IsRecording() {
+	if !genAIClientOperation(state.Event) || !span.IsRecording() {
 		return
 	}
 	if !exceptions.claim(span) {
@@ -226,12 +226,16 @@ func recordGenAIException(span trace.Span, state State, exceptions *exceptionRec
 	span.AddEvent(genAIExceptionEvent, trace.WithAttributes(attrs...))
 }
 
-// genAIOperation reports whether the event belongs to a generative AI
-// operation that reports client-operation exceptions: a model call or a tool
-// call.
-func genAIOperation(event Event) bool {
+// genAIClientOperation reports whether the event belongs to a generative AI
+// client operation, which is the only operation the pinned semantic
+// conventions describe with an exception event: "an exception that occurred
+// during a Generative AI client operation, such as API errors, rate
+// limiting, model errors, timeouts". A tool call is an operation of the
+// agent, not of a client, so it keeps the standard exception event until the
+// conventions give it an event of its own.
+func genAIClientOperation(event Event) bool {
 	switch event {
-	case EventModelCallError, EventModelCallEnd, EventToolCallError, EventToolCallEnd:
+	case EventModelCallError, EventModelCallEnd:
 		return true
 	default:
 		return false

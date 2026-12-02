@@ -126,7 +126,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
 | `error.type` | 低基数错误分类 | 错误标签 | 异常聚合 |
 | `gen_ai.client.operation.exception`（事件） | GenAI 异常事件 | 异常记录 | Exceptions 视图 |
 
-> **异常事件名跟着规范版本走。** 本实现钉在 semconv-genai 的 `6fd0d76`（2026-10-09），该版本里 GenAI 异常只有 `gen_ai.client.operation.exception` 一个事件名，**推理异常用的也是它**。规范主干在 2026-11-05 之后把异常事件拆成了 `gen_ai.client.inference.exception` / `gen_ai.execute_tool.exception` 等，并把 `gen_ai.client.operation.exception` 收窄为「推理、嵌入、agent 调用、拉取响应之外」的场景。那次拆分**尚未发布**，推理侧还被标为 breaking，本实现暂不跟进（见第 8 节）；升级规范版本时需重跑对齐检查。
+> **异常事件名跟着规范版本走。** 本实现钉在 semconv-genai 的 `6fd0d76`（2026-10-09），该版本里 GenAI 异常只有 `gen_ai.client.operation.exception` 一个事件名，**推理异常用的也是它**。规范主干在 2026-11-05 之后把异常事件拆成了 `gen_ai.client.inference.exception` / `gen_ai.execute_tool.exception` 等，并把 `gen_ai.client.operation.exception` 收窄为「推理、嵌入、agent 调用、拉取响应之外」的场景。那次拆分**尚未发布**，推理侧还被标为 breaking，本实现暂不跟进（见第 8 节）；升级规范版本时需重跑对齐检查。该事件只记在**客户端操作**（模型调用）上：工具调用是 agent 的操作而不是客户端的操作，失败时只留标准异常事件与 span 状态，等规范给工具调用自己的事件名后再补。
 >
 > 异常事件**不记 `exception.stacktrace`**：hook 只看得到错误消息，在 hook 边界采到的栈对每一次失败都一样，说不出失败发生在哪里。规范里该属性是 Recommended，缺失不违规；分类信息由 `exception.type` 与 span 状态承担。
 
@@ -182,7 +182,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
 
 - span 层级与父子关系完整；模型 span 的 SpanKind 为 `Client`（规范要求），失败的工具 span 状态为 `Error`；
 - `gen_ai.provider.name = gcp.gemini`（映射生效）、`gen_ai.agent.name = dubbo-admin-sre-agent`；
-- 每次运行**恰好一条** `gen_ai.client.operation.exception` 事件（异常事件按 span 去重）；
+- 每次失败的**模型调用**恰好一条 `gen_ai.client.operation.exception` 事件（异常事件按 span 去重）；工具调用失败不记这个事件。
 - `gen_ai.output.messages` 中思考过程的形状为 `{"type":"reasoning"}`，符合规范；
 - **OpenLIT** 将 `invoke_agent dubbo-admin-sre-agent` 识别为一条 Coding Agent 链路并重建了完整 span 树，Chat 视图还原出「用户提问 → 两次工具调用（含错误）→ 助手回答」的完整对话；
 - **Langfuse** 把它识别为一条 trace，`sessionId` 直接来自 `gen_ai.conversation.id`，模型用量面板显示 `gemini-pro / 192 tokens`。

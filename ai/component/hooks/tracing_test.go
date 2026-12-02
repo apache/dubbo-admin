@@ -191,9 +191,15 @@ func TestTracingHookFallsBackToOtherErrorType(t *testing.T) {
 		t.Fatalf("ended spans = %d, want 1", len(spans))
 	}
 	assertSpanAttribute(t, spans[0].Attributes(), "error.type", "_OTHER")
-	event := findSpanEvent(t, spans[0], "gen_ai.client.operation.exception")
-	assertEventAttribute(t, event, "exception.type", "_OTHER")
-	assertEventAttribute(t, event, "exception.message", "tool failed")
+	// A tool call is an operation of the agent and not of a client, so the
+	// GenAI client-operation exception event does not apply to it. The
+	// standard exception event stays, and so does the error type.
+	if countSpanEvents(spans[0], "gen_ai.client.operation.exception") != 0 {
+		t.Fatal("the tool span carries the client-operation exception event")
+	}
+	if countSpanEvents(spans[0], "exception") == 0 {
+		t.Fatal("the standard error event is missing")
+	}
 }
 
 func TestTracingHookOmitsGenAITotalTokenAttribute(t *testing.T) {
