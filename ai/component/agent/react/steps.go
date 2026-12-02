@@ -154,7 +154,7 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 		lctx, cancel := withTimeout(ctx, ra.callTimeout)
 		defer cancel()
 		return executeModelCall(lctx, s, prompt, messages, func(resp *ai.ModelResponse, err error) {
-			if err == nil && forceAnswer && resp.Text() == "" {
+			if err == nil && forceAnswer && answerText(resp) == "" {
 				s.FallbackUsed = true
 				s.FallbackReason = hooks.FallbackReasonEmptyResponse
 			}
@@ -178,7 +178,7 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 			return false, nil
 		}
 	}
-	answer := resp.Text()
+	answer := answerText(resp)
 	if answer == "" {
 		if !forceAnswer {
 			runtime.GetLogger().Warn("react: empty model response, retrying", "iteration", s.Iteration)

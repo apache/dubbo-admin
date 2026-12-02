@@ -173,6 +173,62 @@ func TestReasoningCaptureKeepsConcurrentCallsApart(t *testing.T) {
 	}
 }
 
+// TestTheRegisteredModelCarriesTheReasoning walks the path the agent takes:
+// the wrapper is registered, the agent looks the model up by name, and the
+// response of that lookup carries the reasoning content.
+//
+// A wrapper that forwards its Register method to the model it wraps puts the
+// wrapped model into the registry. A lookup then resolves the wrapped model,
+// the wrapper never runs, and the reasoning content of a response is never
+// captured, so a reasoning capture policy has nothing to filter. A test of
+// the wrapper alone cannot see this, so the test registers the wrapper and
+// looks it up again.
+func TestTheRegisteredModelCarriesTheReasoning(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id": "1", "object": "chat.completion", "created": 1, "model": "review-model",
+			"choices": [{"index": 0, "finish_reason": "stop",
+				"message": {"role": "assistant", "content": "answer", "reasoning_content": "REGISTERED_REASONING_SENTINEL"}}],
+			"usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+		}`))
+	}))
+	defer server.Close()
+
+	plugin := &compat_oai.OpenAICompatible{
+		Provider: "review",
+		Opts: []option.RequestOption{
+			option.WithAPIKey("review-key"),
+			option.WithBaseURL(server.URL + "/v1"),
+			option.WithMiddleware(captureReasoningMiddleware),
+		},
+	}
+	g := genkit.Init(context.Background(), genkit.WithPlugins(plugin))
+
+	// The capabilities of the model the component registers, so that the
+	// registered model behaves like the one the agent uses.
+	supports := compat_oai.BasicText
+	opts := ai.ModelOptions{Label: "review-model", Supports: &supports}
+	genkit.RegisterAction(g, reasoningModel{
+		inner: plugin.DefineModel("review", "review-model", opts),
+		opts:  opts,
+	})
+
+	model := genkit.LookupModel(g, "review/review-model")
+	if model == nil {
+		t.Fatal("the registered model is not found under its name")
+	}
+	response, err := model.Generate(context.Background(), &ai.ModelRequest{
+		Messages: []*ai.Message{ai.NewMessage(ai.RoleUser, nil, ai.NewTextPart("hello"))},
+	}, nil)
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	if got := reasoningOf(response); got != "REGISTERED_REASONING_SENTINEL" {
+		t.Fatalf("reasoning of the registered model = %q, want the reasoning content of the response", got)
+	}
+}
+
 // reasoningOf returns the reasoning content of a response.
 func reasoningOf(response *ai.ModelResponse) string {
 	var reasoning strings.Builder

@@ -74,11 +74,18 @@ func (c *reasoningCapture) content() string {
 // reading it here would turn the stream into a buffer and change how the
 // caller receives the answer.
 func captureReasoningMiddleware(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+	// The reasoning content is only read when a capture is in flight. A
+	// request without one must not be buffered: the body of a chat completion
+	// would be read into memory only to be discarded.
+	capture, ok := req.Context().Value(reasoningCaptureKey{}).(*reasoningCapture)
+	if !ok {
+		return next(req)
+	}
 	resp, err := next(req)
 	if err != nil || resp == nil || resp.Body == nil {
 		return resp, err
 	}
-	if !strings.Contains(resp.Header.Get("Content-Type"), "application/json") {
+	if !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
 		return resp, nil
 	}
 	body, readErr := io.ReadAll(resp.Body)
@@ -86,10 +93,6 @@ func captureReasoningMiddleware(req *http.Request, next option.MiddlewareNext) (
 	// The body is handed back unchanged: the adapter still has to read it.
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 	if readErr != nil {
-		return resp, nil
-	}
-	capture, ok := req.Context().Value(reasoningCaptureKey{}).(*reasoningCapture)
-	if !ok {
 		return resp, nil
 	}
 	for _, content := range reasoningContents(body) {
@@ -140,6 +143,10 @@ func reasoningContents(body []byte) []string {
 // the thinking content of a model never reaches a trace.
 type reasoningModel struct {
 	inner ai.Model
+	// opts are the options of the wrapped model. The registered wrapper
+	// carries them, because the capabilities the adapter declared for the
+	// model belong to the model that enters the registry.
+	opts ai.ModelOptions
 }
 
 // Name returns the registry name of the model.
@@ -147,14 +154,35 @@ func (m reasoningModel) Name() string {
 	return m.inner.Name()
 }
 
-// Register registers the model with the given registry.
+// Register registers the wrapper with the given registry.
+//
+// The wrapper itself has to be the model that enters the registry. The
+// Register method of the value that is handed to genkit.RegisterAction is the
+// one that is called, so a wrapper that forwards Register to the model it
+// wraps registers the wrapped model instead. A lookup would then resolve the
+// wrapped model, and the wrapper would never run: the reasoning content of a
+// response would never be captured, and a reasoning capture policy would have
+// nothing to filter.
 func (m reasoningModel) Register(r api.Registry) {
-	m.inner.Register(r)
+	m.action().Register(r)
+}
+
+// action returns the model of the wrapper, with the reasoning adaptation
+// bound to its execution function.
+func (m reasoningModel) action() ai.Model {
+	opts := m.opts
+	return ai.NewModel(m.inner.Name(), &opts, m.generate)
 }
 
 // Generate calls the wrapped model and adds the reasoning content of the
 // response to the message it returns.
 func (m reasoningModel) Generate(ctx context.Context, req *ai.ModelRequest, cb ai.ModelStreamCallback) (*ai.ModelResponse, error) {
+	return m.generate(ctx, req, cb)
+}
+
+// generate calls the wrapped model and adds the reasoning content of the
+// response to the message it returns.
+func (m reasoningModel) generate(ctx context.Context, req *ai.ModelRequest, cb ai.ModelStreamCallback) (*ai.ModelResponse, error) {
 	capture := &reasoningCapture{}
 	ctx = context.WithValue(ctx, reasoningCaptureKey{}, capture)
 	response, err := m.inner.Generate(ctx, req, cb)
