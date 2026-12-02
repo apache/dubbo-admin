@@ -85,7 +85,7 @@ func TestJWKSRefreshCancellationIsIsolated(t *testing.T) {
 			var releaseOnce sync.Once
 			unblock := func() { releaseOnce.Do(func() { close(release) }) }
 			defer unblock()
-			v := NewJWTVerifier(JWTAuthConfig{JWKSURL: server.URL, Issuer: "admin", Audience: "ai"}, server.Client())
+			v := NewJWTVerifier(JWTAuthConfig{JWKSURL: server.URL, Issuer: "admin", Audience: "ai", TenantID: "default"}, server.Client())
 			router := gin.New()
 			router.Use(v.Middleware())
 			router.GET("/api/v1/ai/test", func(c *gin.Context) { c.Status(http.StatusNoContent) })
@@ -167,7 +167,7 @@ func TestJWKSRefreshFailureGraceAndRecovery(t *testing.T) {
 			client.Timeout = 100 * time.Millisecond
 			var clock atomic.Int64
 			clock.Store(time.Now().UnixNano())
-			v := &JWTVerifier{config: JWTAuthConfig{Issuer: "admin", Audience: "ai"}, client: NewJWKSClient(server.URL, client), now: func() time.Time { return time.Unix(0, clock.Load()) }}
+			v := &JWTVerifier{config: JWTAuthConfig{Issuer: "admin", Audience: "ai", TenantID: "default"}, client: NewJWKSClient(server.URL, client), now: func() time.Time { return time.Unix(0, clock.Load()) }}
 			if err := v.refresh(context.Background()); err != nil {
 				t.Fatal(err)
 			}
@@ -246,6 +246,33 @@ func TestJWKSRefreshSetsIndependentDeadline(t *testing.T) {
 	}
 }
 
+func TestJWTVerifierPreloadPopulatesRequestCache(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_ = json.NewEncoder(w).Encode(jwksForTest(map[string]*rsa.PublicKey{"known": &key.PublicKey}))
+	}))
+	defer server.Close()
+	v := NewJWTVerifier(JWTAuthConfig{JWKSURL: server.URL, Issuer: "admin", Audience: "ai", TenantID: "default"}, server.Client())
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := v.Preload(ctx); err != nil {
+		t.Fatalf("Preload() error = %v", err)
+	}
+	token := jwt.New(jwt.SigningMethodRS256)
+	token.Header["kid"] = "known"
+	if _, err := v.keyForToken(context.Background(), token); err != nil {
+		t.Fatalf("keyForToken() after preload = %v", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("JWKS calls = %d, want one startup preload", got)
+	}
+}
+
 func TestJWKSColdStartRecovery(t *testing.T) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -262,7 +289,7 @@ func TestJWKSColdStartRecovery(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(jwksForTest(map[string]*rsa.PublicKey{"key": &key.PublicKey}))
 	}))
 	defer server.Close()
-	v := NewJWTVerifier(JWTAuthConfig{JWKSURL: server.URL, Issuer: "admin", Audience: "ai"}, server.Client())
+	v := NewJWTVerifier(JWTAuthConfig{JWKSURL: server.URL, Issuer: "admin", Audience: "ai", TenantID: "default"}, server.Client())
 	if calls.Load() != 0 {
 		t.Fatal("constructor fetched JWKS")
 	}

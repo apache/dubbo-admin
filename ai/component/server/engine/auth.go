@@ -56,6 +56,7 @@ type JWTAuthConfig struct {
 	JWKSURL  string
 	Issuer   string
 	Audience string
+	TenantID string
 }
 
 type Claims struct {
@@ -85,6 +86,23 @@ type JWTVerifier struct {
 
 func NewJWTVerifier(config JWTAuthConfig, client *http.Client) *JWTVerifier {
 	return &JWTVerifier{config: config, client: NewJWKSClient(config.JWKSURL, client)}
+}
+
+// Preload verifies that the configured JWKS endpoint has at least one usable
+// signing key before the HTTP server reports a successful startup.
+func (v *JWTVerifier) Preload(ctx context.Context) error {
+	if v == nil {
+		return errors.New("JWT verifier is not initialized")
+	}
+	if err := v.refresh(ctx); err != nil {
+		return fmt.Errorf("load JWKS: %w", err)
+	}
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	if len(v.keys) == 0 || !v.clock().Before(v.staleUntil) {
+		return errors.New("JWKS contains no currently usable signing keys")
+	}
+	return nil
 }
 
 func (v *JWTVerifier) Middleware() gin.HandlerFunc {
@@ -134,7 +152,7 @@ func (v *JWTVerifier) Middleware() gin.HandlerFunc {
 			abortUnauthorized(c, `Bearer error="invalid_token"`)
 			return
 		}
-		access, err := security.NewAccessContext(security.Subject{TenantID: claims.Issuer, UserID: claims.Subject, AuthMethod: "jwt"})
+		access, err := security.NewAccessContext(security.Subject{TenantID: v.config.TenantID, UserID: claims.Subject, AuthMethod: security.AuthMethodJWT})
 		if err != nil {
 			abortUnauthorized(c, `Bearer error="invalid_token"`)
 			return

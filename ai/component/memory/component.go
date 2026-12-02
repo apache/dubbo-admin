@@ -19,6 +19,7 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -55,6 +56,7 @@ type MemoryComponent struct {
 	cleanupHandlers       map[string]conversationstore.DerivedArtifactCleanupHandler
 	cleanupSessionCursor  conversationstore.CleanupCursor
 	cleanupArtifactCursor conversationstore.CleanupCursor
+	usageAuditPolicy      conversationstore.UsageAuditPolicy
 }
 
 func NewMemoryComponent(historyKey HistoryKey, maxTurns ...int) (runtime.Component, error) {
@@ -146,6 +148,8 @@ func (m *MemoryComponent) Init(rt *runtime.Runtime) error {
 		MaxTenantBytes: m.spec.Quota.MaxTenantBytes, MaxInMemoryEntities: m.spec.Quota.MaxInMemoryEntities,
 	}
 	lifecycle := m.GetLifecyclePolicy()
+	usageAudit := conversationstore.UsageAuditPolicy{Retention: time.Duration(m.spec.UsageAudit.RetentionSeconds) * time.Second, MaxUsageEvents: m.spec.UsageAudit.MaxUsageEvents, MaxAuditEvents: m.spec.UsageAudit.MaxAuditEvents, CleanupBatchSize: m.spec.UsageAudit.CleanupBatchSize}
+	m.usageAuditPolicy = usageAudit
 	backend := m.spec.Backend
 	if backend == "" {
 		backend = DefaultBackend
@@ -153,6 +157,7 @@ func (m *MemoryComponent) Init(rt *runtime.Runtime) error {
 	switch backend {
 	case "memory":
 		m.store = memorystore.NewMemoryStoreWithPolicies(quota, lifecycle)
+		m.store.(*memorystore.MemoryStore).SetUsageAuditPolicy(usageAudit)
 	case "gorm":
 		if m.spec.Database == nil {
 			return fmt.Errorf("database is required for gorm backend")
@@ -179,6 +184,7 @@ func (m *MemoryComponent) Init(rt *runtime.Runtime) error {
 			_ = gormStore.Close()
 			return fmt.Errorf("failed to migrate conversation database: %w", err)
 		}
+		gormStore.SetUsageAuditPolicy(usageAudit)
 		m.gormStore = gormStore
 		m.store = gormStore
 	default:
@@ -236,6 +242,29 @@ func (m *MemoryComponent) runCleanup() {
 
 func (m *MemoryComponent) runCleanupOnce(ctx context.Context, now time.Time, batchSize int) (int, error) {
 	access := security.SystemAccessContext()
+
+	// Conversation and derived-artifact cleanup enforces the privacy retention
+	// contract. It must run even when usage/audit maintenance is unsupported or
+	// failing, so the two paths report their errors independently.
+	deleted, sessionErr := m.cleanupConversations(ctx, access, now, batchSize)
+	usageAuditDeleted, usageAuditErr := m.cleanupUsageAudit(ctx, access, now)
+	return deleted + usageAuditDeleted, errors.Join(sessionErr, usageAuditErr)
+}
+
+// cleanupUsageAudit prunes usage and audit metadata. These tables are
+// best-effort accounting data and must never block conversation retention.
+func (m *MemoryComponent) cleanupUsageAudit(ctx context.Context, access security.AccessContext, now time.Time) (int, error) {
+	usageAuditStore, ok := m.store.(conversationstore.UsageAuditMaintenanceStore)
+	if !ok {
+		return 0, nil
+	}
+	usageCutoff := now.Add(-m.usageAuditPolicy.Retention)
+	usageDeleted, usageErr := usageAuditStore.CleanupUsage(ctx, access, usageCutoff, m.usageAuditPolicy.CleanupBatchSize)
+	auditDeleted, auditErr := usageAuditStore.CleanupAudit(ctx, access, usageCutoff, m.usageAuditPolicy.CleanupBatchSize)
+	return usageDeleted + auditDeleted, errors.Join(usageErr, auditErr)
+}
+
+func (m *MemoryComponent) cleanupConversations(ctx context.Context, access security.AccessContext, now time.Time, batchSize int) (int, error) {
 	deleted, nextSession, err := m.store.DeleteExpiredPage(ctx, access, now, m.cleanupSessionCursor, batchSize)
 	if err != nil {
 		return deleted, err
