@@ -194,3 +194,20 @@ func TestCompatSchemaReachableFromBothLevels(t *testing.T) {
 		}
 	}
 }
+
+// A compat key that the request path honours has to be declared in the
+// schema as well. The provider and model_info definitions set
+// additionalProperties:false, so a key that is missing from the schema is
+// rejected at load time.
+func TestCompatSchemaAcceptsTheAppliedFields(t *testing.T) {
+	schemaDir, err := filepath.Abs(filepath.Join("..", "..", "..", "schema", "json"))
+	if err != nil {
+		t.Fatalf("resolve schema dir: %v", err)
+	}
+	t.Setenv("SCHEMA_DIR", schemaDir)
+
+	if _, err := config.NewLoader("config.yaml").LoadComponent(
+		"testdata/preserve_thinking.yaml"); err != nil {
+		t.Fatalf("the loader rejected a declared compat key: %v", err)
+	}
+}

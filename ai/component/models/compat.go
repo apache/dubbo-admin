@@ -155,6 +155,15 @@ type Compat struct {
 	// Applied.
 	MaxTokensField string `yaml:"max_tokens_field,omitempty"`
 
+	// PreserveThinking tells the endpoint to keep the thinking content of an
+	// earlier turn in the conversation. Unset behaves as true.
+	//
+	// It travels inside chat_template_kwargs next to the thinking flag, for
+	// the templates that carry it. Setting it to false lets the endpoint drop
+	// the thinking content once the turn is over, which some deployments
+	// want because the content never leaves the endpoint. Applied.
+	PreserveThinking *bool `yaml:"preserve_thinking,omitempty"`
+
 	// --- reserved fields ---
 	//
 	// The fields below are parsed and validated, but nothing applies them to
@@ -460,6 +469,7 @@ func (c *Compat) Resolved() ResolvedCompat {
 		ThinkingBudgetField:                  c.ThinkingBudgetField,
 		ThinkingBudget:                       c.ThinkingBudget,
 		ChatTemplateKey:                      c.effectiveChatTemplateKey(),
+		PreserveThinking:                     boolValueOr(c.PreserveThinking, true),
 		ThinkingField:                        c.ThinkingField,
 		SendBackThinking:                     c.effectiveSendBackThinking(),
 		ThinkingTags:                         c.effectiveThinkingTags(),
@@ -487,6 +497,7 @@ type ResolvedCompat struct {
 	ThinkingBudgetField                  string
 	ThinkingBudget                       int
 	ChatTemplateKey                      string
+	PreserveThinking                     bool
 	ThinkingField                        string
 	SendBackThinking                     SendBackThinkingMode
 	ThinkingTags                         [2]string
@@ -748,7 +759,7 @@ func (r ResolvedCompat) ApplyRequest(cfg *openai.ChatCompletionNewParams, maxTok
 		case ThinkingFormatQwenChatTemplate:
 			extra["chat_template_kwargs"] = map[string]any{
 				r.ChatTemplateKey:   true,
-				"preserve_thinking": true,
+				"preserve_thinking": r.PreserveThinking,
 			}
 		case ThinkingFormatChatTemplate:
 			// vLLM keys the flag per model family, so the inner key has to be
@@ -775,7 +786,7 @@ func (r ResolvedCompat) ApplyRequest(cfg *openai.ChatCompletionNewParams, maxTok
 		case ThinkingFormatQwenChatTemplate:
 			extra["chat_template_kwargs"] = map[string]any{
 				r.ChatTemplateKey:   false,
-				"preserve_thinking": true,
+				"preserve_thinking": r.PreserveThinking,
 			}
 		case ThinkingFormatChatTemplate:
 			if r.ChatTemplateKey != "" {

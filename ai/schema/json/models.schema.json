@@ -200,6 +200,11 @@
             "max_completion_tokens"
           ]
         },
+        "preserve_thinking": {
+          "type": "boolean",
+          "description": "Whether the endpoint keeps the thinking content of an earlier turn in the conversation. Applied. Travels inside chat_template_kwargs next to the thinking flag, for the templates that carry it. Defaults to true, which is what the request used to send unconditionally.",
+          "default": true
+        },
         "thinking_field": {
           "type": "string",
           "description": "Reserved: not applied to the request yet. Reading thinking content back out of a response is not wired up, because genkit's compat_oai plugin maps only the content and the tool calls. Configuring it is rejected at startup."

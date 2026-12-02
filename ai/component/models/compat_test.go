@@ -762,3 +762,51 @@ func indexOf(haystack, needle string) int {
 	}
 	return -1
 }
+
+// The thinking content of an earlier turn is kept by default, but a
+// deployment that wants the content to stay at the endpoint can turn that
+// off. The request used to carry the flag unconditionally, with no way to
+// choose.
+func TestApplyRequest_PreserveThinkingIsConfigurable(t *testing.T) {
+	tests := []struct {
+		name   string
+		compat Compat
+		want   bool
+	}{
+		{
+			name:   "unset keeps the thinking content",
+			compat: Compat{ThinkingFormat: ThinkingFormatQwenChatTemplate},
+			want:   true,
+		},
+		{
+			name:   "false lets the endpoint drop the thinking content",
+			compat: Compat{ThinkingFormat: ThinkingFormatQwenChatTemplate, PreserveThinking: bp(false)},
+			want:   false,
+		},
+		{
+			name:   "true asks for it explicitly",
+			compat: Compat{ThinkingFormat: ThinkingFormatQwenChatTemplate, PreserveThinking: bp(true)},
+			want:   true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := newParams()
+			ResolveCompat(&tc.compat, nil).ApplyRequest(cfg, 0, "high")
+
+			body := requestBody(t, cfg)
+			kwargs, ok := body["chat_template_kwargs"].(map[string]any)
+			if !ok {
+				t.Fatalf("chat_template_kwargs = %v, want a map", body["chat_template_kwargs"])
+			}
+			got, present := kwargs["preserve_thinking"]
+			if !present {
+				t.Fatalf("preserve_thinking is absent from %v", kwargs)
+			}
+			if got != tc.want {
+				t.Errorf("preserve_thinking = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

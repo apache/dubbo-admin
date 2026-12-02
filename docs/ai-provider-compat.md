@@ -13,7 +13,7 @@ of living in a single line of Go comment.
 ## What reaches the request
 
 `ApplyRequest` is the only place the compat block turns into bytes on the
-wire. It reads four fields:
+wire. It reads these fields:
 
 | Field | What it does |
 | --- | --- |
@@ -21,6 +21,8 @@ wire. It reads four fields:
 | `thinking_budget_field` + `thinking_budget` | Caps thinking tokens under a named key. The cap only travels when a positive number is configured. |
 | `chat_template_key` | The inner key of `chat_template_kwargs` that carries the thinking flag. |
 | `max_tokens_field` | `max_tokens` or `max_completion_tokens`. |
+| `enable_thinking` | When the boolean thinking switch travels. Defaults to `always`, which is the behaviour before this key existed. |
+| `preserve_thinking` | Whether the endpoint keeps the thinking content of an earlier turn in the conversation. Travels inside `chat_template_kwargs`, next to the thinking flag. Defaults to `true`. |
 
 Everything else in `Compat` is **reserved**: parsed and validated, but not
 applied. See [Reserved fields](#reserved-fields).
