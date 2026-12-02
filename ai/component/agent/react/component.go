@@ -22,6 +22,7 @@ import (
 
 	"dubbo-admin-ai/component/hooks"
 	"dubbo-admin-ai/component/memory"
+	"dubbo-admin-ai/component/models"
 	"dubbo-admin-ai/component/tools"
 	"dubbo-admin-ai/runtime"
 	conversationstore "dubbo-admin-ai/store"
@@ -102,7 +103,42 @@ func (a *AgentComponent) Init(rt *runtime.Runtime) error {
 		// become visible to the already initialized Agent.
 		hookManager = component.GetManager()
 	}
-	reactAgent, err := NewReActAgentWithStore(rt.GetGenkitRegistry(), messageStore, &a.spec, toolTimeouts, hookManager, toolRefs)
+	// Resolve the model's endpoint quirks so every call in the loop spells the
+	// request the way that endpoint expects.
+	//
+	// A missing models component is an error rather than a silent fallback to
+	// the conservative defaults. The quirks decide how the request is spelled,
+	// and a request spelled the wrong way is refused by the endpoint in the
+	// middle of a conversation, long after startup — which is exactly the
+	// failure this component exists to prevent. The memory and tools
+	// dependencies are required for the same reason.
+	modelsComp, err := rt.GetComponent("models")
+	if err != nil {
+		return fmt.Errorf("models component not found: %w", err)
+	}
+	mc, ok := modelsComp.(*models.ModelsComponent)
+	if !ok {
+		return fmt.Errorf("invalid models component type")
+	}
+	compat := mc.CompatFor(a.spec.Model)
+	if a.spec.ReasoningEffort != "" && !compat.CarriesReasoningEffort() {
+		// The endpoint receives a switch to turn reasoning on and nothing
+		// more, so the configured level never reaches it and the endpoint
+		// picks its own budget. Saying so at startup is better than leaving
+		// the operator to read the request log and wonder.
+		rt.GetLogger().Warn("The reasoning effort level is not carried by this endpoint; only the thinking switch is sent",
+			"model", a.spec.Model, "thinking_format", string(compat.ThinkingFormat))
+	}
+	if a.spec.ReasoningEffort != "" && compat.DropsSamplingParamsWithReasoning() {
+		// The endpoint refuses the sampling parameters next to a reasoning
+		// effort, so the configured values never reach it. Saying so at
+		// startup is better than letting the operator believe they took
+		// effect.
+		rt.GetLogger().Warn("Temperature and top_p are dropped for this endpoint because it rejects them alongside a reasoning effort",
+			"model", a.spec.Model, "thinking_format", string(compat.ThinkingFormat))
+	}
+
+	reactAgent, err := NewReActAgentWithStore(rt.GetGenkitRegistry(), messageStore, &a.spec, toolTimeouts, hookManager, toolRefs, compat)
 	if err != nil {
 		return fmt.Errorf("failed to create ReAct agent: %w", err)
 	}
