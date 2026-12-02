@@ -501,6 +501,23 @@ type ResolvedCompat struct {
 	BackfillThinkingField                bool
 }
 
+// DropsSamplingParamsWithReasoning reports whether the endpoint refuses the
+// sampling parameters alongside a reasoning request.
+//
+// The OpenAI family rejects a temperature together with a reasoning effort,
+// and OpenRouter normalizes reasoning in the same way, so the two are
+// dropped for those formats. The Qwen and chat-template families accept both
+// — Qwen3 even recommends values for them — so dropping them there would
+// silently discard a setting the operator chose.
+func (r ResolvedCompat) DropsSamplingParamsWithReasoning() bool {
+	switch r.ThinkingFormat {
+	case ThinkingFormatOpenAI, ThinkingFormatOpenRouter:
+		return true
+	default:
+		return false
+	}
+}
+
 // Validate checks the rules that can only be decided on the merged view of a
 // provider block and a model block.
 //

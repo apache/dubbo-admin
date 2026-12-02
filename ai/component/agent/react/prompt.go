@@ -89,9 +89,10 @@ func assembleSystemPrompt(sharedPolicy, phasePolicy string) string {
 //
 // The resolved compat decides how the request is spelled on the wire: which
 // length field carries max_tokens, and whether a thinking switch is sent at
-// all. Sampling parameters are dropped when reasoning is on, because several
-// endpoints reject temperature alongside reasoning_effort and the request
-// would fail outright.
+// all. Sampling parameters are dropped when reasoning is on only for the
+// formats that reject a temperature alongside a reasoning effort; the other
+// formats accept both, and dropping them there would discard a setting the
+// operator chose.
 func buildPrompt(registry *genkit.Genkit, tag, systemPrompt string, spec *AgentSpec, model string, tools []ai.ToolRef, compat models.ResolvedCompat) ai.Prompt {
 	cfg := &openai.ChatCompletionNewParams{
 		Temperature: openai.Float(spec.Temperature),
@@ -101,7 +102,7 @@ func buildPrompt(registry *genkit.Genkit, tag, systemPrompt string, spec *AgentS
 	}
 
 	reasoning := spec.ReasoningEffort != ""
-	if reasoning {
+	if reasoning && compat.DropsSamplingParamsWithReasoning() {
 		cfg.Temperature = param.Opt[float64]{}
 		cfg.TopP = param.Opt[float64]{}
 	}

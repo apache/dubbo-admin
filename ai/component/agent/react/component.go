@@ -121,6 +121,14 @@ func (a *AgentComponent) Init(rt *runtime.Runtime) error {
 		return fmt.Errorf("invalid models component type")
 	}
 	compat := mc.CompatFor(a.spec.Model)
+	if a.spec.ReasoningEffort != "" && compat.DropsSamplingParamsWithReasoning() {
+		// The endpoint refuses the sampling parameters next to a reasoning
+		// effort, so the configured values never reach it. Saying so at
+		// startup is better than letting the operator believe they took
+		// effect.
+		rt.GetLogger().Warn("Temperature and top_p are dropped for this endpoint because it rejects them alongside a reasoning effort",
+			"model", a.spec.Model, "thinking_format", string(compat.ThinkingFormat))
+	}
 
 	reactAgent, err := NewReActAgentWithStore(rt.GetGenkitRegistry(), messageStore, &a.spec, toolTimeouts, hookManager, toolRefs, compat)
 	if err != nil {
