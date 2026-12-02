@@ -205,6 +205,16 @@
           "description": "Whether the endpoint keeps the thinking content of an earlier turn in the conversation. Applied. Travels inside chat_template_kwargs next to the thinking flag, for the templates that carry it. Defaults to true, which is what the request used to send unconditionally.",
           "default": true
         },
+        "enable_thinking": {
+          "type": "string",
+          "description": "When the boolean thinking switch travels. Applied. 'always' sends it on every request, which is what the request used to do, because some endpoints reason by default and only an explicit false suppresses it. 'when_requested' sends it only when the turn asked for reasoning. 'never' leaves the endpoint's own default alone. Has no effect on the formats whose thinking switch is not a boolean.",
+          "enum": [
+            "always",
+            "when_requested",
+            "never"
+          ],
+          "default": "always"
+        },
         "thinking_field": {
           "type": "string",
           "description": "Reserved: not applied to the request yet. Reading thinking content back out of a response is not wired up, because genkit's compat_oai plugin maps only the content and the tool calls. Configuring it is rejected at startup."

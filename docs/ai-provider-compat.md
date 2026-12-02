@@ -24,6 +24,29 @@ wire. It reads these fields:
 | `enable_thinking` | When the boolean thinking switch travels. Defaults to `always`, which is the behaviour before this key existed. |
 | `preserve_thinking` | Whether the endpoint keeps the thinking content of an earlier turn in the conversation. Travels inside `chat_template_kwargs`, next to the thinking flag. Defaults to `true`. |
 
+## When the thinking switch travels
+
+The formats whose thinking switch is a boolean — `qwen`, `qwen-chat-template`,
+`chat-template` — send it on every request, whatever the turn asked for. The
+reason is in [What was measured](#what-was-measured): some endpoints reason by
+default, and only an explicit `false` suppresses it.
+
+That leaves no way to talk to a pure reasoning model, which may refuse a
+request carrying the switch. `enable_thinking` makes the choice explicit:
+
+| Value | The switch travels |
+| --- | --- |
+| `always` | On every request. The default, and the behaviour before this key existed. |
+| `when_requested` | Only when the turn asked for reasoning. Otherwise the endpoint's own default applies. |
+| `never` | Never. The endpoint decides on its own whether to reason. |
+
+The setting has no effect on `openai`, `openrouter`, `deepseek` and
+`string-thinking`: their thinking switch is not a boolean, and `deepseek`
+sends `thinking:{type}` rather than a flag.
+
+The default is unchanged, so a configuration that does not mention the key
+behaves exactly as it did before.
+
 Everything else in `Compat` is **reserved**: parsed and validated, but not
 applied. See [Reserved fields](#reserved-fields).
 

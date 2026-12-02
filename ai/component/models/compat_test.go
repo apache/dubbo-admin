@@ -810,3 +810,123 @@ func TestApplyRequest_PreserveThinkingIsConfigurable(t *testing.T) {
 		})
 	}
 }
+
+// The boolean thinking switch has to travel even when no reasoning was
+// requested, because some endpoints reason by default and only an explicit
+// false suppresses it.
+//
+// That left no way to talk to a pure reasoning model, which may refuse a
+// request carrying the switch, so the setting makes the choice explicit.
+func TestApplyRequest_EnableThinkingIsConfigurable(t *testing.T) {
+	tests := []struct {
+		name      string
+		mode      EnableThinkingMode
+		effort    string
+		wantKey   string
+		wantValue any
+	}{
+		{
+			name:      "always sends the switch when no reasoning was asked for",
+			mode:      EnableThinkingAlways,
+			effort:    "",
+			wantKey:   "enable_thinking",
+			wantValue: false,
+		},
+		{
+			name:      "always sends the switch when reasoning was asked for",
+			mode:      EnableThinkingAlways,
+			effort:    "high",
+			wantKey:   "enable_thinking",
+			wantValue: true,
+		},
+		{
+			name:   "when_requested leaves the default alone when no reasoning was asked for",
+			mode:   EnableThinkingWhenRequested,
+			effort: "",
+		},
+		{
+			name:      "when_requested still sends the switch when reasoning was asked for",
+			mode:      EnableThinkingWhenRequested,
+			effort:    "high",
+			wantKey:   "enable_thinking",
+			wantValue: true,
+		},
+		{
+			name:   "never leaves the endpoint's default alone",
+			mode:   EnableThinkingNever,
+			effort: "high",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			compat := Compat{ThinkingFormat: ThinkingFormatQwen, EnableThinking: tc.mode}
+			cfg := newParams()
+			ResolveCompat(&compat, nil).ApplyRequest(cfg, 0, tc.effort)
+
+			body := requestBody(t, cfg)
+			if tc.wantKey == "" {
+				if value, present := body["enable_thinking"]; present {
+					t.Errorf("enable_thinking = %v, want it to be absent", value)
+				}
+				return
+			}
+			got, present := body[tc.wantKey]
+			if !present {
+				t.Fatalf("expected key %q in %v", tc.wantKey, body)
+			}
+			if !jsonEqual(got, tc.wantValue) {
+				t.Errorf("key %q = %#v, want %#v", tc.wantKey, got, tc.wantValue)
+			}
+		})
+	}
+}
+
+// The setting reaches the templates that carry the flag inside
+// chat_template_kwargs as well.
+func TestApplyRequest_EnableThinkingReachesTheChatTemplateFormats(t *testing.T) {
+	t.Run("when_requested leaves the flag out of a turn without reasoning", func(t *testing.T) {
+		compat := Compat{
+			ThinkingFormat: ThinkingFormatQwenChatTemplate,
+			EnableThinking: EnableThinkingWhenRequested,
+		}
+		cfg := newParams()
+		ResolveCompat(&compat, nil).ApplyRequest(cfg, 0, "")
+
+		body := requestBody(t, cfg)
+		if _, present := body["chat_template_kwargs"]; present {
+			t.Errorf("chat_template_kwargs = %v, want it to be absent", body["chat_template_kwargs"])
+		}
+	})
+
+	t.Run("when_requested still sends the flag of a turn with reasoning", func(t *testing.T) {
+		compat := Compat{
+			ThinkingFormat: ThinkingFormatQwenChatTemplate,
+			EnableThinking: EnableThinkingWhenRequested,
+		}
+		cfg := newParams()
+		ResolveCompat(&compat, nil).ApplyRequest(cfg, 0, "high")
+
+		body := requestBody(t, cfg)
+		kwargs, ok := body["chat_template_kwargs"].(map[string]any)
+		if !ok {
+			t.Fatalf("chat_template_kwargs = %v, want a map", body["chat_template_kwargs"])
+		}
+		if kwargs["enable_thinking"] != true {
+			t.Errorf("enable_thinking = %v, want true", kwargs["enable_thinking"])
+		}
+	})
+}
+
+// An unknown value of the setting is refused at startup rather than
+// silently ignored.
+func TestValidate_RejectsAnUnknownEnableThinkingMode(t *testing.T) {
+	compat := Compat{EnableThinking: "sometimes"}
+	err := compat.Validate("dashscope")
+	if err == nil {
+		t.Fatal("Validate() accepted an unknown enable_thinking value")
+	}
+	if !contains(err.Error(), "unknown enable_thinking") {
+		t.Errorf("Validate() error = %v, want it to mention enable_thinking", err)
+	}
+}

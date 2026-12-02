@@ -207,7 +207,7 @@ func TestCompatSchemaAcceptsTheAppliedFields(t *testing.T) {
 	t.Setenv("SCHEMA_DIR", schemaDir)
 
 	if _, err := config.NewLoader("config.yaml").LoadComponent(
-		"testdata/preserve_thinking.yaml"); err != nil {
+		"testdata/applied_compat_fields.yaml"); err != nil {
 		t.Fatalf("the loader rejected a declared compat key: %v", err)
 	}
 }

@@ -51,6 +51,25 @@ const (
 	ThinkingFormatString ThinkingFormat = "string-thinking"
 )
 
+// EnableThinkingMode controls when the boolean thinking switch travels.
+type EnableThinkingMode string
+
+const (
+	// EnableThinkingAlways sends the switch on every request, whatever the
+	// turn asked for. The default, and the behaviour before the setting
+	// existed.
+	//
+	// Some endpoints reason by default and only an explicit false suppresses
+	// it, so the switch has to travel even when no reasoning was requested.
+	EnableThinkingAlways EnableThinkingMode = "always"
+	// EnableThinkingWhenRequested sends the switch only when the turn asked
+	// for reasoning, and leaves the endpoint's own default alone otherwise.
+	EnableThinkingWhenRequested EnableThinkingMode = "when_requested"
+	// EnableThinkingNever never sends the switch, so the endpoint decides on
+	// its own whether to reason.
+	EnableThinkingNever EnableThinkingMode = "never"
+)
+
 // SendBackThinkingMode controls how thinking content is replayed on later
 // turns of a multi-turn tool-calling conversation.
 type SendBackThinkingMode string
@@ -163,6 +182,20 @@ type Compat struct {
 	// the thinking content once the turn is over, which some deployments
 	// want because the content never leaves the endpoint. Applied.
 	PreserveThinking *bool `yaml:"preserve_thinking,omitempty"`
+
+	// EnableThinking controls when the boolean thinking switch travels.
+	// Unset behaves as EnableThinkingAlways.
+	//
+	// The switch has to be sent even when no reasoning was requested, because
+	// some endpoints reason by default and only an explicit false suppresses
+	// it. That is a problem for a pure reasoning model, which may refuse a
+	// request carrying the switch, and there was no way to turn it off.
+	//
+	// "always" keeps that behaviour, "when_requested" sends the switch only
+	// when the turn asked for reasoning, and "never" leaves the endpoint's
+	// own default alone. The setting has no effect on the formats whose
+	// thinking switch is not a boolean. Applied.
+	EnableThinking EnableThinkingMode `yaml:"enable_thinking,omitempty"`
 
 	// --- reserved fields ---
 	//
@@ -414,6 +447,14 @@ func (c *Compat) Validate(providerName string) error {
 			providerName, c.MaxTokensField)
 	}
 
+	switch c.EnableThinking {
+	case "", EnableThinkingAlways, EnableThinkingWhenRequested, EnableThinkingNever:
+	default:
+		return fmt.Errorf(
+			"provider %q: unknown enable_thinking %q; valid values are always, when_requested, never",
+			providerName, c.EnableThinking)
+	}
+
 	if c.ThinkingBudgetField != "" && !containsString(ValidThinkingBudgetFields, c.ThinkingBudgetField) {
 		return fmt.Errorf(
 			"provider %q: unknown thinking_budget_field %q; valid values are %v "+
@@ -470,6 +511,7 @@ func (c *Compat) Resolved() ResolvedCompat {
 		ThinkingBudget:                       c.ThinkingBudget,
 		ChatTemplateKey:                      c.effectiveChatTemplateKey(),
 		PreserveThinking:                     boolValueOr(c.PreserveThinking, true),
+		EnableThinking:                       c.effectiveEnableThinking(),
 		ThinkingField:                        c.ThinkingField,
 		SendBackThinking:                     c.effectiveSendBackThinking(),
 		ThinkingTags:                         c.effectiveThinkingTags(),
@@ -498,6 +540,7 @@ type ResolvedCompat struct {
 	ThinkingBudget                       int
 	ChatTemplateKey                      string
 	PreserveThinking                     bool
+	EnableThinking                       EnableThinkingMode
 	ThinkingField                        string
 	SendBackThinking                     SendBackThinkingMode
 	ThinkingTags                         [2]string
@@ -510,6 +553,24 @@ type ResolvedCompat struct {
 	RequiresToolResultName               bool
 	RequiresAssistantAfterToolResult     bool
 	BackfillThinkingField                bool
+}
+
+// sendsThinkingSwitch reports whether the boolean thinking switch belongs in
+// the request.
+//
+// The switch is what turns reasoning on and off for the formats that spell
+// it as a boolean. It also suppresses the reasoning an endpoint does by
+// default, which is why it travels even when the turn asked for no
+// reasoning — unless the operator says otherwise.
+func (r ResolvedCompat) sendsThinkingSwitch(requested bool) bool {
+	switch r.EnableThinking {
+	case EnableThinkingNever:
+		return false
+	case EnableThinkingWhenRequested:
+		return requested
+	default:
+		return true
+	}
 }
 
 // DropsSamplingParamsWithReasoning reports whether the endpoint refuses the
@@ -680,6 +741,16 @@ func (c *Compat) effectiveThinkingTags() [2]string {
 // is the default there. The generic chat-template format has no safe default
 // — vLLM serves model families that disagree on the name — so Validate
 // insists the operator picks one.
+// effectiveEnableThinking returns the configured thinking switch behaviour. An
+// unset value defaults to EnableThinkingAlways, which is the behaviour the
+// request path had before the setting existed.
+func (c *Compat) effectiveEnableThinking() EnableThinkingMode {
+	if c.EnableThinking == "" {
+		return EnableThinkingAlways
+	}
+	return c.EnableThinking
+}
+
 func (c *Compat) effectiveChatTemplateKey() string {
 	if c.ChatTemplateKey != "" {
 		return c.ChatTemplateKey
@@ -755,17 +826,21 @@ func (r ResolvedCompat) ApplyRequest(cfg *openai.ChatCompletionNewParams, maxTok
 	if thinking {
 		switch r.ThinkingFormat {
 		case ThinkingFormatQwen:
-			extra["enable_thinking"] = true
+			if r.sendsThinkingSwitch(true) {
+				extra["enable_thinking"] = true
+			}
 		case ThinkingFormatQwenChatTemplate:
-			extra["chat_template_kwargs"] = map[string]any{
-				r.ChatTemplateKey:   true,
-				"preserve_thinking": r.PreserveThinking,
+			if r.sendsThinkingSwitch(true) {
+				extra["chat_template_kwargs"] = map[string]any{
+					r.ChatTemplateKey:   true,
+					"preserve_thinking": r.PreserveThinking,
+				}
 			}
 		case ThinkingFormatChatTemplate:
 			// vLLM keys the flag per model family, so the inner key has to be
 			// configurable rather than hardcoded; Validate insists that the
 			// operator picks one for this format.
-			if r.ChatTemplateKey != "" {
+			if r.ChatTemplateKey != "" && r.sendsThinkingSwitch(true) {
 				extra["chat_template_kwargs"] = map[string]any{
 					r.ChatTemplateKey: true,
 				}
@@ -782,14 +857,18 @@ func (r ResolvedCompat) ApplyRequest(cfg *openai.ChatCompletionNewParams, maxTok
 	} else {
 		switch r.ThinkingFormat {
 		case ThinkingFormatQwen:
-			extra["enable_thinking"] = false
+			if r.sendsThinkingSwitch(false) {
+				extra["enable_thinking"] = false
+			}
 		case ThinkingFormatQwenChatTemplate:
-			extra["chat_template_kwargs"] = map[string]any{
-				r.ChatTemplateKey:   false,
-				"preserve_thinking": r.PreserveThinking,
+			if r.sendsThinkingSwitch(false) {
+				extra["chat_template_kwargs"] = map[string]any{
+					r.ChatTemplateKey:   false,
+					"preserve_thinking": r.PreserveThinking,
+				}
 			}
 		case ThinkingFormatChatTemplate:
-			if r.ChatTemplateKey != "" {
+			if r.ChatTemplateKey != "" && r.sendsThinkingSwitch(false) {
 				extra["chat_template_kwargs"] = map[string]any{r.ChatTemplateKey: false}
 			}
 		case ThinkingFormatDeepSeek:
