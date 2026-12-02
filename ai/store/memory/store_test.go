@@ -296,3 +296,43 @@ func TestCleanupJobProjectsEarliestArtifactRetry(t *testing.T) {
 		t.Fatalf("NextRetryAt after deleting artifact-a = %v, want %v", job.NextRetryAt, wantB)
 	}
 }
+
+func TestBlockedCleanupPreservesCleanupJobFailure(t *testing.T) {
+	store := NewMemoryStore()
+	ctx := context.Background()
+	access := security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "owner", AuthMethod: security.AuthMethodStatic})
+	now := time.Now()
+	session := &conversationstore.Session{ID: "blocked-job", TenantID: "tenant", OwnerID: "owner", Version: 1, CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}
+	if err := store.Create(ctx, access, session); err != nil {
+		t.Fatal(err)
+	}
+	canonicalID := "session:" + session.ID
+	artifact := conversationstore.DerivedArtifact{ID: "blocked-job-artifact", TenantID: "tenant", CanonicalSourceID: canonicalID, Kind: "test", Locator: "test://artifact"}
+	if err := store.RegisterDerivedArtifact(ctx, security.SystemAccessContext(), artifact); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Delete(ctx, access, session.ID); err != nil {
+		t.Fatal(err)
+	}
+	// The first scan blocks on the artifact. It must leave the job's failure
+	// state to the artifact cleanup path.
+	if cleaned, err := store.DeleteExpired(ctx, security.SystemAccessContext(), now.Add(time.Second), 10); err != nil || cleaned != 0 {
+		t.Fatalf("blocked DeleteExpired() = %d, %v; want 0, nil", cleaned, err)
+	}
+	if job := store.cleanupJobs[canonicalID]; job.Attempts != 0 || job.LastErrorCode != "" {
+		t.Fatalf("blocked sweep mutated cleanup job before artifact failure: %+v", job)
+	}
+
+	failedAt := now.Add(2 * time.Second)
+	if err := store.MarkDerivedArtifactCleanupFailed(ctx, security.SystemAccessContext(), artifact.ID, "CLEANUP_FAILED", failedAt); err != nil {
+		t.Fatal(err)
+	}
+	// Still inside the artifact backoff: the scan must not overwrite the real
+	// failure code or count a retry that never ran.
+	if _, err := store.DeleteExpired(ctx, security.SystemAccessContext(), failedAt.Add(30*time.Second), 10); err != nil {
+		t.Fatal(err)
+	}
+	if job := store.cleanupJobs[canonicalID]; job.Attempts != 1 || job.LastErrorCode != "CLEANUP_FAILED" {
+		t.Fatalf("cleanup job after blocked retry = %+v, want attempts=1 code=CLEANUP_FAILED", job)
+	}
+}

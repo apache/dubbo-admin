@@ -185,3 +185,44 @@ func TestCleanupWorkerDispatchesAndReconcilesDerivedArtifact(t *testing.T) {
 		})
 	}
 }
+
+type failingCleanupMarkStore struct {
+	conversationstore.BackendStore
+}
+
+func (failingCleanupMarkStore) MarkDerivedArtifactCleanupFailed(context.Context, security.AccessContext, string, string, time.Time) error {
+	return errors.New("mark cleanup failure")
+}
+
+func TestCleanupArtifactCursorStaysPutWhenMarkingFails(t *testing.T) {
+	backend := memorystore.NewMemoryStore()
+	component := &MemoryComponent{
+		store:           failingCleanupMarkStore{BackendStore: backend},
+		rt:              runtime.NewRuntime(),
+		cleanupHandlers: make(map[string]conversationstore.DerivedArtifactCleanupHandler),
+	}
+	ctx := context.Background()
+	access := security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "owner", AuthMethod: security.AuthMethodStatic})
+	now := time.Now()
+	for _, id := range []string{"cursor-mark-a", "cursor-mark-b"} {
+		session := &conversationstore.Session{ID: id, TenantID: "tenant", OwnerID: "owner", Version: 1, CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}
+		if err := backend.Create(ctx, access, session); err != nil {
+			t.Fatal(err)
+		}
+		artifact := conversationstore.DerivedArtifact{ID: "artifact-" + id, TenantID: "tenant", CanonicalSourceID: "session:" + id, Kind: "test", Locator: "test://" + id}
+		if err := backend.RegisterDerivedArtifact(ctx, security.SystemAccessContext(), artifact); err != nil {
+			t.Fatal(err)
+		}
+		if err := backend.Delete(ctx, access, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A batch size of one makes the artifact page full, so the store returns a
+	// valid next cursor. Marking the first artifact fails, aborting the sweep.
+	if _, err := component.runCleanupOnce(ctx, now.Add(time.Second), 1); err == nil {
+		t.Fatal("runCleanupOnce() error = nil, want the mark failure")
+	}
+	if component.cleanupArtifactCursor.Valid {
+		t.Fatalf("artifact cursor advanced past an aborted page: %#v", component.cleanupArtifactCursor)
+	}
+}

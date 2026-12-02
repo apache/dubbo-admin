@@ -48,6 +48,10 @@
         "features": {
           "type": "object",
           "additionalProperties": false,
+          "default": {
+            "usage_persistence": true,
+            "audit_events": true
+          },
           "properties": {
             "usage_persistence": {
               "type": "boolean",

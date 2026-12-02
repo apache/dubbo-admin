@@ -252,3 +252,54 @@ func TestMigrateRollsBackUsageBackfillMarkerOnFailure(t *testing.T) {
 	}
 	assertUsageBackfillMarkerCount(t, db, 1)
 }
+
+func TestMigrateBackfillsSummaryUsageAfterV1(t *testing.T) {
+	db := openCleanupTestDB(t)
+	now := time.Now()
+	expiresAt := now.Add(time.Hour)
+	if err := db.Create(&SessionModel{
+		ID: "summary-backfill", TenantID: "tenant", OwnerID: "owner", Version: 1,
+		CreatedAt: now, UpdatedAt: now, ExpiresAt: &expiresAt, Status: conversationstore.SessionStatusActive,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	toolPayload := []byte("tool")
+	if err := db.Create(&ToolBatchModel{
+		ID: "summary-tool", SessionID: "summary-backfill", TurnID: 1, Sequence: 1, Version: 1,
+		Payload: toolPayload, SummaryCheckedRule: "rule",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	summaryPayload := []byte("summary")
+	if err := db.Create(&SummaryModel{SessionID: "summary-backfill", Version: 1, Payload: summaryPayload}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&SchemaMigrationModel{Name: "backfill_conversation_usage_v1", AppliedAt: now}).Error; err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewGormStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	wantBytes := int64(len(toolPayload)+len(summaryPayload)) + conversationstore.SummaryInspectionBytes
+	var session SessionModel
+	if err := db.First(&session, "id = ?", "summary-backfill").Error; err != nil {
+		t.Fatal(err)
+	}
+	if session.StoredBytes != wantBytes {
+		t.Fatalf("stored_bytes = %d, want %d", session.StoredBytes, wantBytes)
+	}
+	var usage TenantUsageModel
+	if err := db.First(&usage, "tenant_id = ?", "tenant").Error; err != nil {
+		t.Fatal(err)
+	}
+	if usage.SessionCount != 1 || usage.StoredBytes != wantBytes {
+		t.Fatalf("tenant usage = %+v, want one Session and %d bytes", usage, wantBytes)
+	}
+	assertUsageBackfillMarkerCount(t, db, 1)
+}

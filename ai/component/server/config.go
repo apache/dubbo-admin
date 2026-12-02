@@ -19,6 +19,7 @@ package server
 
 import (
 	"dubbo-admin-ai/config"
+	"dubbo-admin-ai/security"
 	"fmt"
 	"net/url"
 	"strings"
@@ -46,16 +47,16 @@ func (a AuthSpec) Validate() error {
 	}
 	parsed, err := url.Parse(a.JWKSURL)
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return fmt.Errorf("auth jwks_url must be a valid HTTP or HTTPS URL")
+		return fmt.Errorf("%w: auth jwks_url must be a valid HTTP or HTTPS URL", security.ErrAuthMisconfigured)
 	}
 	if strings.TrimSpace(a.Issuer) == "" {
-		return fmt.Errorf("auth issuer is required")
+		return fmt.Errorf("%w: auth issuer is required", security.ErrAuthMisconfigured)
 	}
 	if strings.TrimSpace(a.Audience) == "" {
-		return fmt.Errorf("auth audience is required")
+		return fmt.Errorf("%w: auth audience is required", security.ErrAuthMisconfigured)
 	}
 	if strings.TrimSpace(a.TenantID) == "" {
-		return fmt.Errorf("auth tenant_id is required")
+		return fmt.Errorf("%w: auth tenant_id is required", security.ErrAuthMisconfigured)
 	}
 	return nil
 }

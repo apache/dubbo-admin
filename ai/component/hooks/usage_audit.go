@@ -3,6 +3,7 @@ package hooks
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"time"
 
 	"dubbo-admin-ai/security"
@@ -120,7 +121,11 @@ func newUsageAuditRecord(state State, options UsageAuditOptions, access security
 		record.audit = &conversationstore.AuditEvent{ID: uuid.NewString(), SchemaVersion: options.SchemaVersion, TenantID: access.Subject.TenantID, UserID: access.Subject.UserID, SessionID: state.SessionID, InteractionID: state.InteractionID, CallID: state.CallID, ToolCallID: conversationstore.FingerprintToolCallID(state.InteractionID, state.ToolCallID), EventType: string(state.Event), Status: status, ReasonCode: state.ReasonCode(), PolicyVersion: options.PolicyVersion, ComponentVersion: options.ComponentVersion, CreatedAt: now}
 	}
 	if options.UsagePersistence && state.Event == EventModelCallEnd {
-		usage := conversationstore.UsageEvent{ID: uuid.NewString(), SchemaVersion: options.SchemaVersion, TenantID: access.Subject.TenantID, UserID: access.Subject.UserID, SessionID: state.SessionID, InteractionID: state.InteractionID, CallID: state.CallID, CallType: conversationstore.UsageCallModel, Model: state.Model, PolicyVersion: options.PolicyVersion, AmountSource: conversationstore.UsageAmountUnknown, CostStatus: conversationstore.UsageCostUnknown, Status: status, ReasonCode: state.ReasonCode(), CreatedAt: now}
+		provider := ""
+		if name, _, ok := strings.Cut(state.Model, "/"); ok {
+			provider = name
+		}
+		usage := conversationstore.UsageEvent{ID: uuid.NewString(), SchemaVersion: options.SchemaVersion, TenantID: access.Subject.TenantID, UserID: access.Subject.UserID, SessionID: state.SessionID, InteractionID: state.InteractionID, CallID: state.CallID, CallType: conversationstore.UsageCallModel, Provider: provider, Model: state.Model, PolicyVersion: options.PolicyVersion, AmountSource: conversationstore.UsageAmountUnknown, CostStatus: conversationstore.UsageCostUnknown, Status: status, ReasonCode: state.ReasonCode(), CreatedAt: now}
 		if state.CallType != "" {
 			usage.CallType = state.CallType
 		}
