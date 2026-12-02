@@ -114,7 +114,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch, onMounted, nextTick } from 'vue'
+import { computed, ref, shallowRef, watch, onMounted, nextTick } from 'vue'
 import { message } from 'ant-design-vue'
 import MarkdownIt from 'markdown-it'
 import hljs from 'highlight.js'
@@ -122,6 +122,7 @@ import 'highlight.js/styles/github.css' // 使用 GitHub 风格的代码高亮�
 import MessageList from './MessageList.vue'
 import ChatInput from './ChatInput.vue'
 import SessionHistoryModal from './SessionHistoryModal.vue'
+import { generateIdempotencyKey } from '@/utils/IdempotencyUtil'
 import {
   DEFAULT_AI_CHAT_LABELS,
   type AIChatLabels,
@@ -162,6 +163,7 @@ const props = withDefaults(
   defineProps<{
     open?: boolean
     service: ChatService<unknown>
+    // Must return JSON-serializable data; the drawer snapshots it for retries.
     collectContext?: () => unknown
     labels?: Partial<AIChatLabels>
     suggestions?: ChatSuggestion[]
@@ -200,7 +202,18 @@ const sessions = ref<Session[]>([])
 const historyModalVisible = ref(false)
 
 const lastUserMessage = ref<string>('') // 保存最后一次用户消息用于重试
+const lastRequestContext = shallowRef<unknown>()
+const lastIdempotencyKey = ref('')
 const usageInfo = ref<any>(null) // 保存使用情况信息
+
+// Clear retry state whenever the active conversation changes. Otherwise a stale
+// message, context snapshot, or idempotency key could be replayed into a
+// different Session.
+function resetRetryState() {
+  lastUserMessage.value = ''
+  lastRequestContext.value = undefined
+  lastIdempotencyKey.value = ''
+}
 
 // 子组件引用
 const messageListRef = ref<InstanceType<typeof MessageList> | null>(null)
@@ -300,6 +313,7 @@ async function deleteSession(sessionId: string) {
     if (currentSessionId.value === sessionId) {
       currentSessionId.value = ''
       messages.value = []
+      resetRetryState()
     }
     await fetchSessions()
     message.success(resolvedLabels.value.sessionDeleted)
@@ -322,32 +336,63 @@ async function retryLastMessage() {
     return
   }
 
-  // 删除最后的错误消息，如果有的话
-  if (messages.value.length > 0 && messages.value[messages.value.length - 1].type === 'error') {
-    messages.value.pop()
+  // Reuse the original user-message node and discard its prior assistant/error
+  // nodes. The retry keeps the same idempotency key but must not duplicate UI.
+  const userIndex = [...messages.value].map((item) => item.role).lastIndexOf('user')
+  if (userIndex >= 0) {
+    messages.value = messages.value.slice(0, userIndex + 1)
+  } else {
+    // Session creation can fail before any user node was rendered. Drop the
+    // trailing error bubbles so the retry does not stack another one.
+    while (messages.value[messages.value.length - 1]?.type === 'error') {
+      messages.value.pop()
+    }
   }
 
-  // 重新发送上一条消息
-  if (chatInputRef.value) {
-    chatInputRef.value.inputMessage = lastUserMessage.value
-  }
-  await sendMessage()
+  // Pass the text explicitly. Writing it into the composer would overwrite a
+  // draft the user is still editing.
+  await sendMessage({ retry: true, message: lastUserMessage.value })
+}
+
+interface SendOptions {
+  retry?: boolean
+  message?: string
 }
 
 // 发送消息并接收流式响应
-async function sendMessage() {
+async function sendMessage(options: SendOptions = {}) {
+  const isRetry = options.retry === true
   // 获取输入消息
-  let inputMsg = ''
-  if (chatInputRef.value) {
-    inputMsg = chatInputRef.value.inputMessage
-  }
+  const inputMsg = isRetry ? options.message ?? '' : chatInputRef.value?.inputMessage ?? ''
 
   if (!inputMsg.trim() || isLoading.value) return
 
-  const context = props.collectContext?.()
+  // Snapshot the JSON payload once so later page-state mutations cannot change
+  // the request associated with the same idempotency key. JSON also handles
+  // reactive context objects without passing Vue proxies to structuredClone.
+  let context: unknown
+  try {
+    const collected = isRetry ? lastRequestContext.value : props.collectContext?.()
+    context = isRetry || collected === undefined ? collected : JSON.parse(JSON.stringify(collected))
+  } catch {
+    // The request never produced a reusable identity. Do not let the error
+    // bubble retry the previous conversation's key or message.
+    resetRetryState()
+    addErrorMessage(resolvedLabels.value.requestFailed)
+    return
+  }
+  const idempotencyKey = isRetry ? lastIdempotencyKey.value : generateIdempotencyKey()
+
+  if (!idempotencyKey) {
+    resetRetryState()
+    addErrorMessage(resolvedLabels.value.requestFailed)
+    return
+  }
 
   // 保存最后一条用户消息
   lastUserMessage.value = inputMsg
+  lastRequestContext.value = context
+  lastIdempotencyKey.value = idempotencyKey
 
   // 如果没有当前会话ID，先创建一个新会话
   if (!currentSessionId.value) {
@@ -359,14 +404,26 @@ async function sendMessage() {
     }
   }
 
-  const userMessage: ChatMessage = {
-    id: Date.now().toString(),
-    content: inputMsg,
-    role: 'user',
-    timestamp: Date.now()
+  let userMessage: ChatMessage
+  if (isRetry) {
+    const existing = [...messages.value].reverse().find((item) => item.role === 'user')
+    userMessage = existing || {
+      id: Date.now().toString(),
+      content: inputMsg,
+      role: 'user',
+      timestamp: Date.now()
+    }
+    userMessage.content = inputMsg
+    if (!existing) messages.value.push(userMessage)
+  } else {
+    userMessage = {
+      id: Date.now().toString(),
+      content: inputMsg,
+      role: 'user',
+      timestamp: Date.now()
+    }
+    messages.value.push(userMessage)
   }
-
-  messages.value.push(userMessage)
 
   const aiMessage: ChatMessage = {
     id: (Date.now() + 1).toString(),
@@ -379,8 +436,8 @@ async function sendMessage() {
   isLoading.value = true
   isAiThinking.value = true // 立即设置AI思考状态
 
-  // 清空输入框
-  if (chatInputRef.value) {
+  // 清空输入框（重试时保留用户草稿）
+  if (!isRetry && chatInputRef.value) {
     chatInputRef.value.inputMessage = ''
   }
 
@@ -395,7 +452,8 @@ async function sendMessage() {
     const stream = await props.service.sendChatMessage(
       userMessage.content,
       currentSessionId.value,
-      context
+      context,
+      idempotencyKey
     )
 
     // 处理SSE流
@@ -629,13 +687,16 @@ async function sendMessage() {
 function clearHistory() {
   messages.value = []
   usageInfo.value = null
+  resetRetryState()
   message.success(resolvedLabels.value.historyCleared)
 }
 
 // 处理新对话按钮点击
 async function handleNewChat() {
   // 创建新对话
-  await createNewSession()
+  const sessionId = await createNewSession()
+  if (!sessionId) return
+  resetRetryState()
   // 清空使用情况信息
   usageInfo.value = null
   message.success(resolvedLabels.value.newChatCreated)
@@ -682,6 +743,7 @@ async function loadSession(sessionId: string) {
     if (sessionInfo) {
       currentSessionId.value = sessionId
       messages.value = sessionInfo.messages || []
+      resetRetryState()
       historyModalVisible.value = false
       // 加载会话后滚动到底部
       await scrollToBottom()

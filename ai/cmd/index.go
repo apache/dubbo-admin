@@ -20,9 +20,10 @@ import (
 	compRag "dubbo-admin-ai/component/rag"
 	appconfig "dubbo-admin-ai/config"
 	"dubbo-admin-ai/runtime"
+	"dubbo-admin-ai/security"
 	"flag"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,12 +46,23 @@ type IndexCommand struct {
 func main() {
 	cmd := parseFlags()
 
+	// Install baseline redaction before configuration or indexing errors can
+	// reach stderr. Do not wrap slog.Default().Handler(): it is a
+	// *slog.defaultHandler that calls log.Output, while slog.SetDefault installs
+	// a handlerWriter around the new handler. Reporting a startup error would then
+	// re-acquire the log mutex on the same goroutine and deadlock.
+	slog.SetDefault(slog.New(security.NewRedactingHandler(
+		slog.NewTextHandler(os.Stderr, nil),
+	)))
+
 	if err := validateCommand(cmd); err != nil {
-		log.Fatalf("Validation error: %v", err)
+		slog.Error("Validation error", "error", security.SafeError(err))
+		os.Exit(1)
 	}
 
 	if err := executeIndexing(cmd); err != nil {
-		log.Fatalf("Indexing failed: %v", err)
+		slog.Error("Indexing failed", "error", security.SafeError(err))
+		os.Exit(1)
 	}
 
 	fmt.Println("Indexing completed successfully")
