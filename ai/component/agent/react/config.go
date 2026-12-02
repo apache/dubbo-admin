@@ -81,18 +81,6 @@ func (c *AgentSpec) ApplyDefaults() {
 	}
 }
 
-// reasoningEffortLevels are the abstract effort levels a model config may
-// request.
-//
-// The check is on the spelling of the level and nothing else. Which levels an
-// endpoint accepts is a property of that endpoint, not of this package: an
-// unsupported level is rejected by the endpoint, in the same way an
-// unsupported value of any other kind is.
-//
-// The list itself belongs to the models layer, because that is where the
-// formats that carry a level live.
-var reasoningEffortLevels = models.ReasoningEffortLevels
-
 // Validate validates the configuration.
 func (c *AgentSpec) Validate() error {
 	if c.AgentType == "" {
@@ -123,7 +111,7 @@ func (c *AgentSpec) Validate() error {
 	}
 	if c.ReasoningEffort != "" {
 		known := false
-		for _, level := range reasoningEffortLevels {
+		for _, level := range models.ReasoningEffortLevels {
 			if c.ReasoningEffort == level {
 				known = true
 				break
@@ -131,7 +119,7 @@ func (c *AgentSpec) Validate() error {
 		}
 		if !known {
 			return fmt.Errorf("reasoning_effort must be one of %v or empty to disable, got %q",
-				reasoningEffortLevels, c.ReasoningEffort)
+				models.ReasoningEffortLevels, c.ReasoningEffort)
 		}
 	}
 	// temperature 0 is a valid (deterministic) setting, so the lower bound is

@@ -121,6 +121,14 @@ func (a *AgentComponent) Init(rt *runtime.Runtime) error {
 		return fmt.Errorf("invalid models component type")
 	}
 	compat := mc.CompatFor(a.spec.Model)
+	if a.spec.ReasoningEffort != "" && !compat.CarriesReasoningEffort() {
+		// The endpoint receives a switch to turn reasoning on and nothing
+		// more, so the configured level never reaches it and the endpoint
+		// picks its own budget. Saying so at startup is better than leaving
+		// the operator to read the request log and wonder.
+		rt.GetLogger().Warn("The reasoning effort level is not carried by this endpoint; only the thinking switch is sent",
+			"model", a.spec.Model, "thinking_format", string(compat.ThinkingFormat))
+	}
 	if a.spec.ReasoningEffort != "" && compat.DropsSamplingParamsWithReasoning() {
 		// The endpoint refuses the sampling parameters next to a reasoning
 		// effort, so the configured values never reach it. Saying so at

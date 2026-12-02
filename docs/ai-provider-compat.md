@@ -70,6 +70,21 @@ A field states what the endpoint supports, and its doc comment states what
 happens when it is disabled. It does not state how to achieve it — that is
 the job of `thinking_format`, which is about spelling rather than capability.
 
+The names of the thinking formats mix vendor names and format names: `qwen`,
+`deepseek` and `openrouter` are vendors, `chat-template` and
+`string-thinking` are spellings. Renaming them would break every existing
+configuration, so the names stay and the list below is the reference:
+
+| Format | The switch it sends |
+| --- | --- |
+| `openai` | `reasoning_effort` — carries the level. |
+| `openrouter` | `reasoning:{effort}` — carries the level. |
+| `string-thinking` | `thinking` — carries the level. |
+| `qwen` | `enable_thinking` — a boolean, the level is dropped. |
+| `qwen-chat-template` | `chat_template_kwargs:{enable_thinking,preserve_thinking}` — a boolean. |
+| `chat-template` | `chat_template_kwargs:{<key>}` — a boolean, the key is configurable. |
+| `deepseek` | `thinking:{type}` — a boolean in a different shape. |
+
 Two capabilities that are often confused are therefore two fields:
 `supports_forced_tool_choice` says whether a forced choice is accepted at all,
 and `supports_forced_tool_choice_with_thinking` says whether it is accepted
@@ -98,6 +113,12 @@ Tri-state booleans (`*bool`) make "unset" distinguishable from "explicitly
 false" during the merge. Without that, a model could not turn off a provider
 flag the provider had turned on: `override || base` would treat an explicit
 false as unset.
+
+The one field that cannot be overridden by a model is the thinking budget: a
+model block leaves it alone unless it sets a positive number, so
+`thinking_budget: 0` at the model level does not cancel a cap the provider
+set. Zero means "no cap" in a block of its own, and the cap is only sent when
+it is a positive number, but it cannot be taken away from below.
 
 ## Thinking field probe order
 

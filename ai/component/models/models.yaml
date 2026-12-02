@@ -21,11 +21,11 @@ spec:
         # "max_tokens" is understood by a much wider set of endpoints than
         # "max_completion_tokens".
         max_tokens_field: "max_tokens"
-        # This endpoint reasons by default: measured 2026-10-04, a request
-        # that never mentions thinking still burned 1648 reasoning tokens, and
-        # the answer shares the same max_tokens pool (3000). An uncapped
-        # reasoning-heavy turn can therefore emit neither an answer nor a tool
-        # call, which just spins the next iteration of the agent loop.
+        # This endpoint reasons by default, and the answer shares the same
+        # max_tokens pool as the reasoning. An uncapped reasoning-heavy turn
+        # can therefore emit neither an answer nor a tool call, which just
+        # spins the next iteration of the agent loop. The measurement behind
+        # this is in docs/ai-provider-compat.md#what-was-measured.
         #
         # To bound it, set both keys — the field name says which key carries
         # the cap, the value says how many tokens it may take:

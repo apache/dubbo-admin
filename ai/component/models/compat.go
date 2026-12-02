@@ -555,6 +555,22 @@ type ResolvedCompat struct {
 	BackfillThinkingField                bool
 }
 
+// CarriesReasoningEffort reports whether the endpoint receives the level of
+// the reasoning effort, rather than only a switch to turn reasoning on.
+//
+// The formats whose switch is a boolean — qwen, qwen-chat-template,
+// chat-template, deepseek — receive "thinking on" and nothing more, so the
+// level is dropped on the way out. The endpoint then picks its own budget,
+// which is worth knowing before reading a request log.
+func (r ResolvedCompat) CarriesReasoningEffort() bool {
+	switch r.ThinkingFormat {
+	case ThinkingFormatOpenAI, ThinkingFormatOpenRouter, ThinkingFormatString:
+		return true
+	default:
+		return false
+	}
+}
+
 // sendsThinkingSwitch reports whether the boolean thinking switch belongs in
 // the request.
 //

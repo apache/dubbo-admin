@@ -930,3 +930,29 @@ func TestValidate_RejectsAnUnknownEnableThinkingMode(t *testing.T) {
 		t.Errorf("Validate() error = %v, want it to mention enable_thinking", err)
 	}
 }
+
+// The formats whose thinking switch is a boolean receive "thinking on" and
+// nothing more, so the configured level never reaches them.
+func TestCarriesReasoningEffort(t *testing.T) {
+	tests := []struct {
+		format ThinkingFormat
+		want   bool
+	}{
+		{format: ThinkingFormatOpenAI, want: true},
+		{format: ThinkingFormatOpenRouter, want: true},
+		{format: ThinkingFormatString, want: true},
+		{format: ThinkingFormatQwen, want: false},
+		{format: ThinkingFormatQwenChatTemplate, want: false},
+		{format: ThinkingFormatChatTemplate, want: false},
+		{format: ThinkingFormatDeepSeek, want: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(string(tc.format), func(t *testing.T) {
+			resolved := ResolveCompat(&Compat{ThinkingFormat: tc.format}, nil)
+			if got := resolved.CarriesReasoningEffort(); got != tc.want {
+				t.Errorf("CarriesReasoningEffort() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
