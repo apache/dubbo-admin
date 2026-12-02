@@ -60,6 +60,11 @@ func genAIAssistantMessages(answer string) any {
 }
 
 func convertGenAIMessages(messages []*ai.Message, finishReason string) []genAIMessage {
+	if len(messages) == 0 {
+		// An empty list would be exported as "[]", and a backend reads that
+		// as "there was no conversation". The attribute is left out instead.
+		return nil
+	}
 	converted := make([]genAIMessage, 0, len(messages))
 	for _, message := range messages {
 		if message == nil {

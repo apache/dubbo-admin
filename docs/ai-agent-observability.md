@@ -202,9 +202,9 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
 | **span 事件无法表达 severity** | GenAI 异常事件规范要求 severity 为 WARN(13)，但 OTel Go SDK 的 span 事件结构里没有 severity 字段，且 `trace.EventOption` 无法在包外实现。当前用 span status = Error 兜底。 |
 | **总量口径只有一种** | 规范只定义输入与输出两个 token 属性，总量是两者之和。provider 自报的非规范 `gen_ai.usage.total_tokens` 只保留在单次调用明细里，不参与汇总。 |
 | **成本不在 Admin 侧计算** | Admin 只给出「模型名 + token 数」，成本由企业自己的 API 网关或后端平台核算。 |
-| **内容默认不采集** | 默认两个开关都是 `none`。**看不到**提示词与思考过程是默认行为，不是故障。 |
-| **思考内容目前采不到** | `capture_reasoning` 的策略与转换都在，但**实际模型适配器不产出 reasoning part**：genkit v1.2.0 的 `compat_oai` 插件没有把 OpenAI 兼容响应里的 `reasoning_content` 映射成 `ai.NewReasoningPart`（整个 genkit 只有 `googlegenai` 插件会，而 Admin 这边对 gemini 尚未接通）。所以 `capture_reasoning: full` 目前在生产上没有可采的内容，要等接上这层适配（见第 8 节）。 |
-| **Genkit 自身的 span 不受采集开关约束** | `otel.SetTracerProvider` 让 genkit 与本实现共用同一个导出 provider，而 genkit v1.2.0 的 `core/tracing` 会直接在 span 上写 `genkit:input` / `genkit:output`，不经过 Manager 的采集策略。因此 `capture_content: none` 时，**完整 trace**（含 genkit 的 prompt/model span）里仍可能带用户输入与提示词；本实现自己导出的 span 是干净的。这是 base 分支既有的接线，不是本改动引入的。 |
+| **内容不采集** | `capture_content` 被上游 #1594 的敏感数据边界**固定**为 `none`（schema 里是 `const`，配置成别的值启动即报错），`capture_reasoning` 默认也是 `none`。**看不到**提示词与思考过程是默认行为，不是故障。 |
+| **思考内容由适配层补齐** | genkit v1.2.0 的 `compat_oai` 插件不把 OpenAI 兼容响应的 `reasoning_content` 映射成 `ai.NewReasoningPart`，所以本实现在适配层补上：`ai/component/models/reasoning.go` 的 middleware 读出响应里的 `reasoning_content`，`reasoningModel` 把它作为 reasoning part 追加到消息上，采集策略才有内容可过滤。 |
+| **Genkit 自身的 span 由导出器兜底** | `otel.SetTracerProvider` 让 genkit 与本实现共用同一个导出 provider，而 genkit v1.2.0 的 `core/tracing` 会直接在 span 上写 `genkit:input` / `genkit:output`，不经过 Manager 的采集策略。`ai/component/hooks/exporter.go` 的 `contentScrubbingExporter` 在导出边界上处理这两个属性：内容采集关闭时整个丢弃，开启时按策略过滤 reasoning 部分并按预算截断。 |
 
 ---
 
@@ -213,8 +213,6 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
 - **把 Admin 自身的调用接回 Agent 链路**：MCP Server 侧接收 trace context 并创建 `mcp.server.tools/call` span，让 Agent 的链路覆盖到注册中心访问、配置中心读取等下游操作。
 - **工具返回的敏感内容过滤**：当前工具返回按设计保留上游原文（用户可以直接追问「上一次调用的模型与返回结果」），其中可能携带的业务敏感数据尚无过滤机制，需要按部署场景确定口径。
 - **采样信息透出**：让检索侧能感知当前采样率，避免把「没采到」误判成「没有」。
-- **接上 reasoning part 的来源**：把 provider 响应里的思考字段（如 OpenAI 兼容响应的 `reasoning_content`）适配成 `ai.NewReasoningPart`，`capture_reasoning` 才有内容可采（第 7 节「思考内容目前采不到」）。
-- **统一导出边界**：让 Genkit 自己导出的 span 也受采集开关约束，或隔离它的 telemetry（第 7 节「Genkit 自身的 span 不受采集开关约束」）。
 - **异常事件名的版本跟进**：规范主干已把异常事件拆分，本实现仍用 `6fd0d76` 的那一个；等拆分发布后再升版并重跑对齐检查。
 - **规范版本跟进**：GenAI 规范全部文档处于 Development 状态，本实现钉在 `6fd0d76`；升级规范时需重跑对齐检查。
 
@@ -226,6 +224,8 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
 | --- | --- |
 | `ai/component/hooks/tracing.go` | span 创建、属性、异常事件 |
 | `ai/component/hooks/reasoning.go` | `capture_reasoning` 策略与 reasoning part 的过滤/截断 |
+| `ai/component/hooks/exporter.go` | 导出边界上的 Genkit 内容属性处理 |
+| `ai/component/models/reasoning.go` | provider 响应里的 `reasoning_content` 到 reasoning part 的适配 |
 | `ai/component/hooks/component.go`、`config.go` | 配置项与默认值 |
 | `ai/component/agent/react/hook_content.go` | 模型响应 → GenAI 消息（含 reasoning part）的转换 |
 | `ai/schema/json/hooks.schema.json` | 配置 schema |

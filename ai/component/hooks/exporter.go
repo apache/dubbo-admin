@@ -76,6 +76,16 @@ func (e *contentScrubbingExporter) Shutdown(ctx context.Context) error {
 
 // scrubAttributes applies the capture policy to the Genkit content attributes
 // of a span and leaves every other attribute untouched.
+// truncate shortens a captured Genkit document when the policy asks for a
+// truncated payload. The document is the same one the hook path shortens, so
+// both paths keep the same budget.
+func (e *contentScrubbingExporter) truncate(document string, key string) string {
+	if e.captureContent != CaptureTruncated || len(document) <= truncatedContentLimit {
+		return document
+	}
+	return truncateSemanticJSON(document, key)
+}
+
 func (e *contentScrubbingExporter) scrubAttributes(attrs []attribute.KeyValue) []attribute.KeyValue {
 	scrubbed := make([]attribute.KeyValue, 0, len(attrs))
 	for _, attr := range attrs {
@@ -95,9 +105,9 @@ func (e *contentScrubbingExporter) scrubAttributes(attrs []attribute.KeyValue) [
 		}
 		switch key {
 		case genkitInputAttribute:
-			scrubbed = append(scrubbed, attribute.String(string(attr.Key), scrubGenkitRequest(attr.Value.AsString(), e.captureReasoning)))
+			scrubbed = append(scrubbed, attribute.String(string(attr.Key), e.truncate(scrubGenkitRequest(attr.Value.AsString(), e.captureReasoning), key)))
 		case genkitOutputAttribute:
-			scrubbed = append(scrubbed, attribute.String(string(attr.Key), scrubGenkitResponse(attr.Value.AsString(), e.captureReasoning)))
+			scrubbed = append(scrubbed, attribute.String(string(attr.Key), e.truncate(scrubGenkitResponse(attr.Value.AsString(), e.captureReasoning), key)))
 		}
 	}
 	return scrubbed

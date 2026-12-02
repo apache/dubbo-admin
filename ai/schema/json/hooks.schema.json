@@ -68,7 +68,8 @@
                     "none",
                     "truncated",
                     "full"
-                  ]
+                  ],
+                  "default": "none"
                 }
               }
             }
@@ -164,7 +165,8 @@
             "none",
             "truncated",
             "full"
-          ]
+          ],
+          "default": "none"
         }
       }
     },

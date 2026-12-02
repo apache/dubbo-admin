@@ -69,8 +69,12 @@ func TestGenkitContentAttributesFollowCapturePolicy(t *testing.T) {
 			})))
 			t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
 
-			// The same global wiring the component does.
+			// The same global wiring the component does. The previous provider
+			// is restored afterwards, so the global stays as the other tests
+			// in this package found it.
+			previous := otel.GetTracerProvider()
 			otel.SetTracerProvider(provider)
+			t.Cleanup(func() { otel.SetTracerProvider(previous) })
 
 			g := genkit.Init(context.Background())
 			model := genkit.DefineModel(g, "reviewModel", &ai.ModelOptions{},

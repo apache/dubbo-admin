@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -90,11 +91,13 @@ func captureReasoningMiddleware(req *http.Request, next option.MiddlewareNext) (
 	}
 	body, readErr := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	if readErr != nil {
+		// The transport failed. Handing the half-read body back would hide
+		// the real error behind a JSON parse failure downstream.
+		return nil, fmt.Errorf("read the chat completion response: %w", readErr)
+	}
 	// The body is handed back unchanged: the adapter still has to read it.
 	resp.Body = io.NopCloser(bytes.NewReader(body))
-	if readErr != nil {
-		return resp, nil
-	}
 	for _, content := range reasoningContents(body) {
 		capture.add(content)
 	}
