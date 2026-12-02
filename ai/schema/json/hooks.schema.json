@@ -59,11 +59,7 @@
                 },
                 "capture_content": {
                   "type": "string",
-                  "enum": [
-                    "none",
-                    "truncated",
-                    "full"
-                  ],
+                  "const": "none",
                   "default": "none"
                 },
                 "capture_reasoning": {
@@ -159,11 +155,7 @@
         },
         "capture_content": {
           "type": "string",
-          "enum": [
-            "none",
-            "truncated",
-            "full"
-          ],
+          "const": "none",
           "default": "none"
         },
         "capture_reasoning": {

@@ -20,6 +20,7 @@ package hooks
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -64,7 +65,19 @@ func TestReasoningPolicyLeavesToolArgumentsUntouched(t *testing.T) {
 	})
 
 	exported := exportedAttribute(t, recorder, "gen_ai.tool.call.arguments")
-	if exported != businessArguments {
+	// The snapshot is sanitized before it is exported, and the sanitizer
+	// re-serializes the document, so the arguments are compared by value and
+	// not byte by byte. What matters is that the reasoning part of the
+	// business data survived: the reasoning policy is not applied to the tool
+	// arguments.
+	var got, want any
+	if err := json.Unmarshal([]byte(exported), &got); err != nil {
+		t.Fatalf("the exported tool arguments are not valid JSON: %v", err)
+	}
+	if err := json.Unmarshal([]byte(businessArguments), &want); err != nil {
+		t.Fatalf("the business arguments are not valid JSON: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("tool arguments were rewritten:\n got: %s\nwant: %s", exported, businessArguments)
 	}
 }

@@ -597,8 +597,10 @@ func TestTracingSpecializedEventsKeepSpanOpenUntilEnd(t *testing.T) {
 }
 
 func TestTracingLargeMultibyteContent(t *testing.T) {
-	// Reuse one 10 MiB payload across cases; providers expose it only on demand.
-	const payloadBytes = 10 * 1024 * 1024
+	// Reuse one payload across cases; providers expose it only on demand. The
+	// payload stays below the size the sanitizer inspects, so the truncation
+	// policy is the one that shortens it.
+	const payloadBytes = 512 * 1024
 	payload := strings.Repeat("界🙂", payloadBytes/len("界🙂")+1)
 	for _, tc := range []struct {
 		name    string
@@ -754,6 +756,24 @@ func TestTracingHookOmitsAgentSpanContentWhenCaptureIsNone(t *testing.T) {
 		switch string(attr.Key) {
 		case "gen_ai.input.messages", "gen_ai.output.messages":
 			t.Fatalf("attribute %s leaked under the none policy", attr.Key)
+		}
+	}
+}
+
+func TestStateAttributesSanitizeToolCallIDAndModelNames(t *testing.T) {
+	const secret = "tracing-secret-value"
+
+	toolAttrs := stateAttributes(State{
+		Event: EventToolCallStart, ToolName: "lookup", ToolCallID: "token=" + secret,
+	})
+	assertSpanAttribute(t, toolAttrs, "gen_ai.tool.call.id", "token=[REDACTED]")
+
+	modelAttrs := stateAttributes(State{
+		Event: EventModelCallStart, Model: "provider/sk-" + secret,
+	})
+	for _, attr := range modelAttrs {
+		if attr.Key == "gen_ai.request.model" && strings.Contains(attr.Value.AsString(), secret) {
+			t.Fatalf("model attribute leaked a secret: %q", attr.Value.AsString())
 		}
 	}
 }

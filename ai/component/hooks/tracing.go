@@ -26,6 +26,8 @@ import (
 	"strings"
 	"sync"
 
+	"dubbo-admin-ai/security"
+
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
@@ -60,6 +62,21 @@ const genAIExceptionEvent = "gen_ai.client.operation.exception"
 // instrumentation cannot classify the failure.
 const errorTypeOther = "_OTHER"
 
+// Span names and attributes must stay metadata-only and bounded even when a
+// model supplies the value (for example a tool name).
+const maxSpanStringLen = 128
+
+func safeSpanString(value string) string {
+	if value == "" {
+		return ""
+	}
+	value = security.DefaultSanitizer().SanitizeText(value).Value
+	if runes := []rune(value); len(runes) > maxSpanStringLen {
+		return string(runes[:maxSpanStringLen]) + "..."
+	}
+	return value
+}
+
 func TraceIDFromContext(ctx context.Context) string {
 	spanContext := trace.SpanContextFromContext(ctx)
 	if !spanContext.IsValid() {
@@ -92,6 +109,9 @@ func newTracingHook(tracer trace.Tracer, captureContent string) Hook {
 				trace.WithSpanKind(spanKind(state.Event)),
 				trace.WithAttributes(attrs...),
 			)
+			// The span that starts the operation carries the input of that
+			// operation, so the payload has to be attached here. The events
+			// that close the span attach the output.
 			if span.IsRecording() {
 				span.SetAttributes(contentAttributes(state, captureContent, true)...)
 			}
@@ -109,8 +129,13 @@ func newTracingHook(tracer trace.Tracer, captureContent string) Hook {
 			span.SetAttributes(contentAttributes(state, captureContent, true)...)
 		}
 		if state.Error != "" {
-			span.RecordError(errors.New(state.Error))
-			span.SetStatus(codes.Error, state.Error)
+			// The standard exception event keeps the redacted text: the
+			// baseline policy wants the spans to stay metadata-only. The GenAI
+			// exception event carries the message, because the semantic
+			// conventions ask for it, but sanitized and bounded by the same
+			// sanitizer the other span strings go through.
+			span.RecordError(errors.New("operation failed"))
+			span.SetStatus(codes.Error, "operation failed")
 			recordGenAIException(span, state, exceptions)
 		}
 		switch state.Event {
@@ -187,7 +212,10 @@ func recordGenAIException(span trace.Span, state State, exceptions *exceptionRec
 	}
 	attrs := []attribute.KeyValue{
 		attribute.String("exception.type", exceptionType(state)),
-		attribute.String("exception.message", state.Error),
+		// The message goes through the same sanitizer and the same bound as
+		// the other span strings: the baseline policy keeps the spans free of
+		// secrets, and the semantic conventions only ask for the message.
+		attribute.String("exception.message", safeSpanString(state.Error)),
 	}
 	// exception.stacktrace is deliberately not recorded. The hook only sees
 	// the error message, so a stack captured here would be the hook dispatch
@@ -238,11 +266,11 @@ func spanName(state State) string {
 	case EventIterationStart:
 		return fmt.Sprintf("agent.iteration %d", state.Iteration)
 	case EventStageStart:
-		return "agent.stage " + state.Stage
+		return "agent.stage " + safeSpanString(state.Stage)
 	case EventModelCallStart:
-		return "chat " + modelName(state.Model)
+		return "chat " + safeSpanString(modelName(state.Model))
 	case EventToolCallStart:
-		return "execute_tool " + state.ToolName
+		return "execute_tool " + safeSpanString(state.ToolName)
 	default:
 		return string(state.Event)
 	}
@@ -270,7 +298,7 @@ func stateAttributes(state State) []attribute.KeyValue {
 		attrs = append(attrs, attribute.Int("agent.iteration", state.Iteration))
 	}
 	if state.Stage != "" {
-		attrs = append(attrs, attribute.String("agent.stage", state.Stage))
+		attrs = append(attrs, attribute.String("agent.stage", safeSpanString(state.Stage)))
 	}
 	switch state.Event {
 	case EventInteractionStart, EventInteractionEnd:
@@ -281,10 +309,10 @@ func stateAttributes(state State) []attribute.KeyValue {
 	case EventModelCallStart, EventModelCallEnd:
 		attrs = append(attrs, attribute.String("gen_ai.operation.name", "chat"))
 		if model := modelName(state.Model); model != "" {
-			attrs = append(attrs, attribute.String("gen_ai.request.model", model))
+			attrs = append(attrs, attribute.String("gen_ai.request.model", safeSpanString(model)))
 		}
 		if provider := providerName(state.Model); provider != "" {
-			attrs = append(attrs, attribute.String("gen_ai.provider.name", provider))
+			attrs = append(attrs, attribute.String("gen_ai.provider.name", safeSpanString(provider)))
 		}
 	case EventToolCallStart, EventToolCallEnd:
 		attrs = append(attrs, attribute.String("gen_ai.operation.name", "execute_tool"))
@@ -294,10 +322,10 @@ func stateAttributes(state State) []attribute.KeyValue {
 		// agent identity as well.
 		attrs = append(attrs, attribute.String("gen_ai.agent.name", AgentName))
 		if state.ToolName != "" {
-			attrs = append(attrs, attribute.String("gen_ai.tool.name", state.ToolName))
+			attrs = append(attrs, attribute.String("gen_ai.tool.name", safeSpanString(state.ToolName)))
 		}
 		if state.ToolCallID != "" {
-			attrs = append(attrs, attribute.String("gen_ai.tool.call.id", state.ToolCallID))
+			attrs = append(attrs, attribute.String("gen_ai.tool.call.id", safeSpanString(state.ToolCallID)))
 		}
 	}
 	if state.Degraded {
@@ -307,7 +335,7 @@ func stateAttributes(state State) []attribute.KeyValue {
 		attrs = append(attrs, attribute.Bool("agent.fallback.used", true))
 	}
 	if state.FallbackReason != "" {
-		attrs = append(attrs, attribute.String("agent.fallback.reason", state.FallbackReason))
+		attrs = append(attrs, attribute.String("agent.fallback.reason", safeSpanString(state.FallbackReason)))
 	}
 	switch {
 	case state.ErrorType != "":
