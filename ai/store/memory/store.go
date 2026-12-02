@@ -319,7 +319,7 @@ func (m *MemoryStore) DeleteExpired(ctx context.Context, access security.AccessC
 		if session.Status == conversationstore.SessionStatusActive && !m.isExpired(session, now) {
 			continue
 		}
-		if m.cleanupSessionLocked(candidate.sessionID, now) {
+		if m.cleanupSessionLocked(candidate.sessionID) {
 			deleted++
 		}
 	}
@@ -329,7 +329,7 @@ func (m *MemoryStore) DeleteExpired(ctx context.Context, access security.AccessC
 // cleanupSessionLocked advances one deletable Session toward its terminal
 // state. It reports true only when the Session was fully removed. The caller
 // must hold m.mu.
-func (m *MemoryStore) cleanupSessionLocked(sessionID string, now time.Time) bool {
+func (m *MemoryStore) cleanupSessionLocked(sessionID string) bool {
 	session, ok := m.sessions[sessionID]
 	if !ok || session.Status == conversationstore.SessionStatusDeleted {
 		return false
@@ -348,13 +348,11 @@ func (m *MemoryStore) cleanupSessionLocked(sessionID string, now time.Time) bool
 			break
 		}
 	}
-	job := m.cleanupJobs[canonicalID]
-	job.Attempts++
-	job.UpdatedAt = now
 	if blocked {
-		job.Status = "cleanup_failed"
-		job.LastErrorCode = "HANDLER_REQUIRED"
-		m.cleanupJobs[canonicalID] = job
+		// Artifact cleanup owns the job's failure code and retry accounting.
+		// MarkDerivedArtifactCleanupFailed records the real error; a blocked
+		// sweep must not overwrite it with HANDLER_REQUIRED or count a retry
+		// that never ran.
 		m.sessions[sessionID] = session
 		return false
 	}
@@ -448,7 +446,7 @@ func (m *MemoryStore) DeleteExpiredPage(ctx context.Context, access security.Acc
 		if session.Status == conversationstore.SessionStatusActive && !m.isExpired(session, now) {
 			continue
 		}
-		if m.cleanupSessionLocked(item.id, now) {
+		if m.cleanupSessionLocked(item.id) {
 			deleted++
 		}
 	}

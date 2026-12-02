@@ -74,6 +74,7 @@ type usageAuditWriter struct {
 	// enqueueMu makes the stopped transition an acceptance barrier: after Close
 	// takes it, no sender can leave work behind a worker that has exited.
 	enqueueMu          sync.Mutex
+	space              chan struct{}
 	stopped            atomic.Bool
 	droppedQueueFull   atomic.Uint64
 	droppedStopped     atomic.Uint64
@@ -100,6 +101,7 @@ func newUsageAuditWriter(store conversationstore.UsageAuditStore, logger *slog.L
 		queue:              make(chan usageAuditRecord, queueSize),
 		stop:               make(chan struct{}),
 		done:               make(chan struct{}),
+		space:              make(chan struct{}, 1),
 		persistenceTimeout: usageAuditPersistenceTimeout,
 		shutdownTimeout:    usageAuditShutdownTimeout,
 		workerCtx:          workerCtx,
@@ -143,26 +145,48 @@ func (w *usageAuditWriter) recordDrop(record usageAuditRecord, reason string, co
 }
 
 // Flush blocks until every record enqueued before the call has been processed.
+// Once Close begins, Flush treats the barrier as settled and returns nil
+// early: the bounded shutdown drain, not this barrier, decides the fate of
+// records still queued.
 func (w *usageAuditWriter) Flush(ctx context.Context) error {
 	if w == nil {
 		return nil
 	}
 	w.Start()
 	ack := make(chan struct{})
-	w.enqueueMu.Lock()
-	if w.stopped.Load() {
-		w.enqueueMu.Unlock()
-		return nil
-	}
-	select {
-	case w.queue <- usageAuditRecord{flushed: ack}:
-		w.enqueueMu.Unlock()
-	case <-w.done:
-		w.enqueueMu.Unlock()
-		return nil
-	case <-ctx.Done():
-		w.enqueueMu.Unlock()
-		return ctx.Err()
+	enqueued := false
+	for !enqueued {
+		w.enqueueMu.Lock()
+		if w.stopped.Load() {
+			w.enqueueMu.Unlock()
+			return nil
+		}
+		select {
+		case w.queue <- usageAuditRecord{flushed: ack}:
+			w.enqueueMu.Unlock()
+			enqueued = true
+		case <-w.done:
+			w.enqueueMu.Unlock()
+			return nil
+		default:
+			w.enqueueMu.Unlock()
+		}
+		if !enqueued {
+			// The queue is full. Wait for the worker to free a slot instead of
+			// holding enqueueMu across a blocking send, which would stall the
+			// model/tool Enqueue hot path and delay Close.
+			select {
+			case <-w.space:
+			case <-w.stop:
+				// Close is draining; records enqueued before this call are
+				// covered by its bounded drain.
+				return nil
+			case <-w.done:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 	}
 	select {
 	case <-ack:
@@ -272,6 +296,11 @@ func (w *usageAuditWriter) dropQueuedAtShutdown() {
 }
 
 func (w *usageAuditWriter) handle(record usageAuditRecord, base context.Context) {
+	// Dequeuing freed a queue slot; wake at most one Flush waiter.
+	select {
+	case w.space <- struct{}{}:
+	default:
+	}
 	if record.flushed != nil {
 		close(record.flushed)
 		return

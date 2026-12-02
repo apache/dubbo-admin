@@ -58,6 +58,26 @@ func (r *usageAuditRecorder) RecordAudit(_ context.Context, event conversationst
 	return nil
 }
 
+func TestUsageEventSplitsProviderFromModelName(t *testing.T) {
+	recorder := &usageAuditRecorder{}
+	manager := NewManager(nil)
+	if err := manager.Register(NewUsageAuditRegistration(recorder, nil)); err != nil {
+		t.Fatal(err)
+	}
+	ctx := security.WithAccessContext(context.Background(), security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "user", AuthMethod: security.AuthMethodJWT}))
+	manager.Emit(ctx, State{Event: EventModelCallEnd, InteractionID: "interaction", Model: "fixture/model", EndedAt: time.Now()})
+	manager.Emit(ctx, State{Event: EventModelCallEnd, InteractionID: "interaction", Model: "plain", EndedAt: time.Now()})
+	if len(recorder.usage) != 2 {
+		t.Fatalf("usage records = %d", len(recorder.usage))
+	}
+	if got := recorder.usage[0]; got.Provider != "fixture" || got.Model != "fixture/model" {
+		t.Fatalf("provider/model = %q/%q, want fixture/fixture/model", got.Provider, got.Model)
+	}
+	if got := recorder.usage[1]; got.Provider != "" || got.Model != "plain" {
+		t.Fatalf("provider/model = %q/%q, want empty/plain", got.Provider, got.Model)
+	}
+}
+
 func TestUsageAuditRegistrationRecordsMetadataOnly(t *testing.T) {
 	recorder := &usageAuditRecorder{}
 	manager := NewManager(nil)
@@ -459,6 +479,100 @@ func TestUsageAuditWriterFlushWaitsForQueuedRecords(t *testing.T) {
 		t.Fatalf("audit records = %d after Flush, want 1", len(recorder.audit))
 	}
 	writer.Close()
+}
+
+// ctxBlockingUsageAuditRecorder blocks each write until the test releases it
+// or the write's own context ends, emulating a slow Store that still honors
+// persistence deadlines.
+type ctxBlockingUsageAuditRecorder struct {
+	started     chan struct{}
+	release     chan struct{}
+	startOnce   sync.Once
+	releaseOnce sync.Once
+}
+
+func newCtxBlockingUsageAuditRecorder() *ctxBlockingUsageAuditRecorder {
+	return &ctxBlockingUsageAuditRecorder{started: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (r *ctxBlockingUsageAuditRecorder) Release() {
+	r.releaseOnce.Do(func() { close(r.release) })
+}
+
+func (r *ctxBlockingUsageAuditRecorder) block(ctx context.Context) error {
+	r.startOnce.Do(func() { close(r.started) })
+	select {
+	case <-r.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *ctxBlockingUsageAuditRecorder) RecordUsage(ctx context.Context, _ conversationstore.UsageEvent) error {
+	return r.block(ctx)
+}
+
+func (r *ctxBlockingUsageAuditRecorder) RecordAudit(ctx context.Context, _ conversationstore.AuditEvent) error {
+	return r.block(ctx)
+}
+
+func TestUsageAuditWriterFlushYieldsEnqueueMuWhenQueueIsFull(t *testing.T) {
+	recorder := newCtxBlockingUsageAuditRecorder()
+	writer := newUsageAuditWriter(recorder, nil, 1)
+	writer.shutdownTimeout = 50 * time.Millisecond
+	t.Cleanup(writer.Close)
+	t.Cleanup(recorder.Release)
+	record := newUsageAuditRecord(State{Event: EventInteractionEnd}, UsageAuditOptions{AuditEvents: true}, usageAuditTestAccess())
+
+	writer.Enqueue(record) // worker takes it and blocks in the Store
+	select {
+	case <-recorder.started:
+	case <-time.After(time.Second):
+		t.Fatal("writer never reached the Store")
+	}
+	if !writer.Enqueue(record) { // fills the single queue slot
+		t.Fatal("queue should have one free slot")
+	}
+
+	flushDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		flushDone <- writer.Flush(ctx)
+	}()
+
+	// With the queue full, Flush must wait for space without pinning
+	// enqueueMu: the Enqueue hot path must keep moving and Close must stay
+	// within its shutdown budget instead of stalling behind Flush.
+	enqueueDone := make(chan struct{})
+	go func() {
+		writer.Enqueue(record) // dropped: the queue is still full
+		close(enqueueDone)
+	}()
+	select {
+	case <-enqueueDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Enqueue blocked behind a full-queue Flush")
+	}
+	if dropped := writer.Dropped(); dropped != 1 {
+		t.Fatalf("dropped = %d, want 1", dropped)
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		writer.Close()
+		close(closeDone)
+	}()
+	select {
+	case <-closeDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Close blocked behind a full-queue Flush")
+	}
+	if err := <-flushDone; err != nil {
+		t.Fatalf("Flush after Close: %v", err)
+	}
+	recorder.Release()
 }
 
 func TestUsageAuditWriterRejectsRecordsAfterClose(t *testing.T) {

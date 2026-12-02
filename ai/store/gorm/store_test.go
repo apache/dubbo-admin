@@ -291,6 +291,141 @@ func TestGormStore_MigratesAndAdoptsLegacySessions(t *testing.T) {
 	}
 }
 
+func TestGormStore_AdoptLegacySessionsMigratesTenantUsage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy-usage.db")
+	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AutoMigrate(&legacySessionModel{}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := db.Create(&legacySessionModel{ID: "legacy-usage", CreatedAt: now, UpdatedAt: now, Status: "active"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	store, err := gormstore.NewGormStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate() error = %v", err)
+	}
+	access := testutils.TestAccess()
+
+	// The one-time backfill cannot know the future owning tenant, so it books
+	// the legacy Session under the unowned tenant.
+	var legacyUsage gormstore.TenantUsageModel
+	if err := store.DB().Where("tenant_id = ?", "").First(&legacyUsage).Error; err != nil {
+		t.Fatalf("unowned tenant usage row error = %v", err)
+	}
+	if legacyUsage.SessionCount != 1 {
+		t.Fatalf("unowned tenant session_count = %d, want 1", legacyUsage.SessionCount)
+	}
+
+	adopted, err := store.AdoptLegacySessions(ctx, security.SystemAccessContext(), access.Subject.TenantID, access.Subject.UserID)
+	if err != nil || adopted != 1 {
+		t.Fatalf("AdoptLegacySessions() = %d, %v; want 1, nil", adopted, err)
+	}
+	var targetUsage gormstore.TenantUsageModel
+	if err := store.DB().Where("tenant_id = ?", access.Subject.TenantID).First(&targetUsage).Error; err != nil {
+		t.Fatalf("target tenant usage row error = %v", err)
+	}
+	if targetUsage.SessionCount != 1 {
+		t.Fatalf("target tenant session_count = %d, want 1", targetUsage.SessionCount)
+	}
+	if err := store.DB().Where("tenant_id = ?", "").First(&legacyUsage).Error; err != nil {
+		t.Fatalf("unowned tenant usage row after adoption error = %v", err)
+	}
+	if legacyUsage.SessionCount != 0 {
+		t.Fatalf("unowned tenant session_count after adoption = %d, want 0", legacyUsage.SessionCount)
+	}
+
+	// Writing to an adopted Session must not report quota exhaustion, which is
+	// what happened when the destination usage row was missing.
+	if err := store.AddHistory(ctx, access, "legacy-usage", ai.NewUserTextMessage("hello")); err != nil {
+		t.Fatalf("AddHistory() on adopted Session error = %v", err)
+	}
+	if err := store.DB().Where("tenant_id = ?", access.Subject.TenantID).First(&targetUsage).Error; err != nil {
+		t.Fatal(err)
+	}
+	if targetUsage.StoredBytes == 0 {
+		t.Fatal("target tenant stored_bytes = 0 after writing to an adopted Session")
+	}
+
+	// Adoption is idempotent: a second call claims nothing and moves nothing.
+	if again, err := store.AdoptLegacySessions(ctx, security.SystemAccessContext(), access.Subject.TenantID, access.Subject.UserID); err != nil || again != 0 {
+		t.Fatalf("second AdoptLegacySessions() = %d, %v; want 0, nil", again, err)
+	}
+
+	// Cleanup must release the counters that moved with the Session.
+	if err := store.Delete(ctx, access, "legacy-usage"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.DeleteExpiredPage(ctx, security.SystemAccessContext(), time.Now().Add(time.Second), conversationstore.CleanupCursor{}, 10); err != nil {
+		t.Fatalf("DeleteExpiredPage() error = %v", err)
+	}
+	if err := store.DB().Where("tenant_id = ?", access.Subject.TenantID).First(&targetUsage).Error; err != nil {
+		t.Fatal(err)
+	}
+	if targetUsage.SessionCount != 0 || targetUsage.StoredBytes != 0 {
+		t.Fatalf("target tenant usage after cleanup = %+v, want zero", targetUsage)
+	}
+}
+
+func TestGormStore_BlockedCleanupPreservesCleanupJobFailure(t *testing.T) {
+	store := newSQLiteStore(t, filepath.Join(t.TempDir(), "cleanup-job.db"))
+	ctx := context.Background()
+	access := testutils.TestAccess()
+	now := time.Now()
+	session := &conversationstore.Session{
+		ID: "cleanup-job-blocked", TenantID: access.Subject.TenantID, OwnerID: access.Subject.UserID,
+		Version: 1, CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive,
+	}
+	if err := store.Create(ctx, access, session); err != nil {
+		t.Fatal(err)
+	}
+	artifact := conversationstore.DerivedArtifact{
+		ID: "cleanup-job-artifact", TenantID: access.Subject.TenantID,
+		CanonicalSourceID: "session:" + session.ID, Kind: "test", Locator: "test://artifact",
+	}
+	if err := store.RegisterDerivedArtifact(ctx, security.SystemAccessContext(), artifact); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Delete(ctx, access, session.ID); err != nil {
+		t.Fatal(err)
+	}
+	if cleaned, err := store.DeleteExpired(ctx, security.SystemAccessContext(), now.Add(time.Second), 10); err != nil || cleaned != 0 {
+		t.Fatalf("blocked DeleteExpired() = %d, %v; want 0, nil", cleaned, err)
+	}
+	canonicalID := "session:" + session.ID
+	var job gormstore.CleanupJobModel
+	if err := store.DB().Where("canonical_source_id = ?", canonicalID).First(&job).Error; err != nil {
+		t.Fatal(err)
+	}
+	if job.Attempts != 0 || job.LastErrorCode != "" {
+		t.Fatalf("blocked sweep mutated cleanup job before artifact failure: %+v", job)
+	}
+
+	failedAt := now.Add(2 * time.Second)
+	if err := store.MarkDerivedArtifactCleanupFailed(ctx, security.SystemAccessContext(), artifact.ID, "CLEANUP_FAILED", failedAt); err != nil {
+		t.Fatal(err)
+	}
+	// Still inside the artifact backoff: the scan must not overwrite the real
+	// failure code or count a retry that never ran.
+	if _, err := store.DeleteExpired(ctx, security.SystemAccessContext(), failedAt.Add(30*time.Second), 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DB().Where("canonical_source_id = ?", canonicalID).First(&job).Error; err != nil {
+		t.Fatal(err)
+	}
+	if job.Attempts != 1 || job.LastErrorCode != "CLEANUP_FAILED" {
+		t.Fatalf("cleanup job after blocked retry = %+v, want attempts=1 code=CLEANUP_FAILED", job)
+	}
+}
+
 func TestGormStore_UsesExactIdentityComparison(t *testing.T) {
 	store := newSQLiteStore(t, filepath.Join(t.TempDir(), "identity.db"))
 	now := time.Now()

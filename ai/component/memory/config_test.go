@@ -186,3 +186,12 @@ func assertConfiguredTurnLimit(t *testing.T, store conversationstore.Store, limi
 		t.Fatalf("overflow BeginTurn() error = %v, want ErrTurnLimitReached", err)
 	}
 }
+
+func TestGetLifecyclePolicyFillsZeroDefaults(t *testing.T) {
+	component := &MemoryComponent{spec: MemorySpec{}}
+	policy := component.GetLifecyclePolicy()
+	// runCleanup passes CleanupInterval to time.NewTicker, which panics on zero.
+	if policy.Retention <= 0 || policy.CleanupInterval <= 0 || policy.CleanupBatchSize <= 0 || policy.InteractionLease <= 0 {
+		t.Fatalf("GetLifecyclePolicy() = %+v, want all zero fields defaulted", policy)
+	}
+}

@@ -1156,6 +1156,32 @@ func RunStoreContractTests(t *testing.T, newStore func() conversationstore.Backe
 		}
 	})
 
+	t.Run("empty result completes and replays without byte quota errors", func(t *testing.T) {
+		ctx := context.Background()
+		s := withAccess(newStore())
+		now := time.Now()
+		session := &conversationstore.Session{ID: "empty-result-session", CreatedAt: now, UpdatedAt: now, Status: "active"}
+		if err := s.Create(ctx, session); err != nil {
+			t.Fatalf("Create() error = %v", err)
+		}
+		prepared, err := s.BackendStore.PrepareInteraction(ctx, s.access, session.ID, "empty-result", "empty-result-hash", time.Minute)
+		if err != nil {
+			t.Fatalf("PrepareInteraction() error = %v", err)
+		}
+		// A zero-byte result must not turn into an exhausted byte quota on
+		// dialects that report only changed rows (MySQL).
+		if err := s.BackendStore.CompleteInteraction(ctx, s.access, session.ID, prepared.InteractionID, prepared.TurnID, ""); err != nil {
+			t.Fatalf("CompleteInteraction(empty result) error = %v", err)
+		}
+		replayed, err := s.BackendStore.PrepareInteraction(ctx, s.access, session.ID, "empty-result", "empty-result-hash", time.Minute)
+		if err != nil {
+			t.Fatalf("PrepareInteraction(replay) error = %v", err)
+		}
+		if !replayed.Replayed || replayed.InteractionID != prepared.InteractionID || replayed.Result != "" {
+			t.Fatalf("PrepareInteraction(replay) = %#v", replayed)
+		}
+	})
+
 	t.Run("closed session rejects history writes", func(t *testing.T) {
 		ctx := context.Background()
 		s := withAccess(newStore())
@@ -1377,6 +1403,40 @@ func RunQuotaContractTests(t *testing.T, newStore func(conversationstore.QuotaPo
 			}
 		})
 	}
+
+	t.Run("failing a prepared interaction releases a removed empty turn", func(t *testing.T) {
+		quota := conversationstore.DefaultQuotaPolicy()
+		quota.MaxEventsPerTurn = 1
+		s := withAccess(newStore(quota))
+		ctx := context.Background()
+		now := time.Now()
+		session := &conversationstore.Session{ID: "prepared-abort-session", CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}
+		if err := s.Create(ctx, session); err != nil {
+			t.Fatal(err)
+		}
+		prepared, err := s.BackendStore.PrepareInteraction(ctx, s.access, session.ID, "prepared-abort", "prepared-abort-hash", time.Minute)
+		if err != nil {
+			t.Fatalf("PrepareInteraction() error = %v", err)
+		}
+		// Exceed the per-turn event quota before any message is stored. GORM
+		// removes the now-empty prepared Turn, so the abort must tolerate that
+		// Turn being gone instead of rolling back and leaving the Interaction
+		// running for the whole lease.
+		if err := s.AddHistoryToTurn(ctx, session.ID, prepared.TurnID,
+			ai.NewUserTextMessage("one"), ai.NewUserTextMessage("two")); !errors.Is(err, conversationstore.ErrResourceExhausted) {
+			t.Fatalf("AddHistoryToTurn() error = %v, want ErrResourceExhausted", err)
+		}
+		if err := s.BackendStore.FailInteraction(ctx, s.access, session.ID, prepared.InteractionID, prepared.TurnID); err != nil {
+			t.Fatalf("FailInteraction() error = %v", err)
+		}
+		retried, err := s.BackendStore.PrepareInteraction(ctx, s.access, session.ID, "prepared-abort", "prepared-abort-hash", time.Minute)
+		if err != nil {
+			t.Fatalf("PrepareInteraction(retry) error = %v", err)
+		}
+		if retried.Replayed {
+			t.Fatal("PrepareInteraction(retry) replayed a failed interaction")
+		}
+	})
 }
 
 func messageTexts(messages []*ai.Message) []string {

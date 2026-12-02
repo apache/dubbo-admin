@@ -64,6 +64,9 @@ func NewManagerWithPolicy(sessionStore conversationstore.SessionStore, maintenan
 }
 
 func NewManagerWithLifecycle(sessionStore conversationstore.SessionStore, maintenanceStore conversationstore.MaintenanceStore, policy security.PolicyEnforcer, lifecycle conversationstore.LifecyclePolicy) *Manager {
+	// cleanupExpiredSessions passes CleanupInterval to time.NewTicker, which
+	// panics on a non-positive duration.
+	lifecycle = lifecycle.WithDefaults()
 	cleanupCtx, cleanupCancel := context.WithCancel(context.Background())
 	m := &Manager{
 		store:         sessionStore,

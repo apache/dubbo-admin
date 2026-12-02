@@ -75,12 +75,15 @@ func NewMemoryComponent(historyKey HistoryKey, maxTurns ...int) (runtime.Compone
 }
 
 func (m *MemoryComponent) GetLifecyclePolicy() conversationstore.LifecyclePolicy {
+	// runCleanup feeds CleanupInterval straight into time.NewTicker, which
+	// panics on a non-positive value. Fill defaults so an omitted config cannot
+	// crash the cleanup worker at startup.
 	return conversationstore.LifecyclePolicy{
 		Retention:        time.Duration(m.spec.Lifecycle.RetentionSeconds) * time.Second,
 		CleanupInterval:  time.Duration(m.spec.Lifecycle.CleanupIntervalSeconds) * time.Second,
 		CleanupBatchSize: m.spec.Lifecycle.CleanupBatchSize,
 		InteractionLease: time.Duration(m.spec.Lifecycle.InteractionLeaseSeconds) * time.Second,
-	}
+	}.WithDefaults()
 }
 
 // NewMemoryComponentFromSpec creates a memory component from the complete
@@ -271,7 +274,6 @@ func (m *MemoryComponent) cleanupConversations(ctx context.Context, access secur
 	if err != nil {
 		return deleted, err
 	}
-	m.cleanupArtifactCursor = nextArtifact
 	cleanedArtifact := false
 	for i := range artifacts {
 		m.cleanupMu.RLock()
@@ -295,6 +297,10 @@ func (m *MemoryComponent) cleanupConversations(ctx context.Context, access secur
 		}
 		cleanedArtifact = true
 	}
+	// Advance only after the whole page was processed. If a mark call fails and
+	// the sweep aborts, the next round must see the unprocessed artifacts again
+	// instead of skipping them until the cursor wraps.
+	m.cleanupArtifactCursor = nextArtifact
 	if !cleanedArtifact {
 		return deleted, nil
 	}

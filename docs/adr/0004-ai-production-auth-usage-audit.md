@@ -69,8 +69,10 @@ trusted single-tenant `auth.tenant_id` for production authentication. Static
 development identity is configured under `authentication`. Invalid
 configuration is a startup configuration error,
 distinct from a request authentication failure. Startup fails if Admin JWKS
-cannot be loaded. The shared JWKS cache and failed-refresh cooldown are 30
-seconds; failed refreshes reject expired keys. Publish a new public key at least
+cannot be loaded. The shared JWKS cache refreshes every 30 seconds; a failed
+refresh retries after a 5-second cooldown and may reuse the last successful
+keys for up to a 2-minute stale grace, after which unverified requests fail.
+Publish a new public key at least
 30 seconds before activating its signing key, and retain old keys until issued
 tokens expire. Missing audit identity emits a metadata-only warning and skips
 persistence. Source-level token attribution and the Context Compiler remain
