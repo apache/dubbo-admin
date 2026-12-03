@@ -412,10 +412,18 @@ func collectInteraction(t *testing.T, channels *agent.Channels) (string, error) 
 				interactionErr = err
 			}
 		case <-channels.Done():
+			// Both channels can still hold buffered events after Done, and the
+			// error may have been queued just before the close. Draining only
+			// the response channel would drop it, which would hide the very
+			// failure a test is looking for.
 			for {
 				select {
 				case feedback := <-channels.UserRespChan:
 					text.WriteString(feedback.Text())
+				case err := <-channels.ErrorChan:
+					if err != nil && interactionErr == nil {
+						interactionErr = err
+					}
 				default:
 					return text.String(), interactionErr
 				}
@@ -481,5 +489,176 @@ func TestInteractionLongerThanPersistenceBudgetStillPersists(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("persisted history = %q, want to contain %q", joined, want)
 		}
+	}
+}
+
+// stallingMessageStore stalls on every history write, so the write budget is
+// the only thing that can end the call.
+type stallingMessageStore struct {
+	conversationstore.Store
+	stall time.Duration
+}
+
+func (s *stallingMessageStore) AddHistoryToTurn(ctx context.Context, access security.AccessContext, sessionID string, turnID uint64, messages ...*ai.Message) error {
+	select {
+	case <-time.After(s.stall):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// failingTurnCloseStore fails only the turn close. The turn content itself is
+// written normally, so a test can tell a failed close apart from a lost turn.
+type failingTurnCloseStore struct {
+	conversationstore.Store
+	err error
+}
+
+func (s *failingTurnCloseStore) NextTurnForTurn(ctx context.Context, access security.AccessContext, sessionID string, turnID uint64) error {
+	return s.err
+}
+
+// The user message is a write too, so it must get its own budget. A store
+// that stalls must not hold the interaction for as long as the caller is
+// willing to wait.
+func TestUserMessageWriteHasItsOwnBudget(t *testing.T) {
+	setPersistenceTimeout(t, 20*time.Millisecond)
+
+	base := memorystore.NewMemoryStore(4)
+	createAgentSession(t, base, "user-write-budget-session")
+	store := &stallingMessageStore{Store: base, stall: 5 * time.Second}
+
+	script := &scriptPrompt{resps: []*ai.ModelResponse{textResp("answer")}}
+	ra := &ReActAgent{
+		registry:      genkit.Init(context.Background()),
+		messageStore:  store,
+		actPrompt:     script,
+		answerPrompt:  script,
+		maxIterations: 1,
+		bufferSize:    8,
+	}
+
+	started := time.Now()
+	channels := ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "hello"}, "user-write-budget-session")
+	_, err := collectInteraction(t, channels)
+	if err == nil {
+		t.Fatal("the stalled user message write did not fail the interaction")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("failure = %v, want a context deadline error", err)
+	}
+	// The write has to give up on its own budget instead of waiting for the
+	// stalled store to return.
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("the interaction took %v, want it bounded by the write budget", elapsed)
+	}
+	// Nothing was recorded: the write never completed.
+	assertNoStoredMessages(t, base, "user-write-budget-session")
+}
+
+// A storage failure must not hide the answer from the user. The answer was
+// produced, so it is streamed, the interaction does not fail, and the turn
+// still closes so the next question keeps the rest of the conversation.
+func TestFinalAnswerIsDeliveredWhenPersistenceFails(t *testing.T) {
+	base := memorystore.NewMemoryStore(2)
+	createAgentSession(t, base, "answer-failure-session")
+	// The user message is the first write and the final answer the second.
+	store := &failingMessageStore{Store: base, failOn: 2}
+
+	script := &scriptPrompt{resps: []*ai.ModelResponse{textResp("answer that must reach the user")}}
+	ra := &ReActAgent{
+		registry:      genkit.Init(context.Background()),
+		messageStore:  store,
+		actPrompt:     script,
+		answerPrompt:  script,
+		maxIterations: 1,
+		bufferSize:    8,
+	}
+
+	channels := ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "hello"}, "answer-failure-session")
+	text, err := collectInteraction(t, channels)
+	if err != nil {
+		t.Fatalf("the failed answer write failed the interaction: %v", err)
+	}
+	if !strings.Contains(text, "answer that must reach the user") {
+		t.Fatalf("streamed text = %q, want the final answer", text)
+	}
+	// The turn must still close, otherwise the next question in this session
+	// starts without the history of this one.
+	messages, err := base.AllMemory(context.Background(), testutils.TestAccess(), "answer-failure-session")
+	if err != nil {
+		t.Fatalf("AllMemory() error = %v", err)
+	}
+	if !strings.Contains(strings.Join(messageTextList(messages), "\n"), "hello") {
+		t.Fatalf("the conversation was dropped: %v", messageTextList(messages))
+	}
+}
+
+// Closing the turn is bookkeeping on top of a turn whose content is already
+// written. When the close fails the interaction still succeeded: the answer
+// was produced and streamed, and the content stays in the store instead of
+// being aborted away. The turn was never closed, so it is not part of the
+// next question's context window - but the conversation is not deleted either.
+func TestTurnCloseFailureKeepsTheConversationAndDoesNotFailTheInteraction(t *testing.T) {
+	base := memorystore.NewMemoryStore(4)
+	createAgentSession(t, base, "turn-close-failure-session")
+	store := &failingTurnCloseStore{Store: base, err: errors.New("injected turn close failure")}
+
+	script := &scriptPrompt{resps: []*ai.ModelResponse{textResp("answer that must reach the user")}}
+	ra := &ReActAgent{
+		registry:      genkit.Init(context.Background()),
+		messageStore:  store,
+		actPrompt:     script,
+		answerPrompt:  script,
+		maxIterations: 1,
+		bufferSize:    8,
+	}
+
+	channels := ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "hello"}, "turn-close-failure-session")
+	text, err := collectInteraction(t, channels)
+	if err != nil {
+		t.Fatalf("the failed turn close failed the interaction: %v", err)
+	}
+	if !strings.Contains(text, "answer that must reach the user") {
+		t.Fatalf("streamed text = %q, want the final answer", text)
+	}
+	// The content has to survive. Aborting the turn would have deleted it.
+	messages, err := base.AllMemory(context.Background(), testutils.TestAccess(), "turn-close-failure-session")
+	if err != nil {
+		t.Fatalf("AllMemory() error = %v", err)
+	}
+	joined := strings.Join(messageTextList(messages), "\n")
+	for _, want := range []string{"hello", "answer that must reach the user"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("the conversation was aborted, %q is missing from %q", want, joined)
+		}
+	}
+}
+
+// The session being full is the one close failure the user has to act on - they
+// have to start a new session - so it still reaches them.
+func TestTurnLimitReachedStillReachesTheUser(t *testing.T) {
+	base := memorystore.NewMemoryStore(4)
+	createAgentSession(t, base, "turn-limit-session")
+	store := &failingTurnCloseStore{Store: base, err: conversationstore.ErrTurnLimitReached}
+
+	script := &scriptPrompt{resps: []*ai.ModelResponse{textResp("answer")}}
+	ra := &ReActAgent{
+		registry:      genkit.Init(context.Background()),
+		messageStore:  store,
+		actPrompt:     script,
+		answerPrompt:  script,
+		maxIterations: 1,
+		bufferSize:    8,
+	}
+
+	channels := ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "hello"}, "turn-limit-session")
+	_, err := collectInteraction(t, channels)
+	if err == nil {
+		t.Fatal("the full session did not reach the user")
+	}
+	if !errors.Is(err, conversationstore.ErrTurnLimitReached) {
+		t.Fatalf("failure = %v, want a turn limit error", err)
 	}
 }

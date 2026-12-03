@@ -302,7 +302,15 @@ func (ra *ReActAgent) finish(ctx context.Context, chans *agent.Channels, history
 			persistCtx, cancel := persistenceContext(ctx)
 			defer cancel()
 			if err := ra.messageStore.AddHistoryToTurn(persistCtx, access, sessionID, turnID, message); err != nil {
-				return fmt.Errorf("failed to persist final answer: %w", err)
+				// The answer was produced, so hiding it from the user because the
+				// store was unhealthy is the wrong trade. Returning an error here
+				// discards the answer that is about to be streamed below.
+				//
+				// The interaction degrades instead: the answer still reaches the
+				// user, the turn is closed by the caller, and the rest of the
+				// conversation is kept. Only this turn's history is missing.
+				runtime.GetLogger().Error("react: failed to persist final answer",
+					"session_id", sessionID, "turn_id", turnID, "error_type", hooks.ErrorType(err))
 			}
 		} else {
 			history.AddHistory(sessionID, message)

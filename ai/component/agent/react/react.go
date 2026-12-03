@@ -327,9 +327,31 @@ func (ra *ReActAgent) Interact(parent context.Context, input *schema.UserInput, 
 			}
 			persistCancel()
 			if completeErr != nil {
-				interactionErr = fmt.Errorf("failed to complete turn: %w", completeErr)
-				chans.ErrorChan <- interactionErr
-				return
+				if errors.Is(completeErr, conversationstore.ErrTurnLimitReached) {
+					// The session is full, and that is the user's to act on:
+					// they have to start a new session. This is the one close
+					// failure that still has to reach them.
+					interactionErr = fmt.Errorf("failed to complete turn: %w", completeErr)
+					chans.ErrorChan <- interactionErr
+					return
+				}
+				// Closing the turn only finalizes it in the store. The answer was
+				// already produced and queued on UserRespChan, so a failure here
+				// is bookkeeping, not a lost answer.
+				//
+				// It is not reported on ErrorChan: the SSE consumer selects over
+				// both channels and Go picks a ready case at random, so the error
+				// could pre-empt the queued answer and the user would see the
+				// failure instead of the reply they already got.
+				//
+				// The turn is deliberately left open rather than aborted. Aborting
+				// deletes what was written - the gorm store deletes the messages
+				// and the turn row - and this interaction succeeded, so there is
+				// nothing to roll back. An open turn does not count towards the
+				// session limit; it stays out of the next question's context
+				// window, while a deleted turn costs the conversation itself.
+				rt.GetLogger().Error("react: failed to close turn",
+					"session_id", sessionID, "turn_id", state.turnID, "error_type", hooks.ErrorType(completeErr))
 			}
 			completed = true
 		} else if history, ok := ctx.Value(memory.ChatHistoryKey).(*memory.HistoryMemory); ok {
@@ -437,7 +459,13 @@ func (ra *ReActAgent) newInteraction(parent context.Context, input *schema.UserI
 				return nil, nil, fmt.Errorf("failed to begin turn: %w", err)
 			}
 		}
-		if err := ra.messageStore.AddHistoryToTurn(parent, access, sessionID, turnID, ai.NewUserMessage(ai.NewTextPart(input.Content))); err != nil {
+		// The user message is a write too, so it takes its own budget. Without
+		// one a stalled store holds the interaction for as long as the caller
+		// is willing to wait.
+		writeCtx, cancelWrite := persistenceContext(parent)
+		writeErr := ra.messageStore.AddHistoryToTurn(writeCtx, access, sessionID, turnID, ai.NewUserMessage(ai.NewTextPart(input.Content)))
+		cancelWrite()
+		if writeErr != nil {
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), persistenceTimeout)
 			var abortErr error
 			if isPrepared {
@@ -447,9 +475,9 @@ func (ra *ReActAgent) newInteraction(parent context.Context, input *schema.UserI
 			}
 			cancel()
 			if abortErr != nil && !errors.Is(abortErr, conversationstore.ErrTurnNotFound) {
-				return nil, nil, fmt.Errorf("failed to record user message: %w (also failed to abort turn: %v)", err, abortErr)
+				return nil, nil, fmt.Errorf("failed to record user message: %w (also failed to abort turn: %v)", writeErr, abortErr)
 			}
-			return nil, nil, fmt.Errorf("failed to record user message: %w", err)
+			return nil, nil, fmt.Errorf("failed to record user message: %w", writeErr)
 		}
 		var messages []*ai.Message
 		if ra.compiler == nil {
