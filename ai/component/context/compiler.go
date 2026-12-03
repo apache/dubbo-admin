@@ -477,7 +477,7 @@ func fitMessages(messages []Message, maxBytes int) ([]Message, bool) {
 		default:
 			call := &message.Responses[slot.call]
 			old := call.Output
-			call.Output = truncationMarker(old)
+			call.Output = trimToolResponse(old)
 			restore = func() { call.Output = old }
 		}
 		newSize := len(JSON(*message))
@@ -498,6 +498,20 @@ func truncationMarker(value json.RawMessage) json.RawMessage {
 		"reason":         "REQUEST_BUDGET_TRUNCATED",
 		"original_bytes": len(value),
 	})
+}
+
+func trimToolResponse(value json.RawMessage) json.RawMessage {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(value, &envelope); err != nil {
+		return truncationMarker(value)
+	}
+	result, ok := envelope["result"]
+	if !ok {
+		return truncationMarker(value)
+	}
+	envelope["result"] = truncationMarker(result)
+	envelope["truncated"] = json.RawMessage("true")
+	return JSON(envelope)
 }
 
 func truncateEvidenceText(text string) string {

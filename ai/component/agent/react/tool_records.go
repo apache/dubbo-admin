@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"unicode/utf8"
 
 	"dubbo-admin-ai/store"
 	"github.com/firebase/genkit/go/ai"
@@ -168,13 +169,7 @@ func boundToolOutput(batch store.ToolBatch, index int, call store.ToolCall) (sto
 	}
 	budget := store.MaxToolBatchBytes - toolBatchEncodingReserve
 	room := budget - (len(base) - len(`""`))
-	preview := string(call.Output)
-	if room < 0 {
-		room = 0
-	}
-	if len(preview) > room {
-		preview = preview[:room]
-	}
+	preview := truncateUTF8(string(call.Output), room)
 	for len(preview) > 0 {
 		envelope, encodeErr := json.Marshal(map[string]any{
 			"truncated":      true,
@@ -187,33 +182,49 @@ func boundToolOutput(batch store.ToolBatch, index int, call store.ToolCall) (sto
 		}
 		if len(base)-len(`""`)+len(envelope) <= budget {
 			call.Output = envelope
-			call.ErrorCode = "TOOL_OUTPUT_TRUNCATED"
-			return call, true
+			return markToolOutputTruncated(call), true
 		}
-		preview = preview[:len(preview)/2]
+		preview = truncateUTF8(preview, len(preview)/2)
 	}
 	marker := json.RawMessage(fmt.Sprintf(`{"truncated":true,"reason":"TOOL_OUTPUT_TOO_LARGE","original_bytes":%d}`, original))
 	if len(base)-len(`""`)+len(marker) <= budget {
 		call.Output = marker
-		call.ErrorCode = "TOOL_OUTPUT_TRUNCATED"
-		return call, true
+		return markToolOutputTruncated(call), true
 	}
 	call = shrinkToolOutput(call)
 	probe.Calls[index] = call
 	if encoded, err := json.Marshal(probe); err == nil && len(encoded) <= store.MaxToolBatchBytes {
 		return call, true
 	}
-	// An empty object with no error code is not larger than the pending null
-	// result for a successful call, so the terminal update still fits; the
-	// degraded turn keeps the truncation observable. CompleteToolCall remains
-	// the final arbiter for unusual status/version combinations.
+	// An empty object minimizes the terminal payload while the degraded turn
+	// keeps the truncation observable. CompleteToolCall remains the final
+	// arbiter for unusual status/version combinations.
 	call.Output = json.RawMessage(`{}`)
-	call.ErrorCode = ""
-	return call, true
+	return markToolOutputTruncated(call), true
 }
 
 func shrinkToolOutput(call store.ToolCall) store.ToolCall {
 	call.Output = json.RawMessage(`{"truncated":true}`)
-	call.ErrorCode = "TOOL_OUTPUT_TRUNCATED"
+	return markToolOutputTruncated(call)
+}
+
+func markToolOutputTruncated(call store.ToolCall) store.ToolCall {
+	if call.ErrorCode == "" {
+		call.ErrorCode = "TOOL_OUTPUT_TRUNCATED"
+	}
 	return call
+}
+
+func truncateUTF8(value string, maxBytes int) string {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	if len(value) <= maxBytes {
+		return value
+	}
+	value = value[:maxBytes]
+	for len(value) > 0 && !utf8.ValidString(value) {
+		value = value[:len(value)-1]
+	}
+	return value
 }

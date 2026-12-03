@@ -384,7 +384,7 @@ func TestCompileTrimsMandatoryToolEvidenceToRequestBudget(t *testing.T) {
 		t.Fatalf("fixture output too small: %d", size)
 	}
 	req.Turns[1].Batches = []store.ToolBatch{{ID: "large", SessionID: "session", TurnID: 2, TenantID: "tenant", OwnerID: "owner", Version: 1, SchemaVersion: "v1", Calls: []store.ToolCall{
-		{ID: "large-call", Name: "lookup", Input: JSON(map[string]any{"name": "large"}), Output: JSON(output), Status: "succeeded"},
+		{ID: "large-call", Name: "lookup", Input: JSON(map[string]any{"name": "large"}), Output: JSON(output), Status: "failed", ErrorCode: "TOOL_EXECUTION_FAILED"},
 		{ID: "small-call", Name: "lookup", Input: JSON(map[string]any{"name": "small"}), Output: JSON(map[string]any{"ok": true}), Status: "succeeded"},
 	}}}
 	req.Tools = []Tool{{Name: "lookup", InputSchema: map[string]any{"type": "object"}}}
@@ -401,6 +401,18 @@ func TestCompileTrimsMandatoryToolEvidenceToRequestBudget(t *testing.T) {
 	if !strings.Contains(string(out.Messages[5].Responses[0].Output), "REQUEST_BUDGET_TRUNCATED") {
 		t.Fatalf("large result was not trimmed: %s", out.Messages[5].Responses[0].Output)
 	}
+	var response struct {
+		Status       string `json:"status"`
+		ErrorCode    string `json:"error_code"`
+		SourceCallID string `json:"source_call_id"`
+		Truncated    bool   `json:"truncated"`
+	}
+	if err := json.Unmarshal(out.Messages[5].Responses[0].Output, &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Status != "failed" || response.ErrorCode != "TOOL_EXECUTION_FAILED" || response.SourceCallID != "large-call" || !response.Truncated {
+		t.Fatalf("trimmed response lost metadata: %s", out.Messages[5].Responses[0].Output)
+	}
 	if strings.Contains(string(out.Messages[5].Responses[1].Output), "REQUEST_BUDGET_TRUNCATED") {
 		t.Fatal("small result was trimmed before the large one")
 	}
@@ -416,6 +428,84 @@ func TestCompileTrimsMandatoryToolEvidenceToRequestBudget(t *testing.T) {
 	again, err := c.Compile(context.Background(), req)
 	if err != nil || !reflect.DeepEqual(out, again) {
 		t.Fatalf("trimming is not deterministic: %v", err)
+	}
+}
+
+func TestFitMessagesPreservesInterruptedResponseMetadata(t *testing.T) {
+	output := JSON(map[string]any{
+		"status":         "interrupted",
+		"result":         strings.Repeat("x", 4096),
+		"error_code":     "EXECUTION_INTERRUPTED",
+		"source_call_id": "interrupted-call",
+		"truncated":      false,
+	})
+	messages, changed := fitMessages([]Message{{Role: "tool", Responses: []store.ToolCall{{ID: "interrupted-call", Name: "lookup", Output: output}}}}, 0)
+	if !changed || len(messages) != 1 || len(messages[0].Responses) != 1 {
+		t.Fatalf("interrupted response was not trimmed: %+v", messages)
+	}
+	var response struct {
+		Status       string `json:"status"`
+		ErrorCode    string `json:"error_code"`
+		SourceCallID string `json:"source_call_id"`
+	}
+	if err := json.Unmarshal(messages[0].Responses[0].Output, &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Status != "interrupted" || response.ErrorCode != "EXECUTION_INTERRUPTED" || response.SourceCallID != "interrupted-call" {
+		t.Fatalf("interrupted response lost metadata: %s", messages[0].Responses[0].Output)
+	}
+}
+
+func TestCurrentToolBatchesHaveIndependentCollectionLimits(t *testing.T) {
+	c, req := fixture(t)
+	req.ContextTokens = 100000
+	req.MaxBytes = 10 << 10
+	req.MaxCollectBytes = 8 << 10
+	output := map[string]any{}
+	for i := 0; i < 32; i++ {
+		output[fmt.Sprintf("field-%02d", i)] = strings.Repeat("x", 200)
+	}
+	for i := 0; i < 2; i++ {
+		batch := store.ToolBatch{ID: fmt.Sprintf("batch-%d", i), SessionID: "session", TurnID: 2, TenantID: "tenant", OwnerID: "owner", Version: 1, SchemaVersion: "v1", Calls: []store.ToolCall{
+			{ID: fmt.Sprintf("call-%d", i), Name: "lookup", Input: JSON(map[string]any{}), Output: JSON(output), Status: "succeeded"},
+		}}
+		if len(JSON(batch)) >= req.MaxCollectBytes {
+			t.Fatalf("batch %d exceeds the fixture collection limit", i)
+		}
+		req.Turns[1].Batches = append(req.Turns[1].Batches, batch)
+	}
+	if len(JSON(req.Turns[1].Batches)) <= req.MaxCollectBytes {
+		t.Fatal("fixture batches do not exceed the aggregate collection limit")
+	}
+	out, err := c.Compile(context.Background(), req)
+	if err != nil {
+		t.Fatalf("aggregate collection size blocked trimmable batches: %v", err)
+	}
+	if len(out.Messages) != 8 {
+		t.Fatalf("tool batches were not preserved: %+v", out.Messages)
+	}
+	for i := 0; i < 2; i++ {
+		request := out.Messages[4+i*2].Requests
+		response := out.Messages[5+i*2].Responses
+		id := fmt.Sprintf("call-%d", i)
+		if len(request) != 1 || len(response) != 1 || request[0].ID != id || response[0].ID != id {
+			t.Fatalf("batch %d lost request/response pairing: %+v", i, out.Messages)
+		}
+	}
+	trimmed := false
+	for _, decision := range out.Report.Decisions {
+		if decision.SourceID == "tools" && decision.ReasonCode == "REQUEST_BUDGET_TRUNCATED" {
+			trimmed = true
+		}
+	}
+	if !trimmed {
+		t.Fatalf("request budget trimming did not run: %+v", out.Report.Decisions)
+	}
+
+	req.Turns[1].Batches = req.Turns[1].Batches[:1]
+	req.MaxCollectBytes = len(JSON(req.Turns[1].Batches[0])) - 1
+	if _, err := c.Compile(context.Background(), req); !errors.Is(err, ErrMandatoryBudget) {
+		t.Fatalf("single oversized batch bypassed the collection limit: %v", err)
 	}
 }
 

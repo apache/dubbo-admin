@@ -48,37 +48,50 @@ func (s SnapshotSource) Collect(ctx context.Context, req CollectRequest) (Collec
 			result.Items = append(result.Items, item)
 			continue
 		}
-		if s.Kind != "tools" {
-			for _, message := range turn.Messages {
-				if message == nil {
+		if s.Kind == "tools" {
+			for i := range turn.Batches {
+				batch := turn.Batches[i]
+				if err := verifyBatch(req, turn, batch); err != nil {
+					return result, err
+				}
+				batchItem := item
+				batchItem.ID = fmt.Sprintf("tools:%d:%s", turn.ID, batch.ID)
+				batchItem.CanonicalID = fmt.Sprintf("tool_batch:%s:%s", req.SessionID, batch.ID)
+				batchItem.Version = batch.Version
+				batchItem.Events = []Event{{Kind: "tool_batch", Batch: &batch}}
+				result.Items = append(result.Items, batchItem)
+			}
+			continue
+		}
+		for _, message := range turn.Messages {
+			if message == nil {
+				continue
+			}
+			kind := ""
+			switch string(message.Role) {
+			case "user":
+				kind = "user"
+			case "model":
+				kind = "model"
+			default:
+				return result, fmt.Errorf("unsupported canonical history role")
+			}
+			for _, part := range message.Content {
+				if part == nil {
 					continue
 				}
-				kind := ""
-				switch string(message.Role) {
-				case "user":
-					kind = "user"
-				case "model":
-					kind = "model"
-				default:
-					return result, fmt.Errorf("unsupported canonical history role")
+				if part.ToolRequest != nil || part.ToolResponse != nil {
+					return result, fmt.Errorf("SDK tool messages require canonical batch migration")
 				}
-				for _, part := range message.Content {
-					if part == nil {
-						continue
+				if !part.IsText() {
+					return result, fmt.Errorf("unsupported canonical content part")
+				}
+				if part.Text != "" {
+					k := kind
+					if kind == "model" && (part.ContentType == "application/json" || legacyToolEvidence(part.Text)) {
+						k = "legacy"
 					}
-					if part.ToolRequest != nil || part.ToolResponse != nil {
-						return result, fmt.Errorf("SDK tool messages require canonical batch migration")
-					}
-					if !part.IsText() {
-						return result, fmt.Errorf("unsupported canonical content part")
-					}
-					if part.Text != "" {
-						k := kind
-						if kind == "model" && (part.ContentType == "application/json" || legacyToolEvidence(part.Text)) {
-							k = "legacy"
-						}
-						item.Events = append(item.Events, Event{Kind: k, Text: part.Text})
-					}
+					item.Events = append(item.Events, Event{Kind: k, Text: part.Text})
 				}
 			}
 		}
