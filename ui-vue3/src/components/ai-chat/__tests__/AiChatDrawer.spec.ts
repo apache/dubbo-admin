@@ -236,7 +236,9 @@ describe('AiChatDrawer', () => {
     expect(retryCall[2]).toEqual({ page: 'instances', selection: { version: 1 } })
     expect(retryCall[3]).toBe(firstCall[3])
     expect(collectContext).toHaveBeenCalledOnce()
-    const renderedMessages = wrapper.findComponent(MessageListStub).props('messages') as Array<{ role: string }>
+    const renderedMessages = wrapper.findComponent(MessageListStub).props('messages') as Array<{
+      role: string
+    }>
     expect(renderedMessages).toHaveLength(2)
     expect(renderedMessages[0]).toBe(originalUserMessage)
     expect(renderedMessages.map((item) => item.role)).toEqual(['user', 'assistant'])
@@ -366,17 +368,19 @@ describe('AiChatDrawer', () => {
     await input.find('.send-message').trigger('click')
     await flushPromises()
 
-    const afterFailure = wrapper
-      .findComponent(MessageListStub)
-      .props('messages') as Array<{ role: string; type?: string }>
+    const afterFailure = wrapper.findComponent(MessageListStub).props('messages') as Array<{
+      role: string
+      type?: string
+    }>
     expect(afterFailure.map((item) => item.type)).toEqual(['error'])
 
     await wrapper.find('.retry-message').trigger('click')
     await flushPromises()
 
-    const afterRetry = wrapper
-      .findComponent(MessageListStub)
-      .props('messages') as Array<{ role: string; type?: string }>
+    const afterRetry = wrapper.findComponent(MessageListStub).props('messages') as Array<{
+      role: string
+      type?: string
+    }>
     expect(afterRetry.map((item) => item.role)).toEqual(['user', 'assistant'])
     expect(afterRetry.some((item) => item.type === 'error')).toBe(false)
   })

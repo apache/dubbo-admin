@@ -363,7 +363,7 @@ interface SendOptions {
 async function sendMessage(options: SendOptions = {}) {
   const isRetry = options.retry === true
   // 获取输入消息
-  const inputMsg = isRetry ? (options.message ?? '') : (chatInputRef.value?.inputMessage ?? '')
+  const inputMsg = isRetry ? options.message ?? '' : chatInputRef.value?.inputMessage ?? ''
 
   if (!inputMsg.trim() || isLoading.value) return
 
@@ -407,11 +407,21 @@ async function sendMessage(options: SendOptions = {}) {
   let userMessage: ChatMessage
   if (isRetry) {
     const existing = [...messages.value].reverse().find((item) => item.role === 'user')
-    userMessage = existing || { id: Date.now().toString(), content: inputMsg, role: 'user', timestamp: Date.now() }
+    userMessage = existing || {
+      id: Date.now().toString(),
+      content: inputMsg,
+      role: 'user',
+      timestamp: Date.now()
+    }
     userMessage.content = inputMsg
     if (!existing) messages.value.push(userMessage)
   } else {
-    userMessage = { id: Date.now().toString(), content: inputMsg, role: 'user', timestamp: Date.now() }
+    userMessage = {
+      id: Date.now().toString(),
+      content: inputMsg,
+      role: 'user',
+      timestamp: Date.now()
+    }
     messages.value.push(userMessage)
   }
 
