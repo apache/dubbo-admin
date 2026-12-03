@@ -132,6 +132,12 @@ func newUsageAuditRecord(state State, options UsageAuditOptions, access security
 			usage.OutputTokens = intPtr(state.OutputTokens)
 			usage.TotalTokens = intPtr(state.TotalTokens)
 		}
+		if state.EstimatorVersion != "" {
+			usage.EstimatedInputTokens = intPtr(state.EstimatedInputTokens)
+		}
+		usage.TemplateRef = state.TemplateRef
+		usage.CompilerVersion = state.CompilerVersion
+		usage.EstimatorVersion = state.EstimatorVersion
 		record.usage = &usage
 	}
 	return record

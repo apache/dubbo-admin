@@ -129,6 +129,7 @@ func (s *GormStore) Migrate(ctx context.Context) error {
 	}
 	db := s.db.WithContext(normalizeContext(ctx))
 	if err := db.AutoMigrate(
+		&ToolBatchModel{},
 		&SessionModel{}, &TurnModel{}, &MessageModel{}, &InteractionModel{},
 		&DerivedArtifactModel{}, &CleanupJobModel{}, &OutboxEventModel{}, &TenantUsageModel{},
 		&SchemaMigrationModel{}, &UsageEventModel{}, &AuditEventModel{}, &EventCapacityModel{},
@@ -320,8 +321,8 @@ func (s *GormStore) backfillUsage(tx *gorm.DB) error {
 	if err := sessionQuery.Find(&sessions).Error; err != nil {
 		return err
 	}
-	// Read the byte totals in two grouped queries instead of two queries per
-	// Session. This keeps the one-time lock window short on large databases.
+	// Read the byte totals in grouped queries instead of per-Session queries.
+	// This keeps the one-time lock window short on large databases.
 	messageBytes, err := groupedByteTotals(tx, "ai_messages", "ai_turns.session_id", "ai_messages.payload", "JOIN ai_turns ON ai_turns.id = ai_messages.turn_id")
 	if err != nil {
 		return err
@@ -330,10 +331,14 @@ func (s *GormStore) backfillUsage(tx *gorm.DB) error {
 	if err != nil {
 		return err
 	}
+	toolBytes, err := groupedByteTotals(tx, "ai_tool_batches", "session_id", "payload", "")
+	if err != nil {
+		return err
+	}
 	type usage struct{ sessions, bytes int64 }
 	byTenant := make(map[string]usage)
 	for i := range sessions {
-		storedBytes := messageBytes[sessions[i].ID] + resultBytes[sessions[i].ID]
+		storedBytes := messageBytes[sessions[i].ID] + resultBytes[sessions[i].ID] + toolBytes[sessions[i].ID]
 		if sessions[i].Status == conversationstore.SessionStatusDeleted {
 			storedBytes = 0
 		}
@@ -762,6 +767,9 @@ func cleanupSessionData(tx *gorm.DB, sessionID, tenantID string, now time.Time) 
 	}
 	if terminal.RowsAffected != 1 {
 		return false, nil
+	}
+	if err := tx.Where("session_id = ?", sessionID).Delete(&ToolBatchModel{}).Error; err != nil {
+		return false, err
 	}
 	if err := tx.Model(&TenantUsageModel{}).Where("tenant_id = ?", tenantID).Updates(map[string]any{
 		"session_count": gorm.Expr("CASE WHEN session_count > 0 THEN session_count - 1 ELSE 0 END"),
@@ -1597,13 +1605,15 @@ func (s *GormStore) deleteTurnAndReleaseUsage(tx *gorm.DB, tenantID, sessionID s
 	if err := tx.Delete(&turn).Error; err != nil {
 		return err
 	}
-	if turn.StoredBytes == 0 {
-		return nil
+	if turn.StoredBytes != 0 {
+		if err := tx.Model(&SessionModel{}).Where("id = ?", sessionID).UpdateColumn("stored_bytes", gorm.Expr("CASE WHEN stored_bytes >= ? THEN stored_bytes - ? ELSE 0 END", turn.StoredBytes, turn.StoredBytes)).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&TenantUsageModel{}).Where("tenant_id = ?", tenantID).UpdateColumn("stored_bytes", gorm.Expr("CASE WHEN stored_bytes >= ? THEN stored_bytes - ? ELSE 0 END", turn.StoredBytes, turn.StoredBytes)).Error; err != nil {
+			return err
+		}
 	}
-	if err := tx.Model(&SessionModel{}).Where("id = ?", sessionID).UpdateColumn("stored_bytes", gorm.Expr("CASE WHEN stored_bytes >= ? THEN stored_bytes - ? ELSE 0 END", turn.StoredBytes, turn.StoredBytes)).Error; err != nil {
-		return err
-	}
-	return tx.Model(&TenantUsageModel{}).Where("tenant_id = ?", tenantID).UpdateColumn("stored_bytes", gorm.Expr("CASE WHEN stored_bytes >= ? THEN stored_bytes - ? ELSE 0 END", turn.StoredBytes, turn.StoredBytes)).Error
+	return s.pruneReleasedToolBatches(tx, tenantID, sessionID)
 }
 
 // AddHistory is retained for callers of the pre-Store API. Production code
@@ -1822,6 +1832,9 @@ func scopeSessions(query *gorm.DB, access security.AccessContext) *gorm.DB {
 }
 
 func deleteSessionData(tx *gorm.DB, sessionID string) error {
+	if err := tx.Where("session_id = ?", sessionID).Delete(&ToolBatchModel{}).Error; err != nil {
+		return err
+	}
 	var turns []TurnModel
 	if err := tx.Where("session_id = ?", sessionID).Find(&turns).Error; err != nil {
 		return err
@@ -1843,14 +1856,16 @@ func deleteSessionData(tx *gorm.DB, sessionID string) error {
 
 func sessionModelFromDomain(session *conversationstore.Session) SessionModel {
 	return SessionModel{
-		ID: session.ID, TenantID: session.TenantID, OwnerID: session.OwnerID, Version: session.Version,
+		TemplateRef: session.TemplateRef,
+		ID:          session.ID, TenantID: session.TenantID, OwnerID: session.OwnerID, Version: session.Version,
 		CreatedAt: session.CreatedAt, UpdatedAt: session.UpdatedAt, ExpiresAt: session.ExpiresAt, Status: session.Status,
 	}
 }
 
 func sessionDomainFromModel(model *SessionModel) *conversationstore.Session {
 	return &conversationstore.Session{
-		ID: model.ID, TenantID: model.TenantID, OwnerID: model.OwnerID, Version: model.Version,
+		TemplateRef: model.TemplateRef,
+		ID:          model.ID, TenantID: model.TenantID, OwnerID: model.OwnerID, Version: model.Version,
 		CreatedAt: model.CreatedAt, UpdatedAt: model.UpdatedAt, ExpiresAt: model.ExpiresAt, Status: model.Status,
 	}
 }
@@ -1899,7 +1914,7 @@ func (s *GormStore) RecordUsage(ctx context.Context, event conversationstore.Usa
 	if event.CreatedAt.IsZero() {
 		event.CreatedAt = time.Now()
 	}
-	return s.recordEvent(ctx, "usage", s.currentUsageAuditPolicy().MaxUsageEvents, &UsageEventModel{ID: event.ID, SchemaVersion: event.SchemaVersion, TenantID: event.TenantID, UserID: event.UserID, SessionID: event.SessionID, InteractionID: event.InteractionID, CallID: event.CallID, CallType: event.CallType, Provider: event.Provider, Model: event.Model, ProviderVersion: event.ProviderVersion, ModelVersion: event.ModelVersion, PolicyVersion: event.PolicyVersion, AmountSource: event.AmountSource, InputTokens: event.InputTokens, OutputTokens: event.OutputTokens, TotalTokens: event.TotalTokens, PricingVersion: event.PricingVersion, CostStatus: event.CostStatus, Cost: event.Cost, Status: event.Status, ReasonCode: event.ReasonCode, Attempt: event.Attempt, Retry: event.Retry, Auxiliary: event.Auxiliary, CreatedAt: event.CreatedAt})
+	return s.recordEvent(ctx, "usage", s.currentUsageAuditPolicy().MaxUsageEvents, &UsageEventModel{ID: event.ID, SchemaVersion: event.SchemaVersion, TenantID: event.TenantID, UserID: event.UserID, SessionID: event.SessionID, InteractionID: event.InteractionID, CallID: event.CallID, CallType: event.CallType, Provider: event.Provider, Model: event.Model, ProviderVersion: event.ProviderVersion, ModelVersion: event.ModelVersion, PolicyVersion: event.PolicyVersion, AmountSource: event.AmountSource, InputTokens: event.InputTokens, OutputTokens: event.OutputTokens, TotalTokens: event.TotalTokens, PricingVersion: event.PricingVersion, CostStatus: event.CostStatus, Cost: event.Cost, Status: event.Status, ReasonCode: event.ReasonCode, Attempt: event.Attempt, Retry: event.Retry, Auxiliary: event.Auxiliary, CreatedAt: event.CreatedAt, EstimatedInputTokens: event.EstimatedInputTokens, TemplateRef: event.TemplateRef, CompilerVersion: event.CompilerVersion, EstimatorVersion: event.EstimatorVersion})
 }
 
 func (s *GormStore) RecordAudit(ctx context.Context, event conversationstore.AuditEvent) error {
