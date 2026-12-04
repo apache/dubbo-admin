@@ -151,10 +151,11 @@ checks ownership, source/version and validity, and gives each Source its own
 copy of the collection snapshot. Content cannot become a system message.
 
 The first Sources consume bounded Input, History and Tool snapshots. Whole
-completed Turns are selected as a recent suffix. A tool response batch is never
-split. Current input and current tool evidence are mandatory. The current input is
-never truncated. A `Trimmable` mandatory Source (the tool evidence source) may be
-trimmed further with explicit `REQUEST_BUDGET_TRUNCATED` markers when the
+completed Turns are selected as a recent suffix. Current tool batches are
+independent Source items, and a tool response batch is never split. Current input
+and current tool evidence are mandatory. The current input is never truncated. A
+`Trimmable` mandatory Source (the tool evidence source) may be trimmed further
+with explicit `REQUEST_BUDGET_TRUNCATED` markers when the
 rendered required request exceeds `context_tokens - max_tokens - safety_margin`;
 older batches release data before the most recent result, and call IDs, names,
 statuses and request/response pairing remain intact. Tool data also has
@@ -162,9 +163,10 @@ deterministic depth/collection/string limits and explicit truncation/source
 markers. Canonical records are never rewritten by this view.
 
 `max_collect_bytes` limits raw Store snapshots and Source groups before rendering;
-`max_context_bytes` independently limits rendered Compiler messages plus tool
-schemas. Both default to 8 MiB. The collection hard limit and Store quotas remain
-in force even if results could compress further. A 100 KiB result can fit a 16 KiB
+each current tool batch has its own collection limit rather than sharing one
+Turn-wide limit. `max_context_bytes` independently limits rendered Compiler
+messages plus tool schemas. Both default to 8 MiB. The collection hard limit and
+Store quotas remain in force even if results could compress further. A 100 KiB result can fit a 16 KiB
 request budget when the collection limit allows it: sanitize and bound result data
 before measuring its rendered view. The same result limits apply to native,
 incomplete and recovered batches. IDs, arguments, statuses and batch pairing are
