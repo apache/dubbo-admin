@@ -570,7 +570,6 @@ const (
 	interactionTraceIDContextKey contextKey = "interaction_trace_id"
 	sessionIDContextKey          contextKey = "session"
 	turnIDContextKey             contextKey = "turn"
-	persistenceContextKey        contextKey = "persistence"
 )
 
 // GetMemory returns the agent's chat history store, or nil if it cannot be

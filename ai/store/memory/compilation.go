@@ -191,6 +191,10 @@ func (m *MemoryStore) pruneReleasedToolBatchesLocked(sessionID string) {
 	}
 	for _, b := range released[keep:] {
 		delete(m.toolBatches, b.ID)
+		delete(m.summaryChecks[sessionID], "batch:"+b.ID)
+	}
+	if len(m.summaryChecks[sessionID]) == 0 {
+		delete(m.summaryChecks, sessionID)
 	}
 }
 

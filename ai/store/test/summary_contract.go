@@ -104,6 +104,9 @@ func RunSummaryContractTests(t *testing.T, newStore func() store.BackendStore) {
 			if err != nil || snap.Count != 3 {
 				t.Fatalf("snapshot %+v: %v", snap, err)
 			}
+			if _, err := backend.OpenHistorySnapshot(ctx, a, "summary", active.TurnID, 1<<30); err != nil {
+				t.Fatalf("oversized keep was not clamped: %v", err)
+			}
 			read := store.SummaryReadRequest{Snapshot: snap, MaxBytes: 256}
 			batch, err := backend.ReadSummaryBatch(ctx, a, read)
 			if err != nil {

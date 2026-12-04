@@ -146,8 +146,24 @@ func (s Service) Advance(ctx context.Context, a security.AccessContext, id, inte
 		return result, nil
 	}
 	limit := cfg.MaxCalls
+	recovery := old != nil && (old.Progress != nil || old.Covered < old.Target)
+	if !recovery {
+		after := uint64(0)
+		if old != nil {
+			after = old.Covered
+		}
+		pending, err := s.Store.CountHistoryEntries(workCtx, a, snap, after)
+		if err != nil {
+			if fatal(err) {
+				return result, err
+			}
+			result.Reason = "SUMMARY_SOURCE_UNAVAILABLE"
+			return result, nil
+		}
+		recovery = pending > cfg.MaxCalls
+	}
 	// A partially processed Turn or lag beyond a normal batch is recovery work.
-	if old == nil && snap.Count > keep+cfg.MaxCalls || old != nil && (old.Progress != nil || old.Covered < old.Target) {
+	if recovery {
 		limit = cfg.RecoveryMaxCalls
 	}
 	for result.Calls < limit {

@@ -20,6 +20,7 @@ package context
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -141,6 +142,41 @@ func TestSummaryDeduplicatesRecoveryOnlyAfterFinalSelection(t *testing.T) {
 			}
 			if len(out.Report.HistoryOmissions) != 1 || out.Report.HistoryOmissions[0].After != 2 || out.Report.HistoryOmissions[0].Through != 4 {
 				t.Fatalf("recovery changed complete-history gap accounting: %+v", out.Report.HistoryOmissions)
+			}
+		})
+	}
+}
+
+func TestSummaryCoversByteLimitedHistoryWithoutFalseDegradation(t *testing.T) {
+	for _, covered := range []bool{true, false} {
+		t.Run(fmt.Sprintf("covered=%t", covered), func(t *testing.T) {
+			c, req := fixture(t)
+			req.Turns[0].Sequence = 1
+			req.Turns[0].ByteLimited = true
+			req.HistorySnapshot = store.HistorySnapshot{SessionID: "session", ActiveTurn: 2, Upper: 1, Target: 1, Count: 1}
+			if covered {
+				if err := c.Register(SummarySource{}, SourcePolicy{Order: 5, HistoryCoverage: true, Kinds: []string{"evidence"}}); err != nil {
+					t.Fatal(err)
+				}
+				payload := store.SummaryPayload{Goals: []store.SummaryStatement{{Text: "covered objective", Sources: []string{"user:turn:session:1:record:0:offset:0"}}}}
+				req.Summary = &store.Summary{TenantID: "tenant", OwnerID: "owner", SessionID: "session", Version: 1, SchemaVersion: store.SummarySchemaVersion, Covered: 1, Payload: payload, Sources: store.SummarySources(payload)}
+			}
+			out, err := c.Compile(context.Background(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var decision CompilationDecision
+			for _, d := range out.Report.Decisions {
+				if d.SourceID == "history" {
+					decision = d
+				}
+			}
+			if covered {
+				if decision.ReasonCode != "SUMMARY_COVERED" || out.Report.Degraded {
+					t.Fatalf("covered omission was degraded: %+v %+v", decision, out.Report)
+				}
+			} else if decision.ReasonCode != "SOURCE_BYTE_LIMIT" || !out.Report.Degraded {
+				t.Fatalf("uncovered omission was not degraded: %+v %+v", decision, out.Report)
 			}
 		})
 	}

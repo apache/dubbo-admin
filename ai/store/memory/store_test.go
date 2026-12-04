@@ -19,7 +19,9 @@ package memory
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"testing"
 	"time"
@@ -334,5 +336,35 @@ func TestBlockedCleanupPreservesCleanupJobFailure(t *testing.T) {
 	}
 	if job := store.cleanupJobs[canonicalID]; job.Attempts != 1 || job.LastErrorCode != "CLEANUP_FAILED" {
 		t.Fatalf("cleanup job after blocked retry = %+v, want attempts=1 code=CLEANUP_FAILED", job)
+	}
+}
+
+func TestPruneReleasedToolBatchesDeletesSummaryInspections(t *testing.T) {
+	s := NewMemoryStore()
+	s.summaryChecks = map[string]map[string]conversationstore.SummaryInspection{}
+	count := conversationstore.MaxRecoveryToolBatches + 1
+	for i := 1; i <= count; i++ {
+		id := fmt.Sprintf("batch-%d", i)
+		s.toolBatches[id] = conversationstore.ToolBatch{ID: id, SessionID: "prune-inspection", TurnID: uint64(i), Sequence: 1, Version: 1}
+		if s.summaryChecks["prune-inspection"] == nil {
+			s.summaryChecks["prune-inspection"] = map[string]conversationstore.SummaryInspection{}
+		}
+		s.summaryChecks["prune-inspection"]["batch:"+id] = conversationstore.SummaryInspection{Rule: conversationstore.SummaryInspectionRule, Version: 1}
+	}
+	before := s.sessionBytesLocked("prune-inspection")
+	expired, err := json.Marshal(s.toolBatches["batch-1"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.pruneReleasedToolBatchesLocked("prune-inspection")
+	after := s.sessionBytesLocked("prune-inspection")
+	s.mu.Unlock()
+	want := before - int64(len(expired)) - conversationstore.SummaryInspectionBytes
+	if after != want || len(s.toolBatches) != conversationstore.MaxRecoveryToolBatches || len(s.summaryChecks["prune-inspection"]) != conversationstore.MaxRecoveryToolBatches {
+		t.Fatalf("prune accounting = %d, want %d; batches=%d checks=%d", after, want, len(s.toolBatches), len(s.summaryChecks["prune-inspection"]))
+	}
+	if _, ok := s.summaryChecks["prune-inspection"]["batch:batch-1"]; ok {
+		t.Fatal("expired batch inspection was retained")
 	}
 }

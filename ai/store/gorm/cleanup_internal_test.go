@@ -19,6 +19,7 @@ package gormstore
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -302,4 +303,77 @@ func TestMigrateBackfillsSummaryUsageAfterV1(t *testing.T) {
 		t.Fatalf("tenant usage = %+v, want one Session and %d bytes", usage, wantBytes)
 	}
 	assertUsageBackfillMarkerCount(t, db, 1)
+}
+
+func TestPruneReleasedToolBatchesReleasesInspectionBytes(t *testing.T) {
+	db := openCleanupTestDB(t)
+	count := conversationstore.MaxRecoveryToolBatches + 1
+	storedBytes := int64(count) * (1 + conversationstore.SummaryInspectionBytes)
+	if err := db.Create(&SessionModel{ID: "prune-inspection", TenantID: "tenant", StoredBytes: storedBytes}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&TenantUsageModel{TenantID: "tenant", StoredBytes: storedBytes}).Error; err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= count; i++ {
+		if err := db.Create(&ToolBatchModel{ID: fmt.Sprintf("batch-%d", i), SessionID: "prune-inspection", TurnID: uint64(i), Sequence: 1, Version: 1, Payload: []byte("x"), SummaryCheckedRule: conversationstore.SummaryInspectionRule}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &GormStore{}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		return s.pruneReleasedToolBatches(tx, "tenant", "prune-inspection")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var batches int64
+	if err := db.Model(&ToolBatchModel{}).Where("session_id = ?", "prune-inspection").Count(&batches).Error; err != nil {
+		t.Fatal(err)
+	}
+	if batches != conversationstore.MaxRecoveryToolBatches {
+		t.Fatalf("retained batches = %d", batches)
+	}
+	want := int64(conversationstore.MaxRecoveryToolBatches) * (1 + conversationstore.SummaryInspectionBytes)
+	var session SessionModel
+	if err := db.First(&session, "id = ?", "prune-inspection").Error; err != nil {
+		t.Fatal(err)
+	}
+	var tenant TenantUsageModel
+	if err := db.First(&tenant, "tenant_id = ?", "tenant").Error; err != nil {
+		t.Fatal(err)
+	}
+	if session.StoredBytes != want || tenant.StoredBytes != want {
+		t.Fatalf("inspection bytes leaked: session=%d tenant=%d want=%d", session.StoredBytes, tenant.StoredBytes, want)
+	}
+}
+
+func TestReserveToolBytesNeverReturnsNegativeUsage(t *testing.T) {
+	db := openCleanupTestDB(t)
+	s, err := NewGormStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := db.Create(&SessionModel{ID: "negative-usage", TenantID: "tenant", StoredBytes: 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&TenantUsageModel{TenantID: "tenant", StoredBytes: 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		return s.reserveToolBytes(tx, "tenant", "negative-usage", -conversationstore.SummaryInspectionBytes)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var session SessionModel
+	if err := db.First(&session, "id = ?", "negative-usage").Error; err != nil {
+		t.Fatal(err)
+	}
+	var tenant TenantUsageModel
+	if err := db.First(&tenant, "tenant_id = ?", "tenant").Error; err != nil {
+		t.Fatal(err)
+	}
+	if session.StoredBytes != 0 || tenant.StoredBytes != 0 {
+		t.Fatalf("negative usage: session=%d tenant=%d", session.StoredBytes, tenant.StoredBytes)
+	}
 }
