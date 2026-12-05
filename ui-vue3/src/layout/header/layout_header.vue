@@ -51,11 +51,7 @@
               @select="onSelect"
               @search="inputChange"
             />
-            <a-button
-              :icon="h(SearchOutlined)"
-              class="search-icon"
-              @click="globalSearch"
-            />
+            <a-button :icon="h(SearchOutlined)" class="search-icon" @click="globalSearch" />
           </a-input-group>
         </div>
 
@@ -231,7 +227,9 @@ const onSelect = () => {}
     color: #475569;
     font-size: 17px;
     cursor: pointer;
-    transition: background-color 0.15s ease, color 0.15s ease;
+    transition:
+      background-color 0.15s ease,
+      color 0.15s ease;
 
     &:hover {
       background: #f1f5f9;

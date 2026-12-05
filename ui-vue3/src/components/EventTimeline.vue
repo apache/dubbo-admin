@@ -56,9 +56,7 @@
       <a-empty
         :image="Empty.PRESENTED_IMAGE_SIMPLE"
         :description="
-          events.length === 0
-            ? $t('eventDomain.empty')
-            : $t('eventDomain.emptyFiltered')
+          events.length === 0 ? $t('eventDomain.empty') : $t('eventDomain.emptyFiltered')
         "
       />
     </div>
@@ -132,9 +130,7 @@ const activeFilter = ref<FilterType>('all')
 const loadMoreTriggerRef = ref<HTMLElement>()
 let observer: IntersectionObserver | null = null
 
-const warningCount = computed(
-  () => props.events.filter((item) => item.type === 'warning').length
-)
+const warningCount = computed(() => props.events.filter((item) => item.type === 'warning').length)
 const normalCount = computed(() => props.events.length - warningCount.value)
 
 const filterOptions = computed(() => [
@@ -215,7 +211,10 @@ onBeforeUnmount(() => {
   font-weight: 500;
   line-height: 20px;
   cursor: pointer;
-  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease,
+    border-color 0.15s ease;
 
   &:hover {
     background: #f1f5f9;
