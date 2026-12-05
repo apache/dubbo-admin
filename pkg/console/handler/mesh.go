@@ -29,7 +29,9 @@ import (
 	"github.com/apache/dubbo-admin/pkg/console/model"
 )
 
-// ListMeshes list all meshes(discoveries + engine) defined in config
+// ListMeshes lists all registry meshes defined in config.
+// When no discovery is configured, it falls back to a non-mock engine so
+// runtime-only deployments remain selectable in the UI.
 func ListMeshes(ctx consolectx.Context) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		discoveries := ctx.Config().Discovery
@@ -41,9 +43,8 @@ func ListMeshes(ctx consolectx.Context) gin.HandlerFunc {
 			}
 		})
 
-		// Include the engine as a mesh so K8s resources are discoverable in the UI
 		engineCfg := ctx.Config().Engine
-		if engineCfg != nil && engineCfg.Type != enginecfg.Mock {
+		if len(meshes) == 0 && engineCfg != nil && engineCfg.Type != enginecfg.Mock {
 			meshes = append(meshes, model.MeshResp{
 				ID:   engineCfg.ID,
 				Name: engineCfg.Name,

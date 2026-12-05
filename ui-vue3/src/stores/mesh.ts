@@ -17,6 +17,25 @@
 import { ref } from 'vue'
 import { defineStore } from 'pinia'
 
+export interface MeshOption {
+  id: string
+  name?: string
+  type?: string
+}
+
+export function resolveActiveMesh(
+  currentMesh: string,
+  meshes: MeshOption[] | null | undefined
+): string {
+  if (!Array.isArray(meshes) || meshes.length === 0) {
+    return ''
+  }
+  if (currentMesh && meshes.some((item) => item?.id === currentMesh)) {
+    return currentMesh
+  }
+  return meshes[0]?.id ?? ''
+}
+
 export const useMeshStore = defineStore('mesh', {
   state: () => ({
     mesh: ref('')

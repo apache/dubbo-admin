@@ -468,6 +468,7 @@ const words: I18nType = {
     searchService: 'Search by service name'
   },
   placeholder: {
+    serviceName: 'Enter service name',
     searchService: 'Search by service name',
     typeAppName: 'Enter application name',
     typeInstanceIP: 'Enter instance IP',
@@ -574,7 +575,7 @@ const words: I18nType = {
     monitor: 'Monitor',
     tracing: 'Tracing',
     log: 'Log',
-    config: 'Config',
+    config: 'Scene Config',
     event: 'Event',
     appName: 'Application Name',
     rpcProtocols: 'Rpc Protocols',
@@ -644,6 +645,15 @@ const words: I18nType = {
   tracing: 'Tracing',
   sceneConfig: 'Scene Config',
   eventExpiryHint: 'Expired events are not stored',
+  eventDomain: {
+    all: 'All',
+    normal: 'Normal',
+    warning: 'Warning',
+    empty: 'No events yet',
+    emptyFiltered: 'No events match this filter',
+    loadingMore: 'Loading more events...',
+    noMore: 'End of event stream'
+  },
 
   provideService: 'Provide Service',
   dependentService: 'Dependent Service',

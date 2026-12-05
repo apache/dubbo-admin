@@ -549,7 +549,7 @@ const words: I18nType = {
     monitor: '监控',
     tracing: '链路追踪',
     log: '日志',
-    config: '配置',
+    config: '场景配置',
     event: '事件',
     appName: '应用名',
     rpcProtocols: 'RPC 协议',
@@ -616,6 +616,7 @@ const words: I18nType = {
   globalSearchTip: '搜索ip，应用，实例，服务',
 
   placeholder: {
+    serviceName: '请输入服务名',
     typeAppName: '请输入应用名',
     typeInstanceIP: '请输入实例IP',
     consumerAppName: '请输入消费者应用名',
@@ -633,6 +634,15 @@ const words: I18nType = {
   sceneConfig: '场景配置',
   event: '事件',
   eventExpiryHint: '过期事件不会存储',
+  eventDomain: {
+    all: '全部',
+    normal: '正常',
+    warning: '告警',
+    empty: '暂无事件记录',
+    emptyFiltered: '当前筛选条件下暂无事件',
+    loadingMore: '加载更多事件...',
+    noMore: '已显示全部事件'
+  },
 
   provideService: '提供服务',
   dependentService: '依赖服务',
