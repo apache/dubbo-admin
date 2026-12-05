@@ -29,9 +29,17 @@
             description="暂无流量权重配置"
             style="width: 100%"
           />
-          <a-card :id="'flowWeight' + i" v-for="(item, i) in current.form.rules" :key="i" class="rule-card" size="small">
+          <a-card
+            :id="'flowWeight' + i"
+            v-for="(item, i) in current.form.rules"
+            :key="i"
+            class="rule-card"
+            size="small"
+          >
             <template #title>
-              <span class="rule-card-title">{{ $t('applicationDomain.flowWeight') }} #{{ i + 1 }}</span>
+              <span class="rule-card-title"
+                >{{ $t('applicationDomain.flowWeight') }} #{{ i + 1 }}</span
+              >
             </template>
             <template #extra>
               <a-button danger type="text" size="small" @click="deleteFlowWeight(i)">
@@ -41,13 +49,19 @@
             </template>
 
             <a-form-item :name="'rules[' + i + '].weight'" label="权重">
-              <a-input-number min="1" v-model:value="item.weight" style="width: 140px"></a-input-number>
+              <a-input-number
+                min="1"
+                v-model:value="item.weight"
+                style="width: 140px"
+              ></a-input-number>
             </a-form-item>
 
             <a-form-item label="作用范围">
               <div class="scope-editor">
                 <div class="scope-toolbar">
-                  <a-button type="dashed" size="small" @click="addScopeItem(i)">+ 添加条件</a-button>
+                  <a-button type="dashed" size="small" @click="addScopeItem(i)"
+                    >+ 添加条件</a-button
+                  >
                 </div>
                 <a-table
                   class="compact-scope-table"
@@ -57,41 +71,41 @@
                   :data-source="item.scope"
                   :row-key="(_record: any, index: number) => index"
                 >
-                <template #bodyCell="{ column, record, index: scopeItemIndex }">
-                  <template v-if="column.key === 'key'">
-                    <a-form-item
-                      :name="['rules', i, 'scope', scopeItemIndex, 'key']"
-                      :key="`key-${i}-${scopeItemIndex}`"
-                    >
-                      <a-input v-model:value="record.key"></a-input>
-                    </a-form-item>
-                  </template>
-                  <template v-if="column.key === 'condition'">
-                    <a-form-item
-                      :name="['rules', i, 'scope', scopeItemIndex, 'condition']"
-                      :key="`condition-${i}-${scopeItemIndex}`"
-                    >
-                      <a-input v-model:value="record.condition"></a-input>
-                    </a-form-item>
-                  </template>
-                  <template v-if="column.key === 'value'">
-                    <a-form-item
-                      :name="['rules', i, 'scope', scopeItemIndex, 'value']"
-                      :key="`value-${i}-${scopeItemIndex}`"
-                    >
-                      <a-input v-model:value="record.value"></a-input>
-                    </a-form-item>
-                  </template>
-
-                  <template v-if="column.key === 'operation'">
-                    <a-form-item :key="`operation-${i}-${scopeItemIndex}`">
-                      <a-button type="link" @click="deleteScopeItem(i, scopeItemIndex)">
-                        删除</a-button
+                  <template #bodyCell="{ column, record, index: scopeItemIndex }">
+                    <template v-if="column.key === 'key'">
+                      <a-form-item
+                        :name="['rules', i, 'scope', scopeItemIndex, 'key']"
+                        :key="`key-${i}-${scopeItemIndex}`"
                       >
-                    </a-form-item>
+                        <a-input v-model:value="record.key"></a-input>
+                      </a-form-item>
+                    </template>
+                    <template v-if="column.key === 'condition'">
+                      <a-form-item
+                        :name="['rules', i, 'scope', scopeItemIndex, 'condition']"
+                        :key="`condition-${i}-${scopeItemIndex}`"
+                      >
+                        <a-input v-model:value="record.condition"></a-input>
+                      </a-form-item>
+                    </template>
+                    <template v-if="column.key === 'value'">
+                      <a-form-item
+                        :name="['rules', i, 'scope', scopeItemIndex, 'value']"
+                        :key="`value-${i}-${scopeItemIndex}`"
+                      >
+                        <a-input v-model:value="record.value"></a-input>
+                      </a-form-item>
+                    </template>
+
+                    <template v-if="column.key === 'operation'">
+                      <a-form-item :key="`operation-${i}-${scopeItemIndex}`">
+                        <a-button type="link" @click="deleteScopeItem(i, scopeItemIndex)">
+                          删除</a-button
+                        >
+                      </a-form-item>
+                    </template>
                   </template>
-                </template>
-              </a-table>
+                </a-table>
               </div>
             </a-form-item>
           </a-card>
@@ -121,7 +135,9 @@
             <a-form-item label="作用范围">
               <div class="scope-editor">
                 <div class="scope-toolbar">
-                  <a-button type="dashed" size="small" @click="addGrayScopeItem(i)">+ 添加条件</a-button>
+                  <a-button type="dashed" size="small" @click="addGrayScopeItem(i)"
+                    >+ 添加条件</a-button
+                  >
                 </div>
                 <a-table
                   class="compact-scope-table"

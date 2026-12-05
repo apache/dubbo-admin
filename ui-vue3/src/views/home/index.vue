@@ -79,11 +79,7 @@
         <div v-for="entry in metadataEntries" :key="entry.key" class="infra-item">
           <span class="infra-key">{{ entry.key }}</span>
           <div class="infra-val-wrap">
-            <span
-              v-if="entry.displayValue"
-              class="infra-val"
-              :title="entry.displayValue"
-            >
+            <span v-if="entry.displayValue" class="infra-val" :title="entry.displayValue">
               {{ entry.displayValue }}
             </span>
             <span v-else class="infra-empty">—</span>
@@ -227,7 +223,9 @@ function buildDistribution(source: Record<string, number> | undefined): Distribu
   if (!source || typeof source !== 'object') {
     return []
   }
-  const entries = Object.entries(source).filter(([, count]) => typeof count === 'number' && count > 0)
+  const entries = Object.entries(source).filter(
+    ([, count]) => typeof count === 'number' && count > 0
+  )
   const total = entries.reduce((sum, [, count]) => sum + count, 0)
   if (total === 0) {
     return []
@@ -359,7 +357,10 @@ onBeforeUnmount(() => {
   border-radius: 10px;
   text-align: left;
   cursor: pointer;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease,
+    transform 0.15s ease;
 
   &:hover {
     border-color: v-bind('primaryColor');
@@ -600,7 +601,9 @@ onBeforeUnmount(() => {
   background: transparent;
   color: #64748b;
   cursor: pointer;
-  transition: background-color 0.15s ease, color 0.15s ease;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease;
 
   &:hover {
     background: #f1f5f9;

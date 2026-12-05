@@ -81,9 +81,7 @@
                       shape="circle"
                       useType="pure"
                     />
-                    <button type="button" class="theme-reset-btn" @click="resetTheme">
-                      重置
-                    </button>
+                    <button type="button" class="theme-reset-btn" @click="resetTheme">重置</button>
                   </div>
                 </div>
                 <a-menu-divider />
@@ -339,7 +337,9 @@ onMounted(async () => {
     padding: 2px 9px;
     line-height: 18px;
     cursor: pointer;
-    transition: background-color 0.15s ease, color 0.15s ease;
+    transition:
+      background-color 0.15s ease,
+      color 0.15s ease;
 
     &:hover:not(.active) {
       color: #0f172a;

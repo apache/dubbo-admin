@@ -214,7 +214,9 @@ function reset() {
   font-size: 13.5px;
   text-align: left;
   cursor: pointer;
-  transition: background-color 0.15s ease, color 0.15s ease;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease;
 
   &:hover {
     background: #f1f5f9;

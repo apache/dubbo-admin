@@ -207,11 +207,7 @@
                   </div>
 
                   <div class="pane-actions">
-                    <span
-                      v-if="invokeStatus !== 'idle'"
-                      class="status-pill"
-                      :class="invokeStatus"
-                    >
+                    <span v-if="invokeStatus !== 'idle'" class="status-pill" :class="invokeStatus">
                       <clock-circle-outlined />
                       {{ invokeStatus === 'success' ? '成功' : '失败' }} · {{ elapsedMs }}ms
                     </span>
@@ -872,7 +868,9 @@ watch(
   font-size: 13.5px;
   text-align: left;
   cursor: pointer;
-  transition: background-color 0.15s ease, color 0.15s ease;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease;
 
   &:hover {
     background: #f1f5f9;
@@ -1031,7 +1029,10 @@ watch(
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
-  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease,
+    border-color 0.15s ease;
 
   &:hover {
     background: #f1f5f9;
@@ -1079,7 +1080,9 @@ watch(
   color: #64748b;
   font-size: 12.5px;
   cursor: pointer;
-  transition: background-color 0.15s ease, color 0.15s ease;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease;
 
   &:hover:not(:disabled) {
     background: #f1f5f9;
