@@ -93,6 +93,7 @@ export interface AIChatLabels {
   requestFailed: string
   networkError: string
   serverError: string
+  persistenceDegraded: string
   processingError: string
   historyCleared: string
   newChatCreated: string
@@ -130,6 +131,8 @@ export const DEFAULT_AI_CHAT_LABELS: AIChatLabels = {
   requestFailed: 'Failed to send the message. Please try again later.',
   networkError: 'Network connection failed. Check your connection and retry.',
   serverError: 'The server returned an error. Please try again later.',
+  persistenceDegraded:
+    'The answer was generated, but a storage error occurred. Check the conversation history before continuing.',
   processingError: 'Sorry, an error occurred while processing the message.',
   historyCleared: 'History cleared',
   newChatCreated: 'New chat created',

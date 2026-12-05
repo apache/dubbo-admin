@@ -15,58 +15,16 @@
  * limitations under the License.
  */
 
-import axios, { type InternalAxiosRequestConfig } from 'axios'
-import { AccessTokenManager, accessTokenManager } from '@/auth/accessToken'
-import type { AIContextSnapshot } from '@/ai-context'
+import { aiClient, AIAPIError, authenticatedFetch } from './aiTransport'
+import type { AIChatRequestContext } from './aiMemory'
 import type { ChatResponse, ChatService, Session } from '@/components/ai-chat/types'
 export type { ChatMessage, ChatResponse, Session } from '@/components/ai-chat/types'
+export { authenticatedFetch } from './aiTransport'
 
 const BASE_URL = '/api/v1'
 
-type RetryConfig = InternalAxiosRequestConfig & { _aiAuthRetried?: boolean }
-
-const aiClient = axios.create({ baseURL: `${BASE_URL}/ai`, headers: { 'X-AI-Cookie': '1' } })
-
-aiClient.interceptors.response.use(undefined, async (error) => {
-  const config = error.config as RetryConfig | undefined
-  const challenge = error.response?.headers?.['www-authenticate']
-  if (
-    accessTokenManager.isEnabled() &&
-    error.response?.status === 401 &&
-    typeof challenge === 'string' &&
-    challenge.toLowerCase().includes('bearer') &&
-    config &&
-    !config._aiAuthRetried
-  ) {
-    config._aiAuthRetried = true
-    await accessTokenManager.refresh()
-    return aiClient.request(config)
-  }
-  return Promise.reject(error)
-})
-
-export async function authenticatedFetch(
-  input: RequestInfo | URL,
-  init: RequestInit = {},
-  manager: AccessTokenManager = accessTokenManager,
-  fetcher: typeof fetch = fetch
-): Promise<Response> {
-  const headers = new Headers(init.headers)
-  headers.set('X-AI-Cookie', '1')
-  const options: RequestInit = { ...init, headers, credentials: 'same-origin', mode: 'same-origin' }
-  const response = await fetcher(input, options)
-  if (
-    manager.isEnabled() &&
-    response.status === 401 &&
-    response.headers.get('WWW-Authenticate')?.toLowerCase().includes('bearer')
-  ) {
-    await manager.refresh()
-    return fetcher(input, options)
-  }
-  return response
-}
 // AI 服务接口
-export const aiService: ChatService<AIContextSnapshot> = {
+export const aiService: ChatService<AIChatRequestContext> = {
   // 创建新会话
   async createSession(): Promise<string> {
     const response = await aiClient.post('/sessions')
@@ -94,7 +52,7 @@ export const aiService: ChatService<AIContextSnapshot> = {
   async sendChatMessage(
     message: string,
     sessionId?: string,
-    context?: AIContextSnapshot,
+    context?: AIChatRequestContext,
     idempotencyKey?: string
   ): Promise<ReadableStream<Uint8Array>> {
     if (!idempotencyKey) {
@@ -115,12 +73,13 @@ export const aiService: ChatService<AIContextSnapshot> = {
       body: JSON.stringify({
         message,
         sessionID: sessionId,
-        context
+        matchContext: context?.matchContext
       })
     })
 
     if (!response.ok) {
-      throw new Error(`HTTP error! status: ${response.status}`)
+      const body = await response.json().catch(() => ({}))
+      throw new AIAPIError(body.code || 'REQUEST_FAILED', response.status)
     }
     if (!response.body) {
       throw new Error('AI service returned an empty response body')

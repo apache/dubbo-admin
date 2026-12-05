@@ -165,6 +165,7 @@ const props = withDefaults(
     service: ChatService<unknown>
     // Must return JSON-serializable data; the drawer snapshots it for retries.
     collectContext?: () => unknown
+    formatError?: (error: unknown) => string | undefined
     labels?: Partial<AIChatLabels>
     suggestions?: ChatSuggestion[]
     drawerWidth?: string | number
@@ -172,6 +173,7 @@ const props = withDefaults(
   {
     open: false,
     collectContext: undefined,
+    formatError: undefined,
     labels: () => ({}),
     suggestions: () => [],
     drawerWidth: 600
@@ -180,6 +182,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   (event: 'update:open', value: boolean): void
+  (event: 'session-changed'): void
 }>()
 
 const resolvedLabels = computed<AIChatLabels>(() => ({
@@ -307,13 +310,14 @@ async function fetchSessionInfo(sessionId: string) {
 
 // 删除会话
 async function deleteSession(sessionId: string) {
+  if (isLoading.value) return
   if (!props.service.deleteSession) return
   try {
     await props.service.deleteSession(sessionId)
     if (currentSessionId.value === sessionId) {
       currentSessionId.value = ''
       messages.value = []
-      resetRetryState()
+      resetRequest()
     }
     await fetchSessions()
     message.success(resolvedLabels.value.sessionDeleted)
@@ -363,7 +367,7 @@ interface SendOptions {
 async function sendMessage(options: SendOptions = {}) {
   const isRetry = options.retry === true
   // 获取输入消息
-  const inputMsg = isRetry ? (options.message ?? '') : (chatInputRef.value?.inputMessage ?? '')
+  const inputMsg = isRetry ? options.message ?? '' : chatInputRef.value?.inputMessage ?? ''
 
   if (!inputMsg.trim() || isLoading.value) return
 
@@ -393,6 +397,7 @@ async function sendMessage(options: SendOptions = {}) {
   lastUserMessage.value = inputMsg
   lastRequestContext.value = context
   lastIdempotencyKey.value = idempotencyKey
+  isLoading.value = true
 
   // 如果没有当前会话ID，先创建一个新会话
   if (!currentSessionId.value) {
@@ -407,11 +412,21 @@ async function sendMessage(options: SendOptions = {}) {
   let userMessage: ChatMessage
   if (isRetry) {
     const existing = [...messages.value].reverse().find((item) => item.role === 'user')
-    userMessage = existing || { id: Date.now().toString(), content: inputMsg, role: 'user', timestamp: Date.now() }
+    userMessage = existing || {
+      id: Date.now().toString(),
+      content: inputMsg,
+      role: 'user',
+      timestamp: Date.now()
+    }
     userMessage.content = inputMsg
     if (!existing) messages.value.push(userMessage)
   } else {
-    userMessage = { id: Date.now().toString(), content: inputMsg, role: 'user', timestamp: Date.now() }
+    userMessage = {
+      id: Date.now().toString(),
+      content: inputMsg,
+      role: 'user',
+      timestamp: Date.now()
+    }
     messages.value.push(userMessage)
   }
 
@@ -577,6 +592,9 @@ async function sendMessage(options: SendOptions = {}) {
                   if (data.final.usage) {
                     usageInfo.value = data.final.usage
                   }
+                  if (data.final.degradation_reason === 'PERSISTENCE_UNAVAILABLE') {
+                    message.warning(resolvedLabels.value.persistenceDegraded)
+                  }
                   // 不处理final数据，避免显示在聊天界面
                 }
                 break
@@ -638,11 +656,12 @@ async function sendMessage(options: SendOptions = {}) {
     console.error('发送消息失败:', error)
 
     // 处理错误响应
-    let errorMessage = resolvedLabels.value.requestFailed
-    if (error.response?.data) {
+    const formattedError = props.formatError?.(error)
+    let errorMessage = formattedError || resolvedLabels.value.requestFailed
+    if (!formattedError && error.response?.data) {
       // JSON 格式的错误响应，直接使用 message 字段
       errorMessage = error.response.data.message || error.response.data.error || errorMessage
-    } else if (error.message) {
+    } else if (!formattedError && error.message) {
       // 普通的 Error 对象
       if (error.message.includes('Failed to fetch') || error.message.includes('NetworkError')) {
         errorMessage = resolvedLabels.value.networkError
@@ -683,10 +702,13 @@ function clearHistory() {
 
 // 处理新对话按钮点击
 async function handleNewChat() {
+  if (isLoading.value) return
+  isLoading.value = true
   // 创建新对话
-  const sessionId = await createNewSession()
-  if (!sessionId) return
-  resetRetryState()
+  const session = await createNewSession()
+  isLoading.value = false
+  if (!session) return
+  resetRequest()
   // 清空使用情况信息
   usageInfo.value = null
   message.success(resolvedLabels.value.newChatCreated)
@@ -727,11 +749,13 @@ onMounted(() => {
 
 // 加载选定的会话
 async function loadSession(sessionId: string) {
+  if (isLoading.value) return
   try {
     isLoading.value = true
     const sessionInfo = await fetchSessionInfo(sessionId)
     if (sessionInfo) {
       currentSessionId.value = sessionId
+      resetRequest()
       messages.value = sessionInfo.messages || []
       resetRetryState()
       historyModalVisible.value = false
@@ -744,6 +768,13 @@ async function loadSession(sessionId: string) {
   } finally {
     isLoading.value = false
   }
+}
+
+function resetRequest() {
+  lastUserMessage.value = ''
+  lastRequestContext.value = undefined
+  lastIdempotencyKey.value = ''
+  emit('session-changed')
 }
 </script>
 

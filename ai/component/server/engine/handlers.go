@@ -1,3 +1,18 @@
+// Licensed to the Apache Software Foundation (ASF) under one or more
+// contributor license agreements.  See the NOTICE file distributed with
+// this work for additional information regarding copyright ownership.
+// The ASF licenses this file to You under the Apache License, Version 2.0
+// (the "License"); you may not use this file except in compliance with
+// the License.  You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package engine
 
 import (
@@ -28,11 +43,14 @@ import (
 
 // AgentHandler handles AI Agent requests
 type AgentHandler struct {
-	agent            agent.Agent
-	sessionMgr       *session.Manager
-	interactionStore conversationstore.MessageStore
-	interactionLease time.Duration
-	newStreamWriter  func(*gin.Context) (*sse.StreamWriter, error)
+	memoryAuditEnabled bool
+	memoryStore        conversationstore.ExplicitMemoryStore
+	matchValidator     MatchContextValidator
+	agent              agent.Agent
+	sessionMgr         *session.Manager
+	interactionStore   conversationstore.MessageStore
+	interactionLease   time.Duration
+	newStreamWriter    func(*gin.Context) (*sse.StreamWriter, error)
 }
 
 const (
@@ -45,12 +63,14 @@ const (
 // NewAgentHandler creates an AI Agent handler
 func NewAgentHandler(agent agent.Agent, sessionMgr *session.Manager, stores ...conversationstore.MessageStore) *AgentHandler {
 	handler := &AgentHandler{
-		agent: agent, sessionMgr: sessionMgr,
+		memoryAuditEnabled: true,
+		agent:              agent, sessionMgr: sessionMgr,
 		interactionLease: conversationstore.DefaultLifecyclePolicy().InteractionLease,
 		newStreamWriter:  sse.NewStreamWriter,
 	}
 	if len(stores) > 0 {
 		handler.interactionStore = stores[0]
+		handler.memoryStore, _ = stores[0].(conversationstore.ExplicitMemoryStore)
 	}
 	return handler
 }
@@ -73,7 +93,7 @@ func (h *AgentHandler) StreamChat(c *gin.Context) {
 	)
 
 	// Parse request
-	if err = c.ShouldBindJSON(&req); err != nil {
+	if err = strictJSON(c, &req); err != nil || req.Message == "" || req.SessionID == "" {
 		rt.GetLogger().Warn("Invalid stream request", "error_type", fmt.Sprintf("%T", err))
 		c.JSON(http.StatusBadRequest, NewErrorResponse(clientInvalidRequest))
 		return
@@ -84,6 +104,11 @@ func (h *AgentHandler) StreamChat(c *gin.Context) {
 	access, accessErr := security.AccessContextFromContext(requestCtx)
 	if accessErr != nil {
 		c.JSON(http.StatusUnauthorized, NewAPIErrorResponse("AUTHENTICATION_REQUIRED", "Authentication required"))
+		return
+	}
+	req.MatchContext, err = h.validateMatch(c, access, req.MatchContext)
+	if err != nil {
+		memoryError(c, err)
 		return
 	}
 	if _, err = h.sessionMgr.GetSession(requestCtx, access, sessionID); err != nil {
@@ -160,7 +185,7 @@ func (h *AgentHandler) StreamChat(c *gin.Context) {
 	if prepared != nil {
 		extractedCtx = conversationstore.WithPreparedInteraction(extractedCtx, prepared)
 	}
-	channels = h.agent.Interact(context.WithoutCancel(extractedCtx), &schema.UserInput{Content: req.Message}, sessionID)
+	channels = h.agent.Interact(context.WithoutCancel(extractedCtx), &schema.UserInput{Content: req.Message, MatchContext: req.MatchContext}, sessionID)
 	if !channels.Valid() {
 		rt.GetLogger().Error("Agent returned invalid channels", "session_id", sessionID)
 		sseHandler.HandleError("agent_error", clientAgentError)
@@ -236,6 +261,16 @@ func validIdempotencyKey(key string) bool {
 }
 
 func hashChatRequest(req ChatRequest) string {
+	if req.MatchContext != (conversationstore.MatchContext{}) {
+		payload, _ := json.Marshal(struct {
+			Version      int                            `json:"version"`
+			SessionID    string                         `json:"session_id"`
+			Message      string                         `json:"message"`
+			MatchContext conversationstore.MatchContext `json:"match_context"`
+		}{2, req.SessionID, req.Message, req.MatchContext})
+		digest := sha256.Sum256(payload)
+		return hex.EncodeToString(digest[:])
+	}
 	payload, _ := json.Marshal(struct {
 		Version   int    `json:"version"`
 		SessionID string `json:"session_id"`

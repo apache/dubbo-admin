@@ -50,9 +50,11 @@ import (
 )
 
 type providerFixture struct {
-	mu       sync.Mutex
-	requests []map[string]any
-	first    string
+	summaryPadding int
+	summaries      bool
+	mu             sync.Mutex
+	requests       []map[string]any
+	first          string
 }
 
 func (f *providerFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -71,6 +73,45 @@ func (f *providerFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if index == 1 && f.first != "" {
 		message = f.first
 		reason = "tool_calls"
+	}
+	if f.summaries {
+		messages, _ := request["messages"].([]any)
+		if len(messages) > 0 {
+			firstMessage, _ := messages[0].(map[string]any)
+			system, _ := firstMessage["content"].(string)
+			if strings.HasPrefix(system, "Create a bounded rolling conversation summary.") {
+				last, _ := messages[len(messages)-1].(map[string]any)
+				content, _ := last["content"].(string)
+				if parts, ok := last["content"].([]any); ok {
+					for _, part := range parts {
+						p, _ := part.(map[string]any)
+						text, _ := p["text"].(string)
+						content += text
+					}
+				}
+				var input struct {
+					Previous store.SummaryPayload `json:"previous"`
+					Source   string               `json:"current_source"`
+					Evidence string               `json:"evidence"`
+				}
+				if err := json.Unmarshal([]byte(content), &input); err != nil {
+					http.Error(w, "bad summary input", 400)
+					return
+				}
+				payload := input.Previous
+				if strings.Contains(input.Evidence, "initial goal: identify outage") && len(payload.Goals) == 0 {
+					payload.Goals = []store.SummaryStatement{{Text: "earliest objective preserved", Sources: []string{input.Source}}}
+				}
+				if f.summaryPadding > 0 && len(payload.Goals) > 0 {
+					padding := strings.Repeat("bounded context ", f.summaryPadding/16+1)
+					payload.Goals[0].Text = "earliest objective preserved " + padding[:f.summaryPadding]
+				}
+				body, _ := json.Marshal(payload)
+				encoded, _ := json.Marshal(map[string]any{"role": "assistant", "content": string(body)})
+				message = string(encoded)
+				reason = "stop"
+			}
+		}
 	}
 	_, _ = fmt.Fprintf(w, `{"id":"response-%d","object":"chat.completion","created":1,"model":"fixture","choices":[{"index":0,"message":%s,"finish_reason":"%s"}],"usage":{"prompt_tokens":17,"completion_tokens":5,"total_tokens":22}}`, index, message, reason)
 }
@@ -756,7 +797,8 @@ func TestOversizedToolResultDegradesInsteadOfAborting(t *testing.T) {
 	huge := genkit.DefineTool(g, "huge", "Huge fixture", func(ctx *ai.ToolContext, input struct{}) (string, error) {
 		return strings.Repeat("ordinary tool log ", 128<<10), nil
 	})
-	restored, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{huge})
+	spec.Timeout = 30
+	restored, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(30, nil), nil, []ai.ToolRef{huge})
 	if err != nil {
 		t.Fatal(err)
 	}
