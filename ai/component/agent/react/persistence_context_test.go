@@ -37,7 +37,7 @@ func TestFinishPersistsAfterInteractionDeadline(t *testing.T) {
 	defer cancel()
 
 	ra := &ReActAgent{messageStore: store}
-	if err := ra.finish(deadlineCtx, nil, nil, session.ID, turn, "slow model answer"); err != nil {
+	if err := ra.finish(deadlineCtx, nil, nil, &interactionTrace{Session: session.ID}, turn, "slow model answer"); err != nil {
 		t.Fatalf("finish() persisted through an expired interaction context: %v", err)
 	}
 }

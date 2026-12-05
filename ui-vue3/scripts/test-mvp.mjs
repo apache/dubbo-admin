@@ -10,6 +10,7 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  */
 import { spawn } from 'node:child_process'
+import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { setTimeout } from 'node:timers/promises'
 
@@ -97,9 +98,9 @@ try {
     'node_modules/cypress/bin/cypress',
     'run',
     '--config',
-    'baseUrl=http://127.0.0.1:8881,video=false',
+    'baseUrl=http://127.0.0.1:8881,video=false,specPattern=cypress/mvp/**/*.cy.ts',
     '--spec',
-    'cypress/e2e/memory-mvp.cy.ts'
+    'cypress/mvp/memory-mvp.cy.ts'
   ])
   process.exitCode = await new Promise((resolve) =>
     cypress.on('exit', (code) => resolve(code ?? 1))

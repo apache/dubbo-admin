@@ -13,7 +13,9 @@ import {
   AIAPIError,
   type ExplicitMemory,
   type MatchContext,
-  type MemoryWrite
+  type MemorySettings,
+  type MemoryWrite,
+  type TaskType
 } from '@/api/service/aiMemory'
 
 export const memoryCategories = {
@@ -24,6 +26,17 @@ export const memoryCategories = {
   readOnly: { type: 'diagnostic_constraint', key: 'diagnostic.read_only' }
 } as const
 export type MemoryCategory = keyof typeof memoryCategories
+export interface MemoryEditorDraft {
+  key: string
+  category: MemoryCategory
+  value: string
+  projectRef?: string
+  taskType?: TaskType
+  expiry: string
+  baseline: MemorySettings
+  recordVersion?: number
+  conflictCode?: string
+}
 export function categoryOf(record: ExplicitMemory): MemoryCategory | undefined {
   return (Object.keys(memoryCategories) as MemoryCategory[]).find(
     (key) =>

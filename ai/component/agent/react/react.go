@@ -324,9 +324,17 @@ func (ra *ReActAgent) Interact(parent context.Context, input *schema.UserInput, 
 		if ra.messageStore != nil {
 			persistCtx, persistCancel := persistenceContext(ctx)
 			var completeErr error
-			if state.prepared {
+			switch {
+			case interactionState.FinalAnswerPersistenceFailed && !state.prepared:
+				// A legacy Turn has no Interaction.Result fallback. Abort its partial
+				// history so the next request cannot inherit consecutive user messages.
+				completeErr = ra.messageStore.AbortTurnForTurn(persistCtx, state.access, sessionID, state.turnID)
+			case state.prepared:
+				if interactionState.FinalAnswerPersistenceFailed {
+					persistCtx = conversationstore.WithFinalAnswerRepair(persistCtx)
+				}
 				completeErr = ra.messageStore.CompleteInteraction(persistCtx, state.access, sessionID, state.interactionID, state.turnID, interactionState.FinalAnswer)
-			} else {
+			default:
 				completeErr = ra.messageStore.NextTurnForTurn(persistCtx, state.access, sessionID, state.turnID)
 			}
 			persistCancel()
@@ -342,7 +350,12 @@ func (ra *ReActAgent) Interact(parent context.Context, input *schema.UserInput, 
 		if usage == nil {
 			usage = &ai.GenerationUsage{}
 		}
-		chans.Send(schema.StreamFinal(&schema.Observation{UsageInfo: usage}))
+		final := &schema.Observation{UsageInfo: usage}
+		if interactionState.FinalAnswerPersistenceFailed {
+			final.Degraded = true
+			final.DegradationReason = schema.DegradationReasonPersistenceUnavailable
+		}
+		chans.Send(schema.StreamFinal(final))
 
 	}()
 	return chans

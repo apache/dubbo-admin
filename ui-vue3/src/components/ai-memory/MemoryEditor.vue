@@ -15,10 +15,16 @@
     :footer="null"
     :closable="!busy"
     :mask-closable="false"
-    @cancel="emit('close')"
+    @cancel="close"
   >
     <a-alert v-if="error" type="error" :message="error" show-icon class="mb-3" />
-    <a-alert v-if="conflict" type="warning" :message="t('aiMemory.conflictHint')" class="mb-3" />
+    <a-alert v-if="conflict" type="warning" :message="t('aiMemory.conflictHint')" class="mb-3">
+      <template v-if="retryAllowed" #action>
+        <a-button size="small" data-testid="memory-retry-latest" @click="retryLatest">
+          {{ t('aiMemory.retryLatest') }}
+        </a-button>
+      </template>
+    </a-alert>
     <a-form layout="vertical" @submit="save">
       <a-form-item :label="t('aiMemory.category')">
         <a-select v-model:value="category" data-testid="memory-category" :disabled="busy">
@@ -81,7 +87,7 @@
       </a-form-item>
       <p>{{ t('aiMemory.confirmSave') }}</p>
       <a-space>
-        <a-button @click="emit('close')" :disabled="busy">{{ t('aiMemory.cancel') }}</a-button>
+        <a-button @click="close" :disabled="busy">{{ t('aiMemory.cancel') }}</a-button>
         <a-button
           type="primary"
           html-type="submit"
@@ -111,32 +117,44 @@ import {
   errorKey,
   memoryCategories,
   memoryIdentity,
-  type MemoryCategory
+  type MemoryCategory,
+  type MemoryEditorDraft
 } from './model'
 
 const props = defineProps<{
   record?: ExplicitMemory
   settings: MemorySettings
   options: MemoryOptions
+  draft?: MemoryEditorDraft
 }>()
 const emit = defineEmits<{
-  (event: 'close'): void
+  (event: 'close', draft: MemoryEditorDraft): void
   (event: 'saved'): void
   (event: 'stale'): void
 }>()
 const { t } = useI18n()
 const category = ref<MemoryCategory>(
-  props.record ? categoryOf(props.record) || 'language' : 'language'
+  props.draft?.category || (props.record ? categoryOf(props.record) || 'language' : 'language')
 )
-const value = ref(props.record?.value || '')
-const projectRef = ref(props.record?.applicability.projectRef)
-const taskType = ref<TaskType | undefined>(props.record?.applicability.taskType)
-const expiry = ref(toLocalDate(props.record?.expires_at))
+const value = ref(props.draft?.value ?? props.record?.value ?? '')
+const projectRef = ref(props.draft?.projectRef ?? props.record?.applicability.projectRef)
+const taskType = ref<TaskType | undefined>(
+  props.draft?.taskType ?? props.record?.applicability.taskType
+)
+const expiry = ref(props.draft?.expiry ?? toLocalDate(props.record?.expires_at))
 const busy = ref(false)
-const conflict = ref(false)
+const conflictCode = ref(props.draft?.conflictCode || '')
 const error = ref('')
-// Keep the editor's original control versions until the user reviews a fresh form.
-const baseline = { ...props.settings }
+// Keep the original versions until the user explicitly accepts the fresh baseline.
+const baseline = ref({ ...(props.draft?.baseline || props.settings) })
+const recordVersion = ref(props.draft?.recordVersion ?? props.record?.version)
+const conflict = computed(() => Boolean(conflictCode.value))
+const retryAllowed = computed(
+  () =>
+    conflictCode.value === 'MEMORY_VERSION_CONFLICT' &&
+    Boolean(props.record) &&
+    props.settings.enabled
+)
 const preference = computed(() => category.value === 'language' || category.value === 'style')
 const diagnostic = computed(() => category.value === 'priority' || category.value === 'readOnly')
 watch(category, () => {
@@ -148,6 +166,28 @@ function toLocalDate(date?: string | null) {
   if (!date) return ''
   const parsed = new Date(date)
   return new Date(parsed.getTime() - parsed.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
+}
+function draftSnapshot(): MemoryEditorDraft {
+  return {
+    key: props.record?.id || 'new',
+    category: category.value,
+    value: value.value,
+    projectRef: projectRef.value,
+    taskType: taskType.value,
+    expiry: expiry.value,
+    baseline: { ...baseline.value },
+    recordVersion: recordVersion.value,
+    conflictCode: conflictCode.value || undefined
+  }
+}
+function close() {
+  if (!busy.value) emit('close', draftSnapshot())
+}
+function retryLatest() {
+  baseline.value = { ...props.settings }
+  recordVersion.value = props.record?.version
+  conflictCode.value = ''
+  error.value = ''
 }
 async function save() {
   if (busy.value || conflict.value) return
@@ -164,9 +204,9 @@ async function save() {
   try {
     await aiMemoryService.save(
       {
-        generation: baseline.generation,
-        state_version: baseline.state_version,
-        ...(props.record ? { version: props.record.version } : {}),
+        generation: baseline.value.generation,
+        state_version: baseline.value.state_version,
+        ...(props.record ? { version: recordVersion.value } : {}),
         scope_type: 'user',
         ...memoryIdentity(category.value),
         value: value.value.trim(),
@@ -188,7 +228,7 @@ async function save() {
       cause instanceof AIAPIError &&
       ['MEMORY_VERSION_CONFLICT', 'MEMORY_NOT_FOUND', 'MEMORY_DISABLED'].includes(cause.code)
     ) {
-      conflict.value = true
+      conflictCode.value = cause.code
       emit('stale')
     }
   } finally {

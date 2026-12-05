@@ -592,6 +592,9 @@ async function sendMessage(options: SendOptions = {}) {
                   if (data.final.usage) {
                     usageInfo.value = data.final.usage
                   }
+                  if (data.final.degradation_reason === 'PERSISTENCE_UNAVAILABLE') {
+                    message.warning(resolvedLabels.value.persistenceDegraded)
+                  }
                   // 不处理final数据，避免显示在聊天界面
                 }
                 break

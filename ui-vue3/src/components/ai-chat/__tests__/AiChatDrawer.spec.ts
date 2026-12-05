@@ -18,6 +18,7 @@
 import { defineComponent, h, reactive, ref } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { message } from 'ant-design-vue'
 import AiChatDrawer from '../AiChatDrawer.vue'
 import { AIAPIError } from '@/api/service/aiMemory'
 import { chatErrorKey } from '../errors'
@@ -79,8 +80,9 @@ const createEmptyStream = () =>
     }
   })
 
-const createMessageStream = (content: string) => {
+const createMessageStream = (content: string, final?: Record<string, unknown>) => {
   const encoder = new TextEncoder()
+  const finalEvent = final ? `event: message_delta\ndata: ${JSON.stringify({ final })}\n\n` : ''
   return new ReadableStream<Uint8Array>({
     start(controller) {
       controller.enqueue(
@@ -88,7 +90,7 @@ const createMessageStream = (content: string) => {
           `event: message_start\ndata: {}\n\nevent: content_block_delta\ndata: ${JSON.stringify({
             index: 0,
             delta: { type: 'text_delta', text: content }
-          })}\n\nevent: message_stop\ndata: {}\n\n`
+          })}\n\n${finalEvent}event: message_stop\ndata: {}\n\n`
         )
       )
       controller.close()
@@ -456,6 +458,28 @@ describe('AiChatDrawer', () => {
     await flushPromises()
 
     // The stale key/message must not be replayed into the new Session.
+    expect(service.sendChatMessage).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows a persistence warning without hiding the generated answer', async () => {
+    const warning = vi.spyOn(message, 'warning').mockImplementation(() => undefined as never)
+    const service: ChatService<unknown> = {
+      createSession: vi.fn().mockResolvedValue('session-1'),
+      sendChatMessage: vi.fn().mockResolvedValue(
+        createMessageStream('answer remains visible', {
+          degraded: true,
+          degradation_reason: 'PERSISTENCE_UNAVAILABLE'
+        })
+      )
+    }
+    const wrapper = mountDrawer(service)
+    const input = wrapper.findComponent(ChatInputStub)
+    const exposed = input.vm.$.exposed as { inputMessage: { value: string } }
+    exposed.inputMessage.value = 'question'
+    await input.find('.send-message').trigger('click')
+    await flushPromises()
+
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining('storage error'))
     expect(service.sendChatMessage).toHaveBeenCalledTimes(1)
   })
 })

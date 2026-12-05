@@ -193,6 +193,51 @@ describe('Memory panel', () => {
     expect(wrapper.findComponent(MemoryEditor).exists()).toBe(true)
   })
 
+  it('restores a conflicting draft and retries only with an explicitly accepted baseline', async () => {
+    const latestSettings = { generation: 9, state_version: 10, enabled: true }
+    const latestRecord = { ...record, value: 'latest server value', version: 5 }
+    vi.mocked(aiMemoryService.list)
+      .mockResolvedValueOnce({ ...settings, records: [record] })
+      .mockResolvedValue({ ...latestSettings, records: [latestRecord] })
+    vi.mocked(aiMemoryService.save)
+      .mockRejectedValueOnce(new AIAPIError('MEMORY_VERSION_CONFLICT', 409))
+      .mockResolvedValue(latestRecord)
+    wrapper = mount(MemoryPanel, {
+      props: { open: true, options: options as never },
+      global: globalOptions()
+    })
+    await flushPromises()
+    await wrapper.find('[data-testid="memory-edit"]').trigger('click')
+    await wrapper.find('input[type="datetime-local"]').setValue('')
+    await wrapper.find('textarea').setValue('my corrected draft')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="memory-retry-latest"]').exists()).toBe(true)
+
+    const cancel = wrapper
+      .findComponent(MemoryEditor)
+      .findAll('button')
+      .find((button) => button.text() === 'Cancel')
+    await cancel!.trigger('click')
+    expect(wrapper.findComponent(MemoryEditor).exists()).toBe(false)
+    await wrapper.find('[data-testid="memory-edit"]').trigger('click')
+    expect(wrapper.find('textarea').element.value).toBe('my corrected draft')
+
+    await wrapper.find('[data-testid="memory-retry-latest"]').trigger('click')
+    expect(wrapper.find('[data-testid="memory-save"]').attributes('disabled')).toBeUndefined()
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(aiMemoryService.save).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        generation: 9,
+        state_version: 10,
+        version: 5,
+        value: 'my corrected draft'
+      }),
+      'memory-1'
+    )
+  })
+
   it('clears a load error after a later refresh succeeds', async () => {
     vi.mocked(aiMemoryService.list)
       .mockRejectedValueOnce(new AIAPIError('MEMORY_UNAVAILABLE', 503))

@@ -1366,6 +1366,17 @@ func (s *GormStore) CompleteInteraction(ctx context.Context, access security.Acc
 		if _, err := s.findActiveSession(tx, access, sessionID, true); err != nil {
 			return err
 		}
+		if conversationstore.FinalAnswerRepairRequested(ctx) && result != "" {
+			messages, err := readTurnMessages(tx, normalizeContext(ctx), turnID)
+			if err != nil {
+				return err
+			}
+			if len(messages) == 0 || messages[len(messages)-1].Role != ai.RoleModel || messages[len(messages)-1].Text() != result {
+				if err := s.insertMessages(tx, access, sessionID, turnID, []*ai.Message{ai.NewModelTextMessage(result)}); err != nil {
+					return err
+				}
+			}
+		}
 		resultBytes := int64(len([]byte(result)))
 		// MySQL reports affected rows, not matched rows: adding zero bytes would
 		// return RowsAffected == 0 and be mistaken for an exhausted quota. Skip

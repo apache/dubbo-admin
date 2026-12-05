@@ -57,6 +57,7 @@ const words: I18nType = {
       'Enter content, select a project for project background, and use a future expiry date.',
     conflictHint:
       'Your draft is preserved. Close this editor, refresh the list, and review the latest version before saving again.',
+    retryLatest: 'Keep my draft and retry with the latest version',
     deleteHint:
       'Delete this memory? It will stop being used as an active memory. Independent chat statements and earlier replies remain.',
     clearHint:

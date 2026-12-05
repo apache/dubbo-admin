@@ -25,13 +25,17 @@ func (to *ToolOutputs) Add(output *toolEngine.ToolOutput) {
 	to.Outputs = append(to.Outputs, *output)
 }
 
+const DegradationReasonPersistenceUnavailable = "PERSISTENCE_UNAVAILABLE"
+
 type Observation struct {
-	Summary     string              `json:"summary"`
-	Heartbeat   bool                `json:"heartbeat"`
-	FinalAnswer string              `json:"final_answer,omitempty" jsonschema:"required=false"`
-	Focus       string              `json:"focus,omitempty"`
-	Evidence    string              `json:"evidence,omitempty"`
-	UsageInfo   *ai.GenerationUsage `json:"usage,omitempty" jsonschema_description:"DO NOT USE THIS FIELD, IT IS FOR INTERNAL USAGE ONLY"`
+	Degraded          bool                `json:"degraded,omitempty"`
+	DegradationReason string              `json:"degradation_reason,omitempty"`
+	Summary           string              `json:"summary"`
+	Heartbeat         bool                `json:"heartbeat"`
+	FinalAnswer       string              `json:"final_answer,omitempty" jsonschema:"required=false"`
+	Focus             string              `json:"focus,omitempty"`
+	Evidence          string              `json:"evidence,omitempty"`
+	UsageInfo         *ai.GenerationUsage `json:"usage,omitempty" jsonschema_description:"DO NOT USE THIS FIELD, IT IS FOR INTERNAL USAGE ONLY"`
 }
 
 func (o Observation) Validate(t reflect.Type) error {

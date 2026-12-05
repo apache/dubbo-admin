@@ -93,6 +93,7 @@ const labels: Partial<AIChatLabels> = {
   requestFailed: '发送消息失败，请稍后重试',
   networkError: '网络连接失败，请检查网络后重试',
   serverError: '服务器响应错误，请稍后重试',
+  persistenceDegraded: '回答已生成，但保存过程中发生异常。请核对历史记录后继续。',
   processingError: '抱歉，处理消息时发生错误，请稍后再试。',
   historyCleared: '历史记录已清空',
   newChatCreated: '已创建新对话',

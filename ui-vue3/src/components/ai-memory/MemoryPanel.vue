@@ -129,7 +129,8 @@
       :record="editing"
       :settings="settings"
       :options="options"
-      @close="editorOpen = false"
+      :draft="editorDraft"
+      @close="closeEditor"
       @saved="saved"
       @stale="load()"
     />
@@ -163,7 +164,7 @@ import {
   type MemoryOptions,
   type MemorySettings
 } from '@/api/service/aiMemory'
-import { categoryOf, errorKey } from './model'
+import { categoryOf, errorKey, type MemoryEditorDraft } from './model'
 import MemoryEditor from './MemoryEditor.vue'
 
 const props = defineProps<{ open: boolean; options: MemoryOptions }>()
@@ -178,6 +179,8 @@ const loadError = ref('')
 const mutationError = ref('')
 const editorOpen = ref(false)
 const editing = ref<ExplicitMemory>()
+const editorDraft = ref<MemoryEditorDraft>()
+const drafts = ref<Record<string, MemoryEditorDraft>>({})
 const pending = ref<{
   action: 'delete' | 'clear' | 'toggle'
   record?: ExplicitMemory
@@ -189,6 +192,8 @@ watch(
   (open) => {
     requestVersion++
     editorOpen.value = false
+    editorDraft.value = undefined
+    drafts.value = {}
     pending.value = undefined
     if (open) {
       records.value = []
@@ -231,6 +236,10 @@ async function load(cursor = '') {
         ]
       : page.records
     nextCursor.value = page.next_cursor || ''
+    if (editing.value) {
+      const latest = records.value.find((record) => record.id === editing.value?.id)
+      if (latest) editing.value = latest
+    }
   } catch (cause) {
     if (version === requestVersion) loadError.value = t(errorKey(cause))
   } finally {
@@ -244,8 +253,15 @@ function categoryLabel(record: ExplicitMemory) {
 function edit(record?: ExplicitMemory) {
   if (record?.status === 'source_unavailable') return
   editing.value = record
+  editorDraft.value = drafts.value[record?.id || 'new']
   editorOpen.value = true
   mutationError.value = ''
+}
+function closeEditor(draft: MemoryEditorDraft) {
+  editorOpen.value = false
+  if (draft.conflictCode) drafts.value[draft.key] = draft
+  else delete drafts.value[draft.key]
+  editorDraft.value = undefined
 }
 function confirm(action: 'delete' | 'clear' | 'toggle', record?: ExplicitMemory) {
   if (settings.value) pending.value = { action, record, settings: { ...settings.value } }
@@ -255,6 +271,8 @@ function cancel() {
 }
 async function saved() {
   editorOpen.value = false
+  delete drafts.value[editing.value?.id || 'new']
+  editorDraft.value = undefined
   mutationError.value = ''
   await load()
   emit('changed')
