@@ -279,7 +279,8 @@ func (m *MemoryStore) CommitSummary(ctx context.Context, a security.AccessContex
 		raw, _ := json.Marshal(old)
 		delta -= int64(len(raw))
 	}
-	if m.sessionBytesLocked(c.Value.SessionID)+delta > m.quota.MaxSessionBytes || m.tenantBytesLocked(c.Value.TenantID)+delta > m.quota.MaxTenantBytes || (old == nil && m.entityCountLocked()+1 > m.quota.MaxInMemoryEntities) {
+	overBytes := delta > 0 && (m.sessionBytesLocked(c.Value.SessionID)+delta > m.quota.MaxSessionBytes || m.tenantBytesLocked(c.Value.TenantID)+delta > m.quota.MaxTenantBytes)
+	if overBytes || (old == nil && m.entityCountLocked()+1 > m.quota.MaxInMemoryEntities) {
 		return store.ErrResourceExhausted
 	}
 	if m.summaries == nil {

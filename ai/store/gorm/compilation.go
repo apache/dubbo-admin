@@ -147,18 +147,21 @@ func (s *GormStore) reserveToolBytes(tx *gorm.DB, tenant, id string, delta int64
 	if delta == 0 {
 		return nil
 	}
-	update := gorm.Expr("stored_bytes + ?", delta)
 	if delta < 0 {
-		update = gorm.Expr("CASE WHEN stored_bytes >= ? THEN stored_bytes + ? ELSE 0 END", -delta, delta)
+		update := gorm.Expr("CASE WHEN stored_bytes >= ? THEN stored_bytes + ? ELSE 0 END", -delta, delta)
+		if err := tx.Model(&SessionModel{}).Where("id = ?", id).Update("stored_bytes", update).Error; err != nil {
+			return err
+		}
+		return tx.Model(&TenantUsageModel{}).Where("tenant_id = ?", tenant).Update("stored_bytes", update).Error
 	}
-	r := tx.Model(&SessionModel{}).Where("id = ? AND stored_bytes + ? <= ?", id, delta, s.quota.MaxSessionBytes).Update("stored_bytes", update)
+	r := tx.Model(&SessionModel{}).Where("id = ? AND stored_bytes + ? <= ?", id, delta, s.quota.MaxSessionBytes).Update("stored_bytes", gorm.Expr("stored_bytes + ?", delta))
 	if r.Error != nil {
 		return r.Error
 	}
 	if r.RowsAffected != 1 {
 		return store.ErrResourceExhausted
 	}
-	r = tx.Model(&TenantUsageModel{}).Where("tenant_id = ? AND stored_bytes + ? <= ?", tenant, delta, s.quota.MaxTenantBytes).Update("stored_bytes", update)
+	r = tx.Model(&TenantUsageModel{}).Where("tenant_id = ? AND stored_bytes + ? <= ?", tenant, delta, s.quota.MaxTenantBytes).Update("stored_bytes", gorm.Expr("stored_bytes + ?", delta))
 	if r.Error != nil {
 		return r.Error
 	}

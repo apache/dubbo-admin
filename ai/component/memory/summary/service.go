@@ -158,6 +158,7 @@ func (s Service) Advance(ctx context.Context, a security.AccessContext, id, inte
 				return result, err
 			}
 			result.Reason = "SUMMARY_SOURCE_UNAVAILABLE"
+			result.Backlog = true
 			return result, nil
 		}
 		recovery = pending > cfg.MaxCalls

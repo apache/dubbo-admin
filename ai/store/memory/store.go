@@ -811,6 +811,7 @@ func (m *MemoryStore) PrepareInteraction(ctx context.Context, access security.Ac
 			m.recordSummaryHistoryLocked(sessionID, interaction.TurnID, conversationstore.InteractionStatusFailed)
 		}
 		delete(history.active, interaction.TurnID)
+		m.pruneReleasedToolBatchesLocked(sessionID)
 		history.nextID++
 		interaction.TurnID = history.nextID
 		interaction.Status = conversationstore.InteractionStatusRunning

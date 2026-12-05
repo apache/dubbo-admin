@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -366,5 +367,127 @@ func TestPruneReleasedToolBatchesDeletesSummaryInspections(t *testing.T) {
 	}
 	if _, ok := s.summaryChecks["prune-inspection"]["batch:batch-1"]; ok {
 		t.Fatal("expired batch inspection was retained")
+	}
+}
+
+func TestCommitSummaryAllowsShrinkAboveReducedQuota(t *testing.T) {
+	s := NewMemoryStore()
+	ctx := context.Background()
+	access := security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "owner", AuthMethod: security.AuthMethodStatic})
+	now := time.Now()
+	if err := s.Create(ctx, access, &conversationstore.Session{ID: "summary-shrink", TenantID: "tenant", OwnerID: "owner", Version: 1, Status: conversationstore.SessionStatusActive, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	terminal, err := s.PrepareInteraction(ctx, access, "summary-shrink", "terminal", "terminal", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddHistoryToTurn(ctx, access, "summary-shrink", terminal.TurnID, ai.NewUserTextMessage("objective")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteInteraction(ctx, access, "summary-shrink", terminal.InteractionID, terminal.TurnID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	active, err := s.PrepareInteraction(ctx, access, "summary-shrink", "active", "active", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := s.OpenHistorySnapshot(ctx, access, "summary-shrink", active.TurnID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := conversationstore.SummaryReadRequest{Snapshot: snap, MaxBytes: 8192}
+	batch, err := s.ReadSummaryBatch(ctx, access, read)
+	if err != nil || !batch.Done {
+		t.Fatalf("ReadSummaryBatch() = %+v, %v", batch, err)
+	}
+	source := batch.Source
+	value := conversationstore.Summary{TenantID: "tenant", OwnerID: "owner", SessionID: "summary-shrink", Version: 1, SourceUpper: snap.Upper, Target: snap.Target, SchemaVersion: conversationstore.SummarySchemaVersion, TemplateVersion: "test", Model: "test", Covered: batch.Next.After}
+	value.Payload = conversationstore.SummaryPayload{Goals: []conversationstore.SummaryStatement{{Text: strings.Repeat("old objective ", 200), Sources: []string{source}}}}
+	value.Sources = conversationstore.SummarySources(value.Payload)
+	if err := s.CommitSummary(ctx, access, conversationstore.SummaryCommit{Read: read, Digest: batch.Digest, Value: value}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddHistoryToTurn(ctx, access, "summary-shrink", active.TurnID, ai.NewUserTextMessage("next objective")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteInteraction(ctx, access, "summary-shrink", active.InteractionID, active.TurnID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	active, err = s.PrepareInteraction(ctx, access, "summary-shrink", "next", "next", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err = s.OpenHistorySnapshot(ctx, access, "summary-shrink", active.TurnID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read = conversationstore.SummaryReadRequest{Snapshot: snap, Cursor: conversationstore.SummaryCursorFor(&value), MaxBytes: 8192}
+	batch, err = s.ReadSummaryBatch(ctx, access, read)
+	if err != nil || !batch.Done {
+		t.Fatalf("second ReadSummaryBatch() = %+v, %v", batch, err)
+	}
+	before := s.sessionBytesLocked("summary-shrink")
+	s.quota.MaxSessionBytes = before - 1
+	s.quota.MaxTenantBytes = s.tenantBytesLocked("tenant") - 1
+	value.Version = 2
+	value.SourceUpper = snap.Upper
+	value.Target = snap.Target
+	value.Covered = batch.Next.After
+	value.Payload.Goals[0].Text = "small"
+	value.Sources = conversationstore.SummarySources(value.Payload)
+	if err := s.CommitSummary(ctx, access, conversationstore.SummaryCommit{Read: read, Digest: batch.Digest, ExpectedVersion: 1, Value: value}); err != nil {
+		t.Fatalf("shrinking above reduced quota failed: %v", err)
+	}
+	if after := s.sessionBytesLocked("summary-shrink"); after >= before {
+		t.Fatalf("summary bytes did not shrink: before=%d after=%d", before, after)
+	}
+	stored, err := s.GetSummary(ctx, access, "summary-shrink")
+	if err != nil || stored.Version != 2 || stored.Payload.Goals[0].Text != "small" {
+		t.Fatalf("updated summary = %+v, %v", stored, err)
+	}
+}
+
+func TestPrepareInteractionRetryPrunesReleasedToolBatches(t *testing.T) {
+	s := NewMemoryStore()
+	ctx := context.Background()
+	access := security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "owner", AuthMethod: security.AuthMethodStatic})
+	now := time.Now()
+	if err := s.Create(ctx, access, &conversationstore.Session{ID: "retry-prune", TenantID: "tenant", OwnerID: "owner", Version: 1, Status: conversationstore.SessionStatusActive, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := s.PrepareInteraction(ctx, access, "retry-prune", "retry", "request", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < conversationstore.MaxRecoveryToolBatches+1; i++ {
+		batch := conversationstore.ToolBatch{
+			ID: fmt.Sprintf("retry-batch-%d", i), TenantID: "tenant", OwnerID: "owner", SessionID: "retry-prune",
+			TurnID: prepared.TurnID, InteractionID: prepared.InteractionID, Sequence: uint64(i + 1), Version: 1, SchemaVersion: "v1",
+			Calls: []conversationstore.ToolCall{{ID: fmt.Sprintf("call-%d", i), Name: "lookup", Input: json.RawMessage(`{}`), Status: "pending"}},
+		}
+		if err := s.CreateToolBatch(ctx, access, batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.mu.Lock()
+	interaction := s.interactions[prepared.InteractionID]
+	interaction.LeaseExpiresAt = time.Now().Add(-time.Second)
+	s.interactions[prepared.InteractionID] = interaction
+	s.mu.Unlock()
+	retried, err := s.PrepareInteraction(ctx, access, "retry-prune", "retry", "request", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retried.TurnID == prepared.TurnID {
+		t.Fatal("retry reused the expired Turn")
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.toolBatches) != conversationstore.MaxRecoveryToolBatches {
+		t.Fatalf("retained released batches = %d, want %d", len(s.toolBatches), conversationstore.MaxRecoveryToolBatches)
+	}
+	if _, ok := s.toolBatches["retry-batch-0"]; ok {
+		t.Fatal("oldest released batch was not pruned")
 	}
 }
