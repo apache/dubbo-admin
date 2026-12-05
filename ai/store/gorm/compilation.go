@@ -44,11 +44,13 @@ func (s *GormStore) RecoveryToolBatches(ctx context.Context, a security.AccessCo
 			return store.ErrTurnNotFound
 		}
 		var rows []struct {
-			ID    string
-			Bytes int
+			ID               string
+			Bytes            int
+			TerminalSequence uint64
 		}
 		// Read sizes before payloads, including only released source Turns.
-		if err := tx.Table("ai_tool_batches AS b").Select("b.id, LENGTH(b.payload) AS bytes").Where("b.session_id = ? AND b.turn_id < ?", id, active).
+		if err := tx.Table("ai_tool_batches AS b").Select("b.id, LENGTH(b.payload) AS bytes, COALESCE(h.sequence, 0) AS terminal_sequence").
+			Joins("LEFT JOIN ai_history_entries h ON h.session_id = b.session_id AND h.turn_id = b.turn_id").Where("b.session_id = ? AND b.turn_id < ?", id, active).
 			Where("NOT EXISTS (SELECT 1 FROM ai_turns t WHERE t.id = b.turn_id AND t.session_id = b.session_id)").
 			Order("b.turn_id DESC").Order("b.sequence DESC").Limit(limit + 1).Scan(&rows).Error; err != nil {
 			return err
@@ -58,6 +60,7 @@ func (s *GormStore) RecoveryToolBatches(ctx context.Context, a security.AccessCo
 			rows = rows[:limit]
 		}
 		size := 0
+		result.TerminalSequences = make(map[uint64]uint64)
 		for _, row := range rows {
 			if size+row.Bytes > maxBytes {
 				result.Omitted = true
@@ -73,6 +76,9 @@ func (s *GormStore) RecoveryToolBatches(ctx context.Context, a security.AccessCo
 			}
 			size += row.Bytes
 			result.Batches = append(result.Batches, b)
+			if row.TerminalSequence > 0 {
+				result.TerminalSequences[b.TurnID] = row.TerminalSequence
+			}
 		}
 		return nil
 	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
@@ -140,6 +146,13 @@ func (s *GormStore) ToolBatches(ctx context.Context, a security.AccessContext, i
 func (s *GormStore) reserveToolBytes(tx *gorm.DB, tenant, id string, delta int64) error {
 	if delta == 0 {
 		return nil
+	}
+	if delta < 0 {
+		update := gorm.Expr("CASE WHEN stored_bytes >= ? THEN stored_bytes + ? ELSE 0 END", -delta, delta)
+		if err := tx.Model(&SessionModel{}).Where("id = ?", id).Update("stored_bytes", update).Error; err != nil {
+			return err
+		}
+		return tx.Model(&TenantUsageModel{}).Where("tenant_id = ?", tenant).Update("stored_bytes", update).Error
 	}
 	r := tx.Model(&SessionModel{}).Where("id = ? AND stored_bytes + ? <= ?", id, delta, s.quota.MaxSessionBytes).Update("stored_bytes", gorm.Expr("stored_bytes + ?", delta))
 	if r.Error != nil {
@@ -232,11 +245,12 @@ func duplicateKeyError(tx *gorm.DB, err error) bool {
 // Session and tenant accounting.
 func (s *GormStore) pruneReleasedToolBatches(tx *gorm.DB, tenantID, sessionID string) error {
 	var rows []struct {
-		ID    string
-		Bytes int64
+		ID                 string
+		Bytes              int64
+		SummaryCheckedRule string
 	}
 	if err := tx.Table("ai_tool_batches AS b").
-		Select("b.id, LENGTH(b.payload) AS bytes").
+		Select("b.id, LENGTH(b.payload) AS bytes, b.summary_checked_rule").
 		Where("b.session_id = ?", sessionID).
 		Where("NOT EXISTS (SELECT 1 FROM ai_turns t WHERE t.id = b.turn_id AND t.session_id = b.session_id)").
 		Order("b.turn_id DESC").Order("b.sequence DESC").Scan(&rows).Error; err != nil {
@@ -268,6 +282,9 @@ func (s *GormStore) pruneReleasedToolBatches(tx *gorm.DB, tenantID, sessionID st
 	for i, row := range expired {
 		ids[i] = row.ID
 		freed += row.Bytes
+		if row.SummaryCheckedRule != "" {
+			freed += store.SummaryInspectionBytes
+		}
 	}
 	if err := tx.Where("session_id = ? AND id IN ?", sessionID, ids).Delete(&ToolBatchModel{}).Error; err != nil {
 		return err
@@ -354,11 +371,38 @@ func (s *GormStore) ContextTurns(ctx context.Context, a security.AccessContext, 
 			turns[i], turns[j] = turns[j], turns[i]
 		}
 		turns = append(turns, current)
+		turnIDs := make([]uint64, len(turns))
+		for i, turn := range turns {
+			turnIDs[i] = turn.ID
+		}
+		type historyPosition struct {
+			TurnID           uint64
+			Sequence         uint64
+			PreviousSequence uint64
+		}
+		var historyPositions []historyPosition
+		if err := tx.Model(&HistoryEntryModel{}).
+			Select("turn_id, sequence, (SELECT COALESCE(MAX(prior.sequence), 0) FROM ai_history_entries AS prior WHERE prior.session_id = ai_history_entries.session_id AND prior.sequence < ai_history_entries.sequence) AS previous_sequence").
+			Where("session_id = ? AND turn_id IN ?", id, turnIDs).Scan(&historyPositions).Error; err != nil {
+			return err
+		}
+		positions := make(map[uint64]historyPosition, len(historyPositions))
+		for _, position := range historyPositions {
+			positions[position.TurnID] = position
+		}
 		size := 0
 		blocked := false
 		for i := len(turns) - 1; i >= 0; i-- {
 			t := turns[i]
 			item := store.TurnContext{TenantID: session.TenantID, OwnerID: session.OwnerID, ID: t.ID, Status: t.Status}
+			position := positions[t.ID]
+			item.Sequence = position.Sequence
+			item.PreviousSequence = position.PreviousSequence
+			if len(t.Dependencies) > 0 {
+				if err := json.Unmarshal(t.Dependencies, &item.Dependencies); err != nil {
+					return err
+				}
+			}
 			if blocked {
 				item.ByteLimited = true
 				result = append(result, item)

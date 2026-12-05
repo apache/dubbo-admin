@@ -6,6 +6,9 @@ spec:
   cors_origins: [] # Explicitly list trusted browser origins when needed
   read_timeout: 30 # Read timeout in seconds
   write_timeout: 30 # Write timeout in seconds
+  # Server-owned project IDs and tenant/user membership for Memory applicability.
+  # See component/memory/EXPLICIT_MEMORY.md before adding projects.
+  memory_projects: []
   auth:
     enabled: false
     tenant_id: default # Trusted deployment tenant; JWT issuer is not a tenant identifier
