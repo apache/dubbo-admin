@@ -15,168 +15,255 @@
   ~ limitations under the License.
 -->
 <template>
-  <div class="__container_services_tabs_debug">
-    <a-card :bordered="false" :body-style="{ padding: '24px' }">
-      <div class="tabs-title">
-        <a-typography-text strong>方法列表</a-typography-text>
+  <section class="service-debug-workbench">
+    <a-spin :spinning="loadingMethods">
+      <div v-if="!loadingMethods && methodList.length === 0" class="workbench-empty">
+        <a-empty :image="Empty.PRESENTED_IMAGE_SIMPLE" :description="emptyDescription" />
       </div>
-      <a-spin :spinning="loadingMethods">
-        <a-empty
-          v-if="!loadingMethods && methodList.length === 0"
-          :description="emptyDescription"
-        />
-        <a-tabs
-          v-else
-          v-model:activeKey="activeKey"
-          tab-position="left"
-          class="debug-tabs"
-          @change="onTabChange"
-        >
-          <a-tab-pane
-            v-for="(method, index) in methodList"
-            :key="String(index)"
-            :tab="method.methodName"
-          >
-            <a-spin :spinning="loadingDetail">
-              <div class="tab-content">
-                <a-row :gutter="[24, 24]">
-                  <!-- Row 1: Parameter Types -->
-                  <a-col :span="12">
-                    <div class="section-title">
-                      <a-typography-text strong>入参类型:</a-typography-text>
-                    </div>
-                    <a-tree
-                      v-if="enterParamType.length > 0"
-                      block-node
-                      :tree-data="enterParamType"
-                      default-expand-all
-                    />
-                    <a-typography-text type="secondary" v-else class="empty-hint">
-                      无入参
-                    </a-typography-text>
-                  </a-col>
-                  <a-col :span="12">
-                    <div class="section-title">
-                      <a-typography-text strong>出参类型:</a-typography-text>
-                    </div>
-                    <a-tree
-                      v-if="outputParamType.length > 0"
-                      block-node
-                      :tree-data="outputParamType"
-                      default-expand-all
-                    />
-                    <a-typography-text type="secondary" v-else class="empty-hint">
-                      无出参
-                    </a-typography-text>
-                  </a-col>
 
-                  <!-- Row 2: Request & Response Editors -->
-                  <a-col :span="12">
-                    <div class="section-title">
-                      <a-typography-text strong>请求:</a-typography-text>
-                    </div>
-                    <div class="editor-wrapper">
-                      <monaco-editor
-                        v-model="requestValue"
-                        :editor-id="`requestEditor-${index}`"
-                        height="300px"
-                        class="monaco-container"
-                      />
-                      <a-tag class="editor-tag" :bordered="false">JSON</a-tag>
-                    </div>
-                  </a-col>
-                  <a-col :span="12">
-                    <div class="section-title">
-                      <a-typography-text strong>响应:</a-typography-text>
-                      <a-tag :color="PRIMARY_COLOR" :bordered="false" style="margin-left: 8px">
-                        <template #icon>
-                          <clock-circle-outlined />
-                        </template>
-                        耗时: {{ elapsedMs }}ms
-                      </a-tag>
-                    </div>
-                    <div class="editor-wrapper">
-                      <monaco-editor
-                        v-model="responseValue"
-                        :editor-id="`responseEditor-${index}`"
-                        height="300px"
-                        :readonly="true"
-                        class="monaco-container"
-                      />
-                      <a-tag class="editor-tag" :bordered="false">JSON</a-tag>
-                    </div>
-                  </a-col>
+      <div v-else class="workbench-layout">
+        <!-- Left Sidebar: Method List -->
+        <aside class="method-sidebar">
+          <div class="sidebar-header">
+            <span class="sidebar-title">方法列表</span>
+            <span class="method-count">{{ methodList.length }}</span>
+          </div>
 
-                  <!-- Row 3: Bottom Settings -->
-                  <a-col :span="8">
-                    <div class="section-title">
-                      <a-typography-text strong>调用实例:</a-typography-text>
-                    </div>
-                    <a-select
-                      v-model:value="instanceName"
-                      :options="providerInstanceOptions"
-                      :loading="loadingProviders"
-                      :disabled="providerInstanceOptions.length === 0"
-                      placeholder="请选择真实调用实例"
-                      show-search
-                      option-filter-prop="label"
-                      allow-clear
-                      style="width: 100%"
-                    />
-                    <a-typography-text
-                      type="secondary"
-                      v-if="!loadingProviders && providerInstanceOptions.length === 0"
-                      class="empty-hint"
-                      style="display: block; margin-top: 4px"
-                    >
-                      当前服务没有可调用实例
-                    </a-typography-text>
-                  </a-col>
-                  <a-col :span="8">
-                    <div class="section-title">
-                      <a-typography-text strong>自定义超时时间</a-typography-text>
-                    </div>
-                    <div class="setting-item">
-                      <a-input-number v-model:value="timeout" :min="0" style="width: 120px" />
-                      <a-typography-text type="secondary" class="unit">ms</a-typography-text>
-                    </div>
-                  </a-col>
-                  <a-col :span="8">
-                    <div class="section-title">
-                      <a-typography-text strong>传递attachments</a-typography-text>
-                    </div>
-                    <div class="setting-item">
-                      <a-button
-                        type="link"
-                        @click="attachmentsModalOpen = true"
-                        class="attachment-edit-btn"
-                      >
-                        <template #icon><edit-outlined /></template>
-                        编辑 ({{ attachmentCount }})
-                      </a-button>
-                    </div>
-                  </a-col>
+          <div v-if="methodList.length > 5" class="sidebar-search">
+            <a-input
+              v-model:value="methodKeyword"
+              size="small"
+              allow-clear
+              placeholder="筛选方法名..."
+            />
+          </div>
 
-                  <!-- Row 4: Invoke Button -->
-                  <a-col :span="24" class="action-row">
-                    <a-button
-                      type="primary"
-                      size="large"
-                      class="invoke-btn"
-                      :disabled="!instanceName"
-                      :loading="loadingInvoke"
-                      @click="handleInvoke"
-                    >
-                      发起请求
-                    </a-button>
-                  </a-col>
-                </a-row>
+          <ul class="method-list" role="listbox" aria-label="方法列表">
+            <li v-for="entry in filteredMethods" :key="entry.key">
+              <button
+                type="button"
+                class="method-item"
+                :class="{ active: activeKey === entry.key }"
+                :title="entry.method.signature || entry.method.methodName"
+                :aria-selected="activeKey === entry.key"
+                @click="onTabChange(entry.key)"
+              >
+                <span class="method-name">{{ entry.method.methodName }}</span>
+                <span class="method-args-badge">
+                  {{ entry.method.parameterTypes?.length || 0 }} 参数
+                </span>
+              </button>
+            </li>
+          </ul>
+        </aside>
+
+        <!-- Right Main Area: Execution Bar + Request/Response Split -->
+        <div class="workbench-main">
+          <!-- Top Execution Toolbar -->
+          <header class="execution-toolbar">
+            <div class="toolbar-instance">
+              <span class="toolbar-label">调用实例</span>
+              <a-select
+                v-model:value="instanceName"
+                :options="providerInstanceOptions"
+                :loading="loadingProviders"
+                :disabled="providerInstanceOptions.length === 0"
+                :placeholder="
+                  !loadingProviders && providerInstanceOptions.length === 0
+                    ? '当前服务没有可调用实例'
+                    : '请选择真实调用实例'
+                "
+                show-search
+                option-filter-prop="label"
+                allow-clear
+                class="instance-select"
+              />
+            </div>
+
+            <div class="toolbar-controls">
+              <div class="timeout-control">
+                <span class="toolbar-label">超时</span>
+                <a-input-number
+                  v-model:value="timeout"
+                  :min="0"
+                  :step="500"
+                  class="timeout-input"
+                />
+                <span class="unit-text">ms</span>
               </div>
-            </a-spin>
-          </a-tab-pane>
-        </a-tabs>
-      </a-spin>
-    </a-card>
+
+              <a-button
+                class="attachments-btn"
+                :class="{ 'has-items': attachmentCount > 0 }"
+                @click="attachmentsModalOpen = true"
+              >
+                <template #icon><edit-outlined /></template>
+                Attachments ({{ attachmentCount }})
+              </a-button>
+
+              <a-button
+                type="primary"
+                class="invoke-btn"
+                :disabled="!instanceName || !currentMethodDetail"
+                :loading="loadingInvoke"
+                @click="handleInvoke"
+              >
+                <template #icon><caret-right-outlined /></template>
+                发起请求
+              </a-button>
+            </div>
+          </header>
+
+          <!-- Request / Response Split Panes -->
+          <a-spin :spinning="loadingDetail">
+            <div class="panes-grid">
+              <!-- Request Pane -->
+              <div class="io-pane">
+                <div class="pane-header">
+                  <div class="pane-tabs" role="tablist">
+                    <button
+                      type="button"
+                      role="tab"
+                      class="pane-tab"
+                      :class="{ active: requestPaneTab === 'body' }"
+                      :aria-selected="requestPaneTab === 'body'"
+                      @click="requestPaneTab = 'body'"
+                    >
+                      请求体
+                      <span class="format-pill">JSON</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      class="pane-tab"
+                      :class="{ active: requestPaneTab === 'schema' }"
+                      :aria-selected="requestPaneTab === 'schema'"
+                      @click="requestPaneTab = 'schema'"
+                    >
+                      入参结构
+                      <span class="count-pill">{{ enterParamType.length }}</span>
+                    </button>
+                  </div>
+
+                  <div v-if="requestPaneTab === 'body'" class="pane-actions">
+                    <button type="button" class="text-action" @click="formatRequestJson">
+                      格式化
+                    </button>
+                    <button
+                      type="button"
+                      class="text-action"
+                      :disabled="!currentMethodDetail"
+                      @click="resetRequestTemplate"
+                    >
+                      重置模板
+                    </button>
+                  </div>
+                </div>
+
+                <div v-show="requestPaneTab === 'body'" class="editor-body">
+                  <monaco-editor
+                    v-model="requestValue"
+                    :editor-id="`requestEditor-${activeKey}`"
+                    height="360px"
+                    class="monaco-container"
+                  />
+                </div>
+
+                <div v-show="requestPaneTab === 'schema'" class="schema-body">
+                  <a-tree
+                    v-if="enterParamType.length > 0"
+                    block-node
+                    :tree-data="enterParamType"
+                    default-expand-all
+                  />
+                  <div v-else class="pane-empty-hint">无入参</div>
+                </div>
+              </div>
+
+              <!-- Response Pane -->
+              <div class="io-pane">
+                <div class="pane-header">
+                  <div class="pane-tabs" role="tablist">
+                    <button
+                      type="button"
+                      role="tab"
+                      class="pane-tab"
+                      :class="{ active: responsePaneTab === 'body' }"
+                      :aria-selected="responsePaneTab === 'body'"
+                      @click="responsePaneTab = 'body'"
+                    >
+                      响应结果
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      class="pane-tab"
+                      :class="{ active: responsePaneTab === 'schema' }"
+                      :aria-selected="responsePaneTab === 'schema'"
+                      @click="responsePaneTab = 'schema'"
+                    >
+                      出参结构
+                    </button>
+                  </div>
+
+                  <div class="pane-actions">
+                    <span
+                      v-if="invokeStatus !== 'idle'"
+                      class="status-pill"
+                      :class="invokeStatus"
+                    >
+                      <clock-circle-outlined />
+                      {{ invokeStatus === 'success' ? '成功' : '失败' }} · {{ elapsedMs }}ms
+                    </span>
+                    <button
+                      v-if="responsePaneTab === 'body' && responseValue"
+                      type="button"
+                      class="text-action"
+                      @click="copyResponse"
+                    >
+                      <copy-outlined />
+                      复制
+                    </button>
+                  </div>
+                </div>
+
+                <div v-show="responsePaneTab === 'body'" class="editor-body">
+                  <a-spin :spinning="loadingInvoke">
+                    <div
+                      v-if="invokeStatus === 'idle' && !responseValue && !loadingInvoke"
+                      class="response-placeholder"
+                    >
+                      <span class="placeholder-title">尚未发起请求</span>
+                      <span class="placeholder-desc">
+                        在左侧编辑 JSON 请求参数后，点击右上角「发起请求」查看返回结果
+                      </span>
+                    </div>
+                    <monaco-editor
+                      v-else
+                      v-model="responseValue"
+                      :editor-id="`responseEditor-${activeKey}`"
+                      height="360px"
+                      :readonly="true"
+                      class="monaco-container"
+                    />
+                  </a-spin>
+                </div>
+
+                <div v-show="responsePaneTab === 'schema'" class="schema-body">
+                  <a-tree
+                    v-if="outputParamType.length > 0"
+                    block-node
+                    :tree-data="outputParamType"
+                    default-expand-all
+                  />
+                  <div v-else class="pane-empty-hint">无出参 (void)</div>
+                </div>
+              </div>
+            </div>
+          </a-spin>
+        </div>
+      </div>
+    </a-spin>
 
     <!-- Attachments Modal -->
     <a-modal
@@ -199,7 +286,7 @@
         </a-button>
       </div>
     </a-modal>
-  </div>
+  </section>
 </template>
 
 <script setup lang="ts">
@@ -207,13 +294,15 @@ import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import MonacoEditor from '@/components/editor/MonacoEditor.vue'
 import {
+  CaretRightOutlined,
   ClockCircleOutlined,
+  CopyOutlined,
   EditOutlined,
   MinusCircleOutlined,
   PlusOutlined
 } from '@ant-design/icons-vue'
-import { message } from 'ant-design-vue'
-import { PRIMARY_COLOR, PRIMARY_COLOR_R } from '@/base/constants'
+import { Empty, message } from 'ant-design-vue'
+import { PRIMARY_COLOR } from '@/base/constants'
 import {
   getServiceProviderInstancesAPI,
   getServiceMethodsAPI,
@@ -261,11 +350,14 @@ interface ProviderInstance {
 
 const route = useRoute()
 const meshStore = useMeshStore()
+const primaryColor = PRIMARY_COLOR
+
 const serviceName = computed(() => route.params.pathId as string)
 const group = computed(() => (route.params.group as string) || '')
 const version = computed(() => (route.params.version as string) || '')
 
 const methodList = ref<MethodSummary[]>([])
+const methodKeyword = ref('')
 const loadingMethods = ref(false)
 const providerInstances = ref<ProviderInstance[]>([])
 const loadingProviders = ref(false)
@@ -279,6 +371,10 @@ const loadingInvoke = ref(false)
 const requestValue = ref('[]')
 const responseValue = ref('')
 const elapsedMs = ref(0)
+const invokeStatus = ref<'idle' | 'success' | 'error'>('idle')
+
+const requestPaneTab = ref<'body' | 'schema'>('body')
+const responsePaneTab = ref<'body' | 'schema'>('body')
 
 const timeout = ref(3000)
 
@@ -302,6 +398,13 @@ const providerInstanceOptions = computed(() =>
     value: instance.name
   }))
 )
+
+const filteredMethods = computed(() => {
+  const kw = methodKeyword.value.trim().toLowerCase()
+  return methodList.value
+    .map((method, index) => ({ method, key: String(index) }))
+    .filter(({ method }) => !kw || method.methodName.toLowerCase().includes(kw))
+})
 
 function shortType(type: string): string {
   const parts = type.split('.')
@@ -442,6 +545,30 @@ function generateRequestTemplate(detail: MethodDetail): string {
   return JSON.stringify(args, null, 2)
 }
 
+function formatRequestJson() {
+  try {
+    const parsed = JSON.parse(requestValue.value)
+    requestValue.value = JSON.stringify(parsed, null, 2)
+  } catch {
+    message.error('请求参数不是有效 JSON')
+  }
+}
+
+function resetRequestTemplate() {
+  if (!currentMethodDetail.value) return
+  requestValue.value = generateRequestTemplate(currentMethodDetail.value)
+}
+
+async function copyResponse() {
+  if (!responseValue.value) return
+  try {
+    await navigator.clipboard.writeText(responseValue.value)
+    message.success('已复制响应内容')
+  } catch {
+    message.error('复制失败')
+  }
+}
+
 function syncSelectedInstance() {
   if (providerInstances.value.length === 0) {
     instanceName.value = ''
@@ -504,6 +631,9 @@ async function loadMethodDetail(method: MethodSummary) {
   loadingDetail.value = true
   responseValue.value = ''
   elapsedMs.value = 0
+  invokeStatus.value = 'idle'
+  requestPaneTab.value = 'body'
+  responsePaneTab.value = 'body'
   try {
     const res = await getServiceMethodDetailAPI({
       serviceName: serviceName.value,
@@ -520,6 +650,10 @@ async function loadMethodDetail(method: MethodSummary) {
 }
 
 async function onTabChange(key: string) {
+  if (key === activeKey.value && currentMethodDetail.value) {
+    return
+  }
+  activeKey.value = key
   const index = Number(key)
   const method = methodList.value[index]
   if (method) {
@@ -529,8 +663,10 @@ async function onTabChange(key: string) {
 
 async function handleInvoke() {
   if (!currentMethodDetail.value) return
+  responsePaneTab.value = 'body'
   if (!meshStore.mesh) {
     message.warning('请先选择 mesh')
+    invokeStatus.value = 'error'
     responseValue.value = JSON.stringify(
       {
         error: 'missing_mesh',
@@ -543,6 +679,7 @@ async function handleInvoke() {
   }
   if (!instanceName.value) {
     message.warning('请选择调用实例')
+    invokeStatus.value = 'error'
     responseValue.value = JSON.stringify(
       {
         error: 'missing_instance',
@@ -561,6 +698,7 @@ async function handleInvoke() {
     }
   } catch (error: any) {
     message.error('请求参数不是有效 JSON')
+    invokeStatus.value = 'error'
     responseValue.value = JSON.stringify(
       {
         error: 'invalid_request_json',
@@ -580,6 +718,7 @@ async function handleInvoke() {
   loadingInvoke.value = true
   responseValue.value = ''
   elapsedMs.value = 0
+  const startedAt = performance.now()
   try {
     const res = await serviceGenericInvokeAPI({
       mesh: meshStore.mesh,
@@ -593,15 +732,18 @@ async function handleInvoke() {
       timeoutMs: timeout.value > 0 ? timeout.value : undefined,
       attachments: Object.keys(attachments).length > 0 ? attachments : undefined
     })
-    // 提取 elapsedMs 和 rawResult
+    invokeStatus.value = 'success'
     if (res.data && typeof res.data === 'object') {
-      elapsedMs.value = res.data.elapsedMs || 0
+      elapsedMs.value = res.data.elapsedMs ?? Math.round(performance.now() - startedAt)
       const rawResult = res.data.rawResult
       responseValue.value = JSON.stringify(rawResult, null, 2)
     } else {
+      elapsedMs.value = Math.round(performance.now() - startedAt)
       responseValue.value = JSON.stringify(res.data, null, 2)
     }
   } catch (e: any) {
+    invokeStatus.value = 'error'
+    elapsedMs.value = Math.round(performance.now() - startedAt)
     responseValue.value = JSON.stringify(e || { error: '请求失败' }, null, 2)
   } finally {
     loadingInvoke.value = false
@@ -618,6 +760,7 @@ function removeAttachment(idx: number) {
 
 async function loadPageData() {
   responseValue.value = ''
+  invokeStatus.value = 'idle'
   if (!isMeshSelected.value) {
     return
   }
@@ -632,12 +775,14 @@ watch(
   [serviceName, group, version, () => meshStore.mesh],
   () => {
     methodList.value = []
+    methodKeyword.value = ''
     providerInstances.value = []
     currentMethodDetail.value = null
     instanceName.value = ''
     requestValue.value = '[]'
     responseValue.value = ''
     elapsedMs.value = 0
+    invokeStatus.value = 'idle'
     void loadPageData()
   },
   { immediate: true }
@@ -645,127 +790,387 @@ watch(
 </script>
 
 <style lang="less" scoped>
-.__container_services_tabs_debug {
-  padding: 0;
+.service-debug-workbench {
+  background: #ffffff;
+  border: 1px solid #eef0f4;
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.workbench-empty {
+  padding: 56px 20px;
+}
+
+.workbench-layout {
+  display: flex;
+  min-height: 480px;
+}
+
+.method-sidebar {
+  width: 224px;
+  flex-shrink: 0;
+  background: #fafbfc;
+  border-right: 1px solid #eef0f4;
+  display: flex;
+  flex-direction: column;
+}
+
+.sidebar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px 12px;
+  border-bottom: 1px solid #eef0f4;
+}
+
+.sidebar-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #1f2937;
+}
+
+.method-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  color: #475569;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sidebar-search {
+  padding: 10px 12px 4px;
+}
+
+.method-list {
+  list-style: none;
+  margin: 0;
+  padding: 8px;
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.method-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border: none;
+  border-radius: 6px;
   background: transparent;
+  color: #334155;
+  font-size: 13.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
 
-  .tabs-title {
-    width: 200px;
-    font-size: 16px;
-    margin-bottom: 8px;
-    text-align: center;
+  &:hover {
+    background: #f1f5f9;
+    color: #0f172a;
   }
 
-  :deep(.debug-tabs) {
-    .ant-tabs-nav {
-      width: 200px;
-      background: #fafafa;
-      border-radius: 4px;
+  &:focus-visible {
+    outline: 2px solid v-bind('primaryColor');
+    outline-offset: -1px;
+  }
 
-      .ant-tabs-tab {
-        margin: 0;
-        padding: 12px 16px;
-        font-weight: 400;
-        transition: all 0.3s;
+  &.active {
+    background: #e6f7f3;
+    color: v-bind('primaryColor');
+    font-weight: 600;
 
-        &:hover {
-          color: v-bind('PRIMARY_COLOR');
-        }
-      }
-
-      .ant-tabs-tab-active {
-        background: v-bind('PRIMARY_COLOR');
-        border-radius: 4px;
-
-        .ant-tabs-tab-btn {
-          color: v-bind('PRIMARY_COLOR_R') !important;
-          font-weight: 600;
-        }
-      }
-
-      .ant-tabs-ink-bar {
-        display: none;
-      }
-    }
-
-    .ant-tabs-content-holder {
-      padding-left: 32px;
+    .method-args-badge {
+      background: rgba(255, 255, 255, 0.75);
+      color: v-bind('primaryColor');
     }
   }
+}
 
-  .tab-content {
-    min-height: 500px;
+.method-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.method-args-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #edf2f7;
+  color: #64748b;
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.workbench-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.execution-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 16px;
+  background: #fafbfc;
+  border-bottom: 1px solid #eef0f4;
+}
+
+.toolbar-instance {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 240px;
+}
+
+.toolbar-label {
+  flex-shrink: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: #475569;
+}
+
+.instance-select {
+  flex: 1;
+  min-width: 180px;
+}
+
+.toolbar-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.timeout-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.timeout-input {
+  width: 92px;
+}
+
+.unit-text {
+  font-size: 12.5px;
+  color: #64748b;
+}
+
+.attachments-btn {
+  &.has-items {
+    border-color: v-bind('primaryColor');
+    color: v-bind('primaryColor');
+  }
+}
+
+.invoke-btn {
+  min-width: 108px;
+  font-weight: 500;
+}
+
+.panes-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  padding: 16px;
+}
+
+.io-pane {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  background: #ffffff;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.pane-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 12px;
+  height: 40px;
+  background: #fafbfc;
+  border-bottom: 1px solid #eef0f4;
+}
+
+.pane-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pane-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: #475569;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+
+  &:hover {
+    background: #f1f5f9;
+    color: #0f172a;
   }
 
-  .section-title {
-    margin-bottom: 12px;
-    display: flex;
-    align-items: center;
-    gap: 8px;
+  &.active {
+    background: #ffffff;
+    color: v-bind('primaryColor');
+    border-color: #dbe3ea;
+  }
+}
+
+.format-pill,
+.count-pill {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: #e2e8f0;
+  color: #475569;
+  font-size: 11px;
+  line-height: 17px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pane-tab.active .format-pill,
+.pane-tab.active .count-pill {
+  background: #e6f7f3;
+  color: v-bind('primaryColor');
+}
+
+.pane-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.text-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #64748b;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+
+  &:hover:not(:disabled) {
+    background: #f1f5f9;
+    color: #0f172a;
   }
 
-  .empty-hint {
-    font-size: 13px;
+  &:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+
+  &.success {
+    background: #e6f7f3;
+    color: v-bind('primaryColor');
   }
 
-  .editor-wrapper {
-    position: relative;
-    border: 1px solid #d9d9d9;
-    border-radius: 6px;
-    overflow: hidden;
-    background-color: #fafafa;
+  &.error {
+    background: #fef2f2;
+    color: #dc2626;
+  }
+}
 
-    .monaco-container {
-      padding-top: 4px;
-    }
+.editor-body {
+  height: 360px;
+  background: #ffffff;
+}
 
-    .editor-tag {
-      position: absolute;
-      top: 8px;
-      right: 8px;
-      z-index: 10;
-      pointer-events: none;
-    }
+.monaco-container {
+  padding-top: 4px;
+}
+
+.response-placeholder {
+  height: 360px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 24px;
+  text-align: center;
+  background: #fcfcfd;
+
+  .placeholder-title {
+    font-size: 14px;
+    font-weight: 500;
+    color: #475569;
   }
 
-  .setting-item {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-
-    .unit {
-      color: rgba(0, 0, 0, 0.45);
-    }
+  .placeholder-desc {
+    font-size: 12.5px;
+    color: #94a3b8;
+    max-width: 300px;
+    line-height: 1.5;
   }
+}
 
-  .action-row {
-    display: flex;
-    justify-content: center;
-    margin-top: 40px;
-
-    .invoke-btn {
-      width: 200px;
-      height: 40px;
-      font-size: 14px;
-    }
-  }
-
-  .attachment-edit-btn {
-    padding: 0;
-    color: v-bind('PRIMARY_COLOR') !important;
-
-    &:hover {
-      color: v-bind('PRIMARY_COLOR') !important;
-      opacity: 0.85;
-    }
-  }
+.schema-body {
+  height: 360px;
+  padding: 12px 14px;
+  overflow: auto;
+  background: #ffffff;
 
   :deep(.ant-tree) {
     background: transparent;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12.5px;
+
     .ant-tree-treenode {
-      padding: 4px 0;
+      padding: 3px 0;
     }
   }
+}
+
+.pane-empty-hint {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  color: #94a3b8;
 }
 
 .attachments-list {
@@ -778,6 +1183,28 @@ watch(
     .kv-sep {
       color: rgba(0, 0, 0, 0.45);
     }
+  }
+}
+
+@media (max-width: 1024px) {
+  .panes-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 768px) {
+  .workbench-layout {
+    flex-direction: column;
+  }
+
+  .method-sidebar {
+    width: 100%;
+    border-right: none;
+    border-bottom: 1px solid #eef0f4;
+  }
+
+  .method-list {
+    max-height: 160px;
   }
 }
 </style>
