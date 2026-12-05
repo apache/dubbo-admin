@@ -35,9 +35,9 @@
         </div>
 
         <div class="sider-account">
-          <a-dropdown placement="topLeft" :trigger="['click']">
+          <a-popover placement="topLeft" trigger="click" overlayClassName="account-popover">
             <a-tooltip
-              :title="collapsed ? authState?.userinfo?.username || 'admin' : ''"
+              :title="collapsed ? authState?.userinfo?.username || '' : ''"
               placement="right"
             >
               <button type="button" class="account-trigger" :class="{ collapsed }">
@@ -47,17 +47,17 @@
                   </template>
                 </a-avatar>
                 <span v-if="!collapsed" class="account-name">
-                  {{ authState?.userinfo?.username || 'admin' }}
+                  {{ authState?.userinfo?.username || '' }}
                 </span>
                 <MoreOutlined v-if="!collapsed" class="account-more" />
               </button>
             </a-tooltip>
 
-            <template #overlay>
-              <a-menu class="account-menu">
-                <div class="pref-menu-row" @click.stop>
-                  <span class="pref-label">语言</span>
-                  <div class="locale-pills" role="group" aria-label="Language">
+            <template #content>
+              <div class="account-menu">
+                <div class="pref-menu-row">
+                  <span class="pref-label">{{ $t('accountMenu.language') }}</span>
+                  <div class="locale-pills" role="group" :aria-label="$t('accountMenu.language')">
                     <button
                       v-for="opt in i18nConfig.opts"
                       :key="opt.value"
@@ -65,14 +65,14 @@
                       class="locale-pill"
                       :class="{ active: locale === opt.value }"
                       :aria-pressed="locale === opt.value"
-                      @click.stop="setLocale(opt.value)"
+                      @click="setLocale(opt.value)"
                     >
                       {{ opt.title }}
                     </button>
                   </div>
                 </div>
-                <div class="pref-menu-row" @click.stop>
-                  <span class="pref-label">主题色</span>
+                <div class="pref-menu-row">
+                  <span class="pref-label">{{ $t('accountMenu.themeColor') }}</span>
                   <div class="theme-controls">
                     <color-picker
                       :pureColor="PRIMARY_COLOR"
@@ -81,17 +81,19 @@
                       shape="circle"
                       useType="pure"
                     />
-                    <button type="button" class="theme-reset-btn" @click="resetTheme">重置</button>
+                    <button type="button" class="theme-reset-btn" @click="resetTheme">
+                      {{ $t('reset') }}
+                    </button>
                   </div>
                 </div>
-                <a-menu-divider />
-                <a-menu-item key="logout" danger @click="logoutHandle">
-                  <LogoutOutlined style="margin-right: 6px" />
-                  <span>退出登录</span>
-                </a-menu-item>
-              </a-menu>
+                <div class="pref-divider" />
+                <button type="button" class="pref-logout-btn" @click="logoutHandle">
+                  <LogoutOutlined />
+                  <span>{{ $t('accountMenu.logout') }}</span>
+                </button>
+              </div>
             </template>
-          </a-dropdown>
+          </a-popover>
         </div>
       </a-layout-sider>
 
@@ -266,7 +268,7 @@ onMounted(async () => {
   }
 
   .account-avatar {
-    background: #e6f7f3;
+    background: color-mix(in srgb, v-bind('primaryColor') 12%, #ffffff);
     color: v-bind('primaryColor');
     flex-shrink: 0;
   }
@@ -302,15 +304,44 @@ onMounted(async () => {
 }
 </style>
 <style lang="less">
+.account-popover .ant-popover-inner {
+  padding: 6px;
+}
+
 .account-menu {
-  min-width: 196px;
+  min-width: 204px;
 
   .pref-menu-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 8px 12px;
+    padding: 8px 10px;
+  }
+
+  .pref-divider {
+    height: 1px;
+    margin: 4px 0;
+    background: #eef0f4;
+  }
+
+  .pref-logout-btn {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: #dc2626;
+    font-size: 13px;
+    cursor: pointer;
+    transition: background-color 0.15s ease;
+
+    &:hover {
+      background: #fef2f2;
+    }
   }
 
   .pref-label {

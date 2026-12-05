@@ -25,7 +25,7 @@
         <!-- Left Sidebar: Method List -->
         <aside class="method-sidebar">
           <div class="sidebar-header">
-            <span class="sidebar-title">方法列表</span>
+            <span class="sidebar-title">{{ $t('debugDomain.methodList') }}</span>
             <span class="method-count">{{ methodList.length }}</span>
           </div>
 
@@ -34,11 +34,14 @@
               v-model:value="methodKeyword"
               size="small"
               allow-clear
-              placeholder="筛选方法名..."
+              :placeholder="$t('debugDomain.filterMethodPlaceholder')"
             />
           </div>
 
-          <ul class="method-list" role="listbox" aria-label="方法列表">
+          <div v-if="filteredMethods.length === 0" class="method-empty-hint">
+            {{ $t('debugDomain.noMatchedMethod') }}
+          </div>
+          <ul v-else class="method-list" role="listbox" :aria-label="$t('debugDomain.methodList')">
             <li v-for="entry in filteredMethods" :key="entry.key">
               <button
                 type="button"
@@ -50,7 +53,7 @@
               >
                 <span class="method-name">{{ entry.method.methodName }}</span>
                 <span class="method-args-badge">
-                  {{ entry.method.parameterTypes?.length || 0 }} 参数
+                  {{ entry.method.parameterTypes?.length || 0 }} {{ $t('debugDomain.paramsUnit') }}
                 </span>
               </button>
             </li>
@@ -62,7 +65,7 @@
           <!-- Top Execution Toolbar -->
           <header class="execution-toolbar">
             <div class="toolbar-instance">
-              <span class="toolbar-label">调用实例</span>
+              <span class="toolbar-label">{{ $t('debugDomain.targetInstance') }}</span>
               <a-select
                 v-model:value="instanceName"
                 :options="providerInstanceOptions"
@@ -70,8 +73,8 @@
                 :disabled="providerInstanceOptions.length === 0"
                 :placeholder="
                   !loadingProviders && providerInstanceOptions.length === 0
-                    ? '当前服务没有可调用实例'
-                    : '请选择真实调用实例'
+                    ? $t('debugDomain.noAvailableInstance')
+                    : $t('debugDomain.selectInstancePlaceholder')
                 "
                 show-search
                 option-filter-prop="label"
@@ -82,7 +85,7 @@
 
             <div class="toolbar-controls">
               <div class="timeout-control">
-                <span class="toolbar-label">超时</span>
+                <span class="toolbar-label">{{ $t('debugDomain.timeout') }}</span>
                 <a-input-number
                   v-model:value="timeout"
                   :min="0"
@@ -109,7 +112,7 @@
                 @click="handleInvoke"
               >
                 <template #icon><caret-right-outlined /></template>
-                发起请求
+                {{ $t('debugDomain.sendRequest') }}
               </a-button>
             </div>
           </header>
@@ -129,7 +132,7 @@
                       :aria-selected="requestPaneTab === 'body'"
                       @click="requestPaneTab = 'body'"
                     >
-                      请求体
+                      {{ $t('debugDomain.requestBody') }}
                       <span class="format-pill">JSON</span>
                     </button>
                     <button
@@ -140,14 +143,14 @@
                       :aria-selected="requestPaneTab === 'schema'"
                       @click="requestPaneTab = 'schema'"
                     >
-                      入参结构
+                      {{ $t('debugDomain.inputSchema') }}
                       <span class="count-pill">{{ enterParamType.length }}</span>
                     </button>
                   </div>
 
                   <div v-if="requestPaneTab === 'body'" class="pane-actions">
                     <button type="button" class="text-action" @click="formatRequestJson">
-                      格式化
+                      {{ $t('debugDomain.formatJson') }}
                     </button>
                     <button
                       type="button"
@@ -155,7 +158,7 @@
                       :disabled="!currentMethodDetail"
                       @click="resetRequestTemplate"
                     >
-                      重置模板
+                      {{ $t('debugDomain.resetTemplate') }}
                     </button>
                   </div>
                 </div>
@@ -176,7 +179,7 @@
                     :tree-data="enterParamType"
                     default-expand-all
                   />
-                  <div v-else class="pane-empty-hint">无入参</div>
+                  <div v-else class="pane-empty-hint">{{ $t('debugDomain.noInputParams') }}</div>
                 </div>
               </div>
 
@@ -192,7 +195,7 @@
                       :aria-selected="responsePaneTab === 'body'"
                       @click="responsePaneTab = 'body'"
                     >
-                      响应结果
+                      {{ $t('debugDomain.responseResult') }}
                     </button>
                     <button
                       type="button"
@@ -202,14 +205,19 @@
                       :aria-selected="responsePaneTab === 'schema'"
                       @click="responsePaneTab = 'schema'"
                     >
-                      出参结构
+                      {{ $t('debugDomain.outputSchema') }}
                     </button>
                   </div>
 
                   <div class="pane-actions">
                     <span v-if="invokeStatus !== 'idle'" class="status-pill" :class="invokeStatus">
                       <clock-circle-outlined />
-                      {{ invokeStatus === 'success' ? '成功' : '失败' }} · {{ elapsedMs }}ms
+                      {{
+                        invokeStatus === 'success'
+                          ? $t('debugDomain.statusSuccess')
+                          : $t('debugDomain.statusFailed')
+                      }}
+                      · {{ elapsedMs }}ms
                     </span>
                     <button
                       v-if="responsePaneTab === 'body' && responseValue"
@@ -218,7 +226,7 @@
                       @click="copyResponse"
                     >
                       <copy-outlined />
-                      复制
+                      {{ $t('copy') }}
                     </button>
                   </div>
                 </div>
@@ -229,9 +237,9 @@
                       v-if="invokeStatus === 'idle' && !responseValue && !loadingInvoke"
                       class="response-placeholder"
                     >
-                      <span class="placeholder-title">尚未发起请求</span>
+                      <span class="placeholder-title">{{ $t('debugDomain.notInvokedYet') }}</span>
                       <span class="placeholder-desc">
-                        在左侧编辑 JSON 请求参数后，点击右上角「发起请求」查看返回结果
+                        {{ $t('debugDomain.notInvokedHint') }}
                       </span>
                     </div>
                     <monaco-editor
@@ -252,7 +260,7 @@
                     :tree-data="outputParamType"
                     default-expand-all
                   />
-                  <div v-else class="pane-empty-hint">无出参 (void)</div>
+                  <div v-else class="pane-empty-hint">{{ $t('debugDomain.noOutputParams') }}</div>
                 </div>
               </div>
             </div>
@@ -264,7 +272,7 @@
     <!-- Attachments Modal -->
     <a-modal
       v-model:open="attachmentsModalOpen"
-      title="传递 Attachments"
+      :title="$t('debugDomain.attachmentsTitle')"
       @ok="attachmentsModalOpen = false"
       @cancel="attachmentsModalOpen = false"
     >
@@ -278,7 +286,7 @@
           </a-button>
         </div>
         <a-button type="dashed" block @click="addAttachment" style="margin-top: 8px">
-          <plus-outlined /> 添加
+          <plus-outlined /> {{ $t('add') }}
         </a-button>
       </div>
     </a-modal>
@@ -288,6 +296,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import { useI18n } from 'vue-i18n'
+import useClipboard from 'vue-clipboard3'
 import MonacoEditor from '@/components/editor/MonacoEditor.vue'
 import {
   CaretRightOutlined,
@@ -345,8 +355,11 @@ interface ProviderInstance {
 }
 
 const route = useRoute()
+const { t } = useI18n()
+const { toClipboard } = useClipboard()
 const meshStore = useMeshStore()
 const primaryColor = PRIMARY_COLOR
+let detailRequestSeq = 0
 
 const serviceName = computed(() => route.params.pathId as string)
 const group = computed(() => (route.params.group as string) || '')
@@ -380,12 +393,12 @@ const attachmentsList = ref<{ key: string; value: string }[]>([])
 const isMeshSelected = computed(() => Boolean(meshStore.mesh))
 const emptyDescription = computed(() => {
   if (!serviceName.value) {
-    return '暂无方法'
+    return t('debugDomain.noMethods')
   }
   if (!isMeshSelected.value) {
-    return '请先选择 mesh'
+    return t('debugDomain.selectMeshFirst')
   }
-  return '暂无可调试方法'
+  return t('debugDomain.noDebuggableMethods')
 })
 const attachmentCount = computed(() => attachmentsList.value.filter((a) => a.key).length)
 const providerInstanceOptions = computed(() =>
@@ -546,7 +559,7 @@ function formatRequestJson() {
     const parsed = JSON.parse(requestValue.value)
     requestValue.value = JSON.stringify(parsed, null, 2)
   } catch {
-    message.error('请求参数不是有效 JSON')
+    message.error(t('debugDomain.invalidRequestJson'))
   }
 }
 
@@ -558,10 +571,10 @@ function resetRequestTemplate() {
 async function copyResponse() {
   if (!responseValue.value) return
   try {
-    await navigator.clipboard.writeText(responseValue.value)
-    message.success('已复制响应内容')
+    await toClipboard(responseValue.value)
+    message.success(t('copySuccessfully'))
   } catch {
-    message.error('复制失败')
+    message.error(t('overviewDomain.copyFailed'))
   }
 }
 
@@ -624,6 +637,7 @@ async function loadMethods() {
 }
 
 async function loadMethodDetail(method: MethodSummary) {
+  const reqSeq = ++detailRequestSeq
   loadingDetail.value = true
   responseValue.value = ''
   elapsedMs.value = 0
@@ -638,10 +652,15 @@ async function loadMethodDetail(method: MethodSummary) {
       version: version.value || undefined,
       signature: method.signature || undefined
     })
+    if (reqSeq !== detailRequestSeq) {
+      return
+    }
     currentMethodDetail.value = res.data
     requestValue.value = generateRequestTemplate(res.data)
   } finally {
-    loadingDetail.value = false
+    if (reqSeq === detailRequestSeq) {
+      loadingDetail.value = false
+    }
   }
 }
 
@@ -661,12 +680,12 @@ async function handleInvoke() {
   if (!currentMethodDetail.value) return
   responsePaneTab.value = 'body'
   if (!meshStore.mesh) {
-    message.warning('请先选择 mesh')
+    message.warning(t('debugDomain.selectMeshFirst'))
     invokeStatus.value = 'error'
     responseValue.value = JSON.stringify(
       {
         error: 'missing_mesh',
-        message: '请先选择 mesh'
+        message: t('debugDomain.selectMeshFirst')
       },
       null,
       2
@@ -674,12 +693,12 @@ async function handleInvoke() {
     return
   }
   if (!instanceName.value) {
-    message.warning('请选择调用实例')
+    message.warning(t('debugDomain.selectInstanceFirst'))
     invokeStatus.value = 'error'
     responseValue.value = JSON.stringify(
       {
         error: 'missing_instance',
-        message: '请选择调用实例'
+        message: t('debugDomain.selectInstanceFirst')
       },
       null,
       2
@@ -693,12 +712,12 @@ async function handleInvoke() {
       args = [args]
     }
   } catch (error: any) {
-    message.error('请求参数不是有效 JSON')
+    message.error(t('debugDomain.invalidRequestJson'))
     invokeStatus.value = 'error'
     responseValue.value = JSON.stringify(
       {
         error: 'invalid_request_json',
-        message: error?.message || '请求参数不是有效 JSON'
+        message: error?.message || t('debugDomain.invalidRequestJson')
       },
       null,
       2
@@ -732,15 +751,15 @@ async function handleInvoke() {
     if (res.data && typeof res.data === 'object') {
       elapsedMs.value = res.data.elapsedMs ?? Math.round(performance.now() - startedAt)
       const rawResult = res.data.rawResult
-      responseValue.value = JSON.stringify(rawResult, null, 2)
+      responseValue.value = rawResult === undefined ? 'null' : JSON.stringify(rawResult, null, 2)
     } else {
       elapsedMs.value = Math.round(performance.now() - startedAt)
-      responseValue.value = JSON.stringify(res.data, null, 2)
+      responseValue.value = res.data === undefined ? 'null' : JSON.stringify(res.data, null, 2)
     }
   } catch (e: any) {
     invokeStatus.value = 'error'
     elapsedMs.value = Math.round(performance.now() - startedAt)
-    responseValue.value = JSON.stringify(e || { error: '请求失败' }, null, 2)
+    responseValue.value = JSON.stringify(e || { error: t('debugDomain.invokeFailed') }, null, 2)
   } finally {
     loadingInvoke.value = false
   }
@@ -843,6 +862,13 @@ watch(
   padding: 10px 12px 4px;
 }
 
+.method-empty-hint {
+  padding: 20px 14px;
+  text-align: center;
+  font-size: 12.5px;
+  color: #94a3b8;
+}
+
 .method-list {
   list-style: none;
   margin: 0;
@@ -883,7 +909,7 @@ watch(
   }
 
   &.active {
-    background: #e6f7f3;
+    background: color-mix(in srgb, v-bind('primaryColor') 12%, #ffffff);
     color: v-bind('primaryColor');
     font-weight: 600;
 
@@ -1106,7 +1132,7 @@ watch(
   font-variant-numeric: tabular-nums;
 
   &.success {
-    background: #e6f7f3;
+    background: color-mix(in srgb, v-bind('primaryColor') 12%, #ffffff);
     color: v-bind('primaryColor');
   }
 
@@ -1204,6 +1230,13 @@ watch(
     width: 100%;
     border-right: none;
     border-bottom: 1px solid #eef0f4;
+  }
+
+  .method-empty-hint {
+    padding: 20px 14px;
+    text-align: center;
+    font-size: 12.5px;
+    color: #94a3b8;
   }
 
   .method-list {

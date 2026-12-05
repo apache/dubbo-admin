@@ -85,11 +85,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
 import { PRIMARY_COLOR } from '@/base/constants'
 
 const props = defineProps<{
+  activeIndex?: number
   options: {
     list: {
       key: String
@@ -106,8 +107,33 @@ const props = defineProps<{
   }
 }>()
 
+const emit = defineEmits<{
+  (e: 'update:activeIndex', index: number): void
+  (e: 'change', index: number, key: string): void
+}>()
+
 const primaryColor = PRIMARY_COLOR
-const activeIndex = ref(props.options.current?.[0] ?? 0)
+const internalIndex = ref(props.activeIndex ?? props.options.current?.[0] ?? 0)
+watch(
+  () => props.activeIndex,
+  (val) => {
+    if (typeof val === 'number') {
+      internalIndex.value = val
+    }
+  }
+)
+watch(
+  () => props.options.current?.[0],
+  (val) => {
+    if (typeof props.activeIndex !== 'number' && typeof val === 'number') {
+      internalIndex.value = val
+    }
+  }
+)
+
+const activeIndex = computed(() =>
+  typeof props.activeIndex === 'number' ? props.activeIndex : internalIndex.value
+)
 const currentOption: any = computed(() => {
   return props.options.list[activeIndex.value] ?? props.options.list[0]
 })
@@ -116,7 +142,10 @@ const __config_form: any = ref(null)
 const waitResponse = ref(false)
 
 function selectOption(index: number) {
-  activeIndex.value = index
+  internalIndex.value = index
+  emit('update:activeIndex', index)
+  const key = String(props.options.list[index]?.key ?? '')
+  emit('change', index, key)
 }
 
 async function submit() {
@@ -124,7 +153,8 @@ async function submit() {
   try {
     await __config_form.value?.validate()
   } catch (e: any) {
-    message.error('submit failed [form check]: ' + (e?.message || e))
+    const detail = e?.errorFields?.[0]?.errors?.[0] || e?.message || String(e)
+    message.error('submit failed [form check]: ' + detail)
     waitResponse.value = false
     return
   }
@@ -229,7 +259,7 @@ function reset() {
   }
 
   &.active {
-    background: #e6f7f3;
+    background: color-mix(in srgb, v-bind('primaryColor') 12%, #ffffff);
     color: v-bind('primaryColor');
     font-weight: 600;
 

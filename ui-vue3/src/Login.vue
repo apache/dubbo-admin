@@ -64,7 +64,7 @@ async function loginHandle() {
     await syncAuthenticatedPrincipal()
     const { data } = await meshesSearch()
     const resolvedMesh = resolveActiveMesh(meshStore.mesh, data)
-    if (resolvedMesh && resolvedMesh !== meshStore.mesh) {
+    if (resolvedMesh !== meshStore.mesh) {
       meshStore.mesh = resolvedMesh
     }
     await router.replace(redirect)

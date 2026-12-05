@@ -19,6 +19,8 @@ package handler
 
 import (
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -55,15 +57,55 @@ func AdminMetadata(ctx consolectx.Context) gin.HandlerFunc {
 			grafanaURL = cfg.Observability.GrafanaBaseURL.String()
 		}
 		metadata := model.AdminMetadata{
-			Registry:   registryAddr,
-			Metadata:   metadataAddr,
-			Config:     configAddr,
-			Prometheus: prometheusURL,
-			Grafana:    grafanaURL,
+			Registry:   sanitizeMetadataURL(registryAddr),
+			Metadata:   sanitizeMetadataURL(metadataAddr),
+			Config:     sanitizeMetadataURL(configAddr),
+			Prometheus: sanitizeMetadataURL(prometheusURL),
+			Grafana:    sanitizeMetadataURL(grafanaURL),
 			Tracing:    "",
 		}
 		c.JSON(http.StatusOK, model.NewSuccessResp(metadata))
 	}
+}
+
+func isSensitiveQueryKey(key string) bool {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	for _, token := range []string{"password", "passwd", "pwd", "secret", "token", "apikey", "api_key", "accesskey", "access_key", "secretkey", "secret_key", "auth"} {
+		if lower == token || strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeMetadataURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	if parsed.User != nil {
+		if _, hasPassword := parsed.User.Password(); hasPassword {
+			parsed.User = nil
+		}
+	}
+	if parsed.RawQuery != "" {
+		query := parsed.Query()
+		changed := false
+		for key := range query {
+			if isSensitiveQueryKey(key) {
+				query.Del(key)
+				changed = true
+			}
+		}
+		if changed {
+			parsed.RawQuery = query.Encode()
+		}
+	}
+	return parsed.String()
 }
 
 // ClusterOverview get cluster overview

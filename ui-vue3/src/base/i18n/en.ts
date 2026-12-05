@@ -223,7 +223,9 @@ const words: I18nType = {
     sameAreaFirst: 'Same Area First',
     closed: 'Closed',
     opened: 'Opened',
-    paramRoute: 'Param Route'
+    paramRoute: 'Param Route',
+    addParamRoute: 'Add Param Route',
+    emptyParamRoute: 'No parameter routing rules configured'
   },
   servicesDomain: {
     appName: 'Application Name',
@@ -651,9 +653,56 @@ const words: I18nType = {
     warning: 'Warning',
     empty: 'No events yet',
     emptyFiltered: 'No events match this filter',
+    emptyFilteredLoaded: 'No matches in loaded events yet. Load more to check older pages.',
+    loadMore: 'Load more',
     loadingMore: 'Loading more events...',
     noMore: 'End of event stream'
   },
+  accountMenu: {
+    language: 'Language',
+    themeColor: 'Theme Color',
+    logout: 'Log out'
+  },
+  overviewDomain: {
+    infraConfig: 'Infrastructure',
+    openInNewTab: 'Open in new tab',
+    releaseDistribution: 'Release Distribution',
+    protocolDistribution: 'Protocol Distribution',
+    discoveryDistribution: 'Discovery Distribution',
+    copyFailed: 'Copy failed'
+  },
+  debugDomain: {
+    methodList: 'Methods',
+    filterMethodPlaceholder: 'Filter methods...',
+    noMatchedMethod: 'No matching methods',
+    paramsUnit: 'params',
+    targetInstance: 'Instance',
+    noAvailableInstance: 'No available provider instance',
+    selectInstancePlaceholder: 'Select provider instance',
+    timeout: 'Timeout',
+    sendRequest: 'Invoke',
+    requestBody: 'Request Body',
+    inputSchema: 'Input Schema',
+    formatJson: 'Format',
+    resetTemplate: 'Reset Template',
+    noInputParams: 'No input parameters',
+    responseResult: 'Response',
+    outputSchema: 'Output Schema',
+    statusSuccess: 'Success',
+    statusFailed: 'Failed',
+    notInvokedYet: 'No request sent yet',
+    notInvokedHint: 'Edit the JSON arguments on the left, then click Invoke to view the response.',
+    noOutputParams: 'No return value (void)',
+    attachmentsTitle: 'Attachments',
+    noMethods: 'No methods available',
+    selectMeshFirst: 'Please select a registry first',
+    noDebuggableMethods: 'No debuggable methods',
+    invalidRequestJson: 'Request arguments must be valid JSON',
+    selectInstanceFirst: 'Please select a provider instance',
+    invokeFailed: 'Invocation failed'
+  },
+  noData: 'No data',
+  add: 'Add',
 
   provideService: 'Provide Service',
   dependentService: 'Dependent Service',

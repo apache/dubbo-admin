@@ -45,7 +45,7 @@
 
         <div class="chart-body">
           <div v-if="!loading && chart.items.length === 0" class="chart-empty">
-            <a-empty :image="Empty.PRESENTED_IMAGE_SIMPLE" description="暂无数据" />
+            <a-empty :image="Empty.PRESENTED_IMAGE_SIMPLE" :description="$t('noData')" />
           </div>
           <template v-else>
             <div :id="chart.id" class="donut-canvas" />
@@ -72,7 +72,7 @@
     <!-- Row 3: Cluster Infrastructure Metadata -->
     <section class="panel-card infra-card" aria-label="Cluster infrastructure">
       <header class="panel-header">
-        <h3 class="panel-title">基础设施配置</h3>
+        <h3 class="panel-title">{{ $t('overviewDomain.infraConfig') }}</h3>
       </header>
 
       <div class="infra-grid">
@@ -84,21 +84,21 @@
             </span>
             <span v-else class="infra-empty">—</span>
 
-            <div v-if="entry.rawValue" class="infra-actions">
+            <div v-if="entry.displayValue" class="infra-actions">
               <a
                 v-if="entry.isHttp"
-                :href="entry.rawValue"
+                :href="entry.displayValue"
                 target="_blank"
                 rel="noopener noreferrer"
                 class="icon-action"
-                title="在新标签页打开"
+                :title="$t('overviewDomain.openInNewTab')"
               >
                 <ExportOutlined />
               </a>
               <button
                 type="button"
                 class="icon-action"
-                title="复制地址"
+                :title="$t('copy')"
                 @click="copyValue(entry.displayValue)"
               >
                 <CopyOutlined />
@@ -114,6 +114,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
+import { useI18n } from 'vue-i18n'
+import useClipboard from 'vue-clipboard3'
 import { Icon } from '@iconify/vue'
 import { CopyOutlined, ExportOutlined } from '@ant-design/icons-vue'
 import { Empty, message } from 'ant-design-vue'
@@ -135,9 +137,12 @@ interface DistributionItem {
 const CHART_PALETTE = ['#17b393', '#3b82f6', '#0ea5e9', '#f59e0b', '#8b5cf6', '#94a3b8']
 
 const router = useRouter()
+const { t } = useI18n()
+const { toClipboard } = useClipboard()
 const primaryColor = PRIMARY_COLOR
 const loading = ref(true)
 const chartInstances: Chart[] = []
+let isUnmounted = false
 
 const counts = reactive({
   appCount: 0,
@@ -184,37 +189,59 @@ const kpiCards = computed(() => [
 const chartConfigs = computed(() => [
   {
     id: 'releases_container',
-    title: '版本分布',
+    title: t('overviewDomain.releaseDistribution'),
     items: distributions.releases,
     total: distributions.releases.reduce((sum, x) => sum + x.count, 0)
   },
   {
     id: 'protocols_container',
-    title: '协议分布',
+    title: t('overviewDomain.protocolDistribution'),
     items: distributions.protocols,
     total: distributions.protocols.reduce((sum, x) => sum + x.count, 0)
   },
   {
     id: 'discoveries_container',
-    title: '服务发现类型分布',
+    title: t('overviewDomain.discoveryDistribution'),
     items: distributions.discoveries,
     total: distributions.discoveries.reduce((sum, x) => sum + x.count, 0)
   }
 ])
 
-function maskSecretInUrl(raw: string): string {
+const SENSITIVE_QUERY_KEYS =
+  /password|passwd|pwd|secret|token|apikey|api_key|accesskey|access_key|secretkey|secret_key|auth/i
+
+function sanitizeMetadataUrl(raw: string): string {
   if (!raw) return ''
-  return raw.replace(/((?:nacos\.)?password=)[^&]+/gi, '$1******')
+  try {
+    const parsed = new URL(raw)
+    if (parsed.password) {
+      parsed.username = ''
+      parsed.password = ''
+    }
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      if (SENSITIVE_QUERY_KEYS.test(key)) {
+        parsed.searchParams.delete(key)
+      }
+    }
+    return parsed.toString()
+  } catch {
+    return raw
+      .replace(/(\/\/)[^/@\s]+:[^/@\s]+@/g, '$1')
+      .replace(
+        /([?&](?:[^=&]*(?:password|passwd|pwd|secret|token|api_?key|access_?key|secret_?key|auth)[^=&]*)=)[^&]*/gi,
+        '$1******'
+      )
+  }
 }
 
 const metadataEntries = computed(() =>
   Object.entries(metadataInfo.value || {}).map(([key, value]) => {
     const rawValue = typeof value === 'string' ? value.trim() : ''
+    const displayValue = sanitizeMetadataUrl(rawValue)
     return {
       key,
-      rawValue,
-      displayValue: maskSecretInUrl(rawValue),
-      isHttp: /^https?:\/\//i.test(rawValue)
+      displayValue,
+      isHttp: /^https?:\/\//i.test(displayValue)
     }
   })
 )
@@ -278,6 +305,10 @@ async function renderDonutChart(containerId: string, items: DistributionItem[], 
     .style('textBaseline', 'middle')
 
   await chart.render()
+  if (isUnmounted) {
+    chart.destroy()
+    return
+  }
   chartInstances.push(chart)
 }
 
@@ -288,10 +319,10 @@ function navigateTo(path: string) {
 async function copyValue(value: string) {
   if (!value) return
   try {
-    await navigator.clipboard.writeText(value)
-    message.success('已复制')
+    await toClipboard(value)
+    message.success(t('copySuccessfully'))
   } catch {
-    message.error('复制失败')
+    message.error(t('overviewDomain.copyFailed'))
   }
 }
 
@@ -304,29 +335,45 @@ function destroyCharts() {
 onMounted(async () => {
   loading.value = true
   try {
-    const [clusterRes, metaRes] = await Promise.all([getClusterInfo({}), getMetricsMetadata({})])
-    const clusterData = clusterRes?.data || {}
-    metadataInfo.value = metaRes?.data || {}
+    const [clusterResult, metaResult] = await Promise.allSettled([
+      getClusterInfo({}),
+      getMetricsMetadata({})
+    ])
+    if (isUnmounted) return
 
-    counts.appCount = clusterData.appCount ?? 0
-    counts.serviceCount = clusterData.serviceCount ?? 0
-    counts.insCount = clusterData.insCount ?? 0
+    if (clusterResult.status === 'fulfilled') {
+      const clusterData = clusterResult.value?.data || {}
+      counts.appCount = clusterData.appCount ?? 0
+      counts.serviceCount = clusterData.serviceCount ?? 0
+      counts.insCount = clusterData.insCount ?? 0
 
-    distributions.releases = buildDistribution(clusterData.releases)
-    distributions.protocols = buildDistribution(clusterData.protocols)
-    distributions.discoveries = buildDistribution(clusterData.discoveries)
+      distributions.releases = buildDistribution(clusterData.releases)
+      distributions.protocols = buildDistribution(clusterData.protocols)
+      distributions.discoveries = buildDistribution(clusterData.discoveries)
+    }
+
+    if (metaResult.status === 'fulfilled') {
+      metadataInfo.value = metaResult.value?.data || {}
+    }
   } finally {
-    loading.value = false
+    if (!isUnmounted) {
+      loading.value = false
+    }
   }
 
+  if (isUnmounted) return
   await nextTick()
+  if (isUnmounted) return
+
   destroyCharts()
   for (const cfg of chartConfigs.value) {
+    if (isUnmounted) return
     await renderDonutChart(cfg.id, cfg.items, cfg.total)
   }
 })
 
 onBeforeUnmount(() => {
+  isUnmounted = true
   destroyCharts()
 })
 </script>
@@ -398,7 +445,7 @@ onBeforeUnmount(() => {
   width: 44px;
   height: 44px;
   border-radius: 10px;
-  background: #e6f7f3;
+  background: color-mix(in srgb, v-bind('primaryColor') 12%, #ffffff);
   color: v-bind('primaryColor');
   display: flex;
   align-items: center;

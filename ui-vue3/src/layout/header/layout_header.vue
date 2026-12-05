@@ -112,7 +112,7 @@ onMounted(async () => {
   const meshList = Array.isArray(data) ? data : []
   meshes.value = meshList
   const resolvedMesh = resolveActiveMesh(meshStore.mesh, meshList)
-  if (resolvedMesh && resolvedMesh !== meshStore.mesh) {
+  if (resolvedMesh !== meshStore.mesh) {
     meshStore.mesh = resolvedMesh
     refreshCurrentRoute?.()
   }
