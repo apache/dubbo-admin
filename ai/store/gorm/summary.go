@@ -33,7 +33,7 @@ import (
 // messages remain deleted; their status and canonical tool records are retained.
 type HistoryEntryModel struct {
 	Dependencies []byte
-	Sequence     uint64 `gorm:"primaryKey;autoIncrement"`
+	Sequence     uint64 `gorm:"primaryKey;autoIncrement;index:idx_ai_history_page,priority:2"`
 	SessionID    string `gorm:"size:64;not null;index:idx_ai_history_page,priority:1;uniqueIndex:idx_ai_history_turn,priority:1"`
 	TurnID       uint64 `gorm:"not null;uniqueIndex:idx_ai_history_turn,priority:2"`
 	Status       string `gorm:"size:24;not null"`
@@ -105,9 +105,10 @@ func (s *GormStore) validateSummarySnapshot(tx *gorm.DB, a security.AccessContex
 
 func (s *GormStore) OpenHistorySnapshot(ctx context.Context, a security.AccessContext, id string, active uint64, keep int) (store.HistorySnapshot, error) {
 	snap := store.HistorySnapshot{SessionID: id, ActiveTurn: active}
-	if keep < 0 || keep > s.quota.MaxTurnsPerSession {
+	if keep < 0 {
 		return snap, store.ErrContextConflict
 	}
+	keep = min(keep, s.quota.MaxTurnsPerSession)
 	err := s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
 		session, err := s.findActiveSession(tx, a, id, true)
 		if err != nil {
@@ -139,6 +140,20 @@ func (s *GormStore) OpenHistorySnapshot(ctx context.Context, a security.AccessCo
 		return nil
 	})
 	return snap, err
+}
+
+func (s *GormStore) CountHistoryEntries(ctx context.Context, a security.AccessContext, snap store.HistorySnapshot, after uint64) (int, error) {
+	var count int64
+	err := s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
+		if err := s.validateSummarySnapshot(tx, a, snap, false); err != nil {
+			return err
+		}
+		if after > snap.Target {
+			return store.ErrContextConflict
+		}
+		return tx.Model(&HistoryEntryModel{}).Where("session_id = ? AND sequence > ? AND sequence <= ?", snap.SessionID, after, snap.Target).Count(&count).Error
+	})
+	return int(count), err
 }
 
 func (s *GormStore) readSummaryBatch(tx *gorm.DB, a security.AccessContext, req store.SummaryReadRequest) (store.SummaryBatch, error) {
@@ -254,7 +269,7 @@ func (s *GormStore) readSummaryBatch(tx *gorm.DB, a security.AccessContext, req 
 			}
 			check = store.SummaryInspection{Rule: r.SummaryCheckedRule, Version: r.SummaryCheckedVersion, Sensitive: r.SummarySensitive}
 			query = tx.Model(&ToolBatchModel{}).Where("id = ? AND session_id = ? AND version = ?", r.ID, row.SessionID, r.Version).Session(&gorm.Session{})
-			return s.readInspectedFragment(tx, a, row.SessionID, query, check, r.Version, true, offset, limit, read)
+			return s.readInspectedFragment(tx, req.Snapshot.TenantID, row.SessionID, query, check, r.Version, true, offset, limit, read)
 		}
 		// SUBSTR is applied to a binary payload: offsets and limits are bytes on
 		// SQLite/MySQL/PostgreSQL, including multibyte and very large messages.
@@ -270,7 +285,7 @@ func (s *GormStore) readSummaryBatch(tx *gorm.DB, a security.AccessContext, req 
 			}
 			return string(payload), total, nil
 		}
-		return s.readInspectedFragment(tx, a, row.SessionID, query, check, 1, false, offset, limit, read)
+		return s.readInspectedFragment(tx, req.Snapshot.TenantID, row.SessionID, query, check, 1, false, offset, limit, read)
 	}, func(index int) string {
 		index = order[index]
 		if index < len(messages) {
@@ -283,7 +298,7 @@ func (s *GormStore) readSummaryBatch(tx *gorm.DB, a security.AccessContext, req 
 	})
 }
 
-func (s *GormStore) readInspectedFragment(tx *gorm.DB, a security.AccessContext, id string, query *gorm.DB, check store.SummaryInspection, version uint64, tool bool, offset, limit int, read func(int, int) (string, int, error)) (string, int, error) {
+func (s *GormStore) readInspectedFragment(tx *gorm.DB, tenant, id string, query *gorm.DB, check store.SummaryInspection, version uint64, tool bool, offset, limit int, read func(int, int) (string, int, error)) (string, int, error) {
 	if !check.Valid(version) {
 		oldRule := check.Rule
 		var err error
@@ -292,7 +307,7 @@ func (s *GormStore) readInspectedFragment(tx *gorm.DB, a security.AccessContext,
 			return "", 0, err
 		}
 		if oldRule == "" {
-			if err := s.reserveToolBytes(tx, a.Subject.TenantID, id, store.SummaryInspectionBytes); err != nil {
+			if err := s.reserveToolBytes(tx, tenant, id, store.SummaryInspectionBytes); err != nil {
 				return "", 0, err
 			}
 		}
@@ -317,19 +332,19 @@ func (s *GormStore) ReadSummaryBatch(ctx context.Context, a security.AccessConte
 	return out, err
 }
 
-func readSummary(tx *gorm.DB, id string) (*store.Summary, error) {
+func readSummary(tx *gorm.DB, id string) (*store.Summary, int64, error) {
 	var row SummaryModel
 	if err := tx.Where("session_id = ?", id).First(&row).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, store.ErrSummaryNotFound
+			return nil, 0, store.ErrSummaryNotFound
 		}
-		return nil, err
+		return nil, 0, err
 	}
 	var v store.Summary
 	if err := json.Unmarshal(row.Payload, &v); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return &v, nil
+	return &v, int64(len(row.Payload)), nil
 }
 
 func (s *GormStore) GetSummary(ctx context.Context, a security.AccessContext, id string) (*store.Summary, error) {
@@ -339,7 +354,7 @@ func (s *GormStore) GetSummary(ctx context.Context, a security.AccessContext, id
 			return err
 		}
 		var err error
-		v, err = readSummary(tx, id)
+		v, _, err = readSummary(tx, id)
 		if err == nil {
 			if depErr := s.validateMemoryDependencies(tx, a, id, v.Dependencies, false); depErr != nil {
 				if !errors.Is(depErr, store.ErrMemoryDependency) {
@@ -362,11 +377,10 @@ func (s *GormStore) CommitSummary(ctx context.Context, a security.AccessContext,
 		if err != nil {
 			return err
 		}
-		old, err := readSummary(tx, c.Value.SessionID)
+		old, oldBytes, err := readSummary(tx, c.Value.SessionID)
 		if err != nil && !errors.Is(err, store.ErrSummaryNotFound) {
 			return err
 		}
-		physicalOld := old
 		if old != nil {
 			if err := s.validateMemoryDependencies(tx, a, c.Value.SessionID, old.Dependencies, true); err != nil {
 				if !errors.Is(err, store.ErrMemoryDependency) {
@@ -385,17 +399,17 @@ func (s *GormStore) CommitSummary(ctx context.Context, a security.AccessContext,
 		if err != nil {
 			return err
 		}
-		delta := int64(len(data))
-		if physicalOld != nil {
-			raw, _ := json.Marshal(physicalOld)
-			delta -= int64(len(raw))
-		}
+		delta := int64(len(data)) - oldBytes
 		if err := s.reserveToolBytes(tx, c.Value.TenantID, c.Value.SessionID, delta); err != nil {
 			return err
 		}
 		if old == nil {
-			if err := tx.Create(&SummaryModel{SessionID: c.Value.SessionID, Version: c.Value.Version, Payload: data}).Error; err != nil {
-				return err
+			createErr := tx.Create(&SummaryModel{SessionID: c.Value.SessionID, Version: c.Value.Version, Payload: data}).Error
+			if createErr != nil && duplicateKeyError(tx, createErr) {
+				return store.ErrContextConflict
+			}
+			if createErr != nil {
+				return createErr
 			}
 		} else {
 			r := tx.Model(&SummaryModel{}).Where("session_id = ? AND version = ?", c.Value.SessionID, c.ExpectedVersion).Updates(map[string]any{"version": c.Value.Version, "payload": data})
@@ -425,7 +439,11 @@ func (s *GormStore) DeleteSummary(ctx context.Context, access security.AccessCon
 	}
 	return s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
 		var session SessionModel
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", id).First(&session).Error; err != nil {
+		query := tx
+		if supportsRowLock(tx) {
+			query = query.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := query.Where("id = ?", id).First(&session).Error; err != nil {
 			if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
 			}
@@ -435,7 +453,7 @@ func (s *GormStore) DeleteSummary(ctx context.Context, access security.AccessCon
 		if artifact.Kind != store.SummaryArtifactKind || artifact.Locator != id {
 			return security.ErrResourceNotAccessible
 		}
-		v, err := readSummary(tx, id)
+		v, _, err := readSummary(tx, id)
 		if err != nil && !errors.Is(err, store.ErrSummaryNotFound) {
 			return err
 		}

@@ -37,15 +37,15 @@ type Router struct {
 	authenticator security.Authenticator
 }
 
-func NewRouter(agent agent.Agent, store conversationstore.Store, maintenance conversationstore.MaintenanceStore, authenticator security.Authenticator) (*Router, error) {
-	return NewRouterWithCORS(agent, store, maintenance, authenticator, nil)
+func NewRouter(agent agent.Agent, store conversationstore.Store, maintenance conversationstore.MaintenanceStore, authenticator security.Authenticator, middleware ...gin.HandlerFunc) (*Router, error) {
+	return NewRouterWithCORS(agent, store, maintenance, authenticator, nil, middleware...)
 }
 
-func NewRouterWithCORS(agent agent.Agent, store conversationstore.Store, maintenance conversationstore.MaintenanceStore, authenticator security.Authenticator, corsOrigins []string) (*Router, error) {
-	return NewRouterWithLifecycle(agent, store, maintenance, authenticator, corsOrigins, conversationstore.DefaultLifecyclePolicy())
+func NewRouterWithCORS(agent agent.Agent, store conversationstore.Store, maintenance conversationstore.MaintenanceStore, authenticator security.Authenticator, corsOrigins []string, middleware ...gin.HandlerFunc) (*Router, error) {
+	return NewRouterWithLifecycle(agent, store, maintenance, authenticator, corsOrigins, conversationstore.DefaultLifecyclePolicy(), middleware...)
 }
 
-func NewRouterWithLifecycle(agent agent.Agent, store conversationstore.Store, maintenance conversationstore.MaintenanceStore, authenticator security.Authenticator, corsOrigins []string, lifecycle conversationstore.LifecyclePolicy) (*Router, error) {
+func NewRouterWithLifecycle(agent agent.Agent, store conversationstore.Store, maintenance conversationstore.MaintenanceStore, authenticator security.Authenticator, corsOrigins []string, lifecycle conversationstore.LifecyclePolicy, middleware ...gin.HandlerFunc) (*Router, error) {
 	if authenticator == nil {
 		return nil, fmt.Errorf("authenticator is required")
 	}
@@ -68,17 +68,18 @@ func NewRouterWithLifecycle(agent agent.Agent, store conversationstore.Store, ma
 		authenticator: authenticator,
 	}
 
-	router.setupRoutes(corsOrigins)
+	router.setupRoutes(corsOrigins, middleware...)
 	return router, nil
 }
 
-func (r *Router) setupRoutes(corsOrigins []string) {
+func (r *Router) setupRoutes(corsOrigins []string, middleware ...gin.HandlerFunc) {
 	// Add CORS middleware
 	r.engine.Use(corsMiddleware(corsOrigins))
-	r.engine.Use(authenticationMiddleware(r.authenticator))
 
 	// API v1 group
 	v1 := r.engine.Group("/api/v1/ai")
+	v1.Use(middleware...)
+	v1.Use(authenticationMiddleware(r.authenticator))
 	{
 		// Chat endpoints
 		v1.POST("/chat/stream", r.handler.StreamChat) // Streaming chat
@@ -100,15 +101,8 @@ func (r *Router) setupRoutes(corsOrigins []string) {
 
 func authenticationMiddleware(authenticator security.Authenticator) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		// The Router is the production authentication path; keep the explicit
-		// public probes exempt here as well, or tokenless health checks fail.
-		if isPublicProbe(c.Request.URL.Path) {
-			c.Next()
-			return
-		}
 		access, err := authenticator.Authenticate(c.Request)
 		if err != nil || access.Validate() != nil || access.IsSystem() {
-			c.Header("WWW-Authenticate", "Bearer")
 			c.AbortWithStatusJSON(http.StatusUnauthorized, NewAPIErrorResponse("AUTHENTICATION_REQUIRED", "Authentication required"))
 			return
 		}

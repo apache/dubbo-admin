@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -82,6 +83,9 @@ func TestUsageAuditComponentPersistsCanceledEndEventsWithVersions(t *testing.T) 
 					t.Fatalf("hook changed caller cancellation: %v", returned.Err())
 				}
 			}
+			if err := component.FlushUsageAudit(context.Background()); err != nil {
+				t.Fatalf("flush usage audit: %v", err)
+			}
 			var audits []gormstore.AuditEventModel
 			if err := s.DB().Find(&audits).Error; err != nil {
 				t.Fatal(err)
@@ -97,7 +101,7 @@ func TestUsageAuditComponentPersistsCanceledEndEventsWithVersions(t *testing.T) 
 					if audit.CallID != "call" || audit.ToolCallID != "" {
 						t.Fatalf("model audit identity = %+v", audit)
 					}
-				} else if audit.ToolCallID != "tool-call" || audit.CallID != "" {
+				} else if audit.ToolCallID != conversationstore.FingerprintToolCallID("interaction", "tool-call") || audit.CallID != "" {
 					t.Fatalf("tool audit identity = %+v", audit)
 				}
 			}
@@ -109,6 +113,16 @@ func TestUsageAuditComponentPersistsCanceledEndEventsWithVersions(t *testing.T) 
 				t.Fatalf("usage = %+v", usage)
 			}
 		})
+	}
+}
+
+func TestAuditRejectsRawToolCallID(t *testing.T) {
+	s := newSQLiteStore(t, filepath.Join(t.TempDir(), "audit.db"))
+	access := testutils.TestAccess()
+	ctx := security.WithAccessContext(context.Background(), access)
+	err := s.RecordAudit(ctx, conversationstore.AuditEvent{TenantID: access.Subject.TenantID, ToolCallID: "token=secret"})
+	if !errors.Is(err, conversationstore.ErrInvalidAuditMetadata) {
+		t.Fatalf("RecordAudit() error = %v", err)
 	}
 }
 
@@ -146,8 +160,8 @@ func TestAuditCallIdentifierMigrationPreservesExistingEvents(t *testing.T) {
 	events := []conversationstore.AuditEvent{
 		{ID: "model-1", CallID: "call-1", EventType: "model_call.end"},
 		{ID: "model-2", CallID: "call-2", EventType: "model_call.end"},
-		{ID: "tool-1", ToolCallID: "tool-call-1", EventType: "tool_call.end"},
-		{ID: "tool-2", ToolCallID: "tool-call-2", EventType: "tool_call.end"},
+		{ID: "tool-1", ToolCallID: conversationstore.FingerprintToolCallID("interaction", "tool-call-1"), EventType: "tool_call.end"},
+		{ID: "tool-2", ToolCallID: conversationstore.FingerprintToolCallID("interaction", "tool-call-2"), EventType: "tool_call.end"},
 	}
 	for _, event := range events {
 		event.TenantID, event.InteractionID = legacy.TenantID, legacy.InteractionID
@@ -274,4 +288,29 @@ func TestGormEventCapacityMigrationAdoptsExistingRows(t *testing.T) {
 	if err := s.DB().First(&counter, "kind = ?", "usage").Error; err != nil || counter.EventCount != 1 {
 		t.Fatalf("repeat migration changed count = %+v, %v", counter, err)
 	}
+}
+
+func TestGormUsageAuditPolicyConcurrentUpdates(t *testing.T) {
+	s := newSQLiteStore(t, filepath.Join(t.TempDir(), "policy.db"))
+	ctx := testutils.ContextWithTestAccess(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			s.SetUsageAuditPolicy(conversationstore.UsageAuditPolicy{MaxUsageEvents: 100 + i})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			// The event must carry a valid tenant so RecordUsage reaches the
+			// policy snapshot read; capacity churn is irrelevant to this test.
+			err := s.RecordUsage(ctx, conversationstore.UsageEvent{ID: fmt.Sprintf("race-%d", i), TenantID: testutils.TestAccess().Subject.TenantID})
+			if err != nil && !errors.Is(err, conversationstore.ErrResourceExhausted) {
+				t.Error(err)
+			}
+		}
+	}()
+	wg.Wait()
 }

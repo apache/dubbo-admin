@@ -1,0 +1,32 @@
+[
+  {
+    "name": "double-quoted",
+    "input": "password=\"corpus-secret-quote-1\"",
+    "secrets": ["corpus-secret-quote-1"]
+  },
+  {
+    "name": "single-quoted",
+    "input": "password='corpus-secret-quote-2'",
+    "secrets": ["corpus-secret-quote-2"]
+  },
+  {
+    "name": "yaml-single-quoted-key",
+    "input": "'password': 'corpus-secret-quote-3'",
+    "secrets": ["corpus-secret-quote-3"]
+  },
+  {
+    "name": "escaped-double-quote",
+    "input": "{\"password\":\"prefix\\\"corpus-secret-quote-4\"}",
+    "secrets": ["corpus-secret-quote-4"]
+  },
+  {
+    "name": "yaml-escaped-single-quote",
+    "input": "'password': 'ab''corpus-secret-quote-5'",
+    "secrets": ["corpus-secret-quote-5"]
+  },
+  {
+    "name": "inline-comment",
+    "input": "password: \"corpus-secret-quote-6\" # comment",
+    "secrets": ["corpus-secret-quote-6"]
+  }
+]

@@ -22,6 +22,8 @@ import (
 	"errors"
 	"testing"
 
+	"dubbo-admin-ai/security"
+	conversationstore "dubbo-admin-ai/store"
 	memorystore "dubbo-admin-ai/store/memory"
 	"dubbo-admin-ai/testutils"
 
@@ -72,5 +74,16 @@ func TestManagerPinsTemplateInSessionCreation(t *testing.T) {
 	stored, err := s.Get(context.Background(), testutils.TestAccess(), created.ID)
 	if err != nil || stored.TemplateRef != "react@1:content" {
 		t.Fatalf("session template was not created atomically: %+v %v", stored, err)
+	}
+}
+
+func TestNewManagerWithLifecycleFillsZeroDefaults(t *testing.T) {
+	manager := NewManagerWithLifecycle(nil, nil, security.OwnershipPolicy{}, conversationstore.LifecyclePolicy{})
+	// cleanupExpiredSessions would panic on time.NewTicker(0) without defaults.
+	if manager.lifecycle.CleanupInterval <= 0 {
+		t.Fatalf("CleanupInterval = %v, want a positive default", manager.lifecycle.CleanupInterval)
+	}
+	if manager.lifecycle.CleanupBatchSize <= 0 {
+		t.Fatalf("CleanupBatchSize = %d, want a positive default", manager.lifecycle.CleanupBatchSize)
 	}
 }

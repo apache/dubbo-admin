@@ -33,6 +33,10 @@ This document defines required-field policy for configuration schemas.
 | `spec.database.dsn` | conditional | Required for Gorm; non-empty string. |
 | `spec.database.max_open_conns` | no | Default: `100`, must be `>= 1`. |
 | `spec.database.max_idle_conns` | no | Default: `10`, must be `>= 1` and no greater than `max_open_conns`. |
+| `spec.usage_audit.retention_seconds` | no | Default: `2592000` (30 days), must be `>= 1`. |
+| `spec.usage_audit.max_usage_events` | no | Default: `100000`, must be `>= 1`. |
+| `spec.usage_audit.max_audit_events` | no | Default: `100000`, must be `>= 1`. |
+| `spec.usage_audit.cleanup_batch_size` | no | Default: `1000`, must be `>= 1`. |
 
 ## Models Component (`component/models/models.yaml`)
 
@@ -80,11 +84,13 @@ This document defines required-field policy for configuration schemas.
 | `spec.cors_origins` | no | Default: `[]`; trusted browser origins must be listed explicitly. |
 | `spec.read_timeout` | no | Default: `30`, integer `>= 1`. |
 | `spec.write_timeout` | no | Default: `30`, integer `>= 1`. |
+| `spec.features.usage_persistence` | no | Default: `true`; persist privacy-safe usage metadata. |
+| `spec.features.audit_events` | no | Default: `true`; persist privacy-safe audit metadata. |
 | `spec.auth.enabled` | no | Default: `false`; enable Admin RS256/JWKS bearer authentication. |
 | `spec.auth.jwks_url`, `spec.auth.issuer`, `spec.auth.audience` | when enabled | Admin JWKS HTTP(S) URL and expected token issuer/audience. |
-| `spec.auth.tenant_id` | no | Default: `default`; trusted fallback for tokens without signed `tenant_id`. |
-| `spec.auth.allow_insecure_static_auth` | no | Default: `false`; development-only opt-in for non-loopback static authentication. |
-| `spec.auth.adopt_legacy_sessions` | no | Default: `false`; explicitly runs legacy ownership adoption. |
+| `spec.auth.tenant_id` | no | Default: `default`; trusted single-tenant deployment identity. JWT issuer is not used as a tenant identifier. |
+| `spec.authentication.allow_insecure_static_auth` | no | Default: `false`; development-only opt-in for non-loopback static authentication. |
+| `spec.authentication.adopt_legacy_sessions` | no | Default: `false`; explicitly runs legacy ownership adoption. |
 
 ## RAG Component (`component/rag/rag.yaml`)
 

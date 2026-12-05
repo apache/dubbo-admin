@@ -150,10 +150,7 @@ func TestSummaryDisabledAndMandatoryOverflowDoNotCallAuxiliaryModel(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, state, err := ra.newInteraction(store.WithPreparedInteraction(ctx, p), &schema.UserInput{Content: strings.Repeat("large", 300)}, "compiled")
-	if state != nil {
-		state.cancelPersistence()
-	}
+	_, _, err = ra.newInteraction(store.WithPreparedInteraction(ctx, p), &schema.UserInput{Content: strings.Repeat("large", 300)}, "compiled")
 	if err == nil {
 		t.Fatal("mandatory overflow accepted")
 	}
@@ -197,7 +194,6 @@ func TestSummaryFinalRevalidationRebudgetsHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer state.cancelPersistence()
 	snap, err := backend.OpenHistorySnapshot(ctx, a, "compiled", state.turnID, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -224,3 +220,75 @@ func TestSummaryFinalRevalidationRebudgetsHistory(t *testing.T) {
 }
 
 func stringMustJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
+
+type fixedSummaryStore struct {
+	store.SummaryStore
+	value *store.Summary
+	reads int
+}
+
+func (s *fixedSummaryStore) GetSummary(context.Context, security.AccessContext, string) (*store.Summary, error) {
+	s.reads++
+	return s.value, nil
+}
+
+func TestSummaryCompilationSkipsUnusedRevalidation(t *testing.T) {
+	for _, scenario := range []string{"partial", "not selected"} {
+		t.Run(scenario, func(t *testing.T) {
+			provider := &providerFixture{}
+			ra, backend, _, _, _ := compilerAgentFixture(t, provider)
+			ctx := testutils.ContextWithTestAccess(context.Background())
+			a := testutils.TestAccess()
+			turn, err := backend.BeginTurn(ctx, a, "compiled")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := backend.AddHistoryToTurn(ctx, a, "compiled", turn, ai.NewUserTextMessage("canonical question"), ai.NewModelTextMessage("canonical answer")); err != nil {
+				t.Fatal(err)
+			}
+			if err := backend.NextTurnForTurn(ctx, a, "compiled", turn); err != nil {
+				t.Fatal(err)
+			}
+			_, state, err := ra.newInteraction(ctx, &schema.UserInput{Content: "current question"}, "compiled")
+			if err != nil {
+				t.Fatal(err)
+			}
+			snap, err := backend.OpenHistorySnapshot(ctx, a, "compiled", state.turnID, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := "retained objective"
+			if scenario == "not selected" {
+				state.summaryResult = summary.Result{Snapshot: snap}
+				baseline, err := ra.compile(ctx, state, &interactionTrace{Session: "compiled", InteractionID: "interaction"}, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ra.compilerSpec.ContextTokens = baseline.Report.InputTokens + baseline.OutputTokens + baseline.SafetyMargin
+				text += strings.Repeat(" detail", 400)
+			}
+			payload := store.SummaryPayload{Goals: []store.SummaryStatement{{Text: text, Sources: []string{"user:turn:compiled:1:record:0:offset:0"}}}}
+			v := &store.Summary{TenantID: a.Subject.TenantID, OwnerID: a.Subject.UserID, SessionID: "compiled", Version: 1, Covered: snap.Upper, SchemaVersion: store.SummarySchemaVersion, Payload: payload, Sources: store.SummarySources(payload)}
+			if scenario == "partial" {
+				v.Covered = 0
+				v.Progress = &store.SummaryProgress{Payload: payload, Sources: store.SummarySources(payload)}
+			}
+			state.summaryResult = summary.Result{Snapshot: snap, Summary: v}
+			backendWithSummary := &fixedSummaryStore{SummaryStore: backend, value: v}
+			ra.summaryStore = backendWithSummary
+			compiled, err := ra.compile(ctx, state, &interactionTrace{Session: "compiled", InteractionID: "interaction"}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantReads := 1
+			if scenario == "partial" {
+				wantReads = 0
+			} else if compiled.Report.Summary == nil || compiled.Report.Summary.SelectedCovered != 0 {
+				t.Fatal("test did not exercise an unselected summary")
+			}
+			if backendWithSummary.reads != wantReads {
+				t.Fatalf("GetSummary calls = %d, want %d", backendWithSummary.reads, wantReads)
+			}
+		})
+	}
+}

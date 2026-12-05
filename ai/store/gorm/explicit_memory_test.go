@@ -248,6 +248,9 @@ func TestMigrateRebuildsMemoryLedgerReservation(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := s.DB().Where("1 = 1").Delete(&gormstore.SchemaMigrationModel{}).Error; err != nil {
+		t.Fatal(err)
+	}
 	if err := s.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}

@@ -39,7 +39,7 @@ type SessionModel struct {
 func (SessionModel) TableName() string { return "ai_sessions" }
 
 type ToolBatchModel struct {
-	SummaryCheckedRule    string `gorm:"size:32"`
+	SummaryCheckedRule    string `gorm:"size:64"`
 	SummaryCheckedVersion uint64
 	SummarySensitive      bool
 	ID                    string `gorm:"primaryKey;size:64"`
@@ -71,7 +71,7 @@ func (TurnModel) TableName() string { return "ai_turns" }
 // MessageModel stores the complete Genkit message as JSON. Sequence is
 // scoped to a turn and provides deterministic message ordering.
 type MessageModel struct {
-	SummaryCheckedRule string `gorm:"size:32"`
+	SummaryCheckedRule string `gorm:"size:64"`
 	SummarySensitive   bool
 	Role               string    `gorm:"size:24"`
 	ID                 uint64    `gorm:"primaryKey;autoIncrement"`
@@ -132,6 +132,16 @@ type CleanupJobModel struct {
 }
 
 func (CleanupJobModel) TableName() string { return "ai_cleanup_jobs" }
+
+// SchemaMigrationModel records one-time data migrations so that concurrent or
+// later replica starts do not re-run destructive backfills against live
+// counters.
+type SchemaMigrationModel struct {
+	Name      string    `gorm:"primaryKey;size:128"`
+	AppliedAt time.Time `gorm:"not null"`
+}
+
+func (SchemaMigrationModel) TableName() string { return "ai_schema_migrations" }
 
 type OutboxEventModel struct {
 	ID          string     `gorm:"primaryKey;size:64"`

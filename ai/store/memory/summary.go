@@ -83,6 +83,7 @@ func (m *MemoryStore) OpenHistorySnapshot(ctx context.Context, a security.Access
 	if keep < 0 {
 		return snap, store.ErrContextConflict
 	}
+	keep = min(keep, m.quota.MaxTurnsPerSession)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.validateSessionLocked(a, id); err != nil {
@@ -110,6 +111,24 @@ func (m *MemoryStore) OpenHistorySnapshot(ctx context.Context, a security.Access
 		}
 	}
 	return snap, m.validateSummarySnapshotLocked(a, snap)
+}
+
+func (m *MemoryStore) CountHistoryEntries(ctx context.Context, a security.AccessContext, snap store.HistorySnapshot, after uint64) (int, error) {
+	if err := checkContext(ctx); err != nil {
+		return 0, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if err := m.validateSummarySnapshotLocked(a, snap); err != nil {
+		return 0, err
+	}
+	if after > snap.Target {
+		return 0, store.ErrContextConflict
+	}
+	entries := m.summaryHistory[snap.SessionID]
+	start := sort.Search(len(entries), func(i int) bool { return entries[i].Sequence > after })
+	end := sort.Search(len(entries), func(i int) bool { return entries[i].Sequence > snap.Target })
+	return end - start, nil
 }
 
 func (m *MemoryStore) readSummaryBatchLocked(ctx context.Context, a security.AccessContext, req store.SummaryReadRequest) (store.SummaryBatch, error) {
@@ -200,7 +219,7 @@ func (m *MemoryStore) readSummaryBatchLocked(ctx context.Context, a security.Acc
 			if err != nil {
 				return "", 0, err
 			}
-			if m.summaryChecks[entry.SessionID][key].Rule == "" && (m.sessionBytesLocked(entry.SessionID)+store.SummaryInspectionBytes > m.quota.MaxSessionBytes || m.tenantBytesLocked(a.Subject.TenantID)+store.SummaryInspectionBytes > m.quota.MaxTenantBytes || m.entityCountLocked()+1 > m.quota.MaxInMemoryEntities) {
+			if m.summaryChecks[entry.SessionID][key].Rule == "" && (m.sessionBytesLocked(entry.SessionID)+store.SummaryInspectionBytes > m.quota.MaxSessionBytes || m.tenantBytesLocked(req.Snapshot.TenantID)+store.SummaryInspectionBytes > m.quota.MaxTenantBytes || m.entityCountLocked()+1 > m.quota.MaxInMemoryEntities) {
 				return "", 0, store.ErrResourceExhausted
 			}
 			if m.summaryChecks == nil {
@@ -280,7 +299,8 @@ func (m *MemoryStore) CommitSummary(ctx context.Context, a security.AccessContex
 		raw, _ := json.Marshal(physicalOld)
 		delta -= int64(len(raw))
 	}
-	if m.sessionBytesLocked(c.Value.SessionID)+delta > m.quota.MaxSessionBytes || m.tenantBytesLocked(c.Value.TenantID)+delta > m.quota.MaxTenantBytes || (old == nil && m.entityCountLocked()+1 > m.quota.MaxInMemoryEntities) {
+	overBytes := delta > 0 && (m.sessionBytesLocked(c.Value.SessionID)+delta > m.quota.MaxSessionBytes || m.tenantBytesLocked(c.Value.TenantID)+delta > m.quota.MaxTenantBytes)
+	if overBytes || (old == nil && m.entityCountLocked()+1 > m.quota.MaxInMemoryEntities) {
 		return store.ErrResourceExhausted
 	}
 	if m.summaries == nil {

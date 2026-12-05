@@ -24,6 +24,11 @@ func repoSchemaDir(t *testing.T) string {
 	return filepath.Join(root, "schema", "json")
 }
 
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	return filepath.Dir(filepath.Dir(repoSchemaDir(t)))
+}
+
 func copySchemaDir(t *testing.T, dst string) {
 	t.Helper()
 	src := repoSchemaDir(t)
@@ -145,6 +150,24 @@ func TestLoader_ConversationSummary(t *testing.T) {
 	}
 }
 
+func TestLoader_RepositoryServerConfig(t *testing.T) {
+	root := repoRoot(t)
+	t.Setenv("SCHEMA_DIR", repoSchemaDir(t))
+	loader := config.NewLoader(filepath.Join(root, "config.yaml"))
+
+	cfg, err := loader.LoadComponent("component/server/server.yaml")
+	if err != nil {
+		t.Fatalf("load repository server config: %v", err)
+	}
+	component, err := server.ServerFactory(&cfg.Spec)
+	if err != nil {
+		t.Fatalf("create server from repository config: %v", err)
+	}
+	if err := component.Validate(); err != nil {
+		t.Fatalf("validate repository server config: %v", err)
+	}
+}
+
 func TestLoader_MainConfig_Structural(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -234,7 +257,8 @@ func TestLoader_Component_DefaultInjection(t *testing.T) {
 					t.Fatalf("decode server spec: %v", err)
 				}
 				if spec.Port != 8888 || spec.Host != "127.0.0.1" || spec.ReadTimeout != 30 || spec.WriteTimeout != 30 ||
-					spec.Auth.Enabled || spec.Auth.TenantID != "default" || spec.Auth.UserID != "local-user" {
+					spec.Auth.Enabled || spec.Authentication.Mode != "static" ||
+					spec.Authentication.TenantID != "default" || spec.Authentication.UserID != "local-user" {
 					t.Fatalf("server defaults not injected: %+v", spec)
 				}
 			},

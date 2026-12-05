@@ -19,8 +19,11 @@ package memory
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,8 +41,8 @@ func TestAuditRecordsRetainCallIdentifiers(t *testing.T) {
 		{EventType: "interaction.start"},
 		{EventType: "model_call.end", CallID: "model-1"},
 		{EventType: "model_call.end", CallID: "model-2", Status: "error"},
-		{EventType: "tool_call.end", ToolCallID: "tool-1"},
-		{EventType: "tool_call.end", ToolCallID: "tool-2", Status: "error"},
+		{EventType: "tool_call.end", ToolCallID: conversationstore.FingerprintToolCallID("interaction", "tool-1")},
+		{EventType: "tool_call.end", ToolCallID: conversationstore.FingerprintToolCallID("interaction", "tool-2"), Status: "error"},
 	}
 	for _, event := range events {
 		event.TenantID, event.InteractionID = "tenant", "interaction"
@@ -57,6 +60,16 @@ func TestAuditRecordsRetainCallIdentifiers(t *testing.T) {
 			t.Fatalf("audit %d lost call identity: %+v", i, stored)
 		}
 		element = element.Next()
+	}
+}
+
+func TestAuditRejectsRawToolCallID(t *testing.T) {
+	s := NewMemoryStore()
+	access := security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "owner", AuthMethod: security.AuthMethodJWT})
+	ctx := security.WithAccessContext(context.Background(), access)
+	err := s.RecordAudit(ctx, conversationstore.AuditEvent{TenantID: "tenant", ToolCallID: "token=secret"})
+	if !errors.Is(err, conversationstore.ErrInvalidAuditMetadata) {
+		t.Fatalf("RecordAudit() error = %v", err)
 	}
 }
 
@@ -123,6 +136,60 @@ func TestMemoryEntityQuotaBoundsInProcessConversationState(t *testing.T) {
 	}
 	if err := store.AddHistoryToTurn(context.Background(), access, session.ID, prepared.TurnID, ai.NewUserTextMessage("over limit")); err != conversationstore.ErrResourceExhausted {
 		t.Fatalf("AddHistoryToTurn() error = %v, want ErrResourceExhausted", err)
+	}
+}
+
+func TestCleanupReclaimsDeletedSessionsFromEntityQuota(t *testing.T) {
+	quota := conversationstore.DefaultQuotaPolicy()
+	quota.MaxInMemoryEntities = 2
+	store := NewMemoryStoreWithPolicy(quota)
+	access := security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "owner", AuthMethod: security.AuthMethodStatic})
+	ctx := context.Background()
+	now := time.Now()
+	for _, id := range []string{"tombstone-1", "tombstone-2", "tombstone-3", "tombstone-4"} {
+		session := &conversationstore.Session{ID: id, TenantID: "tenant", OwnerID: "owner", Version: 1, CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}
+		if err := store.Create(ctx, access, session); err != nil {
+			t.Fatalf("Create(%q) error = %v", id, err)
+		}
+		if err := store.Delete(ctx, access, id); err != nil {
+			t.Fatalf("Delete(%q) error = %v", id, err)
+		}
+		cleaned, err := store.DeleteExpired(ctx, security.SystemAccessContext(), now.Add(time.Second))
+		if err != nil || cleaned != 1 {
+			t.Fatalf("DeleteExpired() after %q = %d, %v; want 1, nil", id, cleaned, err)
+		}
+		if len(store.cleanupJobs) != 0 {
+			t.Fatalf("cleanup jobs retained after finalizing %q: %d", id, len(store.cleanupJobs))
+		}
+	}
+}
+
+func TestCleanupReclaimsPublishedOutboxEvents(t *testing.T) {
+	store := NewMemoryStore()
+	access := security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "owner", AuthMethod: security.AuthMethodStatic})
+	ctx := context.Background()
+	now := time.Now()
+	session := &conversationstore.Session{ID: "outbox-reclaim", TenantID: "tenant", OwnerID: "owner", Version: 1, CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}
+	if err := store.Create(ctx, access, session); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Delete(ctx, access, session.ID); err != nil {
+		t.Fatal(err)
+	}
+	store.mu.Lock()
+	for id, event := range store.outbox {
+		publishedAt := now
+		event.PublishedAt = &publishedAt
+		store.outbox[id] = event
+	}
+	store.mu.Unlock()
+	if cleaned, err := store.DeleteExpired(ctx, security.SystemAccessContext(), now.Add(time.Second)); err != nil || cleaned != 1 {
+		t.Fatalf("DeleteExpired() = %d, %v; want 1, nil", cleaned, err)
+	}
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	if len(store.outbox) != 0 {
+		t.Fatalf("published outbox events retained: %d", len(store.outbox))
 	}
 }
 
@@ -230,5 +297,197 @@ func TestCleanupJobProjectsEarliestArtifactRetry(t *testing.T) {
 	wantB := conversationstore.DerivedArtifactRetryAt(failedB, 1)
 	if job := store.cleanupJobs[canonicalID]; job.NextRetryAt == nil || !job.NextRetryAt.Equal(wantB) {
 		t.Fatalf("NextRetryAt after deleting artifact-a = %v, want %v", job.NextRetryAt, wantB)
+	}
+}
+
+func TestBlockedCleanupPreservesCleanupJobFailure(t *testing.T) {
+	store := NewMemoryStore()
+	ctx := context.Background()
+	access := security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "owner", AuthMethod: security.AuthMethodStatic})
+	now := time.Now()
+	session := &conversationstore.Session{ID: "blocked-job", TenantID: "tenant", OwnerID: "owner", Version: 1, CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}
+	if err := store.Create(ctx, access, session); err != nil {
+		t.Fatal(err)
+	}
+	canonicalID := "session:" + session.ID
+	artifact := conversationstore.DerivedArtifact{ID: "blocked-job-artifact", TenantID: "tenant", CanonicalSourceID: canonicalID, Kind: "test", Locator: "test://artifact"}
+	if err := store.RegisterDerivedArtifact(ctx, security.SystemAccessContext(), artifact); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Delete(ctx, access, session.ID); err != nil {
+		t.Fatal(err)
+	}
+	// The first scan blocks on the artifact. It must leave the job's failure
+	// state to the artifact cleanup path.
+	if cleaned, err := store.DeleteExpired(ctx, security.SystemAccessContext(), now.Add(time.Second), 10); err != nil || cleaned != 0 {
+		t.Fatalf("blocked DeleteExpired() = %d, %v; want 0, nil", cleaned, err)
+	}
+	if job := store.cleanupJobs[canonicalID]; job.Attempts != 0 || job.LastErrorCode != "" {
+		t.Fatalf("blocked sweep mutated cleanup job before artifact failure: %+v", job)
+	}
+
+	failedAt := now.Add(2 * time.Second)
+	if err := store.MarkDerivedArtifactCleanupFailed(ctx, security.SystemAccessContext(), artifact.ID, "CLEANUP_FAILED", failedAt); err != nil {
+		t.Fatal(err)
+	}
+	// Still inside the artifact backoff: the scan must not overwrite the real
+	// failure code or count a retry that never ran.
+	if _, err := store.DeleteExpired(ctx, security.SystemAccessContext(), failedAt.Add(30*time.Second), 10); err != nil {
+		t.Fatal(err)
+	}
+	if job := store.cleanupJobs[canonicalID]; job.Attempts != 1 || job.LastErrorCode != "CLEANUP_FAILED" {
+		t.Fatalf("cleanup job after blocked retry = %+v, want attempts=1 code=CLEANUP_FAILED", job)
+	}
+}
+
+func TestPruneReleasedToolBatchesDeletesSummaryInspections(t *testing.T) {
+	s := NewMemoryStore()
+	s.summaryChecks = map[string]map[string]conversationstore.SummaryInspection{}
+	count := conversationstore.MaxRecoveryToolBatches + 1
+	for i := 1; i <= count; i++ {
+		id := fmt.Sprintf("batch-%d", i)
+		s.toolBatches[id] = conversationstore.ToolBatch{ID: id, SessionID: "prune-inspection", TurnID: uint64(i), Sequence: 1, Version: 1}
+		if s.summaryChecks["prune-inspection"] == nil {
+			s.summaryChecks["prune-inspection"] = map[string]conversationstore.SummaryInspection{}
+		}
+		s.summaryChecks["prune-inspection"]["batch:"+id] = conversationstore.SummaryInspection{Rule: conversationstore.SummaryInspectionRule, Version: 1}
+	}
+	before := s.sessionBytesLocked("prune-inspection")
+	expired, err := json.Marshal(s.toolBatches["batch-1"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.pruneReleasedToolBatchesLocked("prune-inspection")
+	after := s.sessionBytesLocked("prune-inspection")
+	s.mu.Unlock()
+	want := before - int64(len(expired)) - conversationstore.SummaryInspectionBytes
+	if after != want || len(s.toolBatches) != conversationstore.MaxRecoveryToolBatches || len(s.summaryChecks["prune-inspection"]) != conversationstore.MaxRecoveryToolBatches {
+		t.Fatalf("prune accounting = %d, want %d; batches=%d checks=%d", after, want, len(s.toolBatches), len(s.summaryChecks["prune-inspection"]))
+	}
+	if _, ok := s.summaryChecks["prune-inspection"]["batch:batch-1"]; ok {
+		t.Fatal("expired batch inspection was retained")
+	}
+}
+
+func TestCommitSummaryAllowsShrinkAboveReducedQuota(t *testing.T) {
+	s := NewMemoryStore()
+	ctx := context.Background()
+	access := security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "owner", AuthMethod: security.AuthMethodStatic})
+	now := time.Now()
+	if err := s.Create(ctx, access, &conversationstore.Session{ID: "summary-shrink", TenantID: "tenant", OwnerID: "owner", Version: 1, Status: conversationstore.SessionStatusActive, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	terminal, err := s.PrepareInteraction(ctx, access, "summary-shrink", "terminal", "terminal", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddHistoryToTurn(ctx, access, "summary-shrink", terminal.TurnID, ai.NewUserTextMessage("objective")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteInteraction(ctx, access, "summary-shrink", terminal.InteractionID, terminal.TurnID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	active, err := s.PrepareInteraction(ctx, access, "summary-shrink", "active", "active", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := s.OpenHistorySnapshot(ctx, access, "summary-shrink", active.TurnID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := conversationstore.SummaryReadRequest{Snapshot: snap, MaxBytes: 8192}
+	batch, err := s.ReadSummaryBatch(ctx, access, read)
+	if err != nil || !batch.Done {
+		t.Fatalf("ReadSummaryBatch() = %+v, %v", batch, err)
+	}
+	source := batch.Source
+	value := conversationstore.Summary{TenantID: "tenant", OwnerID: "owner", SessionID: "summary-shrink", Version: 1, SourceUpper: snap.Upper, Target: snap.Target, SchemaVersion: conversationstore.SummarySchemaVersion, TemplateVersion: "test", Model: "test", Covered: batch.Next.After}
+	value.Payload = conversationstore.SummaryPayload{Goals: []conversationstore.SummaryStatement{{Text: strings.Repeat("old objective ", 200), Sources: []string{source}}}}
+	value.Sources = conversationstore.SummarySources(value.Payload)
+	if err := s.CommitSummary(ctx, access, conversationstore.SummaryCommit{Read: read, Digest: batch.Digest, Value: value}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddHistoryToTurn(ctx, access, "summary-shrink", active.TurnID, ai.NewUserTextMessage("next objective")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteInteraction(ctx, access, "summary-shrink", active.InteractionID, active.TurnID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	active, err = s.PrepareInteraction(ctx, access, "summary-shrink", "next", "next", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err = s.OpenHistorySnapshot(ctx, access, "summary-shrink", active.TurnID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read = conversationstore.SummaryReadRequest{Snapshot: snap, Cursor: conversationstore.SummaryCursorFor(&value), MaxBytes: 8192}
+	batch, err = s.ReadSummaryBatch(ctx, access, read)
+	if err != nil || !batch.Done {
+		t.Fatalf("second ReadSummaryBatch() = %+v, %v", batch, err)
+	}
+	before := s.sessionBytesLocked("summary-shrink")
+	s.quota.MaxSessionBytes = before - 1
+	s.quota.MaxTenantBytes = s.tenantBytesLocked("tenant") - 1
+	value.Version = 2
+	value.SourceUpper = snap.Upper
+	value.Target = snap.Target
+	value.Covered = batch.Next.After
+	value.Payload.Goals[0].Text = "small"
+	value.Sources = conversationstore.SummarySources(value.Payload)
+	if err := s.CommitSummary(ctx, access, conversationstore.SummaryCommit{Read: read, Digest: batch.Digest, ExpectedVersion: 1, Value: value}); err != nil {
+		t.Fatalf("shrinking above reduced quota failed: %v", err)
+	}
+	if after := s.sessionBytesLocked("summary-shrink"); after >= before {
+		t.Fatalf("summary bytes did not shrink: before=%d after=%d", before, after)
+	}
+	stored, err := s.GetSummary(ctx, access, "summary-shrink")
+	if err != nil || stored.Version != 2 || stored.Payload.Goals[0].Text != "small" {
+		t.Fatalf("updated summary = %+v, %v", stored, err)
+	}
+}
+
+func TestPrepareInteractionRetryPrunesReleasedToolBatches(t *testing.T) {
+	s := NewMemoryStore()
+	ctx := context.Background()
+	access := security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "owner", AuthMethod: security.AuthMethodStatic})
+	now := time.Now()
+	if err := s.Create(ctx, access, &conversationstore.Session{ID: "retry-prune", TenantID: "tenant", OwnerID: "owner", Version: 1, Status: conversationstore.SessionStatusActive, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := s.PrepareInteraction(ctx, access, "retry-prune", "retry", "request", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < conversationstore.MaxRecoveryToolBatches+1; i++ {
+		batch := conversationstore.ToolBatch{
+			ID: fmt.Sprintf("retry-batch-%d", i), TenantID: "tenant", OwnerID: "owner", SessionID: "retry-prune",
+			TurnID: prepared.TurnID, InteractionID: prepared.InteractionID, Sequence: uint64(i + 1), Version: 1, SchemaVersion: "v1",
+			Calls: []conversationstore.ToolCall{{ID: fmt.Sprintf("call-%d", i), Name: "lookup", Input: json.RawMessage(`{}`), Status: "pending"}},
+		}
+		if err := s.CreateToolBatch(ctx, access, batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.mu.Lock()
+	interaction := s.interactions[prepared.InteractionID]
+	interaction.LeaseExpiresAt = time.Now().Add(-time.Second)
+	s.interactions[prepared.InteractionID] = interaction
+	s.mu.Unlock()
+	retried, err := s.PrepareInteraction(ctx, access, "retry-prune", "retry", "request", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retried.TurnID == prepared.TurnID {
+		t.Fatal("retry reused the expired Turn")
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.toolBatches) != conversationstore.MaxRecoveryToolBatches {
+		t.Fatalf("retained released batches = %d, want %d", len(s.toolBatches), conversationstore.MaxRecoveryToolBatches)
+	}
+	if _, ok := s.toolBatches["retry-batch-0"]; ok {
+		t.Fatal("oldest released batch was not pruned")
 	}
 }

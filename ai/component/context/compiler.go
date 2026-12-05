@@ -294,9 +294,21 @@ func (c *Compiler) Compile(ctx context.Context, req CompileRequest) (*CompiledRe
 				d.Status = "omitted"
 				d.ReasonCode = item.UnavailableReason
 				out.Report.Decisions = append(out.Report.Decisions, d)
-				out.Report.Degraded = true
 				if r.policy.RecentSuffix {
-					candidates = append(candidates, candidate{decision: len(out.Report.Decisions) - 1, sequence: r.descriptor.ID, unavailable: true})
+					v := candidate{decision: len(out.Report.Decisions) - 1, sequence: r.descriptor.ID, unavailable: true}
+					if r.policy.History {
+						v.historySequence = item.HistorySequence
+						v.historyPrevious = item.HistoryPrevious
+					}
+					if r.policy.HistoryCoverage {
+						v.coversThrough = item.CoversThrough
+					}
+					if r.policy.SummaryDedup {
+						v.summarySequence = item.SummarySequence
+					}
+					candidates = append(candidates, v)
+				} else {
+					out.Report.Degraded = true
 				}
 				continue
 			}
@@ -383,6 +395,7 @@ func (c *Compiler) Compile(ctx context.Context, req CompileRequest) (*CompiledRe
 				continue
 			}
 			if v.unavailable {
+				reasons[i] = out.Report.Decisions[v.decision].ReasonCode
 				blocked[v.sequence] = true
 				continue
 			}
@@ -580,7 +593,7 @@ func fitMessages(messages []Message, maxBytes int) ([]Message, bool) {
 		default:
 			call := &message.Responses[slot.call]
 			old := call.Output
-			call.Output = truncationMarker(old)
+			call.Output = trimToolResponse(old)
 			restore = func() { call.Output = old }
 		}
 		newSize := len(JSON(*message))
@@ -601,6 +614,20 @@ func truncationMarker(value json.RawMessage) json.RawMessage {
 		"reason":         "REQUEST_BUDGET_TRUNCATED",
 		"original_bytes": len(value),
 	})
+}
+
+func trimToolResponse(value json.RawMessage) json.RawMessage {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(value, &envelope); err != nil {
+		return truncationMarker(value)
+	}
+	result, ok := envelope["result"]
+	if !ok {
+		return truncationMarker(value)
+	}
+	envelope["result"] = truncationMarker(result)
+	envelope["truncated"] = json.RawMessage("true")
+	return JSON(envelope)
 }
 
 func truncateEvidenceText(text string) string {

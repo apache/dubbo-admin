@@ -5,6 +5,8 @@ import (
 	"context"
 	"log/slog"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -56,6 +58,26 @@ func (r *usageAuditRecorder) RecordAudit(_ context.Context, event conversationst
 	return nil
 }
 
+func TestUsageEventSplitsProviderFromModelName(t *testing.T) {
+	recorder := &usageAuditRecorder{}
+	manager := NewManager(nil)
+	if err := manager.Register(NewUsageAuditRegistration(recorder, nil)); err != nil {
+		t.Fatal(err)
+	}
+	ctx := security.WithAccessContext(context.Background(), security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "user", AuthMethod: security.AuthMethodJWT}))
+	manager.Emit(ctx, State{Event: EventModelCallEnd, InteractionID: "interaction", Model: "fixture/model", EndedAt: time.Now()})
+	manager.Emit(ctx, State{Event: EventModelCallEnd, InteractionID: "interaction", Model: "plain", EndedAt: time.Now()})
+	if len(recorder.usage) != 2 {
+		t.Fatalf("usage records = %d", len(recorder.usage))
+	}
+	if got := recorder.usage[0]; got.Provider != "fixture" || got.Model != "fixture/model" {
+		t.Fatalf("provider/model = %q/%q, want fixture/fixture/model", got.Provider, got.Model)
+	}
+	if got := recorder.usage[1]; got.Provider != "" || got.Model != "plain" {
+		t.Fatalf("provider/model = %q/%q, want empty/plain", got.Provider, got.Model)
+	}
+}
+
 func TestUsageAuditRegistrationRecordsMetadataOnly(t *testing.T) {
 	recorder := &usageAuditRecorder{}
 	manager := NewManager(nil)
@@ -97,9 +119,27 @@ func TestAuditCallIdentifiersSurviveWithoutUsage(t *testing.T) {
 		t.Fatalf("usage/audit = %d/%d", len(recorder.usage), len(recorder.audit))
 	}
 	for i, audit := range recorder.audit {
-		if audit.InteractionID != "interaction" || audit.CallID != states[i].CallID || audit.ToolCallID != states[i].ToolCallID {
+		wantToolCallID := conversationstore.FingerprintToolCallID("interaction", states[i].ToolCallID)
+		if audit.InteractionID != "interaction" || audit.CallID != states[i].CallID || audit.ToolCallID != wantToolCallID {
 			t.Fatalf("audit %d lost call identity: %+v", i, audit)
 		}
+	}
+}
+
+func TestAuditToolCallIDIsBoundedFingerprint(t *testing.T) {
+	const secret = "token=provider-secret"
+	raw := strings.Repeat("x", 4096) + secret
+	first := newUsageAuditRecord(State{Event: EventToolCallEnd, InteractionID: "one", ToolCallID: raw}, UsageAuditOptions{AuditEvents: true}, usageAuditTestAccess())
+	same := newUsageAuditRecord(State{Event: EventToolCallEnd, InteractionID: "one", ToolCallID: raw}, UsageAuditOptions{AuditEvents: true}, usageAuditTestAccess())
+	other := newUsageAuditRecord(State{Event: EventToolCallEnd, InteractionID: "two", ToolCallID: raw}, UsageAuditOptions{AuditEvents: true}, usageAuditTestAccess())
+	if first.audit == nil || same.audit == nil || other.audit == nil {
+		t.Fatal("missing audit record")
+	}
+	if got := first.audit.ToolCallID; got != same.audit.ToolCallID || got == other.audit.ToolCallID || len(got) > 64 || strings.Contains(got, secret) {
+		t.Fatalf("unsafe tool call fingerprint %q", got)
+	}
+	if err := conversationstore.ValidateAuditToolCallID(first.audit.ToolCallID); err != nil {
+		t.Fatalf("invalid generated fingerprint: %v", err)
 	}
 }
 
@@ -138,11 +178,17 @@ func TestUsageAuditFeatureUpdatesPreserveExplicitVersions(t *testing.T) {
 	t.Cleanup(func() { _ = component.Stop() })
 	ctx := security.WithAccessContext(context.Background(), security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "user", AuthMethod: security.AuthMethodJWT}))
 	component.GetManager().Emit(ctx, State{Event: EventModelCallEnd})
+	if err := component.FlushUsageAudit(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if len(recorder.audit) != 0 || len(recorder.usage) != 0 {
 		t.Fatal("explicit all-false switches were ignored")
 	}
 	component.SetUsageAuditFeatures(true, true)
 	component.GetManager().Emit(ctx, State{Event: EventModelCallEnd, Error: "error", ErrorType: "provider_error", FallbackReason: "fallback"})
+	if err := component.FlushUsageAudit(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if len(recorder.audit) != 1 || len(recorder.usage) != 1 {
 		t.Fatal("feature update did not reach registered recorder")
 	}
@@ -193,6 +239,31 @@ func TestUsageAuditPersistenceRetainsIdentityWithIndependentDeadline(t *testing.
 	}
 	if recorder.calls != 2 {
 		t.Fatalf("writes = %d, want 2", recorder.calls)
+	}
+}
+
+type independentDeadlineRecorder struct {
+	auditExpired bool
+	usageFresh   bool
+}
+
+func (r *independentDeadlineRecorder) RecordUsage(ctx context.Context, _ conversationstore.UsageEvent) error {
+	r.usageFresh = ctx.Err() == nil
+	return nil
+}
+
+func (r *independentDeadlineRecorder) RecordAudit(ctx context.Context, _ conversationstore.AuditEvent) error {
+	<-ctx.Done()
+	r.auditExpired = true
+	return ctx.Err()
+}
+
+func TestUsageAuditWritesHaveIndependentDeadlines(t *testing.T) {
+	recorder := &independentDeadlineRecorder{}
+	record := newUsageAuditRecord(State{Event: EventModelCallEnd}, DefaultUsageAuditOptions(), usageAuditTestAccess())
+	record.persist(context.Background(), recorder, slog.Default(), 10*time.Millisecond)
+	if !recorder.usageFresh || !recorder.auditExpired {
+		t.Fatalf("usage fresh/audit expired = %v/%v", recorder.usageFresh, recorder.auditExpired)
 	}
 }
 
@@ -290,5 +361,317 @@ func TestUsageAuditSingleModelInteractionWriteCounts(t *testing.T) {
 				t.Fatalf("usage = %+v", recorder.usage[0])
 			}
 		})
+	}
+}
+
+// blockingUsageAuditRecorder holds the writer inside RecordAudit/RecordUsage
+// until the test releases it, emulating a slow or unavailable Store.
+type blockingUsageAuditRecorder struct {
+	started     chan struct{}
+	release     chan struct{}
+	startOnce   sync.Once
+	releaseOnce sync.Once
+	writes      atomic.Int64
+}
+
+func newBlockingUsageAuditRecorder() *blockingUsageAuditRecorder {
+	return &blockingUsageAuditRecorder{started: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (r *blockingUsageAuditRecorder) block() {
+	r.startOnce.Do(func() { close(r.started) })
+	<-r.release
+}
+
+func (r *blockingUsageAuditRecorder) Release() {
+	r.releaseOnce.Do(func() { close(r.release) })
+}
+
+func (r *blockingUsageAuditRecorder) RecordUsage(context.Context, conversationstore.UsageEvent) error {
+	r.block()
+	r.writes.Add(1)
+	return nil
+}
+
+func (r *blockingUsageAuditRecorder) RecordAudit(context.Context, conversationstore.AuditEvent) error {
+	r.block()
+	r.writes.Add(1)
+	return nil
+}
+
+func usageAuditTestAccess() security.AccessContext {
+	return security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "user", AuthMethod: security.AuthMethodJWT})
+}
+
+func TestUsageAuditWriterKeepsPersistenceOffHotPath(t *testing.T) {
+	recorder := newBlockingUsageAuditRecorder()
+	writer := newUsageAuditWriter(recorder, nil, 8)
+	// Cleanups run last-in-first-out: release the Store before waiting for the
+	// writer, or Close would block on the recorder.
+	t.Cleanup(writer.Close)
+	t.Cleanup(recorder.Release)
+	registration := newAsyncUsageAuditRegistration(writer, nil, func() UsageAuditOptions { return DefaultUsageAuditOptions() })
+	ctx := security.WithAccessContext(context.Background(), usageAuditTestAccess())
+
+	start := time.Now()
+	registration.Hook(ctx, State{Event: EventModelCallEnd, SessionID: "session", InteractionID: "interaction", CallID: "call", EndedAt: time.Now()})
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("hook blocked for %v while the Store was unavailable", elapsed)
+	}
+
+	select {
+	case <-recorder.started:
+	case <-time.After(time.Second):
+		t.Fatal("writer never reached the Store")
+	}
+	if writes := recorder.writes.Load(); writes != 0 {
+		t.Fatalf("writes = %d before releasing the Store", writes)
+	}
+
+	recorder.Release()
+	writer.Close()
+	if writes := recorder.writes.Load(); writes != 2 {
+		t.Fatalf("writes = %d, want audit and usage writes", writes)
+	}
+}
+
+func TestUsageAuditWriterDropsRecordsWhenQueueIsFull(t *testing.T) {
+	recorder := newBlockingUsageAuditRecorder()
+	writer := newUsageAuditWriter(recorder, nil, 1)
+	// Cleanups run last-in-first-out: release the Store before waiting for the
+	// writer, or Close would block on the recorder.
+	t.Cleanup(writer.Close)
+	t.Cleanup(recorder.Release)
+	record := newUsageAuditRecord(State{Event: EventInteractionEnd}, UsageAuditOptions{AuditEvents: true}, usageAuditTestAccess())
+
+	writer.Enqueue(record)
+	select {
+	case <-recorder.started:
+	case <-time.After(time.Second):
+		t.Fatal("writer never reached the Store")
+	}
+	writer.Enqueue(record) // fills the single queue slot
+	writer.Enqueue(record) // must be dropped, not block
+
+	if dropped := writer.Dropped(); dropped != 1 {
+		t.Fatalf("dropped = %d, want 1", dropped)
+	}
+
+	recorder.Release()
+	writer.Close()
+	if writes := recorder.writes.Load(); writes != 2 {
+		t.Fatalf("writes = %d, want the queued records to be drained", writes)
+	}
+}
+
+func TestUsageAuditWriterFlushWaitsForQueuedRecords(t *testing.T) {
+	recorder := &usageAuditRecorder{}
+	writer := newUsageAuditWriter(recorder, nil, 8)
+	record := newUsageAuditRecord(State{Event: EventInteractionEnd}, UsageAuditOptions{AuditEvents: true}, usageAuditTestAccess())
+	writer.Enqueue(record)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := writer.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(recorder.audit) != 1 {
+		t.Fatalf("audit records = %d after Flush, want 1", len(recorder.audit))
+	}
+	writer.Close()
+}
+
+// ctxBlockingUsageAuditRecorder blocks each write until the test releases it
+// or the write's own context ends, emulating a slow Store that still honors
+// persistence deadlines.
+type ctxBlockingUsageAuditRecorder struct {
+	started     chan struct{}
+	release     chan struct{}
+	startOnce   sync.Once
+	releaseOnce sync.Once
+}
+
+func newCtxBlockingUsageAuditRecorder() *ctxBlockingUsageAuditRecorder {
+	return &ctxBlockingUsageAuditRecorder{started: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (r *ctxBlockingUsageAuditRecorder) Release() {
+	r.releaseOnce.Do(func() { close(r.release) })
+}
+
+func (r *ctxBlockingUsageAuditRecorder) block(ctx context.Context) error {
+	r.startOnce.Do(func() { close(r.started) })
+	select {
+	case <-r.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *ctxBlockingUsageAuditRecorder) RecordUsage(ctx context.Context, _ conversationstore.UsageEvent) error {
+	return r.block(ctx)
+}
+
+func (r *ctxBlockingUsageAuditRecorder) RecordAudit(ctx context.Context, _ conversationstore.AuditEvent) error {
+	return r.block(ctx)
+}
+
+func TestUsageAuditWriterFlushYieldsEnqueueMuWhenQueueIsFull(t *testing.T) {
+	recorder := newCtxBlockingUsageAuditRecorder()
+	writer := newUsageAuditWriter(recorder, nil, 1)
+	writer.shutdownTimeout = 50 * time.Millisecond
+	t.Cleanup(writer.Close)
+	t.Cleanup(recorder.Release)
+	record := newUsageAuditRecord(State{Event: EventInteractionEnd}, UsageAuditOptions{AuditEvents: true}, usageAuditTestAccess())
+
+	writer.Enqueue(record) // worker takes it and blocks in the Store
+	select {
+	case <-recorder.started:
+	case <-time.After(time.Second):
+		t.Fatal("writer never reached the Store")
+	}
+	if !writer.Enqueue(record) { // fills the single queue slot
+		t.Fatal("queue should have one free slot")
+	}
+
+	flushDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		flushDone <- writer.Flush(ctx)
+	}()
+
+	// With the queue full, Flush must wait for space without pinning
+	// enqueueMu: the Enqueue hot path must keep moving and Close must stay
+	// within its shutdown budget instead of stalling behind Flush.
+	enqueueDone := make(chan struct{})
+	go func() {
+		writer.Enqueue(record) // dropped: the queue is still full
+		close(enqueueDone)
+	}()
+	select {
+	case <-enqueueDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Enqueue blocked behind a full-queue Flush")
+	}
+	if dropped := writer.Dropped(); dropped != 1 {
+		t.Fatalf("dropped = %d, want 1", dropped)
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		writer.Close()
+		close(closeDone)
+	}()
+	select {
+	case <-closeDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Close blocked behind a full-queue Flush")
+	}
+	if err := <-flushDone; err != nil {
+		t.Fatalf("Flush after Close: %v", err)
+	}
+	recorder.Release()
+}
+
+func TestUsageAuditWriterRejectsRecordsAfterClose(t *testing.T) {
+	recorder := &usageAuditRecorder{}
+	writer := newUsageAuditWriter(recorder, nil, 1)
+	writer.Close()
+	record := newUsageAuditRecord(State{Event: EventInteractionEnd}, UsageAuditOptions{AuditEvents: true}, usageAuditTestAccess())
+	if writer.Enqueue(record) {
+		t.Fatal("closed writer accepted a record")
+	}
+	stats := writer.Stats()
+	if stats.DroppedStopped != 1 || stats.Dropped() != 1 || len(recorder.audit) != 0 {
+		t.Fatalf("stats/audit = %+v/%d", stats, len(recorder.audit))
+	}
+}
+
+type shutdownDeadlineRecorder struct {
+	auditStarted chan struct{}
+	usageErr     chan error
+}
+
+func (r *shutdownDeadlineRecorder) RecordAudit(ctx context.Context, _ conversationstore.AuditEvent) error {
+	close(r.auditStarted)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (r *shutdownDeadlineRecorder) RecordUsage(ctx context.Context, _ conversationstore.UsageEvent) error {
+	r.usageErr <- ctx.Err()
+	return ctx.Err()
+}
+
+func TestUsageAuditWriterCloseBoundsActiveWriteAndQueue(t *testing.T) {
+	recorder := &shutdownDeadlineRecorder{auditStarted: make(chan struct{}), usageErr: make(chan error, 1)}
+	writer := newUsageAuditWriter(recorder, nil, 2)
+	writer.persistenceTimeout = time.Second
+	writer.shutdownTimeout = 20 * time.Millisecond
+	active := newUsageAuditRecord(State{Event: EventModelCallEnd}, DefaultUsageAuditOptions(), usageAuditTestAccess())
+	queued := newUsageAuditRecord(State{Event: EventInteractionEnd}, UsageAuditOptions{AuditEvents: true}, usageAuditTestAccess())
+	if !writer.Enqueue(active) || !writer.Enqueue(queued) {
+		t.Fatal("failed to enqueue shutdown test records")
+	}
+	select {
+	case <-recorder.auditStarted:
+	case <-time.After(time.Second):
+		t.Fatal("writer never started the active audit write")
+	}
+
+	started := time.Now()
+	writer.Close()
+	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+		t.Fatalf("Close() exceeded the shutdown budget: %v", elapsed)
+	}
+	select {
+	case err := <-recorder.usageErr:
+		if err == nil {
+			t.Fatal("usage write received a fresh context after shutdown deadline")
+		}
+	default:
+		t.Fatal("active model record did not attempt its usage write")
+	}
+	stats := writer.Stats()
+	if stats.DroppedShutdown != 1 || stats.Dropped() != 1 {
+		t.Fatalf("shutdown drop stats = %+v", stats)
+	}
+}
+
+func TestUsageAuditWriterCloseIsAnAcceptanceBarrier(t *testing.T) {
+	const senders = 100
+	recorder := &usageAuditRecorder{}
+	writer := newUsageAuditWriter(recorder, nil, senders)
+	record := newUsageAuditRecord(State{Event: EventInteractionEnd}, UsageAuditOptions{AuditEvents: true}, usageAuditTestAccess())
+	start := make(chan struct{})
+	var accepted atomic.Uint64
+	var wg sync.WaitGroup
+	for range senders {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if writer.Enqueue(record) {
+				accepted.Add(1)
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		writer.Close()
+	}()
+	close(start)
+	wg.Wait()
+
+	stats := writer.Stats()
+	if got := uint64(len(recorder.audit)); got != accepted.Load() {
+		t.Fatalf("persisted/accepted = %d/%d", got, accepted.Load())
+	}
+	if stats.DroppedQueueFull != 0 || accepted.Load()+stats.DroppedStopped != senders {
+		t.Fatalf("accepted/stats = %d/%+v", accepted.Load(), stats)
 	}
 }

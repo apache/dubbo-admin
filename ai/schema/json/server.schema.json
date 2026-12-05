@@ -60,11 +60,11 @@
         "features": {
           "type": "object",
           "additionalProperties": false,
+          "default": {
+            "usage_persistence": true,
+            "audit_events": true
+          },
           "properties": {
-            "production_auth": {
-              "type": "boolean",
-              "default": false
-            },
             "usage_persistence": {
               "type": "boolean",
               "default": true
@@ -79,15 +79,67 @@
           "type": "object",
           "additionalProperties": false,
           "default": {
+            "enabled": false,
+            "tenant_id": "default"
+          },
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "jwks_url": {
+              "type": "string",
+              "format": "uri",
+              "pattern": "^https?://"
+            },
+            "issuer": {
+              "type": "string",
+              "minLength": 1
+            },
+            "audience": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenant_id": {
+              "type": "string",
+              "minLength": 1,
+              "default": "default"
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "enabled": {
+                    "const": true
+                  }
+                },
+                "required": ["enabled"]
+              },
+              "then": {
+                "required": ["jwks_url", "issuer", "audience"]
+              }
+            }
+          ]
+        },
+        "authentication": {
+          "type": "object",
+          "additionalProperties": false,
+          "default": {
+            "mode": "static",
             "tenant_id": "default",
             "user_id": "local-user",
             "roles": ["user"],
             "scopes": [],
             "allow_insecure_static_auth": false,
-            "adopt_legacy_sessions": false,
-            "enabled": false
+            "adopt_legacy_sessions": false
           },
           "properties": {
+            "mode": {
+              "type": "string",
+              "enum": ["static"],
+              "default": "static"
+            },
             "tenant_id": {
               "type": "string",
               "minLength": 1,
@@ -119,35 +171,8 @@
               "type": "boolean",
               "default": false,
               "description": "Run the one-time migration for sessions where both tenant and owner are absent."
-            },
-            "enabled": {
-              "type": "boolean",
-              "default": false
-            },
-            "jwks_url": {
-              "type": "string",
-              "pattern": "^https?://"
-            },
-            "issuer": {
-              "type": "string",
-              "minLength": 1
-            },
-            "audience": {
-              "type": "string",
-              "minLength": 1
             }
-          },
-          "allOf": [
-            {
-              "if": {
-                "properties": {"enabled": {"const": true}},
-                "required": ["enabled"]
-              },
-              "then": {
-                "required": ["jwks_url", "issuer", "audience"]
-              }
-            }
-          ]
+          }
         }
       }
     }

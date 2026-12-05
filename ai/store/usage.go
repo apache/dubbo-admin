@@ -2,10 +2,44 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"strings"
 	"time"
 
 	"dubbo-admin-ai/security"
 )
+
+const toolCallIDFingerprintPrefix = "toolref:v1:"
+
+var ErrInvalidAuditMetadata = errors.New("invalid audit metadata")
+
+// FingerprintToolCallID converts an untrusted Provider reference into a
+// bounded, interaction-scoped identifier suitable for durable metadata.
+func FingerprintToolCallID(interactionID, raw string) string {
+	if raw == "" {
+		return ""
+	}
+	digest := sha256.Sum256([]byte("dubbo-admin-ai/tool-call-id/v1\x00" + interactionID + "\x00" + raw))
+	return toolCallIDFingerprintPrefix + base64.RawURLEncoding.EncodeToString(digest[:])
+}
+
+// ValidateAuditToolCallID prevents Store callers from bypassing the recorder
+// and persisting raw Provider-controlled text.
+func ValidateAuditToolCallID(value string) error {
+	if value == "" {
+		return nil
+	}
+	if !strings.HasPrefix(value, toolCallIDFingerprintPrefix) {
+		return ErrInvalidAuditMetadata
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(value, toolCallIDFingerprintPrefix))
+	if err != nil || len(decoded) != sha256.Size {
+		return ErrInvalidAuditMetadata
+	}
+	return nil
+}
 
 const (
 	UsageCallInteraction = "interaction"
@@ -62,7 +96,7 @@ type AuditEvent struct {
 	SessionID        string
 	InteractionID    string
 	CallID           string // Model call identifier, shared with UsageEvent.
-	ToolCallID       string // Provider tool request reference, scoped to the interaction.
+	ToolCallID       string // Fingerprint of the Provider reference, scoped to the interaction.
 	EventType        string
 	Status           string
 	ReasonCode       string

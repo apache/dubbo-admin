@@ -18,7 +18,6 @@
 package server
 
 import (
-	"dubbo-admin-ai/config"
 	"dubbo-admin-ai/runtime"
 	"fmt"
 
@@ -31,25 +30,10 @@ func ServerFactory(spec *yaml.Node) (runtime.Component, error) {
 		return nil, fmt.Errorf("spec is nil")
 	}
 
-	cfg := ServerSpec{Features: config.DefaultFeatureFlags()}
+	cfg := *DefaultServerSpec()
 	if err := spec.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("failed to decode server spec: %w", err)
 	}
-	cfg.Auth.applyDefaults()
 
-	component, err := NewServerComponentWithAuthentication(
-		cfg.Port,
-		cfg.Host,
-		cfg.Debug,
-		cfg.CORSOrigins,
-		cfg.ReadTimeout,
-		cfg.WriteTimeout,
-		cfg.Auth,
-	)
-	if err != nil {
-		return nil, err
-	}
-	component.(*ServerComponent).features = cfg.Features
-	component.(*ServerComponent).memoryProjects = cfg.MemoryProjects
-	return component, nil
+	return NewServerComponent(cfg)
 }

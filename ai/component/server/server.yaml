@@ -11,12 +11,18 @@ spec:
   memory_projects: []
   auth:
     enabled: false
+    tenant_id: default # Trusted deployment tenant; JWT issuer is not a tenant identifier
     # jwks_url: "http://dubbo-admin:8888/api/v1/auth/jwks"
-    # issuer: dubbo-admin
-    # audience: dubbo-admin-ai
+    # issuer: "dubbo-admin"
+    # audience: "dubbo-admin-ai"
+  authentication:
+    mode: static
     tenant_id: default
     user_id: local-user
     roles: [user]
     scopes: []
     allow_insecure_static_auth: false
     adopt_legacy_sessions: false
+  features:
+    usage_persistence: true
+    audit_events: true

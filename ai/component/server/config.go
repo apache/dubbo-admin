@@ -26,6 +26,42 @@ import (
 	"strings"
 )
 
+type AuthSpec struct {
+	Enabled  bool   `yaml:"enabled"`
+	JWKSURL  string `yaml:"jwks_url"`
+	Issuer   string `yaml:"issuer"`
+	Audience string `yaml:"audience"`
+	TenantID string `yaml:"tenant_id"`
+}
+
+const defaultTenantID = "default"
+
+func (a *AuthSpec) applyDefaults() {
+	if a.TenantID == "" {
+		a.TenantID = defaultTenantID
+	}
+}
+
+func (a AuthSpec) Validate() error {
+	if !a.Enabled {
+		return nil
+	}
+	parsed, err := url.Parse(a.JWKSURL)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return fmt.Errorf("%w: auth jwks_url must be a valid HTTP or HTTPS URL", security.ErrAuthMisconfigured)
+	}
+	if strings.TrimSpace(a.Issuer) == "" {
+		return fmt.Errorf("%w: auth issuer is required", security.ErrAuthMisconfigured)
+	}
+	if strings.TrimSpace(a.Audience) == "" {
+		return fmt.Errorf("%w: auth audience is required", security.ErrAuthMisconfigured)
+	}
+	if strings.TrimSpace(a.TenantID) == "" {
+		return fmt.Errorf("%w: auth tenant_id is required", security.ErrAuthMisconfigured)
+	}
+	return nil
+}
+
 // ServerSpec defines server configuration
 type ServerSpec struct {
 	MemoryProjects []engine.MemoryProject `yaml:"memory_projects"`
@@ -35,42 +71,22 @@ type ServerSpec struct {
 	CORSOrigins    []string               `yaml:"cors_origins"`
 	ReadTimeout    int                    `yaml:"read_timeout"`
 	WriteTimeout   int                    `yaml:"write_timeout"`
-	Auth           AuthenticationSpec     `yaml:"auth"`
+	Authentication AuthenticationSpec     `yaml:"authentication"`
+	Auth           AuthSpec               `yaml:"auth"`
 	Features       config.FeatureFlags    `yaml:"features"`
 }
 
 // AuthenticationSpec configures the trusted identity used by the AI HTTP
-// service. Enabled selects Admin RS256/JWKS authentication; disabled uses a
-// fixed development identity restricted to loopback by default.
+// service. Phase 1 supports a server-configured identity; the interface allows
+// JWT or signed-gateway adapters to be added without changing handlers.
 type AuthenticationSpec struct {
-	Enabled                 bool     `yaml:"enabled"`
+	Mode                    string   `yaml:"mode"`
 	TenantID                string   `yaml:"tenant_id"`
 	UserID                  string   `yaml:"user_id"`
 	Roles                   []string `yaml:"roles"`
 	Scopes                  []string `yaml:"scopes"`
 	AllowInsecureStaticAuth bool     `yaml:"allow_insecure_static_auth"`
 	AdoptLegacySessions     bool     `yaml:"adopt_legacy_sessions"`
-	JWKSURL                 string   `yaml:"jwks_url"`
-	Issuer                  string   `yaml:"issuer"`
-	Audience                string   `yaml:"audience"`
-}
-
-func (a AuthenticationSpec) Validate() error {
-	if !a.Enabled {
-		return nil
-	}
-	parsed, err := url.Parse(a.JWKSURL)
-	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return fmt.Errorf("%w: auth.jwks_url must be an HTTP or HTTPS URL", security.ErrAuthMisconfigured)
-	}
-	for _, field := range []struct{ name, value string }{
-		{"issuer", a.Issuer}, {"audience", a.Audience}, {"tenant_id", a.TenantID},
-	} {
-		if strings.TrimSpace(field.value) == "" {
-			return fmt.Errorf("%w: auth.%s is required", security.ErrAuthMisconfigured, field.name)
-		}
-	}
-	return nil
 }
 
 // DefaultServerSpec returns default server configuration
@@ -82,7 +98,10 @@ func DefaultServerSpec() *ServerSpec {
 		CORSOrigins:  []string{},
 		ReadTimeout:  30,
 		WriteTimeout: 30,
-		Auth: AuthenticationSpec{
+		Auth:         AuthSpec{TenantID: defaultTenantID},
+		Features:     config.DefaultFeatureFlags(),
+		Authentication: AuthenticationSpec{
+			Mode:     "static",
 			TenantID: "default",
 			UserID:   "local-user",
 			Roles:    []string{"user"},
@@ -91,7 +110,10 @@ func DefaultServerSpec() *ServerSpec {
 }
 
 func (a *AuthenticationSpec) applyDefaults() {
-	defaults := DefaultServerSpec().Auth
+	defaults := DefaultServerSpec().Authentication
+	if a.Mode == "" {
+		a.Mode = defaults.Mode
+	}
 	if a.TenantID == "" {
 		a.TenantID = defaults.TenantID
 	}
