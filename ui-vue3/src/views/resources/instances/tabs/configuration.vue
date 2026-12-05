@@ -76,7 +76,7 @@ let options: any = reactive({
         })
       },
       reset(form: any) {
-        form.logFlag = false
+        form.flowDisabledFlag = false
       }
     }
   ],

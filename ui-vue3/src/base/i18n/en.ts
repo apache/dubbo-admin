@@ -575,7 +575,7 @@ const words: I18nType = {
     monitor: 'Monitor',
     tracing: 'Tracing',
     log: 'Log',
-    config: 'Config',
+    config: 'Scene Config',
     event: 'Event',
     appName: 'Application Name',
     rpcProtocols: 'Rpc Protocols',

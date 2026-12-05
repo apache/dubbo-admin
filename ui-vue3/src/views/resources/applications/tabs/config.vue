@@ -29,31 +29,34 @@
             description="暂无流量权重配置"
             style="width: 100%"
           />
-          <a-card :id="'flowWeight' + i" v-for="(item, i) in current.form.rules">
+          <a-card :id="'flowWeight' + i" v-for="(item, i) in current.form.rules" :key="i" class="rule-card" size="small">
             <template #title>
-              {{ $t('applicationDomain.flowWeight') }} {{ i + 1 }}
-              <div style="float: right">
-                <a-space>
-                  <a-button danger type="dashed" @click="deleteFlowWeight(i)">
-                    <Icon style="font-size: 20px" icon="fluent:delete-12-filled"></Icon>
-                  </a-button>
-                </a-space>
-              </div>
+              <span class="rule-card-title">{{ $t('applicationDomain.flowWeight') }} #{{ i + 1 }}</span>
+            </template>
+            <template #extra>
+              <a-button danger type="text" size="small" @click="deleteFlowWeight(i)">
+                <Icon icon="fluent:delete-12-filled" />
+                删除
+              </a-button>
             </template>
 
             <a-form-item :name="'rules[' + i + '].weight'" label="权重">
-              <a-input-number min="1" v-model:value="item.weight"></a-input-number>
+              <a-input-number min="1" v-model:value="item.weight" style="width: 140px"></a-input-number>
             </a-form-item>
 
             <a-form-item label="作用范围">
-              <a-button type="primary" @click="addScopeItem(i)"> 添加</a-button>
-              <a-table
-                style="width: 40vw"
-                :pagination="false"
-                :columns="scopeColumns"
-                :data-source="item.scope"
-                :row-key="(_record: any, index: number) => index"
-              >
+              <div class="scope-editor">
+                <div class="scope-toolbar">
+                  <a-button type="dashed" size="small" @click="addScopeItem(i)">+ 添加条件</a-button>
+                </div>
+                <a-table
+                  class="compact-scope-table"
+                  size="small"
+                  :pagination="false"
+                  :columns="scopeColumns"
+                  :data-source="item.scope"
+                  :row-key="(_record: any, index: number) => index"
+                >
                 <template #bodyCell="{ column, record, index: scopeItemIndex }">
                   <template v-if="column.key === 'key'">
                     <a-form-item
@@ -89,6 +92,7 @@
                   </template>
                 </template>
               </a-table>
+              </div>
             </a-form-item>
           </a-card>
         </a-space>
@@ -100,26 +104,28 @@
             description="暂无灰度环境配置"
             style="width: 100%"
           />
-          <a-card v-for="(item, i) in current.form.rules">
+          <a-card v-for="(item, i) in current.form.rules" :key="i" class="rule-card" size="small">
             <template #title>
-              {{ $t('applicationDomain.gray') }} {{ i + 1 }}
-              <div style="float: right">
-                <a-space>
-                  <a-button danger type="dashed" @click="deleteGrayIsolation(i)">
-                    <Icon style="font-size: 20px" icon="fluent:delete-12-filled"></Icon>
-                  </a-button>
-                </a-space>
-              </div>
+              <span class="rule-card-title">{{ $t('applicationDomain.gray') }} #{{ i + 1 }}</span>
+            </template>
+            <template #extra>
+              <a-button danger type="text" size="small" @click="deleteGrayIsolation(i)">
+                <Icon icon="fluent:delete-12-filled" />
+                删除
+              </a-button>
             </template>
 
             <a-form-item :name="'rules[' + i + '].name'" label="环境名称">
-              <a-input v-model:value="item.name"></a-input>
+              <a-input v-model:value="item.name" style="max-width: 320px"></a-input>
             </a-form-item>
             <a-form-item label="作用范围">
-              <a-space direction="vertical" size="middle">
-                <a-button type="primary" @click="addGrayScopeItem(i)"> 添加</a-button>
+              <div class="scope-editor">
+                <div class="scope-toolbar">
+                  <a-button type="dashed" size="small" @click="addGrayScopeItem(i)">+ 添加条件</a-button>
+                </div>
                 <a-table
-                  style="width: 40vw"
+                  class="compact-scope-table"
+                  size="small"
                   :pagination="false"
                   :columns="grayTableColumns"
                   :data-source="item.scope"
@@ -159,7 +165,7 @@
                     </template>
                   </template>
                 </a-table>
-              </a-space>
+              </div>
             </a-form-item>
           </a-card>
         </a-space>
@@ -508,8 +514,38 @@ onMounted(() => {
 .__container_app_config {
   .flowWeight-box {
     width: 100%;
-    height: 100%;
-    //overflow: scroll;
+  }
+
+  .rule-card {
+    border: 1px solid #e5e7eb;
+    border-radius: 8px;
+
+    :deep(.ant-card-head) {
+      background: #fafbfc;
+      border-bottom: 1px solid #eef0f4;
+    }
+  }
+
+  .rule-card-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: #1f2937;
+  }
+
+  .scope-editor {
+    width: 100%;
+  }
+
+  .scope-toolbar {
+    margin-bottom: 8px;
+  }
+
+  .compact-scope-table {
+    width: 100%;
+
+    :deep(.ant-form-item) {
+      margin-bottom: 0;
+    }
   }
 }
 </style>

@@ -16,27 +16,31 @@
 -->
 <template>
   <div class="__container_services_tabs_param_route">
-    <a-card :bordered="false" style="width: 1000px">
+    <a-card class="route-card" size="small">
       <template #title>
-        <a-flex justify="space-between">
-          <a-flex align="center" :gap="8">
-            <span>路由{{ props?.index + 1 }}</span>
-            <DeleteOutlined @click="emit('deleteParamRoute', props.index)" class="edit-icon" />
-          </a-flex>
-        </a-flex>
+        <span class="route-title">路由 #{{ (props?.index ?? 0) + 1 }}</span>
       </template>
-      <a-form :labelCol="{ span: 3 }">
+      <template #extra>
+        <a-button danger type="text" size="small" @click="emit('deleteParamRoute', props.index)">
+          <DeleteOutlined />
+          删除
+        </a-button>
+      </template>
+      <a-form :labelCol="{ style: { width: '104px' } }">
         <a-form-item label="选择方法">
-          <a-select v-model:value="props.paramRouteForm.method" style="width: 200px">
+          <a-select v-model:value="props.paramRouteForm.method" style="width: 240px">
             <a-select-option v-for="(item, index) in selectArr" :value="item.value" :key="index">
               {{ item.label }}
             </a-select-option>
           </a-select>
         </a-form-item>
         <a-form-item label="指定方法参数">
-          <a-space direction="vertical">
-            <a-button type="primary" @click="addFunctionParams"> 添加参数 </a-button>
+          <div class="sub-section">
+            <div class="sub-toolbar">
+              <a-button type="dashed" size="small" @click="addFunctionParams">+ 添加参数</a-button>
+            </div>
             <a-table
+              size="small"
               :columns="functionParamsColumn"
               :data-source="props.paramRouteForm.conditions"
               :pagination="false"
@@ -64,25 +68,29 @@
                 </template>
               </template>
             </a-table>
-          </a-space>
+          </div>
         </a-form-item>
         <a-form-item label="路由目的地">
-          <a-space direction="vertical">
-            <a-button type="primary" @click="addDestination"> 添加目的地 </a-button>
+          <div class="sub-section">
+            <div class="sub-toolbar">
+              <a-button type="dashed" size="small" @click="addDestination">+ 添加目的地</a-button>
+            </div>
             <a-card
               v-for="(destinationItem, index) in props.paramRouteForm.destinations"
               :key="index"
-              :bordered="false"
+              size="small"
+              class="destination-card"
             >
               <template #title>
-                <a-space>
-                  目的地{{ index + 1 }}
-                  <a-button type="primary" @click="addDestinationCondition(index)">
-                    添加条件
-                  </a-button>
-                </a-space>
+                <span class="dest-title">目的地 #{{ index + 1 }}</span>
+              </template>
+              <template #extra>
+                <a-button type="link" size="small" @click="addDestinationCondition(index)">
+                  + 添加条件
+                </a-button>
               </template>
               <a-table
+                size="small"
                 :columns="destinationColumn"
                 :data-source="destinationItem.conditions"
                 :pagination="false"
@@ -113,7 +121,7 @@
                 </template>
               </a-table>
             </a-card>
-          </a-space>
+          </div>
         </a-form-item>
       </a-form>
     </a-card>
@@ -255,17 +263,56 @@ const deleteDestinationCondition = (idx: number, idy: number) => {
 
 <style lang="less" scoped>
 .__container_services_tabs_param_route {
+  margin-bottom: 16px;
+
+  .route-card {
+    width: 100%;
+    border: 1px solid #e5e7eb;
+    border-radius: 8px;
+
+    :deep(.ant-card-head) {
+      background: #fafbfc;
+      border-bottom: 1px solid #eef0f4;
+    }
+  }
+
+  .route-title,
+  .dest-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: #1f2937;
+  }
+
+  .sub-section {
+    width: 100%;
+  }
+
+  .sub-toolbar {
+    margin-bottom: 8px;
+  }
+
+  .destination-card {
+    margin-bottom: 10px;
+    border: 1px solid #eef0f4;
+    border-radius: 6px;
+
+    &:last-child {
+      margin-bottom: 0;
+    }
+  }
+
   .handle-form {
     width: 50px;
     justify-content: space-between;
   }
 
   .edit-icon {
-    font-size: 18px;
+    font-size: 16px;
+    cursor: pointer;
   }
 
   .disabled-icon {
-    color: #71777d;
+    color: #cbd5e1;
     cursor: not-allowed;
   }
 }

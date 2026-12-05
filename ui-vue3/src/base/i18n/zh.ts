@@ -549,7 +549,7 @@ const words: I18nType = {
     monitor: '监控',
     tracing: '链路追踪',
     log: '日志',
-    config: '配置',
+    config: '场景配置',
     event: '事件',
     appName: '应用名',
     rpcProtocols: 'RPC 协议',
