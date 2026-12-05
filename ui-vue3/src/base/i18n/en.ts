@@ -645,6 +645,15 @@ const words: I18nType = {
   tracing: 'Tracing',
   sceneConfig: 'Scene Config',
   eventExpiryHint: 'Expired events are not stored',
+  eventDomain: {
+    all: 'All',
+    normal: 'Normal',
+    warning: 'Warning',
+    empty: 'No events yet',
+    emptyFiltered: 'No events match this filter',
+    loadingMore: 'Loading more events...',
+    noMore: 'End of event stream'
+  },
 
   provideService: 'Provide Service',
   dependentService: 'Dependent Service',

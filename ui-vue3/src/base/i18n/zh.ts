@@ -634,6 +634,15 @@ const words: I18nType = {
   sceneConfig: '场景配置',
   event: '事件',
   eventExpiryHint: '过期事件不会存储',
+  eventDomain: {
+    all: '全部',
+    normal: '正常',
+    warning: '告警',
+    empty: '暂无事件记录',
+    emptyFiltered: '当前筛选条件下暂无事件',
+    loadingMore: '加载更多事件...',
+    noMore: '已显示全部事件'
+  },
 
   provideService: '提供服务',
   dependentService: '依赖服务',
