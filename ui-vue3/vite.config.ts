@@ -35,14 +35,14 @@ export default defineConfig({
     proxy: {
       // 代理 AI 服务请求
       '/api/v1/ai': {
-        target: 'http://localhost:8880',
+        target: 'http://127.0.0.1:8880',
         changeOrigin: true
       },
       // MVP fixture 的 Admin 鉴权/签发端点(仅 e2e 运行器启用)
       ...(mvpBrowser
         ? {
             '/api/v1/auth': {
-              target: 'http://localhost:8880',
+              target: 'http://127.0.0.1:8880',
               changeOrigin: true
             }
           }
