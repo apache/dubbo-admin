@@ -21,7 +21,7 @@ import { login, type AuthProvider } from '@/api/service/login'
 import { useRoute, useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 import { i18n } from '@/base/i18n'
-import { useMeshStore } from '@/stores/mesh'
+import { resolveActiveMesh, useMeshStore } from '@/stores/mesh'
 import { meshesSearch } from '@/api/service/globalSearch'
 import { loadAuthConfiguration, providerLoginURL, syncAuthenticatedPrincipal } from '@/auth/session'
 
@@ -63,8 +63,9 @@ async function loginHandle() {
     await login(formData)
     await syncAuthenticatedPrincipal()
     const { data } = await meshesSearch()
-    if (!meshStore.mesh || !data.some((item: any) => item.id === meshStore.mesh)) {
-      meshStore.mesh = data[0]?.id
+    const resolvedMesh = resolveActiveMesh(meshStore.mesh, data)
+    if (resolvedMesh && resolvedMesh !== meshStore.mesh) {
+      meshStore.mesh = resolvedMesh
     }
     await router.replace(redirect)
   } catch {

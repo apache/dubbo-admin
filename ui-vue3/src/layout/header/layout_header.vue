@@ -141,7 +141,7 @@ import { searchService } from '@/api/service/service'
 import { useRoute, useRouter } from 'vue-router'
 import { getAuthState, removeAuthState } from '@/utils/AuthUtil'
 import { logout } from '@/api/service/login'
-import { useMeshStore } from '@/stores/mesh'
+import { type MeshOption, resolveActiveMesh, useMeshStore } from '@/stores/mesh'
 import { meshesSearch } from '@/api/service/globalSearch'
 import { syncAuthenticatedPrincipal } from '@/auth/session'
 
@@ -171,7 +171,7 @@ function logoutHandle() {
   })
 }
 
-const meshes = ref([])
+const meshes = ref<MeshOption[]>([])
 const meshStore = useMeshStore()
 const refreshCurrentRoute: any = inject(PROVIDE_INJECT_KEY.LAYOUT_ROUTE_KEY)
 const changeMesh = (value: any) => {
@@ -187,7 +187,13 @@ onMounted(async () => {
     // The global Admin request interceptor handles an expired session.
   }
   const { data } = await meshesSearch()
-  meshes.value = data
+  const meshList = Array.isArray(data) ? data : []
+  meshes.value = meshList
+  const resolvedMesh = resolveActiveMesh(meshStore.mesh, meshList)
+  if (resolvedMesh && resolvedMesh !== meshStore.mesh) {
+    meshStore.mesh = resolvedMesh
+    refreshCurrentRoute?.()
+  }
 })
 
 const authState = ref(getAuthState())
