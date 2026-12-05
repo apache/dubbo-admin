@@ -101,7 +101,9 @@ func (c *AgentSpec) ApplyDefaults() {
 
 // Validate validates the configuration.
 func (c *AgentSpec) Validate() error {
-	if err := c.ConversationSummary.Validate(); err != nil {
+	summaryConfig := c.ConversationSummary
+	summaryConfig.Defaults()
+	if err := summaryConfig.Validate(); err != nil {
 		return fmt.Errorf("invalid conversation_summary: %w", err)
 	}
 	if c.ContextCompilerMode != "" && c.ContextCompilerMode != "enabled" && c.ContextCompilerMode != "minimal" {
@@ -112,6 +114,15 @@ func (c *AgentSpec) Validate() error {
 	}
 	if c.ContextTokens > 0 && c.ContextTokens <= c.MaxTokens+c.SafetyMargin {
 		return fmt.Errorf("context_tokens must exceed output reserve and safety margin")
+	}
+	if summaryConfig.Enabled {
+		contextTokens := summaryConfig.ContextTokens
+		if contextTokens == 0 {
+			contextTokens = c.ContextTokens
+		}
+		if contextTokens > 0 && contextTokens <= summaryConfig.OutputTokens+c.SafetyMargin {
+			return fmt.Errorf("invalid conversation_summary: context_tokens must exceed output reserve and safety margin")
+		}
 	}
 	if c.AgentType == "" {
 		return fmt.Errorf("agent_type is required")

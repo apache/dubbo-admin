@@ -246,11 +246,12 @@ func duplicateKeyError(tx *gorm.DB, err error) bool {
 func (s *GormStore) pruneReleasedToolBatches(tx *gorm.DB, tenantID, sessionID string) error {
 	var rows []struct {
 		ID                 string
+		TurnID             uint64
 		Bytes              int64
 		SummaryCheckedRule string
 	}
 	if err := tx.Table("ai_tool_batches AS b").
-		Select("b.id, LENGTH(b.payload) AS bytes, b.summary_checked_rule").
+		Select("b.id, b.turn_id, LENGTH(b.payload) AS bytes, b.summary_checked_rule").
 		Where("b.session_id = ?", sessionID).
 		Where("NOT EXISTS (SELECT 1 FROM ai_turns t WHERE t.id = b.turn_id AND t.session_id = b.session_id)").
 		Order("b.turn_id DESC").Order("b.sequence DESC").Scan(&rows).Error; err != nil {
@@ -278,13 +279,22 @@ func (s *GormStore) pruneReleasedToolBatches(tx *gorm.DB, tenantID, sessionID st
 	}
 	expired := rows[keep:]
 	ids := make([]string, len(expired))
+	expiredTurns := make(map[uint64]bool)
 	var freed int64
 	for i, row := range expired {
 		ids[i] = row.ID
+		expiredTurns[row.TurnID] = true
 		freed += row.Bytes
 		if row.SummaryCheckedRule != "" {
 			freed += store.SummaryInspectionBytes
 		}
+	}
+	summaryDelta, err := resetGormSummaryProgress(tx, sessionID, expiredTurns)
+	if err != nil {
+		return err
+	}
+	if err := s.reserveToolBytes(tx, tenantID, sessionID, summaryDelta); err != nil {
+		return err
 	}
 	if err := tx.Where("session_id = ? AND id IN ?", sessionID, ids).Delete(&ToolBatchModel{}).Error; err != nil {
 		return err
@@ -298,6 +308,44 @@ func (s *GormStore) pruneReleasedToolBatches(tx *gorm.DB, tenantID, sessionID st
 	}
 	return tx.Model(&TenantUsageModel{}).Where("tenant_id = ?", tenantID).
 		Update("stored_bytes", gorm.Expr("CASE WHEN stored_bytes >= ? THEN stored_bytes - ? ELSE 0 END", freed, freed)).Error
+}
+
+func resetGormSummaryProgress(tx *gorm.DB, sessionID string, expiredTurns map[uint64]bool) (int64, error) {
+	summary, oldBytes, err := readSummary(tx, sessionID)
+	if errors.Is(err, store.ErrSummaryNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if summary.Progress == nil {
+		return 0, nil
+	}
+	var next HistoryEntryModel
+	if err := tx.Where("session_id = ? AND sequence > ?", sessionID, summary.Covered).Order("sequence ASC").First(&next).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	if !expiredTurns[next.TurnID] {
+		return 0, nil
+	}
+	version := summary.Version
+	summary.Progress = nil
+	summary.Version++
+	data, err := json.Marshal(summary)
+	if err != nil {
+		return 0, err
+	}
+	result := tx.Model(&SummaryModel{}).Where("session_id = ? AND version = ?", sessionID, version).Updates(map[string]any{"version": summary.Version, "payload": data})
+	if result.Error != nil {
+		return 0, result.Error
+	}
+	if result.RowsAffected != 1 {
+		return 0, store.ErrContextConflict
+	}
+	return int64(len(data)) - oldBytes, nil
 }
 
 func (s *GormStore) CompleteToolCall(ctx context.Context, a security.AccessContext, id, batch string, version uint64, index int, call store.ToolCall) error {

@@ -491,3 +491,47 @@ func TestPrepareInteractionRetryPrunesReleasedToolBatches(t *testing.T) {
 		t.Fatal("oldest released batch was not pruned")
 	}
 }
+
+func TestSummarySnapshotRequiresBoundRunningInteraction(t *testing.T) {
+	for _, scenario := range []string{"valid", "missing", "wrong session", "wrong turn", "not running", "expired"} {
+		t.Run(scenario, func(t *testing.T) {
+			s := NewMemoryStore()
+			ctx := context.Background()
+			access := security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "owner", AuthMethod: security.AuthMethodStatic})
+			now := time.Now()
+			if err := s.Create(ctx, access, &conversationstore.Session{ID: "snapshot-lease", TenantID: "tenant", OwnerID: "owner", Version: 1, Status: conversationstore.SessionStatusActive, CreatedAt: now, UpdatedAt: now}); err != nil {
+				t.Fatal(err)
+			}
+			active, err := s.PrepareInteraction(ctx, access, "snapshot-lease", "active", "active", time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.mu.Lock()
+			interaction := s.interactions[active.InteractionID]
+			switch scenario {
+			case "missing":
+				delete(s.interactions, active.InteractionID)
+			case "wrong session":
+				interaction.SessionID = "other"
+				s.interactions[active.InteractionID] = interaction
+			case "wrong turn":
+				interaction.TurnID++
+				s.interactions[active.InteractionID] = interaction
+			case "not running":
+				interaction.Status = conversationstore.InteractionStatusCompleted
+				s.interactions[active.InteractionID] = interaction
+			case "expired":
+				interaction.LeaseExpiresAt = time.Now().Add(-time.Second)
+				s.interactions[active.InteractionID] = interaction
+			}
+			s.mu.Unlock()
+			_, err = s.OpenHistorySnapshot(ctx, access, "snapshot-lease", active.TurnID, 0)
+			if scenario == "valid" && err != nil {
+				t.Fatal(err)
+			}
+			if scenario != "valid" && !errors.Is(err, conversationstore.ErrContextConflict) {
+				t.Fatalf("OpenHistorySnapshot() error = %v, want ErrContextConflict", err)
+			}
+		})
+	}
+}

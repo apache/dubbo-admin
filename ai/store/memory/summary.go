@@ -62,8 +62,11 @@ func (m *MemoryStore) validateSummarySnapshotLocked(a security.AccessContext, sn
 	if h == nil || h.active[snap.ActiveTurn] == nil {
 		return store.ErrContextConflict
 	}
-	if interaction := m.interactions[h.active[snap.ActiveTurn].interactionID]; interaction.ID != "" && !interaction.LeaseExpiresAt.After(time.Now()) {
-		return store.ErrContextConflict
+	if interactionID := h.active[snap.ActiveTurn].interactionID; interactionID != "" {
+		interaction, ok := m.interactions[interactionID]
+		if !ok || interaction.SessionID != snap.SessionID || interaction.TurnID != snap.ActiveTurn || interaction.Status != store.InteractionStatusRunning || !interaction.LeaseExpiresAt.After(time.Now()) {
+			return store.ErrContextConflict
+		}
 	}
 	if snap.Upper > uint64(len(m.summaryHistory[snap.SessionID])) || snap.Target > snap.Upper {
 		return store.ErrContextConflict
@@ -180,32 +183,39 @@ func (m *MemoryStore) readSummaryBatchLocked(ctx context.Context, a security.Acc
 	order := store.SummaryRecordOrder(classes[:messageCount], len(batches))
 	return store.BuildSummaryBatch(req, entry, len(records), func(index, offset, limit int) (string, int, error) {
 		index = order[index]
-		var b []byte
+		var b, inspection []byte
 		var err error
 		version := uint64(1)
 		key := fmt.Sprintf("message:%d:%d", entry.TurnID, index)
 		if batch, ok := records[index].(store.ToolBatch); ok {
 			version = batch.Version
 			key = "batch:" + batch.ID
-			b, err = store.SummaryToolEvidence(batch)
+			inspection, err = json.Marshal(batch)
+			if err == nil {
+				b, err = store.SummaryToolEvidence(batch)
+			}
 		} else {
 			b, err = json.Marshal(records[index])
+			inspection = b
 		}
 		if err != nil {
 			return "", 0, err
 		}
-		read := func(start, size int) (string, int, error) {
-			if err := checkContext(ctx); err != nil {
-				return "", 0, err
+		readBytes := func(data []byte) func(int, int) (string, int, error) {
+			return func(start, size int) (string, int, error) {
+				if err := checkContext(ctx); err != nil {
+					return "", 0, err
+				}
+				if start > len(data) {
+					return "", len(data), store.ErrContextConflict
+				}
+				return string(data[start:min(start+size, len(data))]), len(data), nil
 			}
-			if start > len(b) {
-				return "", len(b), store.ErrContextConflict
-			}
-			return string(b[start:min(start+size, len(b))]), len(b), nil
 		}
+		read, inspectRead := readBytes(b), readBytes(inspection)
 		check := m.summaryChecks[entry.SessionID][key]
 		if !check.Valid(version) {
-			check, err = store.InspectSummaryRecord(version, read)
+			check, err = store.InspectSummaryRecord(version, inspectRead)
 			if err != nil {
 				return "", 0, err
 			}

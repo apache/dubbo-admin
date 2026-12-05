@@ -29,7 +29,7 @@ import (
 var summarySensitiveKey = regexp.MustCompile(`(?i)\b(?:authorization|proxy[-_]?authorization|cookie|set[-_]?cookie|token|access[-_]?token|refresh[-_]?token|api[-_]?key|apikey|password|passwd|secret|client[-_]?secret|client[-_]?key[-_]?data|client[-_]?certificate[-_]?data)[\\"]*\s*:`)
 
 // Bump when the detector, sanitizer or tool evidence transformation changes.
-const SummaryInspectionRule = "evidence-v1:" + security.SanitizerRuleVersion
+const SummaryInspectionRule = "evidence-v2:" + security.SanitizerRuleVersion
 const SummaryInspectionBytes int64 = 64
 
 // SummaryInspection is fixed-size, server-owned metadata attached to a
