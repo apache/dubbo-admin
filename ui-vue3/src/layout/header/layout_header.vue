@@ -17,24 +17,30 @@
 <template>
   <div class="__container_layout_header">
     <a-layout-header class="header">
-      <a-flex style="height: 100%" justify="space-between" align="center">
-        <a-flex>
-          <menu-unfold-outlined
-            v-if="collapsed"
-            class="trigger"
-            @click="() => (collapsed = !collapsed)"
-          />
-          <menu-fold-outlined v-else class="trigger" @click="() => (collapsed = !collapsed)" />
-        </a-flex>
-        <div></div>
-        <a-flex :gap="20">
+      <div class="header-inner">
+        <!-- Left: Collapse Trigger -->
+        <div class="header-left">
+          <button
+            type="button"
+            class="collapse-btn"
+            :aria-label="collapsed ? 'Expand sidebar' : 'Collapse sidebar'"
+            @click="collapsed = !collapsed"
+          >
+            <menu-unfold-outlined v-if="collapsed" />
+            <menu-fold-outlined v-else />
+          </button>
+        </div>
+
+        <!-- Center: Global Search -->
+        <div class="header-center">
           <a-input-group @keyup.enter="globalSearch" class="search-group" compact>
             <a-select v-model:value="searchType" class="select-type">
               <a-select-option
                 v-for="option in searchTypeOptions"
                 :key="option.value"
                 :value="option.value"
-                >{{ option.label }}
+              >
+                {{ option.label }}
               </a-select-option>
             </a-select>
             <a-auto-complete
@@ -49,101 +55,45 @@
               :icon="h(SearchOutlined)"
               class="search-icon"
               @click="globalSearch"
-            ></a-button>
+            />
           </a-input-group>
-          <a-form layout="inline">
-            <a-form-item class="mesh-select-item" :label="$t('registryCenter')" inline>
-              <a-select
-                class="mesh-select"
-                :value="meshStore.mesh"
-                :options="
-                  meshes.map((x: any) => {
-                    return {
-                      value: x.id,
-                      label: x.name
-                    }
-                  })
-                "
-                @change="changeMesh"
-              ></a-select>
-            </a-form-item>
-          </a-form>
-        </a-flex>
-        <div></div>
+        </div>
 
-        <a-flex align="center" gap="middle">
-          <a-flex align="center">
-            <a-segmented v-model:value="locale" :options="i18nConfig.opts" />
-          </a-flex>
-          <a-flex align="center">
-            <color-picker
-              :pureColor="PRIMARY_COLOR"
-              @pureColorChange="changeTheme"
-              format="hex6"
-              shape="circle"
-              useType="pure"
-            ></color-picker>
-            <a-popover>
-              <template #content>reset the theme</template>
-              <Icon
-                class="reset-icon"
-                icon="material-symbols:reset-tv-outline"
-                @click="resetTheme"
-              ></Icon>
-            </a-popover>
-          </a-flex>
-          <a-flex align="center">
-            <a-dropdown>
-              <a-avatar>
-                <template #icon>
-                  <UserOutlined />
-                </template>
-              </a-avatar>
-              <template #overlay>
-                <a-menu>
-                  <a-menu-item @click="logoutHandle">
-                    <a href="javascript:;">logout</a>
-                  </a-menu-item>
-                </a-menu>
-              </template>
-            </a-dropdown>
-            <span class="username">{{ authState?.userinfo?.username }}</span>
-          </a-flex>
-        </a-flex>
-      </a-flex>
+        <!-- Right: Registry Context Switcher -->
+        <div class="header-right">
+          <div class="mesh-switcher">
+            <span class="mesh-label">{{ $t('registryCenter') }}</span>
+            <a-select
+              class="mesh-select"
+              :value="meshStore.mesh"
+              :options="
+                meshes.map((x) => ({
+                  value: x.id,
+                  label: x.name
+                }))
+              "
+              @change="changeMesh"
+            />
+          </div>
+        </div>
+      </div>
     </a-layout-header>
   </div>
 </template>
 
 <script setup lang="ts">
-import {
-  MenuFoldOutlined,
-  MenuUnfoldOutlined,
-  SearchOutlined,
-  UserOutlined
-} from '@ant-design/icons-vue'
+import { MenuFoldOutlined, MenuUnfoldOutlined, SearchOutlined } from '@ant-design/icons-vue'
 import { type ComponentInternalInstance, onMounted } from 'vue'
 import { computed, getCurrentInstance, h, inject, reactive, ref, watch } from 'vue'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
-import { changeLanguage, localeConfig } from '@/base/i18n'
-import {
-  LOCAL_STORAGE_THEME,
-  PRIMARY_COLOR,
-  PRIMARY_COLOR_DEFAULT,
-  PRIMARY_COLOR_R
-} from '@/base/constants'
-import { Icon } from '@iconify/vue'
 import { debounce } from 'lodash'
 import type { SelectOption } from '@/types/common.ts'
 import { searchApplications } from '@/api/service/app'
 import { searchInstances } from '@/api/service/instance'
 import { searchService } from '@/api/service/service'
-import { useRoute, useRouter } from 'vue-router'
-import { getAuthState, removeAuthState } from '@/utils/AuthUtil'
-import { logout } from '@/api/service/login'
+import { useRouter } from 'vue-router'
 import { type MeshOption, resolveActiveMesh, useMeshStore } from '@/stores/mesh'
 import { meshesSearch } from '@/api/service/globalSearch'
-import { syncAuthenticatedPrincipal } from '@/auth/session'
 
 const {
   appContext: {
@@ -151,25 +101,7 @@ const {
   }
 } = getCurrentInstance() as ComponentInternalInstance
 
-const collapsed = inject(PROVIDE_INJECT_KEY.COLLAPSED)
-const i18nConfig = inject(PROVIDE_INJECT_KEY.LOCALE) as typeof localeConfig
-let locale = ref(localeConfig.locale)
-
-function changeTheme(val: string) {
-  localStorage.setItem(LOCAL_STORAGE_THEME, val)
-  PRIMARY_COLOR.value = val
-}
-
-function resetTheme() {
-  localStorage.removeItem(LOCAL_STORAGE_THEME)
-  PRIMARY_COLOR.value = PRIMARY_COLOR_DEFAULT
-}
-function logoutHandle() {
-  removeAuthState()
-  logout().then(() => {
-    router.replace(`/login?redirect=${route.path}`)
-  })
-}
+const collapsed = inject(PROVIDE_INJECT_KEY.COLLAPSED) as any
 
 const meshes = ref<MeshOption[]>([])
 const meshStore = useMeshStore()
@@ -180,12 +112,6 @@ const changeMesh = (value: any) => {
 }
 
 onMounted(async () => {
-  try {
-    const principal = await syncAuthenticatedPrincipal()
-    authState.value = { state: true, userinfo: { username: principal.username } }
-  } catch {
-    // The global Admin request interceptor handles an expired session.
-  }
   const { data } = await meshesSearch()
   const meshList = Array.isArray(data) ? data : []
   meshes.value = meshList
@@ -196,17 +122,7 @@ onMounted(async () => {
   }
 })
 
-const authState = ref(getAuthState())
-watch(locale, (value) => {
-  changeLanguage(value)
-})
-
 const searchTypeOptions = reactive([
-  // Temporarily hidden, awaiting improvement
-  // {
-  //   label: 'IP',
-  //   value: 'ip'
-  // },
   {
     label: computed(() => globalProperties.$t('application')),
     value: 'applications'
@@ -229,52 +145,39 @@ const onSearch = async () => {
     keywords: keywords.value
   }
 
-  // Public search processing function
-  const globalSearch = async (searchFunc: Function, labelKey: string) => {
+  const runSearch = async (searchFunc: Function, labelKey: string) => {
     const {
       data: { list }
     } = await searchFunc(params)
 
-    // Using map instead of forEach is more concise.
     candidates.value = list.map((item: any) => ({
       label: item[labelKey],
       value: item[labelKey]
     }))
   }
 
-  // Various types of search functions
-  const globalSearchByIp = () => {
-    // The IP search logic is undefined and left blank.
-  }
-
   switch (searchType.value) {
-    case 'ip':
-      globalSearchByIp()
-      break
     case 'applications':
-      await globalSearch(searchApplications, 'appName')
+      await runSearch(searchApplications, 'appName')
       break
     case 'instances':
-      await globalSearch(searchInstances, 'name')
+      await runSearch(searchInstances, 'name')
       break
     case 'services':
-      await globalSearch(searchService, 'serviceName')
+      await runSearch(searchService, 'serviceName')
       break
     default:
       break
   }
 }
 
-// Listen for changes in searchType and trigger a search.
 watch(searchType, async () => {
-  await onSearch() // When a change is detected, re-call the search function.
+  await onSearch()
 })
 
 const candidates = ref<Array<SelectOption>>([])
-
 const inputChange = debounce(onSearch, 300)
 const router = useRouter()
-const route = useRoute()
 const globalSearch = () => {
   router.replace(`/resources/${searchType.value}/list?query=${keywords.value}`)
 }
@@ -283,63 +186,107 @@ const onSelect = () => {}
 <style lang="less" scoped>
 .__container_layout_header {
   .header {
-    background: v-bind('PRIMARY_COLOR');
-    padding: 0;
-    .mesh-select {
-      min-width: 100px;
-    }
-    .mesh-select-item {
-      :deep(label) {
-        color: v-bind('PRIMARY_COLOR_R');
-      }
-    }
-    .search-group {
-      display: flex;
-      align-items: center;
+    height: 60px;
+    line-height: 60px;
+    background: #ffffff;
+    border-bottom: 1px solid #eef0f4;
+    padding: 0 20px;
+  }
 
-      .select-type {
-        width: 120px;
-      }
+  .header-inner {
+    height: 100%;
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    gap: 16px;
+  }
 
-      .input-keywords {
-        &:hover {
-          border-color: #d9d9d9;
-          :deep(.ant-select-selector) {
-            border-color: #d9d9d9;
-          }
-        }
-        width: calc(20vw);
-        :deep(.ant-select-selector) {
-          border-color: #d9d9d9;
-          box-shadow: none;
-          &:hover {
-            border-color: #d9d9d9;
-            box-shadow: none;
-          }
-        }
-      }
+  .header-left {
+    display: flex;
+    align-items: center;
+    justify-self: start;
+  }
 
-      .search-icon {
-        width: 32px;
-      }
+  .header-center {
+    display: flex;
+    align-items: center;
+    justify-self: center;
+  }
+
+  .header-right {
+    display: flex;
+    align-items: center;
+    justify-self: end;
+  }
+
+  .collapse-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: #475569;
+    font-size: 17px;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+
+    &:hover {
+      background: #f1f5f9;
+      color: #0f172a;
     }
   }
 
-  .trigger {
-    font-size: 20px;
-    margin-left: 20px;
-    color: white;
+  .mesh-switcher {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
   }
 
-  .username {
-    color: white;
-    padding: 5px;
+  .mesh-label {
+    font-size: 13px;
+    font-weight: 500;
+    color: #64748b;
+    white-space: nowrap;
   }
 
-  .reset-icon {
-    font-size: 25px;
-    color: white;
-    //margin-bottom: -9px;
+  .mesh-select {
+    min-width: 168px;
+  }
+
+  .search-group {
+    display: flex;
+    align-items: center;
+
+    .select-type {
+      width: 96px;
+    }
+
+    .input-keywords {
+      width: clamp(180px, 22vw, 300px);
+
+      :deep(.ant-select-selector) {
+        box-shadow: none;
+      }
+    }
+
+    .search-icon {
+      width: 34px;
+    }
+  }
+}
+
+@media (max-width: 900px) {
+  .__container_layout_header {
+    .mesh-label {
+      display: none;
+    }
+
+    .search-group .input-keywords {
+      width: 150px;
+    }
   }
 }
 </style>
