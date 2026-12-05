@@ -18,18 +18,85 @@
   <div class="__container_layout_index">
     <a-layout style="height: 100vh">
       <a-layout-sider
-        width="268"
+        class="layout-sider"
+        width="240"
         v-model:collapsed="collapsed"
         theme="light"
         :trigger="null"
         collapsible
       >
-        <div class="logo">
+        <div class="logo" :class="{ collapsed }">
           <img alt="Dubbo Admin" :src="logo" />
-          <template v-if="!collapsed">Dubbo Admin</template>
+          <span v-if="!collapsed" class="logo-text">Dubbo Admin</span>
         </div>
-        <layout-menu></layout-menu>
+
+        <div class="sider-menu-wrap">
+          <layout-menu></layout-menu>
+        </div>
+
+        <div class="sider-account">
+          <a-dropdown placement="topLeft" :trigger="['click']">
+            <a-tooltip
+              :title="collapsed ? authState?.userinfo?.username || 'admin' : ''"
+              placement="right"
+            >
+              <button type="button" class="account-trigger" :class="{ collapsed }">
+                <a-avatar :size="30" class="account-avatar">
+                  <template #icon>
+                    <UserOutlined />
+                  </template>
+                </a-avatar>
+                <span v-if="!collapsed" class="account-name">
+                  {{ authState?.userinfo?.username || 'admin' }}
+                </span>
+                <MoreOutlined v-if="!collapsed" class="account-more" />
+              </button>
+            </a-tooltip>
+
+            <template #overlay>
+              <a-menu class="account-menu">
+                <div class="pref-menu-row" @click.stop>
+                  <span class="pref-label">语言</span>
+                  <div class="locale-pills" role="group" aria-label="Language">
+                    <button
+                      v-for="opt in i18nConfig.opts"
+                      :key="opt.value"
+                      type="button"
+                      class="locale-pill"
+                      :class="{ active: locale === opt.value }"
+                      :aria-pressed="locale === opt.value"
+                      @click.stop="setLocale(opt.value)"
+                    >
+                      {{ opt.title }}
+                    </button>
+                  </div>
+                </div>
+                <div class="pref-menu-row" @click.stop>
+                  <span class="pref-label">主题色</span>
+                  <div class="theme-controls">
+                    <color-picker
+                      :pureColor="PRIMARY_COLOR"
+                      @pureColorChange="changeTheme"
+                      format="hex6"
+                      shape="circle"
+                      useType="pure"
+                    />
+                    <button type="button" class="theme-reset-btn" @click="resetTheme">
+                      重置
+                    </button>
+                  </div>
+                </div>
+                <a-menu-divider />
+                <a-menu-item key="logout" danger @click="logoutHandle">
+                  <LogoutOutlined style="margin-right: 6px" />
+                  <span>退出登录</span>
+                </a-menu-item>
+              </a-menu>
+            </template>
+          </a-dropdown>
+        </div>
       </a-layout-sider>
+
       <a-layout>
         <layout_header :collapsed="collapsed"></layout_header>
         <layout_bread></layout_bread>
@@ -48,57 +115,184 @@
   </div>
 </template>
 <script lang="ts" setup>
-import { provide, ref } from 'vue'
+import { inject, onMounted, provide, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { LogoutOutlined, MoreOutlined, UserOutlined } from '@ant-design/icons-vue'
 import layoutMenu from './menu/layout_menu.vue'
 import logo from '@/assets/logo.png'
 import Layout_header from '@/layout/header/layout_header.vue'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
 import Layout_bread from '@/layout/breadcrumb/layout_bread.vue'
-import { PRIMARY_COLOR } from '@/base/constants'
-import { useRoute } from 'vue-router'
+import { LOCAL_STORAGE_THEME, PRIMARY_COLOR, PRIMARY_COLOR_DEFAULT } from '@/base/constants'
+import { changeLanguage, localeConfig } from '@/base/i18n'
+import { getAuthState, removeAuthState } from '@/utils/AuthUtil'
+import { logout } from '@/api/service/login'
+import { syncAuthenticatedPrincipal } from '@/auth/session'
 
-let __null = PRIMARY_COLOR
+const primaryColor = PRIMARY_COLOR
 const collapsed = ref<boolean>(false)
 provide(PROVIDE_INJECT_KEY.COLLAPSED, collapsed)
-const route = useRoute()
-const routeKey = ref(route.fullPath)
 
-// 定义刷新方法，直接导出
+const i18nConfig = inject(PROVIDE_INJECT_KEY.LOCALE) as typeof localeConfig
+const locale = ref(localeConfig.locale)
+function setLocale(val: string) {
+  if (locale.value === val) return
+  locale.value = val
+  localeConfig.locale = val
+  changeLanguage(val)
+}
+
+const route = useRoute()
+const router = useRouter()
+const routeKey = ref(route.fullPath)
+const authState = ref(getAuthState())
+
 const refreshCurrentRoute = () => {
   routeKey.value = `${route.fullPath}-${Date.now()}`
 }
 provide(PROVIDE_INJECT_KEY.LAYOUT_ROUTE_KEY, refreshCurrentRoute)
+
+function changeTheme(val: string) {
+  localStorage.setItem(LOCAL_STORAGE_THEME, val)
+  PRIMARY_COLOR.value = val
+}
+
+function resetTheme() {
+  localStorage.removeItem(LOCAL_STORAGE_THEME)
+  PRIMARY_COLOR.value = PRIMARY_COLOR_DEFAULT
+}
+
+function logoutHandle() {
+  removeAuthState()
+  logout().then(() => {
+    router.replace(`/login?redirect=${route.path}`)
+  })
+}
+
+onMounted(async () => {
+  try {
+    const principal = await syncAuthenticatedPrincipal()
+    authState.value = { state: true, userinfo: { username: principal.username } }
+  } catch {
+    // The global Admin request interceptor handles an expired session.
+  }
+})
 </script>
 <style lang="less" scoped>
 .__container_layout_index {
   :deep(.ant-layout-content) {
     padding: 16px !important;
   }
+
+  .layout-sider {
+    :deep(.ant-layout-sider-children) {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      border-right: 1px solid #eef0f4;
+    }
+  }
+
   .logo {
     height: 40px;
-    width: auto;
-    margin: 10px 15px;
-    padding-left: 10px;
-    padding-right: 10px;
+    margin: 10px 14px;
+    padding: 0 12px;
     border-radius: 8px;
-    background: v-bind('PRIMARY_COLOR');
-    line-height: 40px;
-    vertical-align: middle;
-    font-size: 22px;
+    background: v-bind('primaryColor');
+    display: flex;
+    align-items: center;
+    gap: 8px;
     color: white;
+    flex-shrink: 0;
+
+    &.collapsed {
+      justify-content: center;
+      padding: 0;
+      margin: 10px 14px;
+    }
 
     img {
-      width: 28px;
-      height: 28px;
-      margin-bottom: 5px;
-      margin-right: 5px;
+      width: 24px;
+      height: 24px;
+      flex-shrink: 0;
     }
+
+    .logo-text {
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      overflow: hidden;
+    }
+  }
+
+  .sider-menu-wrap {
+    flex: 1;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+
+  .sider-account {
+    flex-shrink: 0;
+    padding: 10px 12px;
+    border-top: 1px solid #eef0f4;
+    background: #ffffff;
+  }
+
+  .account-trigger {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 10px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: #1f2937;
+    cursor: pointer;
+    transition: background-color 0.15s ease;
+
+    &:hover {
+      background: #f1f5f9;
+    }
+
+    &:focus-visible {
+      outline: 2px solid v-bind('primaryColor');
+      outline-offset: -1px;
+    }
+
+    &.collapsed {
+      justify-content: center;
+      padding: 7px 0;
+    }
+  }
+
+  .account-avatar {
+    background: #e6f7f3;
+    color: v-bind('primaryColor');
+    flex-shrink: 0;
+  }
+
+  .account-name {
+    flex: 1;
+    min-width: 0;
+    font-size: 13.5px;
+    font-weight: 500;
+    text-align: left;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .account-more {
+    color: #94a3b8;
+    font-size: 16px;
+    flex-shrink: 0;
   }
 
   .layout-content {
     margin: 16px;
     padding: 16px 16px 24px;
-    //background: #fff;
     overflow: hidden;
     height: calc(100vh - 140px);
   }
@@ -109,7 +303,77 @@ provide(PROVIDE_INJECT_KEY.LAYOUT_ROUTE_KEY, refreshCurrentRoute)
   }
 }
 </style>
-<style>
+<style lang="less">
+.account-menu {
+  min-width: 196px;
+
+  .pref-menu-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 12px;
+  }
+
+  .pref-label {
+    font-size: 13px;
+    color: #475569;
+  }
+
+  .locale-pills {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: 6px;
+    background: #f1f5f9;
+    gap: 2px;
+  }
+
+  .locale-pill {
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: #475569;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 2px 9px;
+    line-height: 18px;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+
+    &:hover:not(.active) {
+      color: #0f172a;
+    }
+
+    &.active {
+      background: #ffffff;
+      color: #0f172a;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+    }
+  }
+
+  .theme-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .theme-reset-btn {
+    border: 1px solid #e2e8f0;
+    border-radius: 4px;
+    background: #ffffff;
+    color: #475569;
+    font-size: 12px;
+    padding: 1px 7px;
+    cursor: pointer;
+
+    &:hover {
+      border-color: #cbd5e1;
+      color: #0f172a;
+    }
+  }
+}
+
 .slide-fade-enter-active {
   animation: slide-fade-in 0.5s;
 }
