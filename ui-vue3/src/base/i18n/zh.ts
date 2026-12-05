@@ -616,6 +616,7 @@ const words: I18nType = {
   globalSearchTip: '搜索ip，应用，实例，服务',
 
   placeholder: {
+    serviceName: '请输入服务名',
     typeAppName: '请输入应用名',
     typeInstanceIP: '请输入实例IP',
     consumerAppName: '请输入消费者应用名',

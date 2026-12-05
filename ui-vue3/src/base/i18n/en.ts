@@ -468,6 +468,7 @@ const words: I18nType = {
     searchService: 'Search by service name'
   },
   placeholder: {
+    serviceName: 'Enter service name',
     searchService: 'Search by service name',
     typeAppName: 'Enter application name',
     typeInstanceIP: 'Enter instance IP',

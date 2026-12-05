@@ -148,8 +148,7 @@ const searchDomain = reactive(
 
 searchDomain.onSearch()
 searchDomain.tableStyle = {
-  scrollX: '100',
-  scrollY: '367px'
+  scrollX: '100'
 }
 
 const viewDistribution = (serviceName: string, group: string, version: string) => {

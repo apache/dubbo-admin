@@ -102,8 +102,8 @@
         :pagination="pagination"
         :scroll="{
           scrollToFirstRowOnChange: true,
-          y: searchDomain.tableStyle?.scrollY || '',
-          x: searchDomain.tableStyle?.scrollX || ''
+          y: searchDomain.tableStyle?.scrollY || undefined,
+          x: searchDomain.tableStyle?.scrollX || undefined
         }"
         :columns="searchDomain?.table.columns.filter((x: any) => !x.__hide)"
         :data-source="searchDomain?.result"
