@@ -44,7 +44,8 @@ function send(text: string) {
     .type('{enter}')
   return cy.wait('@chat', { timeout: 20000 }).then(({ request, response }) => {
     expect(response?.statusCode).to.equal(200)
-    expect(request.headers.authorization).to.match(/^Bearer /)
+    expect(request.headers.authorization).to.be.undefined
+    expect(request.headers['x-ai-cookie']).to.equal('1')
     expect(request.body).not.to.have.property('context')
     return cy
       .get('.ant-drawer textarea')
@@ -67,38 +68,56 @@ function control(
   summaryEnabled = true,
   overrides: Record<string, unknown> = {}
 ) {
-  cy.request('POST', `${api}/__test/control`, {
-    summaryFailure,
-    summaryEnabled,
-    contextTokens: 32768,
-    language: 'Chinese',
-    ...overrides
+  cy.request({
+    method: 'POST',
+    url: `${api}/__test/control`,
+    headers: { 'X-AI-Cookie': '1' },
+    body: {
+      summaryFailure,
+      summaryEnabled,
+      contextTokens: 32768,
+      language: 'Chinese',
+      ...overrides
+    }
   })
 }
 describe('MVP real HTTP and Provider user flows', () => {
   beforeEach(() => {
     cy.request(`${api}/__test/login?user=alice`)
+    cy.request({
+      method: 'POST',
+      url: '/api/v1/auth/token',
+      headers: { 'X-AI-Cookie': '1' }
+    })
     cy.request(`${api}/memory-settings`)
       .then(({ body }) => {
-        return cy.request('PUT', `${api}/memory-settings`, {
-          generation: body.data.generation,
-          state_version: body.data.state_version,
-          enabled: true
+        return cy.request({
+          method: 'PUT',
+          url: `${api}/memory-settings`,
+          headers: { 'X-AI-Cookie': '1' },
+          body: {
+            generation: body.data.generation,
+            state_version: body.data.state_version,
+            enabled: true
+          }
         })
       })
       .then(({ body }) => {
-        cy.request('POST', `${api}/memories/clear`, {
-          generation: body.data.generation,
-          state_version: body.data.state_version
+        cy.request({
+          method: 'POST',
+          url: `${api}/memories/clear`,
+          headers: { 'X-AI-Cookie': '1' },
+          body: {
+            generation: body.data.generation,
+            state_version: body.data.state_version
+          }
         })
       })
     control()
     cy.intercept('POST', `${api}/chat/stream`).as('chat')
     cy.intercept('GET', `${api}/memory-options`).as('memoryOptions')
     cy.visit('/admin/e2e/mvp.html')
-    cy.wait('@memoryOptions')
-      .its('request.headers.authorization')
-      .should('match', /^Bearer /)
+    cy.wait('@memoryOptions').its('request.headers.authorization').should('be.undefined')
     cy.get(testID('chat-project')).should('not.have.class', 'ant-select-disabled')
   })
 
@@ -198,6 +217,11 @@ describe('MVP real HTTP and Provider user flows', () => {
     })
     for (const user of ['bob', 'tenant-alice']) {
       cy.request(`${api}/__test/login?user=${user}`)
+      cy.request({
+        method: 'POST',
+        url: '/api/v1/auth/token',
+        headers: { 'X-AI-Cookie': '1' }
+      })
       cy.reload()
       panel()
       cy.contains('No saved memories').should('be.visible')
@@ -206,6 +230,7 @@ describe('MVP real HTTP and Provider user flows', () => {
         method: 'POST',
         url: `${api}/memories`,
         failOnStatusCode: false,
+        headers: { 'X-AI-Cookie': '1' },
         body: {
           generation: 1,
           state_version: 1,

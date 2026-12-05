@@ -29,18 +29,12 @@ export class AIAPIError extends Error {
 
 type RetryConfig = InternalAxiosRequestConfig & { _aiAuthRetried?: boolean }
 
-// Every AI endpoint verifies the Admin-issued Bearer token; cookies alone are
-// rejected by the production RS256/JWKS verifier. Keep one transport so chat,
-// Memory and any future endpoint share token issuance and 401 refresh.
+// Admin issues an HttpOnly AI cookie bound to the login session. Keep one
+// transport so chat, Memory and future endpoints share cookie renewal and the
+// same-origin request header required for mutations.
 const BASE_URL = '/api/v1'
 
-export const aiClient = axios.create({ baseURL: `${BASE_URL}/ai` })
-
-aiClient.interceptors.request.use(async (config) => {
-  const token = await accessTokenManager.getToken()
-  if (token) config.headers.Authorization = `Bearer ${token}`
-  return config
-})
+export const aiClient = axios.create({ baseURL: `${BASE_URL}/ai`, headers: { 'X-AI-Cookie': '1' } })
 
 aiClient.interceptors.response.use(undefined, async (error) => {
   const config = error.config as RetryConfig | undefined
@@ -54,13 +48,7 @@ aiClient.interceptors.response.use(undefined, async (error) => {
     !config._aiAuthRetried
   ) {
     config._aiAuthRetried = true
-    const authorization = config.headers.Authorization
-    const rejectedToken =
-      typeof authorization === 'string' && authorization.startsWith('Bearer ')
-        ? authorization.slice(7)
-        : undefined
-    const token = await accessTokenManager.refreshAfterUnauthorized(rejectedToken)
-    if (token) config.headers.Authorization = `Bearer ${token}`
+    await accessTokenManager.refresh()
     return aiClient.request(config)
   }
   return Promise.reject(error)
@@ -72,21 +60,17 @@ export async function authenticatedFetch(
   manager: AccessTokenManager = accessTokenManager,
   fetcher: typeof fetch = fetch
 ): Promise<Response> {
-  const execute = async (retried: boolean, suppliedToken?: string): Promise<Response> => {
-    const token = suppliedToken ?? (await manager.getToken())
-    const headers = new Headers(init.headers)
-    if (token) headers.set('Authorization', `Bearer ${token}`)
-    const response = await fetcher(input, { ...init, headers })
-    if (
-      !retried &&
-      manager.isEnabled() &&
-      response.status === 401 &&
-      response.headers.get('WWW-Authenticate')?.toLowerCase().includes('bearer')
-    ) {
-      const refreshedToken = await manager.refreshAfterUnauthorized(token)
-      return execute(true, refreshedToken)
-    }
-    return response
+  const headers = new Headers(init.headers)
+  headers.set('X-AI-Cookie', '1')
+  const options: RequestInit = { ...init, headers, credentials: 'same-origin', mode: 'same-origin' }
+  const response = await fetcher(input, options)
+  if (
+    manager.isEnabled() &&
+    response.status === 401 &&
+    response.headers.get('WWW-Authenticate')?.toLowerCase().includes('bearer')
+  ) {
+    await manager.refresh()
+    return fetcher(input, options)
   }
-  return execute(false)
+  return response
 }

@@ -460,6 +460,41 @@ func RunStoreContractTests(t *testing.T, newStore func() conversationstore.Backe
 		}
 	})
 
+	t.Run("completed interaction rejects late failure", func(t *testing.T) {
+		ctx := context.Background()
+		s := withAccess(newStore())
+		now := time.Now()
+		session := &conversationstore.Session{ID: "fail-after-complete-session", CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}
+		if err := s.Create(ctx, session); err != nil {
+			t.Fatalf("Create() error = %v", err)
+		}
+		prepared, err := s.BackendStore.PrepareInteraction(ctx, s.access, session.ID, "late-failure-key", "late-failure-hash", time.Minute)
+		if err != nil {
+			t.Fatalf("PrepareInteraction() error = %v", err)
+		}
+		if err := s.BackendStore.AddHistoryToTurn(ctx, s.access, session.ID, prepared.TurnID, ai.NewUserTextMessage("hello")); err != nil {
+			t.Fatalf("AddHistoryToTurn() error = %v", err)
+		}
+		if err := s.BackendStore.CompleteInteraction(ctx, s.access, session.ID, prepared.InteractionID, prepared.TurnID, "answer"); err != nil {
+			t.Fatalf("CompleteInteraction() error = %v", err)
+		}
+
+		if err := s.BackendStore.FailInteraction(ctx, s.access, session.ID, prepared.InteractionID, prepared.TurnID); !errors.Is(err, conversationstore.ErrTurnNotFound) {
+			t.Fatalf("FailInteraction(completed) error = %v, want ErrTurnNotFound", err)
+		}
+		replayed, err := s.BackendStore.PrepareInteraction(ctx, s.access, session.ID, "late-failure-key", "late-failure-hash", time.Minute)
+		if err != nil || !replayed.Replayed || replayed.InteractionID != prepared.InteractionID || replayed.Result != "answer" {
+			t.Fatalf("PrepareInteraction(replay) = %#v, %v, want the retained result", replayed, err)
+		}
+		messages, err := s.AllMemory(ctx, session.ID)
+		if err != nil {
+			t.Fatalf("AllMemory() error = %v", err)
+		}
+		if len(messages) != 1 {
+			t.Fatalf("AllMemory() returned %d messages, want the completed turn to be preserved", len(messages))
+		}
+	})
+
 	for _, expired := range []bool{false, true} {
 		t.Run(fmt.Sprintf("interaction retry respects session lease expired=%t", expired), func(t *testing.T) {
 			ctx := context.Background()
@@ -780,6 +815,53 @@ func RunStoreContractTests(t *testing.T, newStore func() conversationstore.Backe
 		}
 	})
 
+	t.Run("cleanup cursor resets after a partial page", func(t *testing.T) {
+		ctx := context.Background()
+		s := withAccess(newStore())
+		now := time.Now()
+		for _, id := range []string{"partial-cursor-a", "partial-cursor-b"} {
+			if err := s.Create(ctx, &conversationstore.Session{ID: id, CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Delete(ctx, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		deleted, cursor, err := s.BackendStore.DeleteExpiredPage(ctx, security.SystemAccessContext(), now.Add(time.Second), conversationstore.CleanupCursor{}, 10)
+		if err != nil || deleted != 2 {
+			t.Fatalf("DeleteExpiredPage(partial) = %d, %#v, %v; want 2, invalid cursor, nil", deleted, cursor, err)
+		}
+		if cursor.Valid {
+			t.Fatalf("cursor after partial page = %#v, want invalid cursor", cursor)
+		}
+	})
+
+	t.Run("blocked paged cleanup does not count as deleted", func(t *testing.T) {
+		ctx := context.Background()
+		s := withAccess(newStore())
+		now := time.Now()
+		session := &conversationstore.Session{ID: "paged-blocked-session", CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}
+		if err := s.Create(ctx, session); err != nil {
+			t.Fatal(err)
+		}
+		artifact := conversationstore.DerivedArtifact{ID: "paged-blocked-artifact", TenantID: s.access.Subject.TenantID, CanonicalSourceID: "session:" + session.ID, Kind: "test", Locator: "test://blocked"}
+		if err := s.BackendStore.RegisterDerivedArtifact(ctx, security.SystemAccessContext(), artifact); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Delete(ctx, session.ID); err != nil {
+			t.Fatal(err)
+		}
+		if cleaned, _, err := s.BackendStore.DeleteExpiredPage(ctx, security.SystemAccessContext(), now.Add(time.Second), conversationstore.CleanupCursor{}, 10); err != nil || cleaned != 0 {
+			t.Fatalf("blocked DeleteExpiredPage = %d, %v; want 0, nil", cleaned, err)
+		}
+		if err := s.BackendStore.MarkDerivedArtifactDeleted(ctx, security.SystemAccessContext(), artifact.ID); err != nil {
+			t.Fatal(err)
+		}
+		if cleaned, _, err := s.BackendStore.DeleteExpiredPage(ctx, security.SystemAccessContext(), now.Add(2*time.Second), conversationstore.CleanupCursor{}, 10); err != nil || cleaned != 1 {
+			t.Fatalf("unblocked DeleteExpiredPage = %d, %v; want 1, nil", cleaned, err)
+		}
+	})
+
 	t.Run("context window contains recent completed turns and selected active turn", func(t *testing.T) {
 		ctx := context.Background()
 		s := withAccess(newStore())
@@ -1074,6 +1156,32 @@ func RunStoreContractTests(t *testing.T, newStore func() conversationstore.Backe
 		}
 	})
 
+	t.Run("empty result completes and replays without byte quota errors", func(t *testing.T) {
+		ctx := context.Background()
+		s := withAccess(newStore())
+		now := time.Now()
+		session := &conversationstore.Session{ID: "empty-result-session", CreatedAt: now, UpdatedAt: now, Status: "active"}
+		if err := s.Create(ctx, session); err != nil {
+			t.Fatalf("Create() error = %v", err)
+		}
+		prepared, err := s.BackendStore.PrepareInteraction(ctx, s.access, session.ID, "empty-result", "empty-result-hash", time.Minute)
+		if err != nil {
+			t.Fatalf("PrepareInteraction() error = %v", err)
+		}
+		// A zero-byte result must not turn into an exhausted byte quota on
+		// dialects that report only changed rows (MySQL).
+		if err := s.BackendStore.CompleteInteraction(ctx, s.access, session.ID, prepared.InteractionID, prepared.TurnID, ""); err != nil {
+			t.Fatalf("CompleteInteraction(empty result) error = %v", err)
+		}
+		replayed, err := s.BackendStore.PrepareInteraction(ctx, s.access, session.ID, "empty-result", "empty-result-hash", time.Minute)
+		if err != nil {
+			t.Fatalf("PrepareInteraction(replay) error = %v", err)
+		}
+		if !replayed.Replayed || replayed.InteractionID != prepared.InteractionID || replayed.Result != "" {
+			t.Fatalf("PrepareInteraction(replay) = %#v", replayed)
+		}
+	})
+
 	t.Run("closed session rejects history writes", func(t *testing.T) {
 		ctx := context.Background()
 		s := withAccess(newStore())
@@ -1295,6 +1403,40 @@ func RunQuotaContractTests(t *testing.T, newStore func(conversationstore.QuotaPo
 			}
 		})
 	}
+
+	t.Run("failing a prepared interaction releases a removed empty turn", func(t *testing.T) {
+		quota := conversationstore.DefaultQuotaPolicy()
+		quota.MaxEventsPerTurn = 1
+		s := withAccess(newStore(quota))
+		ctx := context.Background()
+		now := time.Now()
+		session := &conversationstore.Session{ID: "prepared-abort-session", CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}
+		if err := s.Create(ctx, session); err != nil {
+			t.Fatal(err)
+		}
+		prepared, err := s.BackendStore.PrepareInteraction(ctx, s.access, session.ID, "prepared-abort", "prepared-abort-hash", time.Minute)
+		if err != nil {
+			t.Fatalf("PrepareInteraction() error = %v", err)
+		}
+		// Exceed the per-turn event quota before any message is stored. GORM
+		// removes the now-empty prepared Turn, so the abort must tolerate that
+		// Turn being gone instead of rolling back and leaving the Interaction
+		// running for the whole lease.
+		if err := s.AddHistoryToTurn(ctx, session.ID, prepared.TurnID,
+			ai.NewUserTextMessage("one"), ai.NewUserTextMessage("two")); !errors.Is(err, conversationstore.ErrResourceExhausted) {
+			t.Fatalf("AddHistoryToTurn() error = %v, want ErrResourceExhausted", err)
+		}
+		if err := s.BackendStore.FailInteraction(ctx, s.access, session.ID, prepared.InteractionID, prepared.TurnID); err != nil {
+			t.Fatalf("FailInteraction() error = %v", err)
+		}
+		retried, err := s.BackendStore.PrepareInteraction(ctx, s.access, session.ID, "prepared-abort", "prepared-abort-hash", time.Minute)
+		if err != nil {
+			t.Fatalf("PrepareInteraction(retry) error = %v", err)
+		}
+		if retried.Replayed {
+			t.Fatal("PrepareInteraction(retry) replayed a failed interaction")
+		}
+	})
 }
 
 func messageTexts(messages []*ai.Message) []string {

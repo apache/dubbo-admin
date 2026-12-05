@@ -47,8 +47,8 @@ async function bootstrap() {
   // The Console request client reads the mesh store, so pinia must be active
   // before the auth configuration request runs.
   app.use(createPinia())
-  // Mirror main.ts: discover whether Admin issues AI access tokens before any
-  // AI request, so chat and Memory authenticate with a Bearer token.
+  // Mirror main.ts: discover whether Admin issues AI access cookies before any
+  // AI request, so chat and Memory share the production authentication path.
   await loadAuthConfiguration()
   app
     .use(Antd)

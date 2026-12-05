@@ -61,6 +61,12 @@
 		"usage_audit": {
 		  "type": "object",
 		  "additionalProperties": false,
+		  "default": {
+			"retention_seconds": 2592000,
+			"max_usage_events": 100000,
+			"max_audit_events": 100000,
+			"cleanup_batch_size": 1000
+		  },
 		  "properties": {
 			"retention_seconds": {"type": "integer", "minimum": 1, "default": 2592000},
 			"max_usage_events": {"type": "integer", "minimum": 1, "default": 100000},

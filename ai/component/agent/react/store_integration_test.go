@@ -110,7 +110,6 @@ func TestNewInteractionBuildsStableContextSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newInteraction() error = %v", err)
 	}
-	defer state.cancelPersistence()
 	defer func() { _ = store.AbortTurnForTurn(context.Background(), access, "snapshot-session", state.turnID) }()
 
 	if got, want := messageTextList(state.messages), []string{"first question", "first answer", "follow-up"}; fmt.Sprint(got) != fmt.Sprint(want) {
@@ -163,7 +162,6 @@ func TestRunAppendsToolOutputToContextSnapshotWithoutReloading(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newInteraction() error = %v", err)
 	}
-	defer state.cancelPersistence()
 	defer func() {
 		_ = baseStore.AbortTurnForTurn(context.Background(), access, "tool-snapshot-session", state.turnID)
 	}()
@@ -234,7 +232,6 @@ func TestRunRechecksSessionAccessBeforeNextModelCall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newInteraction() error = %v", err)
 	}
-	defer state.cancelPersistence()
 	defer func() { _ = baseStore.AbortTurnForTurn(context.Background(), access, sessionID, state.turnID) }()
 
 	_, err = ra.run(interactionCtx, nil, state, &interactionTrace{})
@@ -399,8 +396,8 @@ func setPersistenceTimeout(t *testing.T, timeout time.Duration) {
 }
 
 // collectInteraction drains an interaction until it finishes, returning the
-// streamed text and the first non-nil error. Channels are buffered and closed
-// only after every send, so the post-done drain cannot miss an event.
+// streamed text and the first non-nil error. Channels stay open after Done so
+// the post-done drain cannot miss a buffered event.
 func collectInteraction(t *testing.T, channels *agent.Channels) (string, error) {
 	t.Helper()
 	var text strings.Builder

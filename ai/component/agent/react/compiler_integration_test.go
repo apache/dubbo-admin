@@ -179,7 +179,10 @@ func runCompiledInteractionAs(t *testing.T, ra *ReActAgent, s store.BackendStore
 			default:
 			}
 			return p.TurnID
-		case <-time.After(5 * time.Second):
+		// This watchdog is per-channel event, not a product deadline. Keep it
+		// generous enough for the sanitizer to process multi-megabyte tool
+		// evidence under -race, where the same work is several times slower.
+		case <-time.After(20 * time.Second):
 			t.Fatal("compiled interaction stalled")
 		}
 	}
@@ -794,7 +797,8 @@ func TestOversizedToolResultDegradesInsteadOfAborting(t *testing.T) {
 	huge := genkit.DefineTool(g, "huge", "Huge fixture", func(ctx *ai.ToolContext, input struct{}) (string, error) {
 		return strings.Repeat("ordinary tool log ", 128<<10), nil
 	})
-	restored, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{huge})
+	spec.Timeout = 30
+	restored, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(30, nil), nil, []ai.ToolRef{huge})
 	if err != nil {
 		t.Fatal(err)
 	}

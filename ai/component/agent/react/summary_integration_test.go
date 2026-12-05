@@ -150,10 +150,7 @@ func TestSummaryDisabledAndMandatoryOverflowDoNotCallAuxiliaryModel(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, state, err := ra.newInteraction(store.WithPreparedInteraction(ctx, p), &schema.UserInput{Content: strings.Repeat("large", 300)}, "compiled")
-	if state != nil {
-		state.cancelPersistence()
-	}
+	_, _, err = ra.newInteraction(store.WithPreparedInteraction(ctx, p), &schema.UserInput{Content: strings.Repeat("large", 300)}, "compiled")
 	if err == nil {
 		t.Fatal("mandatory overflow accepted")
 	}
@@ -197,7 +194,6 @@ func TestSummaryFinalRevalidationRebudgetsHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer state.cancelPersistence()
 	snap, err := backend.OpenHistorySnapshot(ctx, a, "compiled", state.turnID, 0)
 	if err != nil {
 		t.Fatal(err)

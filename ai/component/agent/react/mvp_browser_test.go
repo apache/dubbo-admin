@@ -16,8 +16,11 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -32,6 +35,7 @@ import (
 	"dubbo-admin-ai/component/server/engine"
 	"dubbo-admin-ai/security"
 	memorystore "dubbo-admin-ai/store/memory"
+	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -72,11 +76,44 @@ func TestMVPBrowserServer(t *testing.T) {
 		}}})
 	}))
 	t.Cleanup(jwks.Close)
-	auth, err := engine.NewJWTVerifier(engine.JWTAuthConfig{JWKSURL: jwks.URL, Issuer: "mvp-fixture", Audience: "mvp-browser"}, jwks.Client())
-	if err != nil {
-		t.Fatal(err)
+	verifiers := make(map[string]*engine.JWTVerifier, 2)
+	for _, tenant := range []string{"browser", "other-browser"} {
+		verifiers[tenant] = engine.NewJWTVerifier(engine.JWTAuthConfig{JWKSURL: jwks.URL, Issuer: "mvp-fixture", Audience: "mvp-browser", TenantID: tenant}, jwks.Client())
 	}
-	router, err := engine.NewRouter(agent, backend, backend, auth)
+	type fixtureIdentity struct {
+		user    string
+		tenant  string
+		session string
+	}
+	fixtureSession := func(r *http.Request) (fixtureIdentity, error) {
+		cookie, err := r.Cookie("session")
+		if err != nil {
+			return fixtureIdentity{}, err
+		}
+		claims := jwt.MapClaims{}
+		token, err := jwt.ParseWithClaims(cookie.Value, &claims, func(token *jwt.Token) (any, error) {
+			return key.Public(), nil
+		}, jwt.WithValidMethods([]string{jwt.SigningMethodRS256.Alg()}), jwt.WithIssuer("mvp-fixture"), jwt.WithAudience("mvp-browser"), jwt.WithExpirationRequired(), jwt.WithIssuedAt())
+		if err != nil || !token.Valid {
+			return fixtureIdentity{}, fmt.Errorf("invalid fixture session: %w", err)
+		}
+		identity := fixtureIdentity{session: cookie.Value}
+		identity.user, _ = claims["sub"].(string)
+		identity.tenant, _ = claims["tenant_id"].(string)
+		if identity.user == "" || verifiers[identity.tenant] == nil {
+			return fixtureIdentity{}, fmt.Errorf("invalid fixture identity")
+		}
+		return identity, nil
+	}
+	authenticate := func(c *gin.Context) {
+		identity, err := fixtureSession(c.Request)
+		if err != nil {
+			c.AbortWithStatus(http.StatusUnauthorized)
+			return
+		}
+		verifiers[identity.tenant].Middleware()(c)
+	}
+	router, err := engine.NewRouter(agent, backend, backend, engine.JWTRequestAuthenticator{}, authenticate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,10 +127,9 @@ func TestMVPBrowserServer(t *testing.T) {
 	// never race mutable agent configuration or mutate an in-flight interaction.
 	var mu sync.Mutex
 	shutdown := make(chan struct{}, 1)
-	// Mirror Admin's token issuance: the same issuer, audience, subject and
-	// tenant that the real JWT verifier checks.
-	signAccessToken := func(user, tenant string) (string, error) {
-		token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{"iss": "mvp-fixture", "aud": "mvp-browser", "sub": user, "tenant_id": tenant, "iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix()})
+	// Mirror Admin's token issuance: the AI cookie is bound to the login session.
+	signAccessToken := func(user, tenant, sessionHash string) (string, error) {
+		token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{"iss": "mvp-fixture", "aud": "mvp-browser", "sub": user, "tenant_id": tenant, "session_hash": sessionHash, "iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix()})
 		token.Header["kid"] = fixtureKeyID
 		return token.SignedString(key)
 	}
@@ -119,42 +155,44 @@ func TestMVPBrowserServer(t *testing.T) {
 			if user == "tenant-alice" {
 				user, tenant = "alice", "other-browser"
 			}
-			signed, err := signAccessToken(user, tenant)
+			signed, err := signAccessToken(user, tenant, "")
 			if err != nil {
 				http.Error(w, "fixture signing failed", http.StatusInternalServerError)
 				return
 			}
-			http.SetCookie(w, &http.Cookie{Name: "mvp-fixture", Value: signed, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode})
+			http.SetCookie(w, &http.Cookie{Name: "session", Value: signed, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode})
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		if cookie, err := r.Cookie("mvp-fixture"); err == nil && r.Header.Get("Authorization") == "" {
-			r.Header.Set("Authorization", "Bearer "+cookie.Value)
-		}
-		access, authErr := auth.Authenticate(r)
-		// Admin's token issuance. The browser authenticates with the fixture
-		// session cookie here; the AI service only ever verifies the Bearer
-		// token, so this exercises the production issuance path.
+		// Admin's token issuance sets an HttpOnly cookie bound to the session.
 		if r.URL.Path == "/api/v1/auth/token" && r.Method == http.MethodPost {
-			if authErr != nil {
+			identity, err := fixtureSession(r)
+			if err != nil {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
-			signed, err := signAccessToken(access.Subject.UserID, access.Subject.TenantID)
+			if r.Header.Get("X-AI-Cookie") != "1" {
+				http.Error(w, "cookie request header required", http.StatusForbidden)
+				return
+			}
+			digest := sha256.Sum256([]byte(identity.session))
+			signed, err := signAccessToken(identity.user, identity.tenant, hex.EncodeToString(digest[:]))
 			if err != nil {
 				http.Error(w, "fixture signing failed", http.StatusInternalServerError)
 				return
 			}
+			http.SetCookie(w, &http.Cookie{Name: "dubbo_ai", Value: signed, Path: "/api/v1/ai", HttpOnly: true, SameSite: http.SameSiteStrictMode})
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"code": "Success", "message": "success",
-				"data": map[string]string{"accessToken": signed},
+				"code": "Success", "message": "success", "data": true,
 			})
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/v1/ai/__test/") {
-			if authErr != nil {
-				http.Error(w, "unauthorized", 401)
+			identity, authErr := fixtureSession(r)
+			access, accessErr := security.NewAccessContext(security.Subject{TenantID: identity.tenant, UserID: identity.user, AuthMethod: security.AuthMethodJWT})
+			if authErr != nil || accessErr != nil {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
 			if r.URL.Path == "/api/v1/ai/__test/stop" && r.Method == "POST" {

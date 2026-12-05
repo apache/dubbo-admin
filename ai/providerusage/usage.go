@@ -60,8 +60,10 @@ func Middleware(req *http.Request, next option.MiddlewareNext) (*http.Response, 
 	o.mu.Unlock()
 	resp, err := next(req)
 	if err == nil && resp != nil && resp.Body != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		// Media types are case-insensitive and may carry parameters.
+		mediaType := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
 		resp.Body = &usageBody{ReadCloser: resp.Body, observation: o,
-			stream: strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")}
+			stream: strings.HasPrefix(mediaType, "text/event-stream")}
 	}
 	return resp, err
 }
@@ -74,13 +76,18 @@ type usageBody struct {
 	io.ReadCloser
 	observation *Observation
 	stream      bool
-	buffer      []byte
-	oversized   bool
+	// mu guards buffer and oversized across Read and Close. It is never held
+	// across the underlying blocking Read call, and locks before
+	// observation.mu to keep the order consistent.
+	mu        sync.Mutex
+	buffer    []byte
+	oversized bool
 }
 
 func (b *usageBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	data := p[:n]
+	b.mu.Lock()
 	if b.stream {
 		for len(data) > 0 {
 			i := bytes.IndexByte(data, '\n')
@@ -98,7 +105,19 @@ func (b *usageBody) Read(p []byte) (int, error) {
 	if err == io.EOF {
 		b.record()
 	}
+	b.mu.Unlock()
 	return n, err
+}
+
+// Close records a final observation for a body that was not read to EOF (for
+// example closed after an SDK error), including a stream whose last event
+// lacked a trailing newline. A body already observed at EOF has an empty
+// buffer, so the extra record is a no-op.
+func (b *usageBody) Close() error {
+	b.mu.Lock()
+	b.record()
+	b.mu.Unlock()
+	return b.ReadCloser.Close()
 }
 
 func (b *usageBody) append(data []byte) {

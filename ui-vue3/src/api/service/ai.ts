@@ -74,9 +74,7 @@ export const aiService: ChatService<AIChatRequestContext> = {
         message,
         sessionID: sessionId,
         matchContext: context?.matchContext
-      }),
-      mode: 'cors', // 允许跨域
-      credentials: 'omit'
+      })
     })
 
     if (!response.ok) {

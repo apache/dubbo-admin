@@ -38,8 +38,8 @@ func TestAuditRecordsRetainCallIdentifiers(t *testing.T) {
 		{EventType: "interaction.start"},
 		{EventType: "model_call.end", CallID: "model-1"},
 		{EventType: "model_call.end", CallID: "model-2", Status: "error"},
-		{EventType: "tool_call.end", ToolCallID: "tool-1"},
-		{EventType: "tool_call.end", ToolCallID: "tool-2", Status: "error"},
+		{EventType: "tool_call.end", ToolCallID: conversationstore.FingerprintToolCallID("interaction", "tool-1")},
+		{EventType: "tool_call.end", ToolCallID: conversationstore.FingerprintToolCallID("interaction", "tool-2"), Status: "error"},
 	}
 	for _, event := range events {
 		event.TenantID, event.InteractionID = "tenant", "interaction"
@@ -57,6 +57,16 @@ func TestAuditRecordsRetainCallIdentifiers(t *testing.T) {
 			t.Fatalf("audit %d lost call identity: %+v", i, stored)
 		}
 		element = element.Next()
+	}
+}
+
+func TestAuditRejectsRawToolCallID(t *testing.T) {
+	s := NewMemoryStore()
+	access := security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "owner", AuthMethod: security.AuthMethodJWT})
+	ctx := security.WithAccessContext(context.Background(), access)
+	err := s.RecordAudit(ctx, conversationstore.AuditEvent{TenantID: "tenant", ToolCallID: "token=secret"})
+	if !errors.Is(err, conversationstore.ErrInvalidAuditMetadata) {
+		t.Fatalf("RecordAudit() error = %v", err)
 	}
 }
 
@@ -123,6 +133,60 @@ func TestMemoryEntityQuotaBoundsInProcessConversationState(t *testing.T) {
 	}
 	if err := store.AddHistoryToTurn(context.Background(), access, session.ID, prepared.TurnID, ai.NewUserTextMessage("over limit")); err != conversationstore.ErrResourceExhausted {
 		t.Fatalf("AddHistoryToTurn() error = %v, want ErrResourceExhausted", err)
+	}
+}
+
+func TestCleanupReclaimsDeletedSessionsFromEntityQuota(t *testing.T) {
+	quota := conversationstore.DefaultQuotaPolicy()
+	quota.MaxInMemoryEntities = 2
+	store := NewMemoryStoreWithPolicy(quota)
+	access := security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "owner", AuthMethod: security.AuthMethodStatic})
+	ctx := context.Background()
+	now := time.Now()
+	for _, id := range []string{"tombstone-1", "tombstone-2", "tombstone-3", "tombstone-4"} {
+		session := &conversationstore.Session{ID: id, TenantID: "tenant", OwnerID: "owner", Version: 1, CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}
+		if err := store.Create(ctx, access, session); err != nil {
+			t.Fatalf("Create(%q) error = %v", id, err)
+		}
+		if err := store.Delete(ctx, access, id); err != nil {
+			t.Fatalf("Delete(%q) error = %v", id, err)
+		}
+		cleaned, err := store.DeleteExpired(ctx, security.SystemAccessContext(), now.Add(time.Second))
+		if err != nil || cleaned != 1 {
+			t.Fatalf("DeleteExpired() after %q = %d, %v; want 1, nil", id, cleaned, err)
+		}
+		if len(store.cleanupJobs) != 0 {
+			t.Fatalf("cleanup jobs retained after finalizing %q: %d", id, len(store.cleanupJobs))
+		}
+	}
+}
+
+func TestCleanupReclaimsPublishedOutboxEvents(t *testing.T) {
+	store := NewMemoryStore()
+	access := security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "owner", AuthMethod: security.AuthMethodStatic})
+	ctx := context.Background()
+	now := time.Now()
+	session := &conversationstore.Session{ID: "outbox-reclaim", TenantID: "tenant", OwnerID: "owner", Version: 1, CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}
+	if err := store.Create(ctx, access, session); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Delete(ctx, access, session.ID); err != nil {
+		t.Fatal(err)
+	}
+	store.mu.Lock()
+	for id, event := range store.outbox {
+		publishedAt := now
+		event.PublishedAt = &publishedAt
+		store.outbox[id] = event
+	}
+	store.mu.Unlock()
+	if cleaned, err := store.DeleteExpired(ctx, security.SystemAccessContext(), now.Add(time.Second)); err != nil || cleaned != 1 {
+		t.Fatalf("DeleteExpired() = %d, %v; want 1, nil", cleaned, err)
+	}
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	if len(store.outbox) != 0 {
+		t.Fatalf("published outbox events retained: %d", len(store.outbox))
 	}
 }
 
@@ -230,5 +294,45 @@ func TestCleanupJobProjectsEarliestArtifactRetry(t *testing.T) {
 	wantB := conversationstore.DerivedArtifactRetryAt(failedB, 1)
 	if job := store.cleanupJobs[canonicalID]; job.NextRetryAt == nil || !job.NextRetryAt.Equal(wantB) {
 		t.Fatalf("NextRetryAt after deleting artifact-a = %v, want %v", job.NextRetryAt, wantB)
+	}
+}
+
+func TestBlockedCleanupPreservesCleanupJobFailure(t *testing.T) {
+	store := NewMemoryStore()
+	ctx := context.Background()
+	access := security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "owner", AuthMethod: security.AuthMethodStatic})
+	now := time.Now()
+	session := &conversationstore.Session{ID: "blocked-job", TenantID: "tenant", OwnerID: "owner", Version: 1, CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}
+	if err := store.Create(ctx, access, session); err != nil {
+		t.Fatal(err)
+	}
+	canonicalID := "session:" + session.ID
+	artifact := conversationstore.DerivedArtifact{ID: "blocked-job-artifact", TenantID: "tenant", CanonicalSourceID: canonicalID, Kind: "test", Locator: "test://artifact"}
+	if err := store.RegisterDerivedArtifact(ctx, security.SystemAccessContext(), artifact); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Delete(ctx, access, session.ID); err != nil {
+		t.Fatal(err)
+	}
+	// The first scan blocks on the artifact. It must leave the job's failure
+	// state to the artifact cleanup path.
+	if cleaned, err := store.DeleteExpired(ctx, security.SystemAccessContext(), now.Add(time.Second), 10); err != nil || cleaned != 0 {
+		t.Fatalf("blocked DeleteExpired() = %d, %v; want 0, nil", cleaned, err)
+	}
+	if job := store.cleanupJobs[canonicalID]; job.Attempts != 0 || job.LastErrorCode != "" {
+		t.Fatalf("blocked sweep mutated cleanup job before artifact failure: %+v", job)
+	}
+
+	failedAt := now.Add(2 * time.Second)
+	if err := store.MarkDerivedArtifactCleanupFailed(ctx, security.SystemAccessContext(), artifact.ID, "CLEANUP_FAILED", failedAt); err != nil {
+		t.Fatal(err)
+	}
+	// Still inside the artifact backoff: the scan must not overwrite the real
+	// failure code or count a retry that never ran.
+	if _, err := store.DeleteExpired(ctx, security.SystemAccessContext(), failedAt.Add(30*time.Second), 10); err != nil {
+		t.Fatal(err)
+	}
+	if job := store.cleanupJobs[canonicalID]; job.Attempts != 1 || job.LastErrorCode != "CLEANUP_FAILED" {
+		t.Fatalf("cleanup job after blocked retry = %+v, want attempts=1 code=CLEANUP_FAILED", job)
 	}
 }

@@ -64,6 +64,9 @@ func NewManagerWithPolicy(sessionStore conversationstore.SessionStore, maintenan
 }
 
 func NewManagerWithLifecycle(sessionStore conversationstore.SessionStore, maintenanceStore conversationstore.MaintenanceStore, policy security.PolicyEnforcer, lifecycle conversationstore.LifecyclePolicy) *Manager {
+	// cleanupExpiredSessions passes CleanupInterval to time.NewTicker, which
+	// panics on a non-positive duration.
+	lifecycle = lifecycle.WithDefaults()
 	cleanupCtx, cleanupCancel := context.WithCancel(context.Background())
 	m := &Manager{
 		store:         sessionStore,
@@ -193,7 +196,7 @@ func (m *Manager) cleanupExpiredSessions() {
 		case <-ticker.C:
 			deleted, next, err := m.maintenance.DeleteExpiredPage(m.cleanupCtx, security.SystemAccessContext(), time.Now(), m.cleanupCursor, m.lifecycle.CleanupBatchSize)
 			if err != nil {
-				rt.GetLogger().Error("Failed to clean expired sessions", "error", err)
+				rt.GetLogger().Error("Failed to clean expired sessions", "error_type", fmt.Sprintf("%T", err))
 				continue
 			}
 			previousCursor := m.cleanupCursor

@@ -24,11 +24,6 @@ import { aiMemoryService } from './aiMemory'
 
 const originalAdapter = aiClient.defaults.adapter
 
-function unexpiredToken(subject: string): string {
-  const payload = btoa(JSON.stringify({ sub: subject, exp: Math.floor(Date.now() / 1000) + 3600 }))
-  return `header.${payload}.signature`
-}
-
 function respond<T>(
   config: InternalAxiosRequestConfig,
   status: number,
@@ -43,44 +38,31 @@ describe('authenticated AI transport', () => {
     aiClient.defaults.adapter = originalAdapter
     accessTokenManager.setEnabled(false)
     vi.unstubAllGlobals()
+    vi.restoreAllMocks()
   })
 
-  it('attaches the same Bearer token to session and Memory requests', async () => {
-    const token = unexpiredToken('user-1')
+  it('uses the same cookie transport for session and Memory requests', async () => {
     accessTokenManager.setEnabled(true)
-    accessTokenManager.setTokenForTest(token)
     const seen: string[] = []
     aiClient.defaults.adapter = async (config) => {
-      seen.push(String(config.headers.Authorization))
+      expect(config.headers.Authorization).toBeUndefined()
+      seen.push(String(config.headers['X-AI-Cookie']))
       return respond(config, 200, { data: { session_id: 'session-1' } })
     }
 
     await aiService.createSession()
     await aiMemoryService.options()
 
-    expect(seen).toEqual([`Bearer ${token}`, `Bearer ${token}`])
+    expect(seen).toEqual(['1', '1'])
   })
 
-  it('refreshes once and retries a challenged Memory request', async () => {
-    const stale = unexpiredToken('stale')
-    const fresh = unexpiredToken('fresh')
+  it('renews the cookie once and retries a challenged Memory request', async () => {
     accessTokenManager.setEnabled(true)
-    accessTokenManager.setTokenForTest(stale)
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(
-        async () =>
-          new Response(JSON.stringify({ data: { accessToken: fresh } }), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' }
-          })
-      )
-    )
+    const refresh = vi.spyOn(accessTokenManager, 'refresh').mockResolvedValue(undefined)
     const seen: string[] = []
     aiClient.defaults.adapter = async (config) => {
-      const authorization = String(config.headers.Authorization)
-      seen.push(authorization)
-      if (authorization === `Bearer ${stale}`) {
+      seen.push(String(config.headers['X-AI-Cookie']))
+      if (seen.length === 1) {
         const response = respond(
           config,
           401,
@@ -94,6 +76,7 @@ describe('authenticated AI transport', () => {
     }
 
     await expect(aiMemoryService.options()).resolves.toEqual({ projects: [], task_types: [] })
-    expect(seen).toEqual([`Bearer ${stale}`, `Bearer ${fresh}`])
+    expect(seen).toEqual(['1', '1'])
+    expect(refresh).toHaveBeenCalledTimes(1)
   })
 })

@@ -15,101 +15,31 @@
  * limitations under the License.
  */
 
-type TokenIssuer = () => Promise<string>
-
-const REFRESH_SKEW_SECONDS = 60
+import { issueAccessToken } from '@/api/service/login'
 
 export class AccessTokenManager {
   private enabled = false
-  private token: string | undefined
-  private refreshPromise: Promise<string> | undefined
-  private generation = 0
-
-  constructor(private readonly issue: TokenIssuer) {}
-
-  setEnabled(enabled: boolean): void {
+  private pending?: Promise<void>
+  constructor(private readonly issue: () => Promise<void>) {}
+  setEnabled(enabled: boolean) {
     this.enabled = enabled
-    if (!enabled) this.clear()
   }
-
-  isEnabled(): boolean {
+  isEnabled() {
     return this.enabled
   }
-
-  async getToken(forceRefresh = false): Promise<string | undefined> {
-    if (!this.enabled) return undefined
-    if (!forceRefresh && this.token && tokenExpiresAfter(this.token, REFRESH_SKEW_SECONDS)) {
-      return this.token
+  clear() {
+    this.pending = undefined
+  }
+  refresh(): Promise<void> {
+    if (!this.pending) {
+      this.pending = this.issue().finally(() => {
+        this.pending = undefined
+      })
     }
-    if (!this.refreshPromise) {
-      const generation = this.generation
-      const refresh = this.issue()
-        .then((token) => {
-          if (!token) throw new Error('Admin returned an empty AI access token')
-          if (generation !== this.generation) {
-            throw new Error('AI access token issuance was discarded')
-          }
-          this.token = token
-          return token
-        })
-        .finally(() => {
-          if (this.refreshPromise === refresh) this.refreshPromise = undefined
-        })
-      this.refreshPromise = refresh
-    }
-    return this.refreshPromise
-  }
-
-  async refreshAfterUnauthorized(rejectedToken: string | undefined): Promise<string | undefined> {
-    if (!this.enabled) return undefined
-    if (this.token === rejectedToken) {
-      this.generation++
-      this.token = undefined
-    }
-    return this.getToken()
-  }
-
-  clear(): void {
-    this.generation++
-    this.token = undefined
-    this.refreshPromise = undefined
-  }
-
-  peek(): string | undefined {
-    return this.token
-  }
-
-  setTokenForTest(token: string): void {
-    this.token = token
+    return this.pending
   }
 }
 
-function tokenExpiresAfter(token: string, seconds: number): boolean {
-  try {
-    const payload = token.split('.')[1]
-    if (!payload) return false
-    const normalized = payload.replace(/-/g, '+').replace(/_/g, '/')
-    const padding = '='.repeat((4 - (normalized.length % 4)) % 4)
-    const claims = JSON.parse(atob(normalized + padding)) as { exp?: number }
-    return typeof claims.exp === 'number' && claims.exp > Date.now() / 1000 + seconds
-  } catch {
-    return false
-  }
-}
-
-async function issueFromAdmin(): Promise<string> {
-  const response = await fetch('/api/v1/auth/token', {
-    method: 'POST',
-    credentials: 'include'
-  })
-  if (!response.ok) {
-    throw new Error(`Unable to issue AI access token: HTTP ${response.status}`)
-  }
-  const payload = (await response.json()) as { data?: { accessToken?: string } }
-  if (!payload.data?.accessToken) {
-    throw new Error('Admin returned an empty AI access token')
-  }
-  return payload.data.accessToken
-}
-
-export const accessTokenManager = new AccessTokenManager(issueFromAdmin)
+export const accessTokenManager = new AccessTokenManager(async () => {
+  await issueAccessToken()
+})
