@@ -31,13 +31,13 @@
           @click="activeFilter = option.value"
         >
           <span>{{ option.label }}</span>
-          <span class="filter-count">{{ option.count }}</span>
+          <span class="filter-count">{{ option.count }}{{ hasMore ? '+' : '' }}</span>
         </button>
       </div>
 
       <div class="retention-hint">
         <InfoCircleOutlined class="hint-icon" />
-        <span>{{ $t('eventExpiryHint') || '过期事件不会存储' }}</span>
+        <span>{{ $t('eventExpiryHint') }}</span>
       </div>
     </header>
 
@@ -56,9 +56,17 @@
       <a-empty
         :image="Empty.PRESENTED_IMAGE_SIMPLE"
         :description="
-          events.length === 0 ? $t('eventDomain.empty') : $t('eventDomain.emptyFiltered')
+          events.length === 0
+            ? $t('eventDomain.empty')
+            : hasMore
+              ? $t('eventDomain.emptyFilteredLoaded')
+              : $t('eventDomain.emptyFiltered')
         "
-      />
+      >
+        <a-button v-if="hasMore" size="small" :loading="loadingMore" @click="tryLoadMore">
+          {{ $t('eventDomain.loadMore') }}
+        </a-button>
+      </a-empty>
     </div>
 
     <ol v-else class="timeline-list">
@@ -91,12 +99,18 @@
       </li>
     </ol>
 
-    <footer v-if="!loading && filteredEvents.length > 0" class="event-stream-footer">
+    <footer
+      v-if="!loading && (filteredEvents.length > 0 || loadingMore)"
+      class="event-stream-footer"
+    >
       <template v-if="loadingMore">
         <a-spin size="small" />
         <span>{{ $t('eventDomain.loadingMore') }}</span>
       </template>
-      <span v-else-if="!hasMore">{{ $t('eventDomain.noMore') }}</span>
+      <a-button v-else-if="hasMore" type="link" size="small" @click="tryLoadMore">
+        {{ $t('eventDomain.loadMore') }}
+      </a-button>
+      <span v-else>{{ $t('eventDomain.noMore') }}</span>
     </footer>
 
     <div ref="loadMoreTriggerRef" class="load-more-trigger" />
@@ -233,7 +247,7 @@ onBeforeUnmount(() => {
     box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
 
     .filter-count {
-      background: #e6f7f3;
+      background: color-mix(in srgb, v-bind('primaryColor') 12%, #ffffff);
       color: v-bind('primaryColor');
     }
   }

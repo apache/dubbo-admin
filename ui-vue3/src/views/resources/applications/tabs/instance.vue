@@ -270,8 +270,7 @@ const searchDomain = reactive(
 
 onMounted(() => {
   searchDomain.tableStyle = {
-    scrollX: '100',
-    scrollY: 'calc(100vh - 400px)'
+    scrollX: '100'
   }
   searchDomain.onSearch()
 })

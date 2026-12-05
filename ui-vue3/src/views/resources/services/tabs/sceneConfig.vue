@@ -16,7 +16,7 @@
 -->
 <template>
   <div class="container-services-tabs-scene-config">
-    <config-page :options="options">
+    <config-page v-model:activeIndex="activeIndex" :options="options">
       <template v-slot:form_timeout="{ current }">
         <a-form-item :label="$t('serviceDomain.timeout')" name="timeout">
           <a-input-number
@@ -48,7 +48,7 @@
           <div class="param-route">
             <a-empty
               v-if="!current.form.paramRoute || current.form.paramRoute.length === 0"
-              description="暂无参数路由配置"
+              :description="$t('serviceDomain.emptyParamRoute')"
             />
             <template v-else>
               <ParamRoute
@@ -67,7 +67,8 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import ParamRoute from './paramRoute.vue'
 import ConfigPage from '@/components/ConfigPage.vue'
 import {
@@ -84,6 +85,7 @@ import { useRoute } from 'vue-router'
 import { HTTP_STATUS } from '@/base/http/constants'
 
 const route = useRoute()
+const { t } = useI18n()
 
 const options: any = reactive({
   list: [
@@ -140,7 +142,7 @@ const options: any = reactive({
       title: 'serviceDomain.paramRoute',
       key: 'paramRoute',
       ext: {
-        title: '添加参数路由',
+        title: computed(() => t('serviceDomain.addParamRoute')),
         fun() {
           addParamRoute()
         }
@@ -339,10 +341,13 @@ const loadConfigData = async (key: string) => {
   }
 }
 
+const activeIndex = ref(0)
+
 // Watch for tab changes and load data (always reload on tab switch)
 watch(
-  () => options.current[0],
+  activeIndex,
   (newIndex: number) => {
+    options.current = [newIndex]
     const currentKey = options.list[newIndex]?.key
     if (currentKey) {
       loadConfigData(currentKey)

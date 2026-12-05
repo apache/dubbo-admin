@@ -258,7 +258,9 @@ const words: I18nType = {
     sameAreaFirst: '同区域优先',
     closed: '关闭',
     opened: '开启',
-    paramRoute: '参数路由'
+    paramRoute: '参数路由',
+    addParamRoute: '添加参数路由',
+    emptyParamRoute: '暂无参数路由配置'
   },
   servicesDomain: {
     appName: '应用名',
@@ -640,9 +642,56 @@ const words: I18nType = {
     warning: '告警',
     empty: '暂无事件记录',
     emptyFiltered: '当前筛选条件下暂无事件',
+    emptyFilteredLoaded: '已加载事件中暂无匹配记录，可继续加载后续分页',
+    loadMore: '加载更多',
     loadingMore: '加载更多事件...',
     noMore: '已显示全部事件'
   },
+  accountMenu: {
+    language: '语言',
+    themeColor: '主题色',
+    logout: '退出登录'
+  },
+  overviewDomain: {
+    infraConfig: '基础设施配置',
+    openInNewTab: '在新标签页打开',
+    releaseDistribution: '版本分布',
+    protocolDistribution: '协议分布',
+    discoveryDistribution: '服务发现类型分布',
+    copyFailed: '复制失败'
+  },
+  debugDomain: {
+    methodList: '方法列表',
+    filterMethodPlaceholder: '筛选方法名...',
+    noMatchedMethod: '无匹配方法',
+    paramsUnit: '参数',
+    targetInstance: '调用实例',
+    noAvailableInstance: '当前服务没有可调用实例',
+    selectInstancePlaceholder: '请选择真实调用实例',
+    timeout: '超时',
+    sendRequest: '发起请求',
+    requestBody: '请求体',
+    inputSchema: '入参结构',
+    formatJson: '格式化',
+    resetTemplate: '重置模板',
+    noInputParams: '无入参',
+    responseResult: '响应结果',
+    outputSchema: '出参结构',
+    statusSuccess: '成功',
+    statusFailed: '失败',
+    notInvokedYet: '尚未发起请求',
+    notInvokedHint: '在左侧编辑 JSON 请求参数后，点击右上角「发起请求」查看返回结果',
+    noOutputParams: '无出参 (void)',
+    attachmentsTitle: '传递 Attachments',
+    noMethods: '暂无方法',
+    selectMeshFirst: '请先选择注册中心',
+    noDebuggableMethods: '暂无可调试方法',
+    invalidRequestJson: '请求参数不是有效 JSON',
+    selectInstanceFirst: '请选择调用实例',
+    invokeFailed: '请求失败'
+  },
+  noData: '暂无数据',
+  add: '添加',
 
   provideService: '提供服务',
   dependentService: '依赖服务',
