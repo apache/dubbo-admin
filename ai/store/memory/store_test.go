@@ -29,9 +29,18 @@ import (
 
 	"dubbo-admin-ai/security"
 	conversationstore "dubbo-admin-ai/store"
+	storetest "dubbo-admin-ai/store/test"
 
 	"github.com/firebase/genkit/go/ai"
 )
+
+func TestMemoryStore_ExplicitMemoryQuotaRelease(t *testing.T) {
+	storetest.RunExplicitMemoryQuotaReleaseTests(t, func() conversationstore.BackendStore {
+		return NewMemoryStore()
+	}, func(t *testing.T, backend conversationstore.BackendStore, _ security.AccessContext) {
+		backend.(*MemoryStore).quota.MaxTenantBytes = 1
+	})
+}
 
 func TestAuditRecordsRetainCallIdentifiers(t *testing.T) {
 	s := NewMemoryStore()

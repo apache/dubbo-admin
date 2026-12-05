@@ -17,10 +17,14 @@ import (
 	"testing"
 	"time"
 
+	toolengine "dubbo-admin-ai/component/tools/engine"
 	"dubbo-admin-ai/schema"
+	"dubbo-admin-ai/security"
 	"dubbo-admin-ai/store"
 	gormstore "dubbo-admin-ai/store/gorm"
 	"dubbo-admin-ai/testutils"
+	"github.com/firebase/genkit/go/ai"
+	"github.com/firebase/genkit/go/genkit"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -172,5 +176,95 @@ func TestMemoryRecoveryFilteringAfterConcurrentInvalidation(t *testing.T) {
 	}
 	if len(filtered.Batches) != 0 || !filtered.Omitted {
 		t.Fatalf("invalid recovery batch was retained after Memory deletion: %+v", filtered)
+	}
+}
+
+func TestCompileReselectsAfterDeterministicMemoryInvalidation(t *testing.T) {
+	for _, previousIteration := range []bool{false, true} {
+		name := "selection"
+		if previousIteration {
+			name = "previous iteration"
+		}
+		t.Run(name, func(t *testing.T) {
+			ra, mem, _, _, _ := compilerAgentFixture(t, &providerFixture{})
+			a := testutils.TestAccess()
+			ctx := testutils.ContextWithTestAccess(context.Background())
+			r, err := mem.SaveMemory(ctx, a, store.MemoryWrite{Generation: 1, StateVersion: 1, ScopeType: "user", MemoryType: "preference", FactKey: "response.style", Value: "invalidated-selection-value"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ra.compilerSpec.ExplicitMemory.Enabled = true
+			ctx, state, err := ra.newInteraction(ctx, &schema.UserInput{Content: "current"}, "compiled")
+			if err != nil {
+				t.Fatal(err)
+			}
+			dependency := store.MemoryDependency{ID: r.ID, Version: r.Version, Generation: 1, StateVersion: 1}
+			if previousIteration {
+				state.usedMemory = []store.MemoryDependency{dependency}
+			}
+			invalidating := &invalidatingMemoryStore{ExplicitMemoryStore: mem, record: *r, invalidateAt: 1}
+			ra.memoryStore = invalidating
+			compiled, err := ra.compile(ctx, state, &interactionTrace{Session: "compiled", InteractionID: "interaction"}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(compiled.Dependencies) != 0 || len(state.usedMemory) != 0 || strings.Contains(stringMustJSON(compiled.Messages), "invalidated-selection-value") {
+				t.Fatalf("stale Memory survived reselection: %+v", compiled)
+			}
+			if invalidating.calls < 2 || !strings.Contains(strings.Join(compiled.Report.DegradationReasons, ","), "MEMORY_VERSION_CHANGED") {
+				t.Fatalf("bounded reselection not observed: calls=%d report=%+v", invalidating.calls, compiled.Report)
+			}
+		})
+	}
+}
+
+type invalidatingMemoryStore struct {
+	store.ExplicitMemoryStore
+	record       store.ExplicitMemory
+	invalidateAt int
+	calls        int
+}
+
+func (s *invalidatingMemoryStore) ValidateMemoryDependencies(ctx context.Context, a security.AccessContext, id string, deps []store.MemoryDependency) error {
+	s.calls++
+	if s.calls == s.invalidateAt {
+		if err := s.DeleteMemory(ctx, a, s.record.ID, store.MemoryMutation{Generation: s.record.Generation, StateVersion: 1, Version: s.record.Version}); err != nil {
+			return err
+		}
+		return store.ErrMemoryDependency
+	}
+	return s.ExplicitMemoryStore.ValidateMemoryDependencies(ctx, a, id, deps)
+}
+func TestLegacyHistoryToolAvailabilityFollowsMemoryMode(t *testing.T) {
+	for _, scenario := range []struct {
+		name    string
+		enabled bool
+		minimal bool
+		kept    bool
+	}{{"default off", false, false, true}, {"enabled", true, false, false}, {"minimal", true, true, true}} {
+		t.Run(scenario.name, func(t *testing.T) {
+			unused, backend, spec, g, _ := compilerAgentFixture(t, &providerFixture{})
+			unused.Stop()
+			spec.ExplicitMemory.Enabled = scenario.enabled
+			if scenario.minimal {
+				spec.ContextCompilerMode = "minimal"
+			}
+			legacy := genkit.DefineTool(g, toolengine.GetAllMemoryTool, "Legacy history", func(ctx *ai.ToolContext, input struct{}) (string, error) { return "[]", nil })
+			ra, err := NewReActAgentWithStore(g, backend, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{legacy})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, state, err := ra.newInteraction(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "current"}, "compiled")
+			if err != nil {
+				t.Fatal(err)
+			}
+			compiled, err := ra.compile(ctx, state, &interactionTrace{Session: "compiled", InteractionID: "interaction"}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kept := len(compiled.Tools) == 1; kept != scenario.kept {
+				t.Fatalf("legacy tool kept = %t, want %t: %+v", kept, scenario.kept, compiled.Tools)
+			}
+		})
 	}
 }

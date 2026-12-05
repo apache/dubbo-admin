@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"dubbo-admin-ai/security"
 	"dubbo-admin-ai/store"
 	gormstore "dubbo-admin-ai/store/gorm"
 	storetest "dubbo-admin-ai/store/test"
@@ -30,6 +31,40 @@ import (
 
 func TestExplicitMemoryContract(t *testing.T) {
 	storetest.RunExplicitMemoryContractTests(t, func() store.BackendStore { return newSQLiteStore(t, filepath.Join(t.TempDir(), "memory.db"), 20) })
+}
+
+func TestExplicitMemoryQuotaRelease(t *testing.T) {
+	storetest.RunExplicitMemoryQuotaReleaseTests(t, func() store.BackendStore {
+		return newSQLiteStore(t, filepath.Join(t.TempDir(), "memory-quota-release.db"), 20)
+	}, func(t *testing.T, backend store.BackendStore, a security.AccessContext) {
+		s := backend.(*gormstore.GormStore)
+		if err := s.DB().Model(&gormstore.TenantUsageModel{}).Where("tenant_id = ?", a.Subject.TenantID).Update("stored_bytes", int64(1)<<62).Error; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestExplicitMemoryDeleteClampsAccountingUnderflow(t *testing.T) {
+	s := newSQLiteStore(t, filepath.Join(t.TempDir(), "memory-underflow.db"), 20)
+	ctx := context.Background()
+	a := testutils.TestAccess()
+	r, err := s.SaveMemory(ctx, a, store.MemoryWrite{Generation: 1, StateVersion: 1, ScopeType: "user", MemoryType: "preference", FactKey: "response.language", Value: "Chinese"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Model(&gormstore.TenantUsageModel{}).Where("tenant_id = ?", a.Subject.TenantID).Update("stored_bytes", 0).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteMemory(ctx, a, r.ID, store.MemoryMutation{Generation: 1, StateVersion: 1, Version: r.Version}); err != nil {
+		t.Fatal(err)
+	}
+	var usage gormstore.TenantUsageModel
+	if err := s.DB().Where("tenant_id = ?", a.Subject.TenantID).First(&usage).Error; err != nil {
+		t.Fatal(err)
+	}
+	if usage.StoredBytes != 0 {
+		t.Fatalf("tenant stored_bytes = %d, want 0", usage.StoredBytes)
+	}
 }
 
 func TestDisableMemoryWhenTenantQuotaIsFull(t *testing.T) {
