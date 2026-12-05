@@ -60,18 +60,34 @@ func (ra *ReActAgent) filterMemoryHistory(ctx context.Context, state *interactio
 	if ra.memoryStore == nil {
 		return turns, nil
 	}
-	groups := make([][]store.MemoryDependency, len(turns))
+	groups := make([][]store.MemoryDependency, 0, len(turns))
+	turnGroups := make([]int, len(turns))
+	batchGroups := make([][]int, len(turns))
 	for i := range turns {
-		groups[i] = turns[i].Dependencies
+		turnGroups[i] = len(groups)
+		groups = append(groups, turns[i].Dependencies)
+		batchGroups[i] = make([]int, len(turns[i].Batches))
+		for j := range turns[i].Batches {
+			batchGroups[i][j] = len(groups)
+			groups = append(groups, turns[i].Batches[j].Dependencies)
+		}
 	}
 	valid, err := ra.memoryStore.ValidateMemoryDependencyGroups(ctx, state.access, id, groups)
 	if err != nil {
 		return nil, err
 	}
 	for i := range turns {
-		if !valid[i] {
+		if !valid[turnGroups[i]] {
 			turns[i] = store.FilterDependentTurn(turns[i])
+			continue
 		}
+		kept := make([]store.ToolBatch, 0, len(turns[i].Batches))
+		for j, batch := range turns[i].Batches {
+			if valid[batchGroups[i][j]] {
+				kept = append(kept, batch)
+			}
+		}
+		turns[i].Batches = kept
 	}
 	return turns, nil
 }

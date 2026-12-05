@@ -175,8 +175,11 @@ Only Memory actually selected within the final budget contributes direct
 dependencies. Selected summaries and historical answers propagate their own
 dependencies, including through tool batches and released-attempt recovery.
 ReAct accumulates dependencies across calls and records them on the Turn before
-Provider dispatch. The compiler revalidates just before dispatch, with one bounded
-reselection when state changes. Repeated invalidation fails explicitly. No database
+Provider dispatch. Active-turn tool batches also carry their own dependencies;
+invalid batches are removed from temporary history views without rewriting the
+canonical ledger, while independent batches remain eligible for selection. The
+compiler merges selected batch dependencies into the final provenance check and
+revalidates just before dispatch, with one bounded reselection when state changes. Repeated invalidation fails explicitly. No database
 transaction is held across Provider IO; already sent input cannot be recalled.
 Answers finishing after a mutation keep their original dependencies.
 

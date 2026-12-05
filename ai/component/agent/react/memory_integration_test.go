@@ -218,6 +218,43 @@ func TestCompileReselectsAfterDeterministicMemoryInvalidation(t *testing.T) {
 	}
 }
 
+func TestRunIterationFiltersInvalidatedActiveToolBatch(t *testing.T) {
+	const value = "invalidated-turn-memory-value"
+	provider := &providerFixture{first: `{"role":"assistant","tool_calls":[{"id":"memory-derived-call","type":"function","function":{"name":"lookup","arguments":"{\"name\":\"invalidated-turn-memory-value\"}"}}]}`}
+	ra, mem, _, _, _ := compilerAgentFixture(t, provider)
+	a := testutils.TestAccess()
+	ctx := testutils.ContextWithTestAccess(context.Background())
+	r, err := mem.SaveMemory(ctx, a, store.MemoryWrite{Generation: 1, StateVersion: 1, ScopeType: "user", MemoryType: "preference", FactKey: "response.style", Value: value})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ra.compilerSpec.ExplicitMemory.Enabled = true
+	invalidating := &invalidatingMemoryStore{ExplicitMemoryStore: mem, record: *r, invalidateAt: 5}
+	ra.memoryStore = invalidating
+	turn := runCompiledInteraction(t, ra, mem, "active-batch-invalidation")
+	provider.mu.Lock()
+	requests := append([]map[string]any(nil), provider.requests...)
+	provider.mu.Unlock()
+	if len(requests) != 2 {
+		t.Fatalf("provider requests = %d, want 2", len(requests))
+	}
+	first, _ := json.Marshal(requests[0])
+	second, _ := json.Marshal(requests[1])
+	if !strings.Contains(string(first), value) {
+		t.Fatal("fixture did not select Memory before invalidation")
+	}
+	if strings.Contains(string(second), value) {
+		t.Fatalf("invalidated active tool evidence reached Provider: %s", second)
+	}
+	if invalidating.calls < 7 {
+		t.Fatalf("runIteration revalidation branch not exercised: calls=%d", invalidating.calls)
+	}
+	batches, err := mem.ToolBatches(context.Background(), a, "compiled", turn, 16)
+	if err != nil || len(batches) != 1 || len(batches[0].Dependencies) != 1 || !strings.Contains(string(batches[0].Calls[0].Output), value) {
+		t.Fatalf("canonical tool batch was rewritten: %+v, %v", batches, err)
+	}
+}
+
 type invalidatingMemoryStore struct {
 	store.ExplicitMemoryStore
 	record       store.ExplicitMemory
