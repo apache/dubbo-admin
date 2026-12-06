@@ -335,23 +335,23 @@ func (ra *ReActAgent) Interact(parent context.Context, input *schema.UserInput, 
 					chans.ErrorChan <- interactionErr
 					return
 				}
-				// Closing the turn only finalizes it in the store. The answer was
-				// already produced and queued on UserRespChan, so a failure here
-				// is bookkeeping, not a lost answer.
-				//
-				// It is not reported on ErrorChan: the SSE consumer selects over
-				// both channels and Go picks a ready case at random, so the error
+				// The answer was already produced and queued on UserRespChan, so
+				// this failure is bookkeeping, not a lost answer. It is not
+				// reported on ErrorChan: the SSE consumer selects over both
+				// channels and Go picks a ready case at random, so the error
 				// could pre-empt the queued answer and the user would see the
 				// failure instead of the reply they already got.
 				//
-				// The turn is deliberately left open rather than aborted. Aborting
-				// deletes what was written - the gorm store deletes the messages
-				// and the turn row - and this interaction succeeded, so there is
-				// nothing to roll back. An open turn does not count towards the
-				// session limit; it stays out of the next question's context
-				// window, while a deleted turn costs the conversation itself.
-				rt.GetLogger().Error("react: failed to close turn",
+				// The turn is aborted by the deferred cleanup, and that is
+				// deliberate. A session allows one active turn at a time -
+				// BeginTurn returns ErrSessionBusy while one is open - so a turn
+				// that is never closed would lock the session for good and
+				// every later question in it would fail. Aborting gives up this
+				// turn's history (the gorm store deletes its messages), but the
+				// session stays usable and the answer still reaches the user.
+				rt.GetLogger().Error("react: failed to close turn, aborting the turn to keep the session usable",
 					"session_id", sessionID, "turn_id", state.turnID, "error_type", hooks.ErrorType(completeErr))
+				return
 			}
 			completed = true
 		} else if history, ok := ctx.Value(memory.ChatHistoryKey).(*memory.HistoryMemory); ok {

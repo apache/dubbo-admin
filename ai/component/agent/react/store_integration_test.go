@@ -595,12 +595,12 @@ func TestFinalAnswerIsDeliveredWhenPersistenceFails(t *testing.T) {
 	}
 }
 
-// Closing the turn is bookkeeping on top of a turn whose content is already
-// written. When the close fails the interaction still succeeded: the answer
-// was produced and streamed, and the content stays in the store instead of
-// being aborted away. The turn was never closed, so it is not part of the
-// next question's context window - but the conversation is not deleted either.
-func TestTurnCloseFailureKeepsTheConversationAndDoesNotFailTheInteraction(t *testing.T) {
+// A failed turn close must not lock the session. A session allows one active
+// turn at a time - BeginTurn returns ErrSessionBusy while one is open - so a
+// turn that is never closed would make every later question in that session
+// fail. The turn is therefore aborted, which costs this turn's history, but
+// the answer still reaches the user and the next question still works.
+func TestTurnCloseFailureDoesNotLockTheSession(t *testing.T) {
 	base := memorystore.NewMemoryStore(4)
 	createAgentSession(t, base, "turn-close-failure-session")
 	store := &failingTurnCloseStore{Store: base, err: errors.New("injected turn close failure")}
@@ -623,16 +623,19 @@ func TestTurnCloseFailureKeepsTheConversationAndDoesNotFailTheInteraction(t *tes
 	if !strings.Contains(text, "answer that must reach the user") {
 		t.Fatalf("streamed text = %q, want the final answer", text)
 	}
-	// The content has to survive. Aborting the turn would have deleted it.
-	messages, err := base.AllMemory(context.Background(), testutils.TestAccess(), "turn-close-failure-session")
+
+	// The session has to stay usable. If the failed turn were left open, this
+	// second question would come back with ErrSessionBusy.
+	second := &scriptPrompt{resps: []*ai.ModelResponse{textResp("second answer")}}
+	ra.actPrompt = second
+	ra.answerPrompt = second
+	channels = ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "second question"}, "turn-close-failure-session")
+	text, err = collectInteraction(t, channels)
 	if err != nil {
-		t.Fatalf("AllMemory() error = %v", err)
+		t.Fatalf("the second question failed after a failed turn close: %v", err)
 	}
-	joined := strings.Join(messageTextList(messages), "\n")
-	for _, want := range []string{"hello", "answer that must reach the user"} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("the conversation was aborted, %q is missing from %q", want, joined)
-		}
+	if !strings.Contains(text, "second answer") {
+		t.Fatalf("streamed text = %q, want the second answer", text)
 	}
 }
 
