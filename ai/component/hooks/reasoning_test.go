@@ -374,3 +374,15 @@ func reasoningSpanAttribute(t *testing.T, attrs []attribute.KeyValue, key string
 	t.Fatalf("attribute %s not found in %v", key, attrs)
 	return ""
 }
+
+func TestTruncatedReasoningStringStaysWithinItsBudget(t *testing.T) {
+	// The ellipsis counts towards the budget, so a truncated string does not
+	// exceed the limit by the size of the ellipsis.
+	truncated, ok := truncateReasoningString(strings.Repeat("z", truncatedStringLimit+100))
+	if !ok {
+		t.Fatal("the string was not truncated")
+	}
+	if len(truncated) > truncatedStringLimit {
+		t.Fatalf("truncated length = %d, want at most %d", len(truncated), truncatedStringLimit)
+	}
+}

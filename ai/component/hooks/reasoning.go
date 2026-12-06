@@ -211,5 +211,7 @@ func truncateReasoningString(content string) (string, bool) {
 	if len(content) <= truncatedStringLimit {
 		return content, false
 	}
-	return strings.ToValidUTF8(content[:truncatedStringLimit], "") + "…", true
+	// The ellipsis counts towards the budget, so the result stays within
+	// truncatedStringLimit instead of exceeding it by up to three bytes.
+	return truncateToBudget(content, truncatedStringLimit), true
 }

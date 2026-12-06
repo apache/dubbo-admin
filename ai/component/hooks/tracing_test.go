@@ -783,3 +783,54 @@ func TestStateAttributesSanitizeToolCallIDAndModelNames(t *testing.T) {
 		}
 	}
 }
+
+func TestTruncatedContentKeepsLargeIntegersExact(t *testing.T) {
+	// A 64 bit identifier does not survive a round trip through float64:
+	// 1829374650192837465 comes back as 1829374650192837400. The captured
+	// content has to keep the original notation.
+	const traceID = "1829374650192837465"
+	document := `{"trace_id":` + traceID + `,"padding":"` + strings.Repeat("x", truncatedContentLimit+100) + `"}`
+
+	out := truncateSemanticJSON(document, "gen_ai.tool.call.result")
+	if !strings.Contains(out, traceID) {
+		t.Fatalf("the trace id was rewritten: %s", out)
+	}
+}
+
+func TestTruncatedContentKeepsItsContentWhenItDoesNotFit(t *testing.T) {
+	// A document that is not an array - here the arguments of a tool call -
+	// used to be replaced by an empty object once the per string budget was
+	// not enough. The content has to survive.
+	arguments := map[string]any{}
+	for i := 0; i < 8; i++ {
+		arguments[string(rune('a'+i))] = strings.Repeat("y", truncatedStringLimit)
+	}
+	document, err := json.Marshal(arguments)
+	if err != nil {
+		t.Fatalf("marshal() error = %v", err)
+	}
+
+	out := truncateSemanticJSON(string(document), "gen_ai.tool.call.arguments")
+	if out == "{}" || out == "[]" {
+		t.Fatalf("the content was dropped: %s", out)
+	}
+	if len(out) > truncatedContentLimit {
+		t.Fatalf("truncated length = %d, want at most %d", len(out), truncatedContentLimit)
+	}
+	if !strings.Contains(out, `"a"`) {
+		t.Fatalf("the leading key was dropped: %s", out)
+	}
+}
+
+func TestTruncatedContentKeepsStringsThatFit(t *testing.T) {
+	// A document that fits after the per string budget keeps its strings. The
+	// tighter budget is only for the documents that still do not fit, so a
+	// document that fits must not be shortened any further.
+	padding := strings.Repeat("z", truncatedStringLimit+100)
+	document := `{"padding":"` + padding + `"}`
+
+	out := truncateSemanticJSON(document, "gen_ai.tool.call.result")
+	if got := strings.Count(out, "z"); got < truncatedStringLimit/2 {
+		t.Fatalf("a document that fits was shortened to %d characters: %s", got, out)
+	}
+}

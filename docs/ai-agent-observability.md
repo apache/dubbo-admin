@@ -166,7 +166,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
 | Agent **怎么发起调用** | span 层级树：interaction → iteration → stage → model_call / tool_call |
 | **用了哪些 tools** | `gen_ai.tool.name` + span 名 `execute_tool <tool>` |
 | 工具的**入参与返回值** | `gen_ai.tool.call.arguments` / `gen_ai.tool.call.result`（需开 `capture_content`） |
-| **思考过程** | `gen_ai.output.messages` 里的 `type: "reasoning"` part（需开 `capture_reasoning`） |
+| **思考过程** | `gen_ai.output.messages` 里的 `type: "reasoning"` part（需开 `capture_reasoning`；但 `capture_content` 被锁成 `none` 期间不会有内容，见第 7 节「内容不采集」） |
 | **输入输出** | `gen_ai.input.messages` / `gen_ai.output.messages`（需开 `capture_content`） |
 | **哪里失败了、为什么** | span 状态 + `error.type` + `gen_ai.client.operation.exception` 事件的 `exception.type` / `exception.message` |
 | **模型与 token / 成本** | `gen_ai.request.model` + `gen_ai.usage.*`（成本由后端按价格表算） |

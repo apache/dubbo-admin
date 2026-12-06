@@ -46,6 +46,10 @@ const (
 	// hold, so the reasoning content and the rest of the document would be
 	// truncated by different amounts for the same nominal limit.
 	truncatedStringLimit = 512
+
+	// truncationEllipsis marks a cut string. It counts towards the budget of
+	// the string it replaces, so a truncated string stays within its limit.
+	truncationEllipsis = "…"
 )
 
 // AgentName is the human-readable name of the Dubbo Admin SRE agent. The GenAI
@@ -382,9 +386,14 @@ func contentAttributes(state State, policy string, input bool) []attribute.KeyVa
 }
 
 func truncateSemanticJSON(text, key string) string {
+	// The numbers keep their original notation. A 64 bit identifier - a
+	// snowflake, a trace ID - does not survive a round trip through float64:
+	// 1829374650192837465 comes back as 1829374650192837400.
+	decoder := json.NewDecoder(strings.NewReader(text))
+	decoder.UseNumber()
 	var value any
-	if err := json.Unmarshal([]byte(text), &value); err != nil {
-		return strconv.Quote(strings.ToValidUTF8(text[:truncatedContentLimit], "") + "…")
+	if err := decoder.Decode(&value); err != nil {
+		return strconv.Quote(truncateToBudget(text, truncatedContentLimit))
 	}
 	value = truncateJSONStrings(value, truncatedStringLimit)
 	// The strings are shortened first, because a long prompt is usually one
@@ -407,10 +416,36 @@ func truncateSemanticJSON(text, key string) string {
 	if err == nil && len(encoded) <= truncatedContentLimit {
 		return string(encoded)
 	}
+	// The document still does not fit: the outermost value is not an array, or
+	// a single element is left, and the per string budget was not enough on
+	// its own. Shorten the strings further and try again, so the content
+	// survives instead of being replaced by an empty document that a backend
+	// reads as "there was nothing here".
+	for limit := truncatedStringLimit / 4; limit >= 32; limit /= 4 {
+		value = truncateJSONStrings(value, limit)
+		encoded, err := json.Marshal(value)
+		if err != nil || len(encoded) <= truncatedContentLimit {
+			return string(encoded)
+		}
+	}
 	if key == "gen_ai.input.messages" || key == "gen_ai.output.messages" {
 		return "[]"
 	}
 	return "{}"
+}
+
+// truncateToBudget cuts content to at most limit bytes and marks the cut with
+// an ellipsis. The ellipsis counts towards the budget, so the result never
+// exceeds the limit it was given.
+func truncateToBudget(content string, limit int) string {
+	if len(content) <= limit {
+		return content
+	}
+	cut := limit - len(truncationEllipsis)
+	if cut < 0 {
+		cut = 0
+	}
+	return strings.ToValidUTF8(content[:cut], "") + truncationEllipsis
 }
 
 func truncateJSONStrings(value any, limit int) any {
@@ -419,7 +454,7 @@ func truncateJSONStrings(value any, limit int) any {
 		if len(typed) <= limit {
 			return typed
 		}
-		return strings.ToValidUTF8(typed[:limit], "") + "…"
+		return truncateToBudget(typed, limit)
 	case []any:
 		for i := range typed {
 			typed[i] = truncateJSONStrings(typed[i], limit)

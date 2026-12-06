@@ -186,6 +186,15 @@ func (c *Component) Init(rt *runtime.Runtime) error {
 }
 
 func (c *Component) initTracing(rt *runtime.Runtime, spec TracingSpec) error {
+	// The content capture is fixed to none, so no content reaches the spans and
+	// the reasoning policy has nothing to filter. The configuration is
+	// accepted, because the reasoning policy is a separate axis, but it has no
+	// effect until the content capture is unlocked. Say so at startup instead
+	// of letting the operator believe the reasoning is being captured.
+	if spec.CaptureContent == CaptureNone && spec.captureReasoningPolicy() != CaptureNone {
+		rt.GetLogger().Warn("tracing capture_reasoning has no effect while capture_content is none",
+			"capture_reasoning", spec.captureReasoningPolicy(), "capture_content", spec.CaptureContent)
+	}
 	exporter, err := newTraceExporter(rt.GetContext(), spec.exportProtocol())
 	if err != nil {
 		return fmt.Errorf("create OTLP trace exporter: %w", err)
