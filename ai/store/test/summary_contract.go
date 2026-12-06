@@ -451,16 +451,33 @@ func runSummaryToolSensitivityContractTests(t *testing.T, newStore func() store.
 			if err != nil {
 				t.Fatal(err)
 			}
-			snap, err := s.(store.SummaryStore).OpenHistorySnapshot(ctx, a, "summary-tool-sensitive", active.TurnID, 0)
+			backend := s.(store.SummaryStore)
+			snap, err := backend.OpenHistorySnapshot(ctx, a, "summary-tool-sensitive", active.TurnID, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
-			evidence, err := s.(store.SummaryStore).ReadSummaryBatch(ctx, a, store.SummaryReadRequest{Snapshot: snap, MaxBytes: store.MaxSummaryFragmentBytes})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !strings.Contains(evidence.Text, "Sensitive canonical record excluded") || strings.Contains(evidence.Text, "summary-fixture-secret") || strings.Contains(evidence.Text, "BEGIN PRIVATE KEY") {
-				t.Fatalf("sensitive tool record was not excluded: %s", evidence.Text)
+			for read := range 2 {
+				evidence, err := backend.ReadSummaryBatch(ctx, a, store.SummaryReadRequest{Snapshot: snap, MaxBytes: store.MaxSummaryFragmentBytes})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(evidence.Text, "Sensitive canonical record excluded") || strings.Contains(evidence.Text, "summary-fixture-secret") || strings.Contains(evidence.Text, "BEGIN PRIVATE KEY") {
+					t.Fatalf("sensitive tool record was not excluded: %s", evidence.Text)
+				}
+				if !strings.HasPrefix(evidence.Source, "tool_uncertain:turn:") || strings.Contains(evidence.Text, "[tool_success:") {
+					t.Fatalf("read %d retained successful provenance for a sensitive record: %s", read, evidence.Text)
+				}
+				for _, promotion := range []struct {
+					name    string
+					payload store.SummaryPayload
+				}{
+					{name: "confirmed fact", payload: store.SummaryPayload{ConfirmedFacts: []store.SummaryStatement{{Text: "lookup succeeded", Sources: []string{evidence.Source}, Basis: "tool_evidence"}}}},
+					{name: "completed action", payload: store.SummaryPayload{CompletedActions: []store.SummaryStatement{{Text: "lookup succeeded", Sources: []string{evidence.Source}}}}},
+				} {
+					if err := store.ValidateSummaryPayload(promotion.payload, evidence.Sources); !errors.Is(err, store.ErrContextConflict) {
+						t.Fatalf("read %d allowed %s from sensitive provenance: %v", read, promotion.name, err)
+					}
+				}
 			}
 		})
 	}

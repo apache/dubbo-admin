@@ -60,9 +60,10 @@ Turns without canonical batches retain their original record order. Large tool
 results are structurally limited before fragmenting the temporary evidence view; canonical protocol records remain
 complete. Large GORM messages are read with binary `SUBSTR` byte bounds. Records
 are inspected with bounded reads before emitting their first fragment; sensitive
-records become explicit omission evidence. Tool batches are inspected on the
-original canonical payload before sanitization or structural truncation, never on
-the derived evidence view. Completed inspection metadata is bound
+records become explicit omission evidence. Sensitive tool records use uncertain
+provenance and cannot support confirmed facts or completed actions. Tool batches
+are inspected on the original canonical payload before sanitization or structural
+truncation, never on the derived evidence view. Completed inspection metadata is bound
 to the immutable message identity or tool ledger version, the sanitizer rules and
 the evidence transformation version. GORM saves it on the canonical row; Memory
 keeps it in a Session-scoped record map. Subsequent fragments and commit validation

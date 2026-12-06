@@ -186,8 +186,10 @@ func (m *MemoryStore) readSummaryBatchLocked(ctx context.Context, a security.Acc
 		var b, inspection []byte
 		var err error
 		version := uint64(1)
+		tool := false
 		key := fmt.Sprintf("message:%d:%d", entry.TurnID, index)
 		if batch, ok := records[index].(store.ToolBatch); ok {
+			tool = true
 			version = batch.Version
 			key = "batch:" + batch.ID
 			inspection, err = json.Marshal(batch)
@@ -229,6 +231,9 @@ func (m *MemoryStore) readSummaryBatchLocked(ctx context.Context, a security.Acc
 				m.summaryChecks[entry.SessionID] = map[string]store.SummaryInspection{}
 			}
 			m.summaryChecks[entry.SessionID][key] = check
+		}
+		if tool && check.Sensitive {
+			classes[index] = "tool_uncertain"
 		}
 		return store.ReadInspectedSummaryFragment(check, version, offset, limit, read)
 	}, func(index int) string { return classes[order[index]] })

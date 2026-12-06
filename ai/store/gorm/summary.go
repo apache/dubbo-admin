@@ -264,7 +264,11 @@ func (s *GormStore) readSummaryBatch(tx *gorm.DB, a security.AccessContext, req 
 			}
 			check = store.SummaryInspection{Rule: r.SummaryCheckedRule, Version: r.SummaryCheckedVersion, Sensitive: r.SummarySensitive}
 			query = tx.Model(&ToolBatchModel{}).Where("id = ? AND session_id = ? AND version = ?", r.ID, row.SessionID, r.Version).Session(&gorm.Session{})
-			return s.readInspectedFragment(tx, req.Snapshot.TenantID, row.SessionID, query, check, r.Version, true, offset, limit, inspectRead, read)
+			text, total, err := s.readInspectedFragment(tx, req.Snapshot.TenantID, row.SessionID, query, &check, r.Version, true, offset, limit, inspectRead, read)
+			if check.Sensitive {
+				classes[index] = "tool_uncertain"
+			}
+			return text, total, err
 		}
 		// SUBSTR is applied to a binary payload: offsets and limits are bytes on
 		// SQLite/MySQL/PostgreSQL, including multibyte and very large messages.
@@ -280,7 +284,7 @@ func (s *GormStore) readSummaryBatch(tx *gorm.DB, a security.AccessContext, req 
 			}
 			return string(payload), total, nil
 		}
-		return s.readInspectedFragment(tx, req.Snapshot.TenantID, row.SessionID, query, check, 1, false, offset, limit, read, read)
+		return s.readInspectedFragment(tx, req.Snapshot.TenantID, row.SessionID, query, &check, 1, false, offset, limit, read, read)
 	}, func(index int) string {
 		index = order[index]
 		if index < len(messages) {
@@ -293,11 +297,11 @@ func (s *GormStore) readSummaryBatch(tx *gorm.DB, a security.AccessContext, req 
 	})
 }
 
-func (s *GormStore) readInspectedFragment(tx *gorm.DB, tenant, id string, query *gorm.DB, check store.SummaryInspection, version uint64, tool bool, offset, limit int, inspectRead, read func(int, int) (string, int, error)) (string, int, error) {
+func (s *GormStore) readInspectedFragment(tx *gorm.DB, tenant, id string, query *gorm.DB, check *store.SummaryInspection, version uint64, tool bool, offset, limit int, inspectRead, read func(int, int) (string, int, error)) (string, int, error) {
 	if !check.Valid(version) {
 		oldRule := check.Rule
 		var err error
-		check, err = store.InspectSummaryRecord(version, inspectRead)
+		*check, err = store.InspectSummaryRecord(version, inspectRead)
 		if err != nil {
 			return "", 0, err
 		}
@@ -318,7 +322,7 @@ func (s *GormStore) readInspectedFragment(tx *gorm.DB, tenant, id string, query 
 			return "", 0, store.ErrContextConflict
 		}
 	}
-	return store.ReadInspectedSummaryFragment(check, version, offset, limit, read)
+	return store.ReadInspectedSummaryFragment(*check, version, offset, limit, read)
 }
 
 func (s *GormStore) ReadSummaryBatch(ctx context.Context, a security.AccessContext, req store.SummaryReadRequest) (store.SummaryBatch, error) {
