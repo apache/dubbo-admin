@@ -1,3 +1,18 @@
+// Licensed to the Apache Software Foundation (ASF) under one or more
+// contributor license agreements.  See the NOTICE file distributed with
+// this work for additional information regarding copyright ownership.
+// The ASF licenses this file to You under the Apache License, Version 2.0
+// (the "License"); you may not use this file except in compliance with
+// the License.  You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package react
 
 import (
@@ -398,14 +413,18 @@ func setPersistenceTimeout(t *testing.T, timeout time.Duration) {
 // collectInteraction drains an interaction until it finishes, returning the
 // streamed text and the first non-nil error. Channels stay open after Done so
 // the post-done drain cannot miss a buffered event.
-func collectInteraction(t *testing.T, channels *agent.Channels) (string, error) {
+func collectInteraction(t *testing.T, channels *agent.Channels) (string, *schema.Observation, error) {
 	t.Helper()
 	var text strings.Builder
+	var final *schema.Observation
 	var interactionErr error
 	timeout := time.After(10 * time.Second)
 	for {
 		select {
 		case feedback := <-channels.UserRespChan:
+			if feedback.IsFinal() {
+				final, _ = feedback.Final().(*schema.Observation)
+			}
 			text.WriteString(feedback.Text())
 		case err := <-channels.ErrorChan:
 			if err != nil && interactionErr == nil {
@@ -417,19 +436,103 @@ func collectInteraction(t *testing.T, channels *agent.Channels) (string, error) 
 				case feedback := <-channels.UserRespChan:
 					text.WriteString(feedback.Text())
 				default:
-					return text.String(), interactionErr
+					return text.String(), final, interactionErr
 				}
 			}
 		case <-timeout:
 			t.Fatal("interaction did not finish")
-			return text.String(), interactionErr
+			return text.String(), final, interactionErr
+		}
+	}
+}
+
+func TestInteractKeepsAnswerVisibleWhenFinalAnswerWriteFails(t *testing.T) {
+	ctx := testutils.ContextWithTestAccess(context.Background())
+	baseStore := memorystore.NewMemoryStore(10)
+	createAgentSession(t, baseStore, "final-answer-failure-session")
+	// Call 1 persists the user message; call 2 is the final answer.
+	store := &failingMessageStore{Store: baseStore, failOn: 2}
+	script := &scriptPrompt{resps: []*ai.ModelResponse{textResp("answer survives storage failure"), textResp("next answer")}}
+	ra := &ReActAgent{
+		registry:           genkit.Init(ctx),
+		messageStore:       store,
+		actPrompt:          script,
+		answerPrompt:       script,
+		maxIterations:      1,
+		contextWindowTurns: 5,
+	}
+
+	channels := ra.Interact(ctx, &schema.UserInput{Content: "hello"}, "final-answer-failure-session")
+	text, final, err := collectInteraction(t, channels)
+	if err != nil {
+		t.Fatalf("interaction surfaced the degraded persistence failure: %v", err)
+	}
+	if !strings.Contains(text, "answer survives storage failure") || final == nil || final.DegradationReason != schema.DegradationReasonPersistenceUnavailable {
+		t.Fatalf("streamed text = %q, final = %+v", text, final)
+	}
+
+	messages, err := baseStore.AllMemory(context.Background(), testutils.TestAccess(), "final-answer-failure-session")
+	if err != nil {
+		t.Fatalf("AllMemory() error = %v", err)
+	}
+	if len(messages) != 0 {
+		t.Fatalf("partial Turn was retained after the final answer write failed: %#v", messages)
+	}
+
+	channels = ra.Interact(ctx, &schema.UserInput{Content: "next question"}, "final-answer-failure-session")
+	text, final, err = collectInteraction(t, channels)
+	if err != nil || !strings.Contains(text, "next answer") || final == nil || final.Degraded {
+		t.Fatalf("next interaction = %q, %+v, %v", text, final, err)
+	}
+	messages, err = baseStore.AllMemory(context.Background(), testutils.TestAccess(), "final-answer-failure-session")
+	if err != nil || len(messages) != 2 || messages[0].Role != ai.RoleUser || messages[1].Role != ai.RoleModel {
+		t.Fatalf("next Turn history = %#v, %v", messages, err)
+	}
+}
+
+func TestPreparedInteractionRepairsFinalAnswerBeforeNextTurn(t *testing.T) {
+	ctx := testutils.ContextWithTestAccess(context.Background())
+	baseStore := memorystore.NewMemoryStore(10)
+	createAgentSession(t, baseStore, "prepared-answer-repair-session")
+	store := &failingMessageStore{Store: baseStore, failOn: 2}
+	script := &scriptPrompt{resps: []*ai.ModelResponse{textResp("repaired answer"), textResp("next answer")}}
+	ra := &ReActAgent{registry: genkit.Init(ctx), messageStore: store, actPrompt: script, answerPrompt: script, maxIterations: 1, contextWindowTurns: 5}
+	prepared, err := baseStore.PrepareInteraction(ctx, testutils.TestAccess(), "prepared-answer-repair-session", "first", "first", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	channels := ra.Interact(conversationstore.WithPreparedInteraction(ctx, prepared), &schema.UserInput{Content: "hello"}, "prepared-answer-repair-session")
+	text, final, err := collectInteraction(t, channels)
+	if err != nil || !strings.Contains(text, "repaired answer") || final == nil || !final.Degraded {
+		t.Fatalf("repaired interaction = %q, %+v, %v", text, final, err)
+	}
+	messages, err := baseStore.AllMemory(context.Background(), testutils.TestAccess(), "prepared-answer-repair-session")
+	if err != nil || len(messages) != 2 || messages[0].Role != ai.RoleUser || messages[1].Role != ai.RoleModel || messages[1].Text() != "repaired answer" {
+		t.Fatalf("repaired history = %#v, %v", messages, err)
+	}
+
+	next, err := baseStore.PrepareInteraction(ctx, testutils.TestAccess(), "prepared-answer-repair-session", "second", "second", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	channels = ra.Interact(conversationstore.WithPreparedInteraction(ctx, next), &schema.UserInput{Content: "next question"}, "prepared-answer-repair-session")
+	_, _, err = collectInteraction(t, channels)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(script.messages) != 2 || len(script.messages[1]) != 3 {
+		t.Fatalf("next model input = %#v", script.messages)
+	}
+	for i, role := range []ai.Role{ai.RoleUser, ai.RoleModel, ai.RoleUser} {
+		if script.messages[1][i].Role != role {
+			t.Fatalf("next model roles = %#v", script.messages[1])
 		}
 	}
 }
 
 func TestInteractionLongerThanPersistenceBudgetStillPersists(t *testing.T) {
 	// The interaction outlives its write budget; each write must still receive
-	// a fresh budget instead of inheriting one created at interaction start.
+	// a fresh budget instead of inheriting the expired interaction lease.
 	setPersistenceTimeout(t, 50*time.Millisecond)
 
 	ctx := testutils.ContextWithTestAccess(context.Background())
@@ -461,7 +564,7 @@ func TestInteractionLongerThanPersistenceBudgetStillPersists(t *testing.T) {
 	}
 
 	channels := ra.Interact(ctx, &schema.UserInput{Content: "hello"}, "long-interaction-session")
-	text, err := collectInteraction(t, channels)
+	text, _, err := collectInteraction(t, channels)
 	if err != nil {
 		t.Fatalf("interaction failed after outliving the write budget: %v", err)
 	}

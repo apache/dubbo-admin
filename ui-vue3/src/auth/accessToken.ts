@@ -27,6 +27,9 @@ export class AccessTokenManager {
   isEnabled() {
     return this.enabled
   }
+  clear() {
+    this.pending = undefined
+  }
   refresh(): Promise<void> {
     if (!this.pending) {
       this.pending = this.issue().finally(() => {

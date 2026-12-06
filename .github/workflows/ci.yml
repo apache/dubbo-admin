@@ -19,9 +19,11 @@ on:
   push:
     branches:
       - develop
+      - ai
   pull_request:
     branches:
       - develop
+      - ai
 
 jobs:
   license-check:
@@ -55,14 +57,16 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '18'
-          cache: 'yarn'
+          node-version: "18"
+          cache: "yarn"
           cache-dependency-path: ui-vue3/yarn.lock
-      - name: Build Frontend (Vue3)
+      - name: Test and Build Frontend (Vue3)
         working-directory: ui-vue3
         run: |
           yarn install --frozen-lockfile
-          yarn build
+          yarn test
+          yarn prettier-check
+          yarn vite build
       - name: Copy Dist Directory
         run: cp -r ui-vue3/dist/ app/dubbo-ui/
       - name: Setup Go ${{ matrix.go_version }}
@@ -74,7 +78,37 @@ jobs:
         run: make fmt && git status && [[ -z $(git status -s) ]]
       - name: Run Unit Test
         run: make test
+      - name: Run AI Module Tests
+        working-directory: ai
+        run: go test -count=1 ./...
       # TODO(marsevilspirit): add lint
       - name: Coverage
         # TODO(marsevilspirit): fix coverage
         run: bash <(curl -s https://codecov.io/bash)
+
+  ai-mvp:
+    name: AI MVP Browser Acceptance
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: github.repository == 'apache/dubbo-admin'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: ai/go.mod
+          cache-dependency-path: ai/go.sum
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "18"
+          cache: "yarn"
+          cache-dependency-path: ui-vue3/yarn.lock
+      - name: Install Frontend Dependencies
+        working-directory: ui-vue3
+        run: |
+          yarn install --frozen-lockfile
+          yarn cypress install
+      - name: Run MVP Acceptance
+        working-directory: ui-vue3
+        run: xvfb-run -a yarn test:e2e:mvp

@@ -1,9 +1,17 @@
-/*
- * Licensed to the Apache Software Foundation (ASF) under one or more
- * contributor license agreements.  See the NOTICE file distributed with
- * this work for additional information regarding copyright ownership.
- * The ASF licenses this file to You under the Apache License, Version 2.0.
- */
+// Licensed to the Apache Software Foundation (ASF) under one or more
+// contributor license agreements.  See the NOTICE file distributed with
+// this work for additional information regarding copyright ownership.
+// The ASF licenses this file to You under the Apache License, Version 2.0
+// (the "License"); you may not use this file except in compliance with
+// the License.  You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 package store
 
@@ -31,6 +39,7 @@ func DerivedArtifactRetryAt(failedAt time.Time, attempt uint32) time.Time {
 }
 
 type QuotaPolicy struct {
+	ExplicitMemory       MemoryPolicy
 	MaxSessionsPerTenant int
 	MaxTurnsPerSession   int
 	MaxEventsPerTurn     int
@@ -57,6 +66,7 @@ func DefaultQuotaPolicy() QuotaPolicy {
 // configuration requires positive values and applies defaults to omitted fields
 // before decoding; see memory.schema.json.
 func (p QuotaPolicy) WithDefaults() QuotaPolicy {
+	p.ExplicitMemory = p.ExplicitMemory.WithDefaults()
 	defaults := DefaultQuotaPolicy()
 	if p.MaxSessionsPerTenant <= 0 {
 		p.MaxSessionsPerTenant = defaults.MaxSessionsPerTenant
