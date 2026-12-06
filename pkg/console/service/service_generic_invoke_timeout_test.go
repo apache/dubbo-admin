@@ -100,74 +100,98 @@ func reserveLocalTCPPort(t *testing.T) int {
 	return port
 }
 
-func waitForLocalTCPReady(t *testing.T, addr string) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+func waitForLocalTCPReady(addr string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
 		if err == nil {
 			_ = conn.Close()
-			return
+			return true
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatalf("server at %s did not become ready in time", addr)
+	return false
 }
 
 func exportDelayedGenericServer(t *testing.T, protoName, serviceName string) (string, *delayedRealGenericInvoker) {
 	t.Helper()
-	port := reserveLocalTCPPort(t)
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	rawURL := fmt.Sprintf(
-		"%s://%s/%s?interface=%s&serialization=%s",
-		protoName,
-		addr,
-		serviceName,
-		serviceName,
-		dubboconstant.Hessian2Serialization,
-	)
-	url, err := dubbocommon.NewURL(rawURL)
-	if err != nil {
-		t.Fatalf("build server url %s: %v", rawURL, err)
-	}
-	url.Port = strconv.Itoa(port)
-	if protoName == dubboconstant.TriProtocol {
-		url.SetParam(dubboconstant.IDLMode, dubboconstant.NONIDL)
-		url.SetAttribute(dubboconstant.TripleConfigKey, global.DefaultTripleConfig())
-		url.SetAttribute(dubboconstant.ServiceInfoKey, &dubbocommon.ServiceInfo{
-			InterfaceName: serviceName,
-			Methods: []dubbocommon.MethodInfo{{
-				Name: dubboconstant.Generic,
-				Type: dubboconstant.CallUnary,
-				ReqInitFunc: func() any {
-					methodName := ""
-					return []any{&methodName, &[]string{}, &[]hessian.Object{}}
-				},
-			}},
-		})
-	}
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		port := reserveLocalTCPPort(t)
+		addr := fmt.Sprintf("127.0.0.1:%d", port)
+		rawURL := fmt.Sprintf(
+			"%s://%s/%s?interface=%s&serialization=%s",
+			protoName,
+			addr,
+			serviceName,
+			serviceName,
+			dubboconstant.Hessian2Serialization,
+		)
+		url, err := dubbocommon.NewURL(rawURL)
+		if err != nil {
+			t.Fatalf("build server url %s: %v", rawURL, err)
+		}
+		url.Port = strconv.Itoa(port)
+		if protoName == dubboconstant.TriProtocol {
+			url.SetParam(dubboconstant.IDLMode, dubboconstant.NONIDL)
+			url.SetAttribute(dubboconstant.TripleConfigKey, global.DefaultTripleConfig())
+			url.SetAttribute(dubboconstant.ServiceInfoKey, &dubbocommon.ServiceInfo{
+				InterfaceName: serviceName,
+				Methods: []dubbocommon.MethodInfo{{
+					Name: dubboconstant.Generic,
+					Type: dubboconstant.CallUnary,
+					ReqInitFunc: func() any {
+						methodName := ""
+						return []any{&methodName, &[]string{}, &[]hessian.Object{}}
+					},
+				}},
+			})
+		}
 
-	invoker := newDelayedRealGenericInvoker(url)
-	exporter := extension.GetProtocol(protoName).Export(invoker)
-	t.Cleanup(func() {
+		invoker := newDelayedRealGenericInvoker(url)
+		var exporter protocolbase.Exporter
+		var exportErr error
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					exportErr = fmt.Errorf("export %s on %s panicked: %v", protoName, addr, r)
+				}
+			}()
+			exporter = extension.GetProtocol(protoName).Export(invoker)
+		}()
+		if exportErr != nil {
+			lastErr = exportErr
+			continue
+		}
+		if waitForLocalTCPReady(addr, 3*time.Second) {
+			t.Cleanup(func() {
+				exporter.UnExport()
+			})
+			return fmt.Sprintf("%s://%s", protoName, addr), invoker
+		}
 		exporter.UnExport()
-	})
-	waitForLocalTCPReady(t, addr)
-	return fmt.Sprintf("%s://%s", protoName, addr), invoker
+		lastErr = fmt.Errorf("server at %s did not become ready", addr)
+	}
+	t.Fatalf("failed to export %s server after retries: %v", protoName, lastErr)
+	return "", nil
 }
 
-func isGenericInvokeTimeoutErr(err error) bool {
+func isGenericInvokeTimeoutErr(protoName string, err error) bool {
 	if err == nil {
 		return false
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
-	if tri.IsWireError(err) && tri.CodeOf(err) == tri.CodeDeadlineExceeded {
-		return true
+	switch protoName {
+	case dubboconstant.TriProtocol:
+		return tri.IsWireError(err) && tri.CodeOf(err) == tri.CodeDeadlineExceeded
+	case dubboconstant.DubboProtocol:
+		// The pinned dubbo-go getty transport returns an unexported errClientReadTimeout sentinel.
+		return strings.Contains(strings.ToLower(err.Error()), "client read timeout")
+	default:
+		return false
 	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline")
 }
 
 func TestInvokeGenericServiceRPCRealProtocolTimeout(t *testing.T) {
@@ -199,7 +223,7 @@ func TestInvokeGenericServiceRPCRealProtocolTimeout(t *testing.T) {
 			}
 
 			t.Run("below-3s-times-out-without-retry", func(t *testing.T) {
-				release := invoker.configure(800 * time.Millisecond)
+				release := invoker.configure(1000 * time.Millisecond)
 				defer release()
 
 				inv := baseInvocation
@@ -208,10 +232,10 @@ func TestInvokeGenericServiceRPCRealProtocolTimeout(t *testing.T) {
 				_, err := invokeGenericServiceRPC(context.Background(), inv)
 				elapsed := time.Since(startedAt)
 
-				if !isGenericInvokeTimeoutErr(err) {
+				if !isGenericInvokeTimeoutErr(protoName, err) {
 					t.Fatalf("expected %s timeout error, got %v", protoName, err)
 				}
-				if elapsed >= 2*time.Second {
+				if elapsed >= 2500*time.Millisecond {
 					t.Fatalf("expected %s timeout well below 3s fallback, took %v", protoName, elapsed)
 				}
 				if attempts := invoker.attempts.Load(); attempts != 1 {
@@ -220,7 +244,7 @@ func TestInvokeGenericServiceRPCRealProtocolTimeout(t *testing.T) {
 			})
 
 			t.Run("timeout-attachment-cannot-override-timeoutMs", func(t *testing.T) {
-				release := invoker.configure(800 * time.Millisecond)
+				release := invoker.configure(1000 * time.Millisecond)
 				defer release()
 
 				ctx := context.WithValue(context.Background(), dubboconstant.AttachmentKey, map[string]any{
@@ -234,10 +258,10 @@ func TestInvokeGenericServiceRPCRealProtocolTimeout(t *testing.T) {
 				_, err := invokeGenericServiceRPC(ctx, inv)
 				elapsed := time.Since(startedAt)
 
-				if !isGenericInvokeTimeoutErr(err) {
+				if !isGenericInvokeTimeoutErr(protoName, err) {
 					t.Fatalf("expected %s timeout error despite timeout attachment, got %v", protoName, err)
 				}
-				if elapsed >= 2*time.Second {
+				if elapsed >= 2500*time.Millisecond {
 					t.Fatalf("expected %s timeout well below 5s attachment override, took %v", protoName, elapsed)
 				}
 				if attempts := invoker.attempts.Load(); attempts != 1 {

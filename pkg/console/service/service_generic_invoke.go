@@ -67,8 +67,9 @@ type genericInvokeTarget struct {
 }
 
 type genericServiceCreateResult struct {
-	svc *dubbogeneric.GenericService
-	err error
+	svc     *dubbogeneric.GenericService
+	cleanup func()
+	err     error
 }
 
 var invokeGenericServiceRPC = func(callCtx context.Context, invocation genericInvocation) (any, error) {
@@ -123,9 +124,12 @@ var invokeGenericServiceRPC = func(callCtx context.Context, invocation genericIn
 		return nil, err
 	}
 
-	svc, err := newGenericServiceWithContext(rpcCtx, cli, invocation.ServiceName, referenceOpts...)
+	svc, cleanup, err := newGenericServiceWithContext(rpcCtx, cli, invocation.ServiceName, referenceOpts...)
 	if err != nil {
 		return nil, err
+	}
+	if cleanup != nil {
+		defer cleanup()
 	}
 
 	remainingTimeout, err := resolveGenericInvokeTimeout(rpcCtx, invocation)
@@ -142,32 +146,70 @@ func newGenericServiceWithContext(
 	cli *client.Client,
 	serviceName string,
 	opts ...client.ReferenceOption,
-) (*dubbogeneric.GenericService, error) {
+) (*dubbogeneric.GenericService, func(), error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	resultCh := make(chan genericServiceCreateResult, 1)
+	resultCh := make(chan genericServiceCreateResult)
+	doneCh := make(chan struct{})
+	defer close(doneCh)
+
 	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				resultCh <- genericServiceCreateResult{
-					err: fmt.Errorf("create generic service %s panicked: %v", serviceName, r),
-				}
+		var capturedRefOpts *client.ReferenceOptions
+		cleanup := func() {
+			if capturedRefOpts == nil {
+				return
 			}
+			if invoker := capturedRefOpts.GetInvoker(); invoker != nil {
+				invoker.Destroy()
+			}
+		}
+
+		var res genericServiceCreateResult
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					cleanup()
+					res = genericServiceCreateResult{
+						err: fmt.Errorf("create generic service %s panicked: %v", serviceName, r),
+					}
+				}
+			}()
+			callOpts := make([]client.ReferenceOption, 0, len(opts)+1)
+			callOpts = append(callOpts, opts...)
+			callOpts = append(callOpts, func(refOpts *client.ReferenceOptions) {
+				capturedRefOpts = refOpts
+			})
+			svc, err := cli.NewGenericService(serviceName, callOpts...)
+			if err != nil {
+				cleanup()
+				res = genericServiceCreateResult{err: err}
+				return
+			}
+			res = genericServiceCreateResult{svc: svc, cleanup: cleanup}
 		}()
-		svc, err := cli.NewGenericService(serviceName, opts...)
-		resultCh <- genericServiceCreateResult{svc: svc, err: err}
+
+		select {
+		case resultCh <- res:
+		case <-doneCh:
+			if res.cleanup != nil {
+				res.cleanup()
+			}
+		}
 	}()
 
 	select {
 	case res := <-resultCh:
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			if res.cleanup != nil {
+				res.cleanup()
+			}
+			return nil, nil, err
 		}
-		return res.svc, res.err
+		return res.svc, res.cleanup, res.err
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
 }
 

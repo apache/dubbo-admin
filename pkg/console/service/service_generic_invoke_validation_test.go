@@ -123,13 +123,27 @@ func (inv *genericInvokeRecordingInvoker) Invoke(_ context.Context, ivc protocol
 	return &protocolresult.RPCResult{}
 }
 
+func (inv *genericInvokeRecordingInvoker) Destroy() {
+	inv.BaseInvoker.Destroy()
+	inv.recorder.destroyed.Add(1)
+	inv.recorder.mu.Lock()
+	ch := inv.recorder.destroyCh
+	inv.recorder.destroyCh = nil
+	inv.recorder.mu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
+}
+
 type genericInvokeReferenceRecorder struct {
 	protocolbase.BaseProtocol
 	mu             sync.Mutex
 	url            *dubbocommon.URL
 	invAttachments map[string]any
 	referHook      func(*dubbocommon.URL)
+	destroyCh      chan struct{}
 	invoked        atomic.Int32
+	destroyed      atomic.Int32
 }
 
 func (p *genericInvokeReferenceRecorder) Refer(url *dubbocommon.URL) protocolbase.Invoker {
@@ -248,14 +262,20 @@ func TestInvokeGenericServiceRPCReferenceTimeout(t *testing.T) {
 	t.Run("dubbo/slow-refer-aborts-at-deadline", func(t *testing.T) {
 		releaseCh := make(chan struct{})
 		doneCh := make(chan struct{})
+		destroyCh := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() {
+			releaseOnce.Do(func() { close(releaseCh) })
+		}
 		recorder := &genericInvokeReferenceRecorder{
+			destroyCh: destroyCh,
 			referHook: func(*dubbocommon.URL) {
 				defer close(doneCh)
 				<-releaseCh
 			},
 		}
 		t.Cleanup(func() {
-			close(releaseCh)
+			release()
 			<-doneCh
 		})
 		extension.SetProtocol(dubboconstant.DubboProtocol, func() protocolbase.Protocol { return recorder })
@@ -280,6 +300,17 @@ func TestInvokeGenericServiceRPCReferenceTimeout(t *testing.T) {
 		}
 		if recorder.invoked.Load() != 0 {
 			t.Fatalf("expected Invoke not to run after Refer deadline, got %d calls", recorder.invoked.Load())
+		}
+
+		// Unblock the background Refer and confirm the abandoned invoker is destroyed.
+		release()
+		select {
+		case <-destroyCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected abandoned generic service invoker to be destroyed after timeout")
+		}
+		if got := recorder.destroyed.Load(); got != 1 {
+			t.Fatalf("expected abandoned invoker Destroy count 1, got %d", got)
 		}
 	})
 
@@ -320,7 +351,9 @@ func TestInvokeGenericServiceRPCReferenceTimeout(t *testing.T) {
 
 	t.Run("dubbo/rejects-canceled-after-refer", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		destroyCh := make(chan struct{})
 		recorder := &genericInvokeReferenceRecorder{
+			destroyCh: destroyCh,
 			referHook: func(*dubbocommon.URL) {
 				cancel()
 			},
@@ -340,6 +373,14 @@ func TestInvokeGenericServiceRPCReferenceTimeout(t *testing.T) {
 		}
 		if recorder.invoked.Load() != 0 {
 			t.Fatalf("expected Invoke not to run after cancellation, got %d calls", recorder.invoked.Load())
+		}
+		select {
+		case <-destroyCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected canceled generic service invoker to be destroyed")
+		}
+		if got := recorder.destroyed.Load(); got != 1 {
+			t.Fatalf("expected canceled invoker Destroy count 1, got %d", got)
 		}
 	})
 
