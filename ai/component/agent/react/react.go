@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"dubbo-admin-ai/component/agent"
+	compcontext "dubbo-admin-ai/component/context"
 	"dubbo-admin-ai/component/hooks"
 	"dubbo-admin-ai/component/memory"
 	rt "dubbo-admin-ai/runtime"
@@ -44,9 +45,15 @@ import (
 // per-interaction state lives in the Channels/history reached through Interact,
 // not on the agent.
 type ReActAgent struct {
-	registry     *genkit.Genkit
-	memoryCtx    context.Context
-	messageStore conversationstore.MessageStore
+	compiler         *compcontext.Compiler
+	compilationStore conversationstore.CompilationStore
+	compilerSpec     AgentSpec
+	templateRef      string
+	templateWarnings *templateWarningSet
+	compiledTools    []compcontext.Tool
+	registry         *genkit.Genkit
+	memoryCtx        context.Context
+	messageStore     conversationstore.MessageStore
 
 	actPrompt    ai.Prompt // reasons with tools available (native function calling)
 	answerPrompt ai.Prompt // tool-less; forces a final answer when the budget is exhausted
@@ -73,7 +80,41 @@ var ErrAgentStopping = errors.New("agent is stopping")
 // that outlive it without sleeping 30s; production never mutates it.
 var persistenceTimeout = 30 * time.Second
 
+const maxTemplateWarnings = 4096
+
+// templateWarningSet logs a pinned-identity mismatch once per Session/ref while
+// bounding memory for long-running processes.
+type templateWarningSet struct {
+	mu    sync.Mutex
+	seen  map[string]struct{}
+	order []string
+}
+
+func (w *templateWarningSet) first(key string) bool {
+	if w == nil {
+		return true
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, ok := w.seen[key]; ok {
+		return false
+	}
+	if len(w.order) >= maxTemplateWarnings {
+		delete(w.seen, w.order[0])
+		w.order = w.order[1:]
+	}
+	w.seen[key] = struct{}{}
+	w.order = append(w.order, key)
+	return true
+}
+
 type interactionState struct {
+	turns         []conversationstore.TurnContext
+	sessionTenant string
+	sessionOwner  string
+	recovery      conversationstore.ToolRecovery
+	templateRef   string
+	allowedTools  map[string]bool
 	access        security.AccessContext
 	turnID        uint64
 	interactionID string
@@ -81,15 +122,23 @@ type interactionState struct {
 	messages      []*ai.Message
 }
 
-// NewReActAgent builds a ReActAgent, assembling its prompts up front so the
-// per-interaction hot path only executes them. It returns an error if the
-// configured prompt file is missing.
+// NewReActAgent retains the old constructor signature for callers migrating to
+// explicit conversation storage. Model calls now require NewReActAgentWithStore.
 func NewReActAgent(g *genkit.Genkit, spec *AgentSpec, toolTimeouts toolTimeoutResolver, hookManager *hooks.Manager, toolRefs []ai.ToolRef) (*ReActAgent, error) {
 	return NewReActAgentWithStore(g, nil, spec, toolTimeouts, hookManager, toolRefs)
 }
 
 // NewReActAgentWithStore shares conversation storage with memory and tools.
 func NewReActAgentWithStore(g *genkit.Genkit, messageStore conversationstore.MessageStore, spec *AgentSpec, toolTimeouts toolTimeoutResolver, hookManager *hooks.Manager, toolRefs []ai.ToolRef) (*ReActAgent, error) {
+	if messageStore == nil {
+		return nil, fmt.Errorf("conversation store is required; use NewReActAgentWithStore")
+	}
+	if spec == nil {
+		return nil, fmt.Errorf("agent specification required")
+	}
+	copySpec := *spec
+	copySpec.ApplyDefaults()
+	spec = &copySpec
 	contextWindowTurns := spec.ContextWindowTurns
 	if contextWindowTurns <= 0 {
 		contextWindowTurns = defaultContextWindowTurns
@@ -104,18 +153,17 @@ func NewReActAgentWithStore(g *genkit.Genkit, messageStore conversationstore.Mes
 		contextWindowTurns: contextWindowTurns,
 		callTimeout:        time.Duration(spec.Timeout) * time.Second,
 		bufferSize:         max(spec.ChannelBufferSize, 1),
+		templateWarnings:   &templateWarningSet{seen: map[string]struct{}{}},
 	}
 
-	if messageStore == nil {
-		ra.memoryCtx = memory.NewMemoryContext(memory.ChatHistoryKey)
+	var ok bool
+	ra.compilationStore, ok = messageStore.(conversationstore.CompilationStore)
+	if !ok {
+		return nil, fmt.Errorf("conversation store does not support context compilation")
 	}
-
-	act, answer, err := ra.buildPrompts(g, spec, spec.Model, toolRefs)
-	if err != nil {
+	if err := ra.initCompiler(spec, toolRefs); err != nil {
 		return nil, err
 	}
-	ra.actPrompt = act
-	ra.answerPrompt = answer
 	return ra, nil
 }
 
@@ -406,7 +454,10 @@ func (ra *ReActAgent) newInteraction(parent context.Context, input *schema.UserI
 			}
 			return nil, nil, fmt.Errorf("failed to record user message: %w", err)
 		}
-		messages, err := ra.messageStore.ContextWindowForTurn(parent, access, sessionID, turnID, ra.contextWindowTurns)
+		var messages []*ai.Message
+		if ra.compiler == nil {
+			messages, err = ra.messageStore.ContextWindowForTurn(parent, access, sessionID, turnID, ra.contextWindowTurns)
+		}
 		if err != nil {
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), persistenceTimeout)
 			var abortErr error
@@ -422,6 +473,46 @@ func (ra *ReActAgent) newInteraction(parent context.Context, input *schema.UserI
 			return nil, nil, fmt.Errorf("failed to load conversation context: %w", err)
 		}
 		state := &interactionState{access: access, turnID: turnID, interactionID: interactionID, prepared: isPrepared, messages: messages}
+		if ra.compiler != nil {
+			state.templateRef, err = ra.compilationStore.PinTemplate(parent, access, sessionID, ra.templateRef)
+			if err == nil && state.templateRef != ra.templateRef && ra.templateWarnings.first(sessionID+"\x00"+state.templateRef) {
+				// A pinned older identity still needs its exact archive; make the
+				// otherwise silent reference change observable to operators once
+				// per Session/ref instead of on every interaction.
+				rt.GetLogger().Warn("session pinned to a different template identity",
+					"session_id", sessionID, "pinned_template_ref", state.templateRef, "current_template_ref", ra.templateRef)
+			}
+			if err == nil {
+				limit := ra.contextWindowTurns
+				if ra.compilerSpec.ContextCompilerMode == "minimal" {
+					limit = 0
+				}
+				state.turns, err = ra.compilationStore.ContextTurns(parent, access, sessionID, turnID, limit, ra.compilerSpec.MaxCollectBytes)
+				if err == nil && len(state.turns) > 0 {
+					state.sessionTenant = state.turns[0].TenantID
+					state.sessionOwner = state.turns[0].OwnerID
+					if !access.CanAccessOwner(state.sessionTenant, state.sessionOwner) {
+						err = security.ErrResourceNotAccessible
+					}
+				}
+			}
+			if err == nil {
+				state.recovery, err = ra.compilationStore.RecoveryToolBatches(parent, access, sessionID, turnID, conversationstore.MaxRecoveryToolBatches, min(conversationstore.MaxToolBatchBytes, ra.compilerSpec.MaxCollectBytes))
+			}
+			if err != nil {
+				if errors.Is(err, conversationstore.ErrResourceExhausted) {
+					err = fmt.Errorf("%w: bounded context snapshot", compcontext.ErrMandatoryBudget)
+				}
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), persistenceTimeout)
+				if isPrepared {
+					_ = ra.messageStore.FailInteraction(cleanupCtx, access, sessionID, interactionID, turnID)
+				} else {
+					_ = ra.messageStore.AbortTurnForTurn(cleanupCtx, access, sessionID, turnID)
+				}
+				cancel()
+				return nil, nil, err
+			}
+		}
 		ctx := context.WithValue(parent, sessionIDContextKey, sessionID)
 		ctx = context.WithValue(ctx, turnIDContextKey, turnID)
 		return ctx, state, nil
