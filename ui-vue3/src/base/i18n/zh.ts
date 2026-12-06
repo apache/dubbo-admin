@@ -260,7 +260,16 @@ const words: I18nType = {
     opened: '开启',
     paramRoute: '参数路由',
     addParamRoute: '添加参数路由',
-    emptyParamRoute: '暂无参数路由配置'
+    emptyParamRoute: '暂无参数路由配置',
+    routeLabel: '路由',
+    deleteRoute: '删除',
+    selectMethod: '选择方法',
+    methodParams: '指定方法参数',
+    addParam: '添加参数',
+    routeDestination: '路由目的地',
+    addDestination: '添加目的地',
+    destinationLabel: '目的地',
+    addCondition: '添加条件'
   },
   servicesDomain: {
     appName: '应用名',

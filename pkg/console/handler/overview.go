@@ -18,6 +18,7 @@
 package handler
 
 import (
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -83,27 +84,35 @@ func sanitizeMetadataURL(raw string) string {
 	if trimmed == "" {
 		return ""
 	}
+	// Preserve clean scheme-less host:port addresses (e.g. "127.0.0.1:2181") that contain no credentials or query.
+	if !strings.Contains(trimmed, "://") && !strings.ContainsAny(trimmed, "@?#/\t\r\n ") {
+		if host, port, err := net.SplitHostPort(trimmed); err == nil && host != "" && port != "" {
+			return trimmed
+		}
+	}
 	parsed, err := url.Parse(trimmed)
 	if err != nil {
-		return trimmed
+		return ""
 	}
 	if parsed.User != nil {
-		if _, hasPassword := parsed.User.Password(); hasPassword {
-			parsed.User = nil
-		}
+		parsed.User = nil
 	}
 	if parsed.RawQuery != "" {
-		query := parsed.Query()
-		changed := false
-		for key := range query {
-			if isSensitiveQueryKey(key) {
-				query.Del(key)
-				changed = true
+		query, queryErr := url.ParseQuery(parsed.RawQuery)
+		if queryErr != nil {
+			// Discard malformed query strings entirely so unparseable pairs cannot bypass redaction.
+			parsed.RawQuery = ""
+		} else {
+			for key := range query {
+				if isSensitiveQueryKey(key) {
+					query.Del(key)
+				}
 			}
-		}
-		if changed {
 			parsed.RawQuery = query.Encode()
 		}
+	}
+	if parsed.Fragment != "" && isSensitiveQueryKey(parsed.Fragment) {
+		parsed.Fragment = ""
 	}
 	return parsed.String()
 }

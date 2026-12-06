@@ -225,7 +225,16 @@ const words: I18nType = {
     opened: 'Opened',
     paramRoute: 'Param Route',
     addParamRoute: 'Add Param Route',
-    emptyParamRoute: 'No parameter routing rules configured'
+    emptyParamRoute: 'No parameter routing rules configured',
+    routeLabel: 'Route',
+    deleteRoute: 'Delete',
+    selectMethod: 'Method',
+    methodParams: 'Parameters',
+    addParam: 'Add Parameter',
+    routeDestination: 'Destination',
+    addDestination: 'Add Destination',
+    destinationLabel: 'Destination',
+    addCondition: 'Add Condition'
   },
   servicesDomain: {
     appName: 'Application Name',
