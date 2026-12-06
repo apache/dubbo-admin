@@ -25,7 +25,7 @@
 </template>
 
 <script lang="ts" setup>
-import { onMounted, watch } from 'vue'
+import { onBeforeUnmount, onMounted, watch } from 'vue'
 import useMonaco from './MonacoEditor'
 
 const emit = defineEmits(['update:modelValue', 'blur', 'change'])
@@ -96,6 +96,10 @@ onMounted(() => {
       emit('blur')
     })
   }
+})
+
+onBeforeUnmount(() => {
+  getEditor()?.dispose()
 })
 
 defineExpose({

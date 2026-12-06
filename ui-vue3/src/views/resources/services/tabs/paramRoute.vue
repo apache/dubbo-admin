@@ -18,26 +18,30 @@
   <div class="__container_services_tabs_param_route">
     <a-card class="route-card" size="small">
       <template #title>
-        <span class="route-title">路由 #{{ (props?.index ?? 0) + 1 }}</span>
+        <span class="route-title"
+          >{{ $t('serviceDomain.routeLabel') }} #{{ (props?.index ?? 0) + 1 }}</span
+        >
       </template>
       <template #extra>
         <a-button danger type="text" size="small" @click="emit('deleteParamRoute', props.index)">
           <DeleteOutlined />
-          删除
+          {{ $t('serviceDomain.deleteRoute') }}
         </a-button>
       </template>
       <a-form :labelCol="{ style: { width: '104px' } }">
-        <a-form-item label="选择方法">
+        <a-form-item :label="$t('serviceDomain.selectMethod')">
           <a-select v-model:value="props.paramRouteForm.method" style="width: 240px">
             <a-select-option v-for="(item, index) in selectArr" :value="item.value" :key="index">
               {{ item.label }}
             </a-select-option>
           </a-select>
         </a-form-item>
-        <a-form-item label="指定方法参数">
+        <a-form-item :label="$t('serviceDomain.methodParams')">
           <div class="sub-section">
             <div class="sub-toolbar">
-              <a-button type="dashed" size="small" @click="addFunctionParams">+ 添加参数</a-button>
+              <a-button type="dashed" size="small" @click="addFunctionParams">
+                + {{ $t('serviceDomain.addParam') }}
+              </a-button>
             </div>
             <a-table
               size="small"
@@ -70,10 +74,12 @@
             </a-table>
           </div>
         </a-form-item>
-        <a-form-item label="路由目的地">
+        <a-form-item :label="$t('serviceDomain.routeDestination')">
           <div class="sub-section">
             <div class="sub-toolbar">
-              <a-button type="dashed" size="small" @click="addDestination">+ 添加目的地</a-button>
+              <a-button type="dashed" size="small" @click="addDestination">
+                + {{ $t('serviceDomain.addDestination') }}
+              </a-button>
             </div>
             <a-card
               v-for="(destinationItem, index) in props.paramRouteForm.destinations"
@@ -82,11 +88,13 @@
               class="destination-card"
             >
               <template #title>
-                <span class="dest-title">目的地 #{{ index + 1 }}</span>
+                <span class="dest-title"
+                  >{{ $t('serviceDomain.destinationLabel') }} #{{ index + 1 }}</span
+                >
               </template>
               <template #extra>
                 <a-button type="link" size="small" @click="addDestinationCondition(index)">
-                  + 添加条件
+                  + {{ $t('serviceDomain.addCondition') }}
                 </a-button>
               </template>
               <a-table

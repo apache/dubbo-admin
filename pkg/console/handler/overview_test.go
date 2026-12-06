@@ -63,6 +63,26 @@ func TestSanitizeMetadataURL(t *testing.T) {
 			input:    "http://prom.internal:9090/api?token=abc&api_key=xyz&secret=123&env=prod",
 			expected: "http://prom.internal:9090/api?env=prod",
 		},
+		{
+			name:     "strips token-only userinfo",
+			input:    "https://ghp_secretToken@grafana.internal:3000/grafana",
+			expected: "https://grafana.internal:3000/grafana",
+		},
+		{
+			name:     "preserves clean scheme-less host:port",
+			input:    "127.0.0.1:2181",
+			expected: "127.0.0.1:2181",
+		},
+		{
+			name:     "discards malformed url with credentials",
+			input:    "http://user:s3cr3t@bad host:8848/%zz",
+			expected: "",
+		},
+		{
+			name:     "drops malformed query string instead of preserving raw secrets",
+			input:    "nacos://127.0.0.1:8848?bad=%ZZ;nacos.password=topsecret",
+			expected: "nacos://127.0.0.1:8848",
+		},
 	}
 
 	for _, tt := range tests {

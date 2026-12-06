@@ -197,7 +197,7 @@ const addParamRoute = () => {
 
 const updateParamRoute = async () => {
   const { pathId: serviceName, group, version } = route.params
-  options.list.forEach(async (item: any) => {
+  for (const item of options.list) {
     if (item.key === 'paramRoute') {
       await updateParamRouteAPI({
         serviceName: serviceName,
@@ -207,7 +207,7 @@ const updateParamRoute = async () => {
       })
       await getParamRoute()
     }
-  })
+  }
 }
 const deleteParamRoute = (index: number) => {
   options.list.forEach((item: any) => {

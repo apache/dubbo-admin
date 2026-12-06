@@ -27,7 +27,7 @@
       >
         <div class="kpi-meta">
           <span class="kpi-label">{{ $t(card.labelKey) }}</span>
-          <span class="kpi-value">{{ loading ? '—' : card.value }}</span>
+          <span class="kpi-value">{{ loading || card.value === null ? '—' : card.value }}</span>
         </div>
         <div class="kpi-icon-wrap" aria-hidden="true">
           <Icon :icon="card.icon" class="kpi-icon" />
@@ -144,10 +144,14 @@ const loading = ref(true)
 const chartInstances: Chart[] = []
 let isUnmounted = false
 
-const counts = reactive({
-  appCount: 0,
-  serviceCount: 0,
-  insCount: 0
+const counts = reactive<{
+  appCount: number | null
+  serviceCount: number | null
+  insCount: number | null
+}>({
+  appCount: null,
+  serviceCount: null,
+  insCount: null
 })
 
 const distributions = reactive<{
@@ -392,6 +396,7 @@ onBeforeUnmount(() => {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 16px;
+  flex-shrink: 0;
 }
 
 .kpi-card {
@@ -461,6 +466,7 @@ onBeforeUnmount(() => {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 16px;
+  flex-shrink: 0;
 }
 
 .panel-card {
@@ -470,6 +476,7 @@ onBeforeUnmount(() => {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
 }
 
 .panel-header {

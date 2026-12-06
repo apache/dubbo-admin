@@ -41,14 +41,14 @@
           <div v-if="filteredMethods.length === 0" class="method-empty-hint">
             {{ $t('debugDomain.noMatchedMethod') }}
           </div>
-          <ul v-else class="method-list" role="listbox" :aria-label="$t('debugDomain.methodList')">
+          <ul v-else class="method-list" :aria-label="$t('debugDomain.methodList')">
             <li v-for="entry in filteredMethods" :key="entry.key">
               <button
                 type="button"
                 class="method-item"
                 :class="{ active: activeKey === entry.key }"
                 :title="entry.method.signature || entry.method.methodName"
-                :aria-selected="activeKey === entry.key"
+                :aria-current="activeKey === entry.key ? 'true' : undefined"
                 @click="onTabChange(entry.key)"
               >
                 <span class="method-name">{{ entry.method.methodName }}</span>
@@ -234,7 +234,7 @@
                 <div v-show="responsePaneTab === 'body'" class="editor-body">
                   <a-spin :spinning="loadingInvoke">
                     <div
-                      v-if="invokeStatus === 'idle' && !responseValue && !loadingInvoke"
+                      v-show="invokeStatus === 'idle' && !responseValue && !loadingInvoke"
                       class="response-placeholder"
                     >
                       <span class="placeholder-title">{{ $t('debugDomain.notInvokedYet') }}</span>
@@ -242,14 +242,15 @@
                         {{ $t('debugDomain.notInvokedHint') }}
                       </span>
                     </div>
-                    <monaco-editor
-                      v-else
-                      v-model="responseValue"
-                      :editor-id="`responseEditor-${activeKey}`"
-                      height="360px"
-                      :readonly="true"
-                      class="monaco-container"
-                    />
+                    <div v-show="!(invokeStatus === 'idle' && !responseValue && !loadingInvoke)">
+                      <monaco-editor
+                        v-model="responseValue"
+                        :editor-id="`responseEditor-${activeKey}`"
+                        height="360px"
+                        :readonly="true"
+                        class="monaco-container"
+                      />
+                    </div>
                   </a-spin>
                 </div>
 
@@ -639,6 +640,7 @@ async function loadMethods() {
 async function loadMethodDetail(method: MethodSummary) {
   const reqSeq = ++detailRequestSeq
   loadingDetail.value = true
+  currentMethodDetail.value = null
   responseValue.value = ''
   elapsedMs.value = 0
   invokeStatus.value = 'idle'
