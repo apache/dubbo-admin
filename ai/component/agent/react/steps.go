@@ -161,6 +161,11 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 	} else {
 		messages = history.WindowMemory(s.Session)
 	}
+	// The agent span reports the conversation this call worked on, so the
+	// trace root shows the turn instead of an empty trace.
+	s.Conversation = messages
+	// The model call receives an ephemeral sanitized view of the messages.
+	// The canonical messages are never changed by it.
 	modelMessages, err := modelInputView(messages)
 	if err != nil {
 		return false, err
@@ -192,7 +197,7 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 		lctx, cancel := withTimeout(ctx, ra.callTimeout)
 		defer cancel()
 		return executeModelCall(lctx, s, prompt, modelMessages, func(resp *ai.ModelResponse, err error) {
-			if err == nil && forceAnswer && resp.Text() == "" {
+			if err == nil && forceAnswer && answerText(resp) == "" {
 				s.FallbackUsed = true
 				s.FallbackReason = hooks.FallbackReasonEmptyResponse
 			}
@@ -223,7 +228,7 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 			return false, nil
 		}
 	}
-	answer := resp.Text()
+	answer := answerText(resp)
 	if answer == "" {
 		if !forceAnswer {
 			runtime.GetLogger().Warn("react: empty model response, retrying", "iteration", s.Iteration)
@@ -236,6 +241,12 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 	if err := ra.finish(ctx, chans, history, s.Session, turnID, answer); err != nil {
 		return false, err
 	}
+	// The answer is recorded only once it has been delivered. finish persists
+	// it and streams it to the user; when the persistence fails the
+	// interaction ends in an error and the user never receives the answer, so
+	// recording it as the interaction output would put a delivered answer in
+	// the trace that the user never saw.
+	s.Answer = answer
 	return true, nil
 }
 

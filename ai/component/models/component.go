@@ -208,12 +208,17 @@ func registerModel(g *genkit.Genkit, oaiCompat *compat_oai.OpenAICompatible, pro
 		supports = &compat_oai.BasicText
 	}
 
-	model := oaiCompat.DefineModel(providerName, cfg.Key, ai.ModelOptions{
+	opts := ai.ModelOptions{
 		Label:    cfg.Name,
 		Supports: supports,
 		Versions: []string{cfg.Key},
-	})
-	genkit.RegisterAction(g, model)
+	}
+	model := oaiCompat.DefineModel(providerName, cfg.Key, opts)
+	// The wrapper adds the reasoning content of a response to the message, so
+	// that the capture policy has a reasoning part to act on. It carries the
+	// options of the model it wraps, so that the registered model keeps the
+	// capabilities the adapter declared for it.
+	genkit.RegisterAction(g, reasoningModel{inner: model, opts: opts})
 }
 
 func registerEmbedder(g *genkit.Genkit, oaiCompat *compat_oai.OpenAICompatible, providerName string, cfg EmbedderInfo) {
@@ -263,6 +268,9 @@ func createModelPlugin(providerName string, cfg ProviderConfig) api.Plugin {
 			option.WithMiddleware(providerusage.Middleware),
 			option.WithAPIKey(cfg.APIKey),
 			option.WithBaseURL(cfg.BaseURL),
+			// The reasoning content of a response is read from the response
+			// body, because the adapter does not map it onto a reasoning part.
+			option.WithMiddleware(captureReasoningMiddleware),
 		},
 	}
 }

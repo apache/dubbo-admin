@@ -50,11 +50,12 @@ const (
 )
 
 type TracingSpec struct {
-	Enabled        bool    `yaml:"enabled"`
-	Protocol       string  `yaml:"protocol"`
-	ServiceName    string  `yaml:"service_name"`
-	SampleRatio    float64 `yaml:"sample_ratio"`
-	CaptureContent string  `yaml:"capture_content"`
+	Enabled          bool    `yaml:"enabled"`
+	Protocol         string  `yaml:"protocol"`
+	ServiceName      string  `yaml:"service_name"`
+	SampleRatio      float64 `yaml:"sample_ratio"`
+	CaptureContent   string  `yaml:"capture_content"`
+	CaptureReasoning string  `yaml:"capture_reasoning"`
 }
 
 type Component struct {
@@ -104,10 +105,28 @@ func (s TracingSpec) validate() error {
 	default:
 		return fmt.Errorf("tracing protocol must be %q or %q", ProtocolGRPC, ProtocolHTTP)
 	}
+	// The content capture is fixed to none: the spans stay metadata-only and
+	// the content needs the controlled diagnostic channel that ADR 0002
+	// defers. The reasoning policy is a separate axis and keeps its levels.
 	if s.CaptureContent != CaptureNone {
 		return fmt.Errorf("tracing capture_content must be %q; content diagnostics require a separate controlled channel", CaptureNone)
 	}
+	switch s.captureReasoningPolicy() {
+	case CaptureNone, CaptureTruncated, CaptureFull:
+	default:
+		return fmt.Errorf("tracing capture_reasoning must be one of %q, %q, or %q", CaptureNone, CaptureTruncated, CaptureFull)
+	}
 	return nil
+}
+
+// captureReasoningPolicy returns the configured reasoning capture policy. An
+// unset value defaults to CaptureNone so the reasoning content of a model is
+// never captured accidentally.
+func (s TracingSpec) captureReasoningPolicy() string {
+	if s.CaptureReasoning == "" {
+		return CaptureNone
+	}
+	return s.CaptureReasoning
 }
 
 func (c *Component) Init(rt *runtime.Runtime) error {
@@ -167,16 +186,35 @@ func (c *Component) Init(rt *runtime.Runtime) error {
 }
 
 func (c *Component) initTracing(rt *runtime.Runtime, spec TracingSpec) error {
+	// The content capture is fixed to none, so no content reaches the spans and
+	// the reasoning policy has nothing to filter. The configuration is
+	// accepted, because the reasoning policy is a separate axis, but it has no
+	// effect until the content capture is unlocked. Say so at startup instead
+	// of letting the operator believe the reasoning is being captured.
+	if spec.CaptureContent == CaptureNone && spec.captureReasoningPolicy() != CaptureNone {
+		rt.GetLogger().Warn("tracing capture_reasoning has no effect while capture_content is none",
+			"capture_reasoning", spec.captureReasoningPolicy(), "capture_content", spec.CaptureContent)
+	}
 	exporter, err := newTraceExporter(rt.GetContext(), spec.exportProtocol())
 	if err != nil {
 		return fmt.Errorf("create OTLP trace exporter: %w", err)
 	}
+	// Genkit records the request and the response of a model call on the span
+	// of its own action, and those attributes never reach the Manager. The
+	// exporter applies the capture policies to them, so the policies hold for
+	// the whole trace.
+	scrubbing := &contentScrubbingExporter{
+		inner:            exporter,
+		captureContent:   spec.CaptureContent,
+		captureReasoning: spec.captureReasoningPolicy(),
+	}
 	res := resource.NewSchemaless(attribute.String("service.name", spec.ServiceName))
 	provider := sdktrace.NewTracerProvider(
-		sdktrace.WithBatcher(exporter), sdktrace.WithResource(res),
+		sdktrace.WithBatcher(scrubbing), sdktrace.WithResource(res),
 		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(spec.SampleRatio))),
 	)
 	registration := NewTracingRegistration(provider.Tracer("dubbo-admin-ai/hooks"), spec.CaptureContent)
+	registration.CaptureReasoning = spec.captureReasoningPolicy()
 	if err := c.manager.Register(registration); err != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

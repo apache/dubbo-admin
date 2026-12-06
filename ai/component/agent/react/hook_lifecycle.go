@@ -47,7 +47,15 @@ type interactionTrace struct {
 	FallbackUsed   bool
 	FallbackReason string
 	Degraded       bool
-	FinalAnswer    string
+	// Conversation is the message window the last model call saw, and Answer
+	// is the final answer streamed to the user. Both are only attached to the
+	// agent span when a content-capturing hook asks for them.
+	Conversation []*ai.Message
+	Answer       string
+	// FinalAnswer is the answer recorded for the interaction itself. It is
+	// set before the delivery, so it also covers an answer whose persistence
+	// failed and which therefore never reached the user.
+	FinalAnswer string
 }
 
 func emitStageEnd(s *interactionTrace, ctx context.Context, startedAt time.Time, err error) {

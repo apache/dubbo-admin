@@ -61,6 +61,15 @@
                   "type": "string",
                   "const": "none",
                   "default": "none"
+                },
+                "capture_reasoning": {
+                  "type": "string",
+                  "enum": [
+                    "none",
+                    "truncated",
+                    "full"
+                  ],
+                  "default": "none"
                 }
               }
             }
@@ -148,6 +157,15 @@
         "capture_content": {
           "type": "string",
           "const": "none",
+          "default": "none"
+        },
+        "capture_reasoning": {
+          "type": "string",
+          "enum": [
+            "none",
+            "truncated",
+            "full"
+          ],
           "default": "none"
         }
       }
