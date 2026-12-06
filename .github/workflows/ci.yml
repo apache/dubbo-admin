@@ -65,8 +65,8 @@ jobs:
         run: |
           yarn install --frozen-lockfile
           yarn test
-          yarn build
           yarn prettier-check
+          yarn vite build
       - name: Copy Dist Directory
         run: cp -r ui-vue3/dist/ app/dubbo-ui/
       - name: Setup Go ${{ matrix.go_version }}

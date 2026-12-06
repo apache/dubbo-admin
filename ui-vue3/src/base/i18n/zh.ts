@@ -91,6 +91,7 @@ const words: I18nType = {
       INTERACTION_IN_PROGRESS: '原请求仍在处理中，请稍后重试。',
       IDEMPOTENCY_CONFLICT: '重试请求与原请求不一致，请重新发送消息。',
       RESOURCE_EXHAUSTED: '对话存储容量已耗尽，请清理旧会话或联系管理员。',
+      MESSAGE_TOO_LARGE: '消息不能超过 8 MiB，请缩短内容或拆分后发送。',
       AUTHENTICATION_REQUIRED: '登录状态已过期，请重新登录后重试。',
       RESOURCE_NOT_ACCESSIBLE: '当前账号无法访问该会话。',
       SERVER_ERROR: 'AI 服务返回错误，请稍后重试。',

@@ -137,9 +137,10 @@
       :settings="settings"
       :options="options"
       :draft="editorDraft"
+      :refresh-state="editorRefreshState"
       @close="closeEditor"
       @saved="saved"
-      @stale="load()"
+      @stale="refreshEditor"
     />
     <a-modal
       :open="Boolean(pending)"
@@ -171,7 +172,7 @@ import {
   type MemoryOptions,
   type MemorySettings
 } from '@/api/service/aiMemory'
-import { categoryOf, errorKey, type MemoryEditorDraft } from './model'
+import { categoryOf, errorKey, type MemoryEditorDraft, type MemoryRefreshState } from './model'
 import MemoryEditor from './MemoryEditor.vue'
 
 const props = defineProps<{ open: boolean; options: MemoryOptions }>()
@@ -187,6 +188,7 @@ const mutationError = ref('')
 const editorOpen = ref(false)
 const editing = ref<ExplicitMemory>()
 const editorDraft = ref<MemoryEditorDraft>()
+const editorRefreshState = ref<MemoryRefreshState>('idle')
 const drafts = ref<Record<string, MemoryEditorDraft>>({})
 const pending = ref<{
   action: 'delete' | 'clear' | 'toggle'
@@ -200,6 +202,7 @@ watch(
     requestVersion++
     editorOpen.value = false
     editorDraft.value = undefined
+    editorRefreshState.value = 'idle'
     drafts.value = {}
     pending.value = undefined
     if (open) {
@@ -213,12 +216,12 @@ watch(
   },
   { immediate: true }
 )
-async function load(cursor = '') {
+async function load(cursor = ''): Promise<boolean> {
   const version = ++requestVersion
   loading.value = true
   try {
     const page = await aiMemoryService.list(cursor)
-    if (version !== requestVersion) return
+    if (version !== requestVersion) return false
     // A clear/disable in another tab invalidates pagination and requires a fresh view.
     if (
       cursor &&
@@ -226,8 +229,7 @@ async function load(cursor = '') {
       (settings.value.generation !== page.generation ||
         settings.value.state_version !== page.state_version)
     ) {
-      await load()
-      return
+      return load()
     }
     loadError.value = ''
     settings.value = {
@@ -247,11 +249,18 @@ async function load(cursor = '') {
       const latest = records.value.find((record) => record.id === editing.value?.id)
       if (latest) editing.value = latest
     }
+    return true
   } catch (cause) {
     if (version === requestVersion) loadError.value = t(errorKey(cause))
+    return false
   } finally {
     if (version === requestVersion) loading.value = false
   }
+}
+async function refreshEditor() {
+  editorRefreshState.value = 'refreshing'
+  const refreshed = await load()
+  editorRefreshState.value = refreshed ? 'ready' : 'failed'
 }
 function categoryLabel(record: ExplicitMemory) {
   const category = categoryOf(record)
@@ -261,6 +270,7 @@ function edit(record?: ExplicitMemory) {
   if (record?.status === 'source_unavailable') return
   editing.value = record
   editorDraft.value = drafts.value[record?.id || 'new']
+  editorRefreshState.value = editorDraft.value?.refreshState || 'idle'
   editorOpen.value = true
   mutationError.value = ''
 }
@@ -280,6 +290,7 @@ async function saved() {
   editorOpen.value = false
   delete drafts.value[editing.value?.id || 'new']
   editorDraft.value = undefined
+  editorRefreshState.value = 'idle'
   mutationError.value = ''
   await load()
   emit('changed')

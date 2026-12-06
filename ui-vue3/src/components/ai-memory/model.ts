@@ -32,6 +32,7 @@ export const memoryCategories = {
   readOnly: { type: 'diagnostic_constraint', key: 'diagnostic.read_only' }
 } as const
 export type MemoryCategory = keyof typeof memoryCategories
+export type MemoryRefreshState = 'idle' | 'refreshing' | 'ready' | 'failed'
 export interface MemoryEditorDraft {
   key: string
   category: MemoryCategory
@@ -42,6 +43,7 @@ export interface MemoryEditorDraft {
   baseline: MemorySettings
   recordVersion?: number
   conflictCode?: string
+  refreshState?: MemoryRefreshState
 }
 export function categoryOf(record: ExplicitMemory): MemoryCategory | undefined {
   return (Object.keys(memoryCategories) as MemoryCategory[]).find(

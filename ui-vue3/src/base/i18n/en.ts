@@ -103,6 +103,7 @@ const words: I18nType = {
       IDEMPOTENCY_CONFLICT: 'This retry does not match the original request. Start a new message.',
       RESOURCE_EXHAUSTED:
         'Conversation storage is full. Clear old conversations or contact an administrator.',
+      MESSAGE_TOO_LARGE: 'The message exceeds the 8 MiB limit. Shorten or split it before sending.',
       AUTHENTICATION_REQUIRED: 'Your session has expired. Sign in again and retry.',
       RESOURCE_NOT_ACCESSIBLE: 'This conversation is no longer available to your account.',
       SERVER_ERROR: 'The AI service returned an error. Please try again later.',

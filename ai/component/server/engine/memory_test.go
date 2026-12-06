@@ -18,6 +18,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -28,6 +29,7 @@ import (
 	"dubbo-admin-ai/store"
 	memorystore "dubbo-admin-ai/store/memory"
 	"dubbo-admin-ai/testutils"
+	"github.com/gin-gonic/gin"
 )
 
 func TestMemoryAPIAndChatMatching(t *testing.T) {
@@ -119,6 +121,20 @@ func TestMatchHashCompatibility(t *testing.T) {
 	}
 	if legacy == hashChatRequest(ChatRequest{SessionID: "session", Message: "hello", MatchContext: a}) {
 		t.Fatal("matching not hashed")
+	}
+}
+
+func TestMemoryStrictJSONKeepsIndependentLimit(t *testing.T) {
+	body := strings.NewReader(`{"value":"` + strings.Repeat("a", 32<<10) + `"}`)
+	request := httptest.NewRequest(http.MethodPost, "/memories", body)
+	response := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(response)
+	c.Request = request
+	var value store.MemoryWrite
+	err := strictJSON(c, &value)
+	var maxBytesErr *http.MaxBytesError
+	if !errors.As(err, &maxBytesErr) {
+		t.Fatalf("strictJSON() error = %v, want MaxBytesError", err)
 	}
 }
 

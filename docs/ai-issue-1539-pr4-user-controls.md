@@ -44,7 +44,9 @@ G2/G3、Issue 评论中的全部要求或生产发布门已通过。
 自定义 MatchContextValidator 可同时实现 MemoryOptionsProvider；未实现时返回
 `MEMORY_OPTIONS_UNAVAILABLE`，不暴露私有目录。响应不含租户、成员名单。
 
-聊天适配器改发顶层 `matchContext`。原页面快照 `context` 不符合严格 ChatRequest
+聊天适配器改发顶层 `matchContext`。聊天请求体上限为 8 MiB，超限返回 413 和
+`MESSAGE_TOO_LARGE`，前端保留草稿并提示缩短或拆分；Memory 管理接口仍使用独立 32 KiB
+限制。原页面快照 `context` 不符合严格 ChatRequest
 契约，因此本 MVP 聊天入口不再显示页面携带控件，也不将快照发送给该接口。这是一项
 用户可见的功能移除：页面 provider 注册仍保留，但当前没有预览或请求消费者，不宣称
 已完成页面上下文能力。后续通过 #1666 设计版本化、有限大小且经过敏感信息处理的

@@ -88,6 +88,7 @@ const labels: Partial<AIChatLabels> = {
   deleteSessionFailed: '删除会话失败',
   noRetryMessage: '没有可重试的消息',
   waitForResponse: '请等待当前消息处理完成',
+  messageTooLarge: '消息不能超过 8 MiB，请缩短内容或拆分后发送。',
   unknownStreamError: '处理消息时发生未知错误',
   parseStreamError: '解析服务器响应时发生错误',
   requestFailed: '发送消息失败，请稍后重试',

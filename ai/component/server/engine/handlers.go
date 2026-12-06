@@ -58,6 +58,8 @@ const (
 	clientInternalError     = "Internal server error"
 	clientAgentError        = "Agent interaction failed"
 	clientFinishStreamError = "Failed to finish stream"
+	chatRequestMaxBytes     = 8 << 20
+	clientMessageTooLarge   = "Message exceeds the 8 MiB request limit"
 )
 
 // NewAgentHandler creates an AI Agent handler
@@ -93,7 +95,12 @@ func (h *AgentHandler) StreamChat(c *gin.Context) {
 	)
 
 	// Parse request
-	if err = strictJSON(c, &req); err != nil || req.Message == "" || req.SessionID == "" {
+	if err = strictJSONWithLimit(c, &req, chatRequestMaxBytes); err != nil || req.Message == "" || req.SessionID == "" {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			c.JSON(http.StatusRequestEntityTooLarge, NewAPIErrorResponse("MESSAGE_TOO_LARGE", clientMessageTooLarge))
+			return
+		}
 		rt.GetLogger().Warn("Invalid stream request", "error_type", fmt.Sprintf("%T", err))
 		c.JSON(http.StatusBadRequest, NewErrorResponse(clientInvalidRequest))
 		return

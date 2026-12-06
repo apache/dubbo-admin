@@ -26,8 +26,14 @@
   >
     <a-alert v-if="error" type="error" :message="error" show-icon class="mb-3" />
     <a-alert v-if="conflict" type="warning" :message="t('aiMemory.conflictHint')" class="mb-3">
-      <template v-if="retryAllowed" #action>
-        <a-button size="small" data-testid="memory-retry-latest" @click="retryLatest">
+      <template v-if="conflictCode === 'MEMORY_VERSION_CONFLICT' && record" #action>
+        <a-button
+          size="small"
+          data-testid="memory-retry-latest"
+          :loading="refreshState === 'refreshing'"
+          :disabled="!retryAllowed"
+          @click="retryLatest"
+        >
           {{ t('aiMemory.retryLatest') }}
         </a-button>
       </template>
@@ -125,15 +131,20 @@ import {
   memoryCategories,
   memoryIdentity,
   type MemoryCategory,
-  type MemoryEditorDraft
+  type MemoryEditorDraft,
+  type MemoryRefreshState
 } from './model'
 
-const props = defineProps<{
-  record?: ExplicitMemory
-  settings: MemorySettings
-  options: MemoryOptions
-  draft?: MemoryEditorDraft
-}>()
+const props = withDefaults(
+  defineProps<{
+    record?: ExplicitMemory
+    settings: MemorySettings
+    options: MemoryOptions
+    draft?: MemoryEditorDraft
+    refreshState?: MemoryRefreshState
+  }>(),
+  { refreshState: 'idle' }
+)
 const emit = defineEmits<{
   (event: 'close', draft: MemoryEditorDraft): void
   (event: 'saved'): void
@@ -160,7 +171,8 @@ const retryAllowed = computed(
   () =>
     conflictCode.value === 'MEMORY_VERSION_CONFLICT' &&
     Boolean(props.record) &&
-    props.settings.enabled
+    props.settings.enabled &&
+    props.refreshState === 'ready'
 )
 const preference = computed(() => category.value === 'language' || category.value === 'style')
 const diagnostic = computed(() => category.value === 'priority' || category.value === 'readOnly')
@@ -184,13 +196,15 @@ function draftSnapshot(): MemoryEditorDraft {
     expiry: expiry.value,
     baseline: { ...baseline.value },
     recordVersion: recordVersion.value,
-    conflictCode: conflictCode.value || undefined
+    conflictCode: conflictCode.value || undefined,
+    refreshState: props.refreshState
   }
 }
 function close() {
   if (!busy.value) emit('close', draftSnapshot())
 }
 function retryLatest() {
+  if (!retryAllowed.value) return
   baseline.value = { ...props.settings }
   recordVersion.value = props.record?.version
   conflictCode.value = ''

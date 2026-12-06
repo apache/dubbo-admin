@@ -244,6 +244,45 @@ describe('Memory panel', () => {
     )
   })
 
+  it('blocks latest-version retry while refresh is pending or failed', async () => {
+    let rejectRefresh!: (reason: AIAPIError) => void
+    vi.mocked(aiMemoryService.list)
+      .mockResolvedValueOnce({ ...settings, records: [record] })
+      .mockReturnValueOnce(
+        new Promise<Awaited<ReturnType<typeof aiMemoryService.list>>>((_, reject) => {
+          rejectRefresh = reject
+        })
+      )
+    vi.mocked(aiMemoryService.save).mockRejectedValueOnce(
+      new AIAPIError('MEMORY_VERSION_CONFLICT', 409)
+    )
+    wrapper = mount(MemoryPanel, {
+      props: { open: true, options: options as never },
+      global: globalOptions()
+    })
+    await flushPromises()
+    await wrapper.find('[data-testid="memory-edit"]').trigger('click')
+    await wrapper.find('input[type="datetime-local"]').setValue('')
+    await wrapper.find('textarea').setValue('draft survives failed refresh')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="memory-retry-latest"]').attributes('disabled')).toBeDefined()
+    rejectRefresh(new AIAPIError('MEMORY_UNAVAILABLE', 503))
+    await flushPromises()
+    expect(wrapper.text()).toContain('Memory storage is unavailable')
+    expect(wrapper.find('[data-testid="memory-retry-latest"]').attributes('disabled')).toBeDefined()
+
+    const cancel = wrapper
+      .findComponent(MemoryEditor)
+      .findAll('button')
+      .find((button) => button.text() === 'Cancel')
+    await cancel!.trigger('click')
+    await wrapper.find('[data-testid="memory-edit"]').trigger('click')
+    expect(wrapper.find('textarea').element.value).toBe('draft survives failed refresh')
+    expect(wrapper.find('[data-testid="memory-retry-latest"]').attributes('disabled')).toBeDefined()
+  })
+
   it('clears a load error after a later refresh succeeds', async () => {
     vi.mocked(aiMemoryService.list)
       .mockRejectedValueOnce(new AIAPIError('MEMORY_UNAVAILABLE', 503))

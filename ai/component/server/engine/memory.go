@@ -140,7 +140,11 @@ func (h *AgentHandler) auditMemory(c *gin.Context, a security.AccessContext, eve
 }
 
 func strictJSON(c *gin.Context, value any) error {
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 32<<10)
+	return strictJSONWithLimit(c, value, 32<<10)
+}
+
+func strictJSONWithLimit(c *gin.Context, value any, limit int64) error {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 	d := json.NewDecoder(c.Request.Body)
 	d.DisallowUnknownFields()
 	if err := d.Decode(value); err != nil {

@@ -1,0 +1,61 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import { flushPromises, mount } from '@vue/test-utils'
+import { message } from 'ant-design-vue'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import ChatInput from '../ChatInput.vue'
+import { DEFAULT_AI_CHAT_LABELS } from '../types'
+
+const ButtonStub = {
+  name: 'AButton',
+  emits: ['click'],
+  template: '<button type="button" @click="$emit(\'click\')"><slot /></button>'
+}
+
+describe('ChatInput request budget', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  it('preserves oversized input and blocks both click and Enter submission', async () => {
+    const warning = vi.spyOn(message, 'warning').mockImplementation(() => undefined as never)
+    const wrapper = mount(ChatInput, {
+      props: {
+        messages: [],
+        isLoading: false,
+        labels: DEFAULT_AI_CHAT_LABELS,
+        showHistory: false,
+        maxRequestBytes: 8
+      },
+      global: {
+        stubs: {
+          'a-button': ButtonStub
+        }
+      }
+    })
+    const textarea = wrapper.find('textarea')
+    await textarea.setValue('123456789')
+    await wrapper.find('button').trigger('click')
+    await textarea.trigger('keydown', { key: 'Enter', shiftKey: false })
+    await flushPromises()
+
+    expect(wrapper.emitted('sendMessage')).toBeUndefined()
+    expect(wrapper.emitted('keydown')).toBeUndefined()
+    expect(textarea.element.value).toBe('123456789')
+    expect(warning).toHaveBeenCalled()
+    expect(warning).toHaveBeenCalledWith(DEFAULT_AI_CHAT_LABELS.messageTooLarge)
+  })
+})
