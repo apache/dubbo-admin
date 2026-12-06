@@ -156,8 +156,7 @@ onMounted(() => {
   TAB_STATE.addConditionRuleSate = null
   searchDomain.onSearch()
   searchDomain.tableStyle = {
-    scrollX: '100',
-    scrollY: '367px'
+    scrollX: '100'
   }
 })
 

@@ -18,7 +18,10 @@
 package handler
 
 import (
+	"net"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -55,15 +58,63 @@ func AdminMetadata(ctx consolectx.Context) gin.HandlerFunc {
 			grafanaURL = cfg.Observability.GrafanaBaseURL.String()
 		}
 		metadata := model.AdminMetadata{
-			Registry:   registryAddr,
-			Metadata:   metadataAddr,
-			Config:     configAddr,
-			Prometheus: prometheusURL,
-			Grafana:    grafanaURL,
+			Registry:   sanitizeMetadataURL(registryAddr),
+			Metadata:   sanitizeMetadataURL(metadataAddr),
+			Config:     sanitizeMetadataURL(configAddr),
+			Prometheus: sanitizeMetadataURL(prometheusURL),
+			Grafana:    sanitizeMetadataURL(grafanaURL),
 			Tracing:    "",
 		}
 		c.JSON(http.StatusOK, model.NewSuccessResp(metadata))
 	}
+}
+
+func isSensitiveQueryKey(key string) bool {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	for _, token := range []string{"password", "passwd", "pwd", "secret", "token", "apikey", "api_key", "accesskey", "access_key", "secretkey", "secret_key", "auth"} {
+		if lower == token || strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeMetadataURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	// Preserve clean scheme-less host:port addresses (e.g. "127.0.0.1:2181") that contain no credentials or query.
+	if !strings.Contains(trimmed, "://") && !strings.ContainsAny(trimmed, "@?#/\t\r\n ") {
+		if host, port, err := net.SplitHostPort(trimmed); err == nil && host != "" && port != "" {
+			return trimmed
+		}
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	if parsed.User != nil {
+		parsed.User = nil
+	}
+	if parsed.RawQuery != "" {
+		query, queryErr := url.ParseQuery(parsed.RawQuery)
+		if queryErr != nil {
+			// Discard malformed query strings entirely so unparseable pairs cannot bypass redaction.
+			parsed.RawQuery = ""
+		} else {
+			for key := range query {
+				if isSensitiveQueryKey(key) {
+					query.Del(key)
+				}
+			}
+			parsed.RawQuery = query.Encode()
+		}
+	}
+	if parsed.Fragment != "" && isSensitiveQueryKey(parsed.Fragment) {
+		parsed.Fragment = ""
+	}
+	return parsed.String()
 }
 
 // ClusterOverview get cluster overview

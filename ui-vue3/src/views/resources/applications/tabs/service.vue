@@ -74,8 +74,7 @@ let metricsMetadata = reactive({
 
 onMounted(async () => {
   searchDomain.tableStyle = {
-    scrollX: '100',
-    scrollY: 'calc(100vh - 600px)'
+    scrollX: '100'
   }
 
   let clusterData = (await getClusterInfo({})).data

@@ -15,173 +15,265 @@
   ~ limitations under the License.
 -->
 <template>
-  <div class="__container_services_tabs_debug">
-    <a-card :bordered="false" :body-style="{ padding: '24px' }">
-      <div class="tabs-title">
-        <a-typography-text strong>方法列表</a-typography-text>
+  <section class="service-debug-workbench">
+    <a-spin :spinning="loadingMethods">
+      <div v-if="!loadingMethods && methodList.length === 0" class="workbench-empty">
+        <a-empty :image="Empty.PRESENTED_IMAGE_SIMPLE" :description="emptyDescription" />
       </div>
-      <a-spin :spinning="loadingMethods">
-        <a-empty
-          v-if="!loadingMethods && methodList.length === 0"
-          :description="emptyDescription"
-        />
-        <a-tabs
-          v-else
-          v-model:activeKey="activeKey"
-          tab-position="left"
-          class="debug-tabs"
-          @change="onTabChange"
-        >
-          <a-tab-pane
-            v-for="(method, index) in methodList"
-            :key="String(index)"
-            :tab="method.methodName"
-          >
-            <a-spin :spinning="loadingDetail">
-              <div class="tab-content">
-                <a-row :gutter="[24, 24]">
-                  <!-- Row 1: Parameter Types -->
-                  <a-col :span="12">
-                    <div class="section-title">
-                      <a-typography-text strong>入参类型:</a-typography-text>
-                    </div>
-                    <a-tree
-                      v-if="enterParamType.length > 0"
-                      block-node
-                      :tree-data="enterParamType"
-                      default-expand-all
-                    />
-                    <a-typography-text type="secondary" v-else class="empty-hint">
-                      无入参
-                    </a-typography-text>
-                  </a-col>
-                  <a-col :span="12">
-                    <div class="section-title">
-                      <a-typography-text strong>出参类型:</a-typography-text>
-                    </div>
-                    <a-tree
-                      v-if="outputParamType.length > 0"
-                      block-node
-                      :tree-data="outputParamType"
-                      default-expand-all
-                    />
-                    <a-typography-text type="secondary" v-else class="empty-hint">
-                      无出参
-                    </a-typography-text>
-                  </a-col>
 
-                  <!-- Row 2: Request & Response Editors -->
-                  <a-col :span="12">
-                    <div class="section-title">
-                      <a-typography-text strong>请求:</a-typography-text>
+      <div v-else class="workbench-layout">
+        <!-- Left Sidebar: Method List -->
+        <aside class="method-sidebar">
+          <div class="sidebar-header">
+            <span class="sidebar-title">{{ $t('debugDomain.methodList') }}</span>
+            <span class="method-count">{{ methodList.length }}</span>
+          </div>
+
+          <div v-if="methodList.length > 5" class="sidebar-search">
+            <a-input
+              v-model:value="methodKeyword"
+              size="small"
+              allow-clear
+              :placeholder="$t('debugDomain.filterMethodPlaceholder')"
+            />
+          </div>
+
+          <div v-if="filteredMethods.length === 0" class="method-empty-hint">
+            {{ $t('debugDomain.noMatchedMethod') }}
+          </div>
+          <ul v-else class="method-list" :aria-label="$t('debugDomain.methodList')">
+            <li v-for="entry in filteredMethods" :key="entry.key">
+              <button
+                type="button"
+                class="method-item"
+                :class="{ active: activeKey === entry.key }"
+                :title="entry.method.signature || entry.method.methodName"
+                :aria-current="activeKey === entry.key ? 'true' : undefined"
+                @click="onTabChange(entry.key)"
+              >
+                <span class="method-name">{{ entry.method.methodName }}</span>
+                <span class="method-args-badge">
+                  {{ entry.method.parameterTypes?.length || 0 }} {{ $t('debugDomain.paramsUnit') }}
+                </span>
+              </button>
+            </li>
+          </ul>
+        </aside>
+
+        <!-- Right Main Area: Execution Bar + Request/Response Split -->
+        <div class="workbench-main">
+          <!-- Top Execution Toolbar -->
+          <header class="execution-toolbar">
+            <div class="toolbar-instance">
+              <span class="toolbar-label">{{ $t('debugDomain.targetInstance') }}</span>
+              <a-select
+                v-model:value="instanceName"
+                :options="providerInstanceOptions"
+                :loading="loadingProviders"
+                :disabled="providerInstanceOptions.length === 0"
+                :placeholder="
+                  !loadingProviders && providerInstanceOptions.length === 0
+                    ? $t('debugDomain.noAvailableInstance')
+                    : $t('debugDomain.selectInstancePlaceholder')
+                "
+                show-search
+                option-filter-prop="label"
+                allow-clear
+                class="instance-select"
+              />
+            </div>
+
+            <div class="toolbar-controls">
+              <div class="timeout-control">
+                <span class="toolbar-label">{{ $t('debugDomain.timeout') }}</span>
+                <a-input-number
+                  v-model:value="timeout"
+                  :min="0"
+                  :step="500"
+                  class="timeout-input"
+                />
+                <span class="unit-text">ms</span>
+              </div>
+
+              <a-button
+                class="attachments-btn"
+                :class="{ 'has-items': attachmentCount > 0 }"
+                @click="attachmentsModalOpen = true"
+              >
+                <template #icon><edit-outlined /></template>
+                Attachments ({{ attachmentCount }})
+              </a-button>
+
+              <a-button
+                type="primary"
+                class="invoke-btn"
+                :disabled="!instanceName || !currentMethodDetail"
+                :loading="loadingInvoke"
+                @click="handleInvoke"
+              >
+                <template #icon><caret-right-outlined /></template>
+                {{ $t('debugDomain.sendRequest') }}
+              </a-button>
+            </div>
+          </header>
+
+          <!-- Request / Response Split Panes -->
+          <a-spin :spinning="loadingDetail">
+            <div class="panes-grid">
+              <!-- Request Pane -->
+              <div class="io-pane">
+                <div class="pane-header">
+                  <div class="pane-tabs" role="tablist">
+                    <button
+                      type="button"
+                      role="tab"
+                      class="pane-tab"
+                      :class="{ active: requestPaneTab === 'body' }"
+                      :aria-selected="requestPaneTab === 'body'"
+                      @click="requestPaneTab = 'body'"
+                    >
+                      {{ $t('debugDomain.requestBody') }}
+                      <span class="format-pill">JSON</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      class="pane-tab"
+                      :class="{ active: requestPaneTab === 'schema' }"
+                      :aria-selected="requestPaneTab === 'schema'"
+                      @click="requestPaneTab = 'schema'"
+                    >
+                      {{ $t('debugDomain.inputSchema') }}
+                      <span class="count-pill">{{ enterParamType.length }}</span>
+                    </button>
+                  </div>
+
+                  <div v-if="requestPaneTab === 'body'" class="pane-actions">
+                    <button type="button" class="text-action" @click="formatRequestJson">
+                      {{ $t('debugDomain.formatJson') }}
+                    </button>
+                    <button
+                      type="button"
+                      class="text-action"
+                      :disabled="!currentMethodDetail"
+                      @click="resetRequestTemplate"
+                    >
+                      {{ $t('debugDomain.resetTemplate') }}
+                    </button>
+                  </div>
+                </div>
+
+                <div v-show="requestPaneTab === 'body'" class="editor-body">
+                  <monaco-editor
+                    v-model="requestValue"
+                    :editor-id="`requestEditor-${activeKey}`"
+                    height="360px"
+                    class="monaco-container"
+                  />
+                </div>
+
+                <div v-show="requestPaneTab === 'schema'" class="schema-body">
+                  <a-tree
+                    v-if="enterParamType.length > 0"
+                    block-node
+                    :tree-data="enterParamType"
+                    default-expand-all
+                  />
+                  <div v-else class="pane-empty-hint">{{ $t('debugDomain.noInputParams') }}</div>
+                </div>
+              </div>
+
+              <!-- Response Pane -->
+              <div class="io-pane">
+                <div class="pane-header">
+                  <div class="pane-tabs" role="tablist">
+                    <button
+                      type="button"
+                      role="tab"
+                      class="pane-tab"
+                      :class="{ active: responsePaneTab === 'body' }"
+                      :aria-selected="responsePaneTab === 'body'"
+                      @click="responsePaneTab = 'body'"
+                    >
+                      {{ $t('debugDomain.responseResult') }}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      class="pane-tab"
+                      :class="{ active: responsePaneTab === 'schema' }"
+                      :aria-selected="responsePaneTab === 'schema'"
+                      @click="responsePaneTab = 'schema'"
+                    >
+                      {{ $t('debugDomain.outputSchema') }}
+                    </button>
+                  </div>
+
+                  <div class="pane-actions">
+                    <span v-if="invokeStatus !== 'idle'" class="status-pill" :class="invokeStatus">
+                      <clock-circle-outlined />
+                      {{
+                        invokeStatus === 'success'
+                          ? $t('debugDomain.statusSuccess')
+                          : $t('debugDomain.statusFailed')
+                      }}
+                      · {{ elapsedMs }}ms
+                    </span>
+                    <button
+                      v-if="responsePaneTab === 'body' && responseValue"
+                      type="button"
+                      class="text-action"
+                      @click="copyResponse"
+                    >
+                      <copy-outlined />
+                      {{ $t('copy') }}
+                    </button>
+                  </div>
+                </div>
+
+                <div v-show="responsePaneTab === 'body'" class="editor-body">
+                  <a-spin :spinning="loadingInvoke">
+                    <div
+                      v-show="invokeStatus === 'idle' && !responseValue && !loadingInvoke"
+                      class="response-placeholder"
+                    >
+                      <span class="placeholder-title">{{ $t('debugDomain.notInvokedYet') }}</span>
+                      <span class="placeholder-desc">
+                        {{ $t('debugDomain.notInvokedHint') }}
+                      </span>
                     </div>
-                    <div class="editor-wrapper">
-                      <monaco-editor
-                        v-model="requestValue"
-                        :editor-id="`requestEditor-${index}`"
-                        height="300px"
-                        class="monaco-container"
-                      />
-                      <a-tag class="editor-tag" :bordered="false">JSON</a-tag>
-                    </div>
-                  </a-col>
-                  <a-col :span="12">
-                    <div class="section-title">
-                      <a-typography-text strong>响应:</a-typography-text>
-                      <a-tag :color="PRIMARY_COLOR" :bordered="false" style="margin-left: 8px">
-                        <template #icon>
-                          <clock-circle-outlined />
-                        </template>
-                        耗时: {{ elapsedMs }}ms
-                      </a-tag>
-                    </div>
-                    <div class="editor-wrapper">
+                    <div v-show="!(invokeStatus === 'idle' && !responseValue && !loadingInvoke)">
                       <monaco-editor
                         v-model="responseValue"
-                        :editor-id="`responseEditor-${index}`"
-                        height="300px"
+                        :editor-id="`responseEditor-${activeKey}`"
+                        height="360px"
                         :readonly="true"
                         class="monaco-container"
                       />
-                      <a-tag class="editor-tag" :bordered="false">JSON</a-tag>
                     </div>
-                  </a-col>
+                  </a-spin>
+                </div>
 
-                  <!-- Row 3: Bottom Settings -->
-                  <a-col :span="8">
-                    <div class="section-title">
-                      <a-typography-text strong>调用实例:</a-typography-text>
-                    </div>
-                    <a-select
-                      v-model:value="instanceName"
-                      :options="providerInstanceOptions"
-                      :loading="loadingProviders"
-                      :disabled="providerInstanceOptions.length === 0"
-                      placeholder="请选择真实调用实例"
-                      show-search
-                      option-filter-prop="label"
-                      allow-clear
-                      style="width: 100%"
-                    />
-                    <a-typography-text
-                      type="secondary"
-                      v-if="!loadingProviders && providerInstanceOptions.length === 0"
-                      class="empty-hint"
-                      style="display: block; margin-top: 4px"
-                    >
-                      当前服务没有可调用实例
-                    </a-typography-text>
-                  </a-col>
-                  <a-col :span="8">
-                    <div class="section-title">
-                      <a-typography-text strong>自定义超时时间</a-typography-text>
-                    </div>
-                    <div class="setting-item">
-                      <a-input-number v-model:value="timeout" :min="0" style="width: 120px" />
-                      <a-typography-text type="secondary" class="unit">ms</a-typography-text>
-                    </div>
-                  </a-col>
-                  <a-col :span="8">
-                    <div class="section-title">
-                      <a-typography-text strong>传递attachments</a-typography-text>
-                    </div>
-                    <div class="setting-item">
-                      <a-button
-                        type="link"
-                        @click="attachmentsModalOpen = true"
-                        class="attachment-edit-btn"
-                      >
-                        <template #icon><edit-outlined /></template>
-                        编辑 ({{ attachmentCount }})
-                      </a-button>
-                    </div>
-                  </a-col>
-
-                  <!-- Row 4: Invoke Button -->
-                  <a-col :span="24" class="action-row">
-                    <a-button
-                      type="primary"
-                      size="large"
-                      class="invoke-btn"
-                      :disabled="!instanceName"
-                      :loading="loadingInvoke"
-                      @click="handleInvoke"
-                    >
-                      发起请求
-                    </a-button>
-                  </a-col>
-                </a-row>
+                <div v-show="responsePaneTab === 'schema'" class="schema-body">
+                  <a-tree
+                    v-if="outputParamType.length > 0"
+                    block-node
+                    :tree-data="outputParamType"
+                    default-expand-all
+                  />
+                  <div v-else class="pane-empty-hint">{{ $t('debugDomain.noOutputParams') }}</div>
+                </div>
               </div>
-            </a-spin>
-          </a-tab-pane>
-        </a-tabs>
-      </a-spin>
-    </a-card>
+            </div>
+          </a-spin>
+        </div>
+      </div>
+    </a-spin>
 
     <!-- Attachments Modal -->
     <a-modal
       v-model:open="attachmentsModalOpen"
-      title="传递 Attachments"
+      :title="$t('debugDomain.attachmentsTitle')"
       @ok="attachmentsModalOpen = false"
       @cancel="attachmentsModalOpen = false"
     >
@@ -195,25 +287,29 @@
           </a-button>
         </div>
         <a-button type="dashed" block @click="addAttachment" style="margin-top: 8px">
-          <plus-outlined /> 添加
+          <plus-outlined /> {{ $t('add') }}
         </a-button>
       </div>
     </a-modal>
-  </div>
+  </section>
 </template>
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import { useI18n } from 'vue-i18n'
+import useClipboard from 'vue-clipboard3'
 import MonacoEditor from '@/components/editor/MonacoEditor.vue'
 import {
+  CaretRightOutlined,
   ClockCircleOutlined,
+  CopyOutlined,
   EditOutlined,
   MinusCircleOutlined,
   PlusOutlined
 } from '@ant-design/icons-vue'
-import { message } from 'ant-design-vue'
-import { PRIMARY_COLOR, PRIMARY_COLOR_R } from '@/base/constants'
+import { Empty, message } from 'ant-design-vue'
+import { PRIMARY_COLOR } from '@/base/constants'
 import {
   getServiceProviderInstancesAPI,
   getServiceMethodsAPI,
@@ -260,12 +356,18 @@ interface ProviderInstance {
 }
 
 const route = useRoute()
+const { t } = useI18n()
+const { toClipboard } = useClipboard()
 const meshStore = useMeshStore()
+const primaryColor = PRIMARY_COLOR
+let detailRequestSeq = 0
+
 const serviceName = computed(() => route.params.pathId as string)
 const group = computed(() => (route.params.group as string) || '')
 const version = computed(() => (route.params.version as string) || '')
 
 const methodList = ref<MethodSummary[]>([])
+const methodKeyword = ref('')
 const loadingMethods = ref(false)
 const providerInstances = ref<ProviderInstance[]>([])
 const loadingProviders = ref(false)
@@ -279,6 +381,10 @@ const loadingInvoke = ref(false)
 const requestValue = ref('[]')
 const responseValue = ref('')
 const elapsedMs = ref(0)
+const invokeStatus = ref<'idle' | 'success' | 'error'>('idle')
+
+const requestPaneTab = ref<'body' | 'schema'>('body')
+const responsePaneTab = ref<'body' | 'schema'>('body')
 
 const timeout = ref(3000)
 
@@ -288,12 +394,12 @@ const attachmentsList = ref<{ key: string; value: string }[]>([])
 const isMeshSelected = computed(() => Boolean(meshStore.mesh))
 const emptyDescription = computed(() => {
   if (!serviceName.value) {
-    return '暂无方法'
+    return t('debugDomain.noMethods')
   }
   if (!isMeshSelected.value) {
-    return '请先选择 mesh'
+    return t('debugDomain.selectMeshFirst')
   }
-  return '暂无可调试方法'
+  return t('debugDomain.noDebuggableMethods')
 })
 const attachmentCount = computed(() => attachmentsList.value.filter((a) => a.key).length)
 const providerInstanceOptions = computed(() =>
@@ -302,6 +408,13 @@ const providerInstanceOptions = computed(() =>
     value: instance.name
   }))
 )
+
+const filteredMethods = computed(() => {
+  const kw = methodKeyword.value.trim().toLowerCase()
+  return methodList.value
+    .map((method, index) => ({ method, key: String(index) }))
+    .filter(({ method }) => !kw || method.methodName.toLowerCase().includes(kw))
+})
 
 function shortType(type: string): string {
   const parts = type.split('.')
@@ -442,6 +555,30 @@ function generateRequestTemplate(detail: MethodDetail): string {
   return JSON.stringify(args, null, 2)
 }
 
+function formatRequestJson() {
+  try {
+    const parsed = JSON.parse(requestValue.value)
+    requestValue.value = JSON.stringify(parsed, null, 2)
+  } catch {
+    message.error(t('debugDomain.invalidRequestJson'))
+  }
+}
+
+function resetRequestTemplate() {
+  if (!currentMethodDetail.value) return
+  requestValue.value = generateRequestTemplate(currentMethodDetail.value)
+}
+
+async function copyResponse() {
+  if (!responseValue.value) return
+  try {
+    await toClipboard(responseValue.value)
+    message.success(t('copySuccessfully'))
+  } catch {
+    message.error(t('overviewDomain.copyFailed'))
+  }
+}
+
 function syncSelectedInstance() {
   if (providerInstances.value.length === 0) {
     instanceName.value = ''
@@ -501,9 +638,14 @@ async function loadMethods() {
 }
 
 async function loadMethodDetail(method: MethodSummary) {
+  const reqSeq = ++detailRequestSeq
   loadingDetail.value = true
+  currentMethodDetail.value = null
   responseValue.value = ''
   elapsedMs.value = 0
+  invokeStatus.value = 'idle'
+  requestPaneTab.value = 'body'
+  responsePaneTab.value = 'body'
   try {
     const res = await getServiceMethodDetailAPI({
       serviceName: serviceName.value,
@@ -512,14 +654,23 @@ async function loadMethodDetail(method: MethodSummary) {
       version: version.value || undefined,
       signature: method.signature || undefined
     })
+    if (reqSeq !== detailRequestSeq) {
+      return
+    }
     currentMethodDetail.value = res.data
     requestValue.value = generateRequestTemplate(res.data)
   } finally {
-    loadingDetail.value = false
+    if (reqSeq === detailRequestSeq) {
+      loadingDetail.value = false
+    }
   }
 }
 
 async function onTabChange(key: string) {
+  if (key === activeKey.value && currentMethodDetail.value) {
+    return
+  }
+  activeKey.value = key
   const index = Number(key)
   const method = methodList.value[index]
   if (method) {
@@ -529,12 +680,14 @@ async function onTabChange(key: string) {
 
 async function handleInvoke() {
   if (!currentMethodDetail.value) return
+  responsePaneTab.value = 'body'
   if (!meshStore.mesh) {
-    message.warning('请先选择 mesh')
+    message.warning(t('debugDomain.selectMeshFirst'))
+    invokeStatus.value = 'error'
     responseValue.value = JSON.stringify(
       {
         error: 'missing_mesh',
-        message: '请先选择 mesh'
+        message: t('debugDomain.selectMeshFirst')
       },
       null,
       2
@@ -542,11 +695,12 @@ async function handleInvoke() {
     return
   }
   if (!instanceName.value) {
-    message.warning('请选择调用实例')
+    message.warning(t('debugDomain.selectInstanceFirst'))
+    invokeStatus.value = 'error'
     responseValue.value = JSON.stringify(
       {
         error: 'missing_instance',
-        message: '请选择调用实例'
+        message: t('debugDomain.selectInstanceFirst')
       },
       null,
       2
@@ -560,11 +714,12 @@ async function handleInvoke() {
       args = [args]
     }
   } catch (error: any) {
-    message.error('请求参数不是有效 JSON')
+    message.error(t('debugDomain.invalidRequestJson'))
+    invokeStatus.value = 'error'
     responseValue.value = JSON.stringify(
       {
         error: 'invalid_request_json',
-        message: error?.message || '请求参数不是有效 JSON'
+        message: error?.message || t('debugDomain.invalidRequestJson')
       },
       null,
       2
@@ -580,6 +735,7 @@ async function handleInvoke() {
   loadingInvoke.value = true
   responseValue.value = ''
   elapsedMs.value = 0
+  const startedAt = performance.now()
   try {
     const res = await serviceGenericInvokeAPI({
       mesh: meshStore.mesh,
@@ -593,16 +749,19 @@ async function handleInvoke() {
       timeoutMs: timeout.value > 0 ? timeout.value : undefined,
       attachments: Object.keys(attachments).length > 0 ? attachments : undefined
     })
-    // 提取 elapsedMs 和 rawResult
+    invokeStatus.value = 'success'
     if (res.data && typeof res.data === 'object') {
-      elapsedMs.value = res.data.elapsedMs || 0
+      elapsedMs.value = res.data.elapsedMs ?? Math.round(performance.now() - startedAt)
       const rawResult = res.data.rawResult
-      responseValue.value = JSON.stringify(rawResult, null, 2)
+      responseValue.value = rawResult === undefined ? 'null' : JSON.stringify(rawResult, null, 2)
     } else {
-      responseValue.value = JSON.stringify(res.data, null, 2)
+      elapsedMs.value = Math.round(performance.now() - startedAt)
+      responseValue.value = res.data === undefined ? 'null' : JSON.stringify(res.data, null, 2)
     }
   } catch (e: any) {
-    responseValue.value = JSON.stringify(e || { error: '请求失败' }, null, 2)
+    invokeStatus.value = 'error'
+    elapsedMs.value = Math.round(performance.now() - startedAt)
+    responseValue.value = JSON.stringify(e || { error: t('debugDomain.invokeFailed') }, null, 2)
   } finally {
     loadingInvoke.value = false
   }
@@ -618,6 +777,7 @@ function removeAttachment(idx: number) {
 
 async function loadPageData() {
   responseValue.value = ''
+  invokeStatus.value = 'idle'
   if (!isMeshSelected.value) {
     return
   }
@@ -632,12 +792,14 @@ watch(
   [serviceName, group, version, () => meshStore.mesh],
   () => {
     methodList.value = []
+    methodKeyword.value = ''
     providerInstances.value = []
     currentMethodDetail.value = null
     instanceName.value = ''
     requestValue.value = '[]'
     responseValue.value = ''
     elapsedMs.value = 0
+    invokeStatus.value = 'idle'
     void loadPageData()
   },
   { immediate: true }
@@ -645,127 +807,401 @@ watch(
 </script>
 
 <style lang="less" scoped>
-.__container_services_tabs_debug {
-  padding: 0;
+.service-debug-workbench {
+  background: #ffffff;
+  border: 1px solid #eef0f4;
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.workbench-empty {
+  padding: 56px 20px;
+}
+
+.workbench-layout {
+  display: flex;
+  min-height: 480px;
+}
+
+.method-sidebar {
+  width: 224px;
+  flex-shrink: 0;
+  background: #fafbfc;
+  border-right: 1px solid #eef0f4;
+  display: flex;
+  flex-direction: column;
+}
+
+.sidebar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px 12px;
+  border-bottom: 1px solid #eef0f4;
+}
+
+.sidebar-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #1f2937;
+}
+
+.method-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  color: #475569;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sidebar-search {
+  padding: 10px 12px 4px;
+}
+
+.method-empty-hint {
+  padding: 20px 14px;
+  text-align: center;
+  font-size: 12.5px;
+  color: #94a3b8;
+}
+
+.method-list {
+  list-style: none;
+  margin: 0;
+  padding: 8px;
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.method-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border: none;
+  border-radius: 6px;
   background: transparent;
+  color: #334155;
+  font-size: 13.5px;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease;
 
-  .tabs-title {
-    width: 200px;
-    font-size: 16px;
-    margin-bottom: 8px;
-    text-align: center;
+  &:hover {
+    background: #f1f5f9;
+    color: #0f172a;
   }
 
-  :deep(.debug-tabs) {
-    .ant-tabs-nav {
-      width: 200px;
-      background: #fafafa;
-      border-radius: 4px;
+  &:focus-visible {
+    outline: 2px solid v-bind('primaryColor');
+    outline-offset: -1px;
+  }
 
-      .ant-tabs-tab {
-        margin: 0;
-        padding: 12px 16px;
-        font-weight: 400;
-        transition: all 0.3s;
+  &.active {
+    background: color-mix(in srgb, v-bind('primaryColor') 12%, #ffffff);
+    color: v-bind('primaryColor');
+    font-weight: 600;
 
-        &:hover {
-          color: v-bind('PRIMARY_COLOR');
-        }
-      }
-
-      .ant-tabs-tab-active {
-        background: v-bind('PRIMARY_COLOR');
-        border-radius: 4px;
-
-        .ant-tabs-tab-btn {
-          color: v-bind('PRIMARY_COLOR_R') !important;
-          font-weight: 600;
-        }
-      }
-
-      .ant-tabs-ink-bar {
-        display: none;
-      }
-    }
-
-    .ant-tabs-content-holder {
-      padding-left: 32px;
+    .method-args-badge {
+      background: rgba(255, 255, 255, 0.75);
+      color: v-bind('primaryColor');
     }
   }
+}
 
-  .tab-content {
-    min-height: 500px;
+.method-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.method-args-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #edf2f7;
+  color: #64748b;
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.workbench-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.execution-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 16px;
+  background: #fafbfc;
+  border-bottom: 1px solid #eef0f4;
+}
+
+.toolbar-instance {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 240px;
+}
+
+.toolbar-label {
+  flex-shrink: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: #475569;
+}
+
+.instance-select {
+  flex: 1;
+  min-width: 180px;
+}
+
+.toolbar-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.timeout-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.timeout-input {
+  width: 92px;
+}
+
+.unit-text {
+  font-size: 12.5px;
+  color: #64748b;
+}
+
+.attachments-btn {
+  &.has-items {
+    border-color: v-bind('primaryColor');
+    color: v-bind('primaryColor');
+  }
+}
+
+.invoke-btn {
+  min-width: 108px;
+  font-weight: 500;
+}
+
+.panes-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  padding: 16px;
+}
+
+.io-pane {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  background: #ffffff;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.pane-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 12px;
+  height: 40px;
+  background: #fafbfc;
+  border-bottom: 1px solid #eef0f4;
+}
+
+.pane-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pane-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: #475569;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease,
+    border-color 0.15s ease;
+
+  &:hover {
+    background: #f1f5f9;
+    color: #0f172a;
   }
 
-  .section-title {
-    margin-bottom: 12px;
-    display: flex;
-    align-items: center;
-    gap: 8px;
+  &.active {
+    background: #ffffff;
+    color: v-bind('primaryColor');
+    border-color: #dbe3ea;
+  }
+}
+
+.format-pill,
+.count-pill {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: #e2e8f0;
+  color: #475569;
+  font-size: 11px;
+  line-height: 17px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pane-tab.active .format-pill,
+.pane-tab.active .count-pill {
+  background: #e6f7f3;
+  color: v-bind('primaryColor');
+}
+
+.pane-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.text-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #64748b;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease;
+
+  &:hover:not(:disabled) {
+    background: #f1f5f9;
+    color: #0f172a;
   }
 
-  .empty-hint {
-    font-size: 13px;
+  &:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+
+  &.success {
+    background: color-mix(in srgb, v-bind('primaryColor') 12%, #ffffff);
+    color: v-bind('primaryColor');
   }
 
-  .editor-wrapper {
-    position: relative;
-    border: 1px solid #d9d9d9;
-    border-radius: 6px;
-    overflow: hidden;
-    background-color: #fafafa;
+  &.error {
+    background: #fef2f2;
+    color: #dc2626;
+  }
+}
 
-    .monaco-container {
-      padding-top: 4px;
-    }
+.editor-body {
+  height: 360px;
+  background: #ffffff;
+}
 
-    .editor-tag {
-      position: absolute;
-      top: 8px;
-      right: 8px;
-      z-index: 10;
-      pointer-events: none;
-    }
+.monaco-container {
+  padding-top: 4px;
+}
+
+.response-placeholder {
+  height: 360px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 24px;
+  text-align: center;
+  background: #fcfcfd;
+
+  .placeholder-title {
+    font-size: 14px;
+    font-weight: 500;
+    color: #475569;
   }
 
-  .setting-item {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-
-    .unit {
-      color: rgba(0, 0, 0, 0.45);
-    }
+  .placeholder-desc {
+    font-size: 12.5px;
+    color: #94a3b8;
+    max-width: 300px;
+    line-height: 1.5;
   }
+}
 
-  .action-row {
-    display: flex;
-    justify-content: center;
-    margin-top: 40px;
-
-    .invoke-btn {
-      width: 200px;
-      height: 40px;
-      font-size: 14px;
-    }
-  }
-
-  .attachment-edit-btn {
-    padding: 0;
-    color: v-bind('PRIMARY_COLOR') !important;
-
-    &:hover {
-      color: v-bind('PRIMARY_COLOR') !important;
-      opacity: 0.85;
-    }
-  }
+.schema-body {
+  height: 360px;
+  padding: 12px 14px;
+  overflow: auto;
+  background: #ffffff;
 
   :deep(.ant-tree) {
     background: transparent;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12.5px;
+
     .ant-tree-treenode {
-      padding: 4px 0;
+      padding: 3px 0;
     }
   }
+}
+
+.pane-empty-hint {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  color: #94a3b8;
 }
 
 .attachments-list {
@@ -778,6 +1214,35 @@ watch(
     .kv-sep {
       color: rgba(0, 0, 0, 0.45);
     }
+  }
+}
+
+@media (max-width: 1024px) {
+  .panes-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 768px) {
+  .workbench-layout {
+    flex-direction: column;
+  }
+
+  .method-sidebar {
+    width: 100%;
+    border-right: none;
+    border-bottom: 1px solid #eef0f4;
+  }
+
+  .method-empty-hint {
+    padding: 20px 14px;
+    text-align: center;
+    font-size: 12.5px;
+    color: #94a3b8;
+  }
+
+  .method-list {
+    max-height: 160px;
   }
 }
 </style>
