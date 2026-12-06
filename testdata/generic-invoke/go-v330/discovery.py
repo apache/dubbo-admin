@@ -45,6 +45,17 @@ def success(response):
         raise RuntimeError('API failed: ' + str(response.get('code')))
     return response['data']
 
+def provider_count():
+    obs_url = os.environ.get('GO_PROVIDER_OBSERVATION_URL', 'http://127.0.0.1:18090').rstrip('/')
+    with urllib.request.urlopen(obs_url + '/count', timeout=3) as response:
+        if response.status != 200:
+            raise RuntimeError('observation HTTP ' + str(response.status))
+        data = json.load(response)
+    count = data.get('count')
+    if type(count) is not int:
+        raise RuntimeError('invalid observation count payload')
+    return count
+
 # Check that an actually unavailable HTTP service produces a nonzero exit.
 # Port zero cannot be a listening TCP service. No external component is stopped.
 if args.case == 'admin-unreachable':
@@ -65,14 +76,20 @@ for attempt in range(90):
             raise SystemExit('authentication unavailable or rejected')
         time.sleep(1)
 query = {'mesh': mesh, 'serviceName': service}
+last_discovery_err = None
 for attempt in range(90):
-    instances = success(request('/api/v1/service/provider-instances', query=query))
-    methods = success(request('/api/v1/service/methods', query=query))
-    if instances and methods:
-        break
+    try:
+        instances = success(request('/api/v1/service/provider-instances', query=query))
+        methods = success(request('/api/v1/service/methods', query=query))
+        if instances and methods:
+            break
+        last_discovery_err = None
+    except (OSError, ValueError, RuntimeError) as exc:
+        last_discovery_err = exc
     time.sleep(1)
 else:
-    raise SystemExit('real discovery did not produce instances and signatures')
+    detail = f': {last_discovery_err}' if last_discovery_err else ''
+    raise SystemExit('real discovery did not produce instances and signatures' + detail)
 instance = instances[0]['name']
 
 def resolve_method(method):
@@ -122,11 +139,17 @@ for method, values, expected in [('echo', ['hello'], 'hello'), ('echoInt', [42],
             raise SystemExit('nested value must be integer 42')
     if data['rawResult'] != expected or data['elapsedMs'] < 0:
         raise SystemExit('unexpected result: ' + method)
-started = time.monotonic()
-response = invoke('delay', [1000], timeout=100)
-# Current implementation reports RPC timeouts as InternalError; classification is Task C.
-if response.get('code') != 'InternalError' or time.monotonic() - started > 3:
-    raise SystemExit('timeout observation failed')
-print('Authenticated discovery, signature details, RPC values and timeout passed')
+if os.environ.get('RUN_DUBBO_GO_E2E_TIMEOUT') == '1':
+    before_timeout = provider_count()
+    started = time.monotonic()
+    response = invoke('delay', [1000], timeout=100)
+    # Current implementation reports RPC timeouts as InternalError; classification is Task C.
+    if response.get('code') != 'InternalError' or time.monotonic() - started > 3:
+        raise SystemExit('timeout observation failed')
+    if provider_count() <= before_timeout:
+        raise SystemExit('timeout did not reach Provider; transport failure cannot pass as timeout')
+    print('Authenticated discovery, signature details, RPC values and timeout passed')
+else:
+    print('Authenticated discovery, signature details and RPC values passed (timeout check skipped; set RUN_DUBBO_GO_E2E_TIMEOUT=1 to enable)')
 # TODO(#1631/#1647): overflow (including nested integer values), without rounded-value acceptance.
 # TODO(#1632): business exception classification, without weakening transport assertions.

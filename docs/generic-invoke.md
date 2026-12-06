@@ -26,7 +26,9 @@ go test -mod=readonly -p 1 -count=1 -v -run 'GenericInvoke.*GoProvider' ./pkg/co
 Remove-Item Env:RUN_DUBBO_GO_E2E
 ```
 
-## L3: authenticated real discovery
+## L3: authenticated real discovery (experimental against v3.3.0)
+
+> **Status note**: Against released `dubbo-go v3.3.0`, isolated ZooKeeper discovery currently returns 0 provider instances and methods (consistent with missing v3.3.0 metadata publication later addressed on `dubbo-go` `develop`), so the L3 positive invocation sequence below has not yet passed end-to-end against `v3.3.0` and should be treated as experimental until Provider metadata discovery aligns.
 
 Admin must discover the same isolated ZooKeeper used by the Provider. Configure a zookeeper discovery with ID `generic-go`, registry `zookeeper://127.0.0.1:2181` (or the isolated service DNS inside a cluster), memory store, and mock engine for standalone discovery. The engine is independent of registry discovery; no cluster RBAC is required. Use an independently built Admin from the reviewed current branch and a deployment-specific session secret of at least 32 bytes. Supply your own user/password at runtime; never commit credentials or deployment-specific configuration.
 
@@ -46,7 +48,7 @@ unset ADMIN_PASSWORD
 
 For local startup, leave `SKIP_LOCAL_START` unset and set `ADMIN_BIN` to the absolute path of your freshly built branch Admin binary. The runner starts isolated ZooKeeper, compiles/starts the independent Provider and starts the supplied Admin at port 8888, writes runtime configuration/logs only in a private system temporary directory, then stops only its own processes/container and removes that directory on exit. Go/Docker may require network access for initial dependencies/images. Keep custom `ZOOKEEPER_PORT` and `ZOOKEEPER_ADDR` consistent. `PYTHON` defaults to `python3` and can point to a Python 3 executable. When the script owns local startup, use default `ADMIN_URL` or a URL pointing to that same local port 8888.
 
-The verifier sends `POST /api/v1/auth/login` as form fields `user` and `password`, retains the session cookie only in memory, polls real provider instances and method signatures for up to 90 seconds, fetches method detail and invokes the API. No cookie, token, config or logs are written to the repository. Normal API failures exit nonzero. Negative cases deliberately return exit 42 only for the exact expected API error; the driver rejects any other exit code.
+The verifier sends `POST /api/v1/auth/login` as form fields `user` and `password`, retains the session cookie only in memory, polls real provider instances and method signatures for up to 90 seconds (retrying transient HTTP/API errors while discovery warms up), fetches method detail and invokes the API. Matching L2, the `delay(1000)` / `timeoutMs=100` check is skipped by default unless `RUN_DUBBO_GO_E2E_TIMEOUT=1` is set; when enabled, it also checks `GO_PROVIDER_OBSERVATION_URL/count` (default `http://127.0.0.1:18090/count`) to ensure the timed-out call reached the Provider. No cookie, token, config or logs are written to the repository. Normal API failures exit nonzero. Negative cases deliberately return exit 42 only for the exact expected API error; the driver rejects any other exit code.
 
 ## HTTP sequence
 
@@ -80,7 +82,7 @@ try {
 } finally {Remove-Item Env:ADMIN_PASSWORD; $credential=$null; $session=$null}
 ```
 
-The invoke body has `mesh`, `serviceName`, `instanceName`, `methodName`, the discovered `signature`, `args`, `timeoutMs` and `attachments`. No arguments use `args: []`; one string uses `args: ["hello"]`; one array uses `args: [[1,2]]` (the outer array is the argument list). Never flatten the array into two arguments. `attachments()` must return `go-e2e`. `delay` accepts `[1000]`; a 100 ms timeout must fail. A nested echo input is `[{"item":{"value":42}}]`; the integer field is declared in the Provider contract. Overflow rejection is not yet enforced by this suite.
+The invoke body has `mesh`, `serviceName`, `instanceName`, `methodName`, the discovered `signature`, `args`, `timeoutMs` and `attachments`. No arguments use `args: []`; one string uses `args: ["hello"]`; one array uses `args: [[1,2]]` (the outer array is the argument list). Never flatten the array into two arguments. `attachments()` must return `go-e2e`. `delay` accepts `[1000]`; the 100 ms timeout check is opt-in via `RUN_DUBBO_GO_E2E_TIMEOUT=1` (matching L2 until per-request Dubbo timeout propagation lands) and verifies both `InternalError` within 3 s and an incremented Provider `/count`. A nested echo input is `[{"item":{"value":42}}]`; the integer field is declared in the Provider contract. Overflow rejection is not yet enforced by this suite.
 
 Success is HTTP 200 with `code: "Success"`, `data.rawResult` and nonnegative `data.elapsedMs`. Business API errors may also use HTTP 200: always inspect `code`. An unknown signature/target yields `NotFoundError`; argument count/type validation yields `InvalidArgument`; current RPC failure/timeout yields `InternalError` with a generic message. Authentication failure is HTTP 401. Do not infer business exception classification from `InternalError`.
 
