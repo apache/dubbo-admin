@@ -155,7 +155,7 @@ func (ra *ReActAgent) compile(ctx context.Context, state *interactionState, s *i
 	}
 	request.SummaryBacklog = state.summaryResult.Backlog
 	// Refresh state before collection; a stale/removed summary cannot suppress history.
-	if request.Summary != nil && ra.summaryStore != nil {
+	if request.Summary != nil && request.Summary.Covered > 0 && ra.summaryStore != nil {
 		current, readErr := ra.summaryStore.GetSummary(ctx, state.access, s.Session)
 		if summaryAccessFailure(readErr) {
 			return nil, readErr
@@ -170,7 +170,7 @@ func (ra *ReActAgent) compile(ctx context.Context, state *interactionState, s *i
 		return nil, err
 	}
 	// At most one fallback selection after final provenance revalidation.
-	if request.Summary != nil && ra.summaryStore != nil {
+	if request.Summary != nil && result.Report.Summary != nil && result.Report.Summary.SelectedCovered > 0 && ra.summaryStore != nil {
 		current, readErr := ra.summaryStore.GetSummary(ctx, state.access, s.Session)
 		if summaryAccessFailure(readErr) {
 			return nil, readErr

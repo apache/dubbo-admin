@@ -29,7 +29,7 @@ import (
 var summarySensitiveKey = regexp.MustCompile(`(?i)\b(?:authorization|proxy[-_]?authorization|cookie|set[-_]?cookie|token|access[-_]?token|refresh[-_]?token|api[-_]?key|apikey|password|passwd|secret|client[-_]?secret|client[-_]?key[-_]?data|client[-_]?certificate[-_]?data)[\\"]*\s*:`)
 
 // Bump when the detector, sanitizer or tool evidence transformation changes.
-const SummaryInspectionRule = "evidence-v1:" + security.SanitizerRuleVersion
+const SummaryInspectionRule = "evidence-v2:" + security.SanitizerRuleVersion
 const SummaryInspectionBytes int64 = 64
 
 // SummaryInspection is fixed-size, server-owned metadata attached to a
@@ -43,6 +43,12 @@ type SummaryInspection struct {
 
 func (s SummaryInspection) Valid(version uint64) bool {
 	return s.Rule == SummaryInspectionRule && s.Version == version
+}
+
+func containsSummarySensitive(text string) bool {
+	_, found := security.DefaultSanitizer().ContainsSecret(text)
+	upper := strings.ToUpper(text)
+	return found || summarySensitiveKey.MatchString(text) || strings.Contains(upper, "PRIVATE KEY-----") || strings.Contains(upper, "-----BEGIN CERTIFICATE")
 }
 
 // InspectSummaryRecord scans before any evidence is released. Overlap preserves
@@ -63,9 +69,7 @@ func InspectSummaryRecord(version uint64, read func(int, int) (string, int, erro
 			return SummaryInspection{}, ErrContextConflict
 		}
 		view := tail + chunk
-		_, found := security.DefaultSanitizer().ContainsSecret(view)
-		upper := strings.ToUpper(view)
-		if found || summarySensitiveKey.MatchString(view) || strings.Contains(upper, "PRIVATE KEY-----") || strings.Contains(upper, "-----BEGIN CERTIFICATE") {
+		if containsSummarySensitive(view) {
 			result.Sensitive = true
 			return result, nil
 		}

@@ -141,6 +141,10 @@ func newUsageAuditRecord(state State, options UsageAuditOptions, access security
 			provider = name
 		}
 		usage := conversationstore.UsageEvent{ID: uuid.NewString(), SchemaVersion: options.SchemaVersion, TenantID: access.Subject.TenantID, UserID: access.Subject.UserID, SessionID: state.SessionID, InteractionID: state.InteractionID, CallID: state.CallID, CallType: conversationstore.UsageCallModel, Provider: provider, Model: state.Model, PolicyVersion: options.PolicyVersion, AmountSource: conversationstore.UsageAmountUnknown, CostStatus: conversationstore.UsageCostUnknown, Status: status, ReasonCode: state.ReasonCode(), CreatedAt: now}
+		if state.CallType != "" {
+			usage.CallType = state.CallType
+		}
+		usage.Auxiliary = state.Auxiliary
 		if state.UsagePresent {
 			usage.AmountSource = conversationstore.UsageAmountProvider
 			usage.InputTokens = intPtr(state.InputTokens)

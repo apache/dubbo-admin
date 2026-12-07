@@ -29,6 +29,7 @@ import (
 
 	"dubbo-admin-ai/component/memory/summary"
 	"dubbo-admin-ai/store"
+	gormstore "dubbo-admin-ai/store/gorm"
 	"dubbo-admin-ai/testutils"
 	"github.com/firebase/genkit/go/ai"
 	"gorm.io/gorm"
@@ -223,5 +224,160 @@ func TestSummaryInspectionAvoidsRepeatedFullRecordReads(t *testing.T) {
 	before = reads.Load()
 	if _, err := s.ReadSummaryBatch(ctx, a, read); err != nil || reads.Load()-before < 128 || reads.Load()-before > 130 {
 		t.Fatalf("old detector result was reused: reads=%d err=%v", reads.Load()-before, err)
+	}
+}
+
+func TestSummaryCommitUsesStoredPayloadBytes(t *testing.T) {
+	s := newSQLiteStore(t, filepath.Join(t.TempDir(), "summary-bytes.db"), 20)
+	ctx := context.Background()
+	a := testutils.TestAccess()
+	if err := s.Create(ctx, a, testutils.TestSession("summary-bytes", time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.PrepareInteraction(ctx, a, "summary-bytes", "first", "first", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddHistoryToTurn(ctx, a, "summary-bytes", first.TurnID, ai.NewUserTextMessage("first")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteInteraction(ctx, a, "summary-bytes", first.InteractionID, first.TurnID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	active, err := s.PrepareInteraction(ctx, a, "summary-bytes", "second", "second", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	generator := summary.GenerateFunc(func(_ context.Context, r summary.GenerateRequest) (string, error) {
+		payload := r.Previous
+		if len(payload.Goals) == 0 {
+			payload.Goals = []store.SummaryStatement{{Text: "retain", Sources: []string{r.Batch.Source}}}
+		}
+		data, err := json.Marshal(payload)
+		return string(data), err
+	})
+	service := summary.Service{Store: s, Generator: generator, Config: summary.Config{Enabled: true, Model: "test", MaxCalls: 1, RecoveryMaxCalls: 2, TriggerHeadroomTurns: 1}}
+	result, err := service.Advance(ctx, a, "summary-bytes", active.InteractionID, active.TurnID, 1)
+	if err != nil || result.Backlog {
+		t.Fatalf("initial summary: %+v %v", result, err)
+	}
+	var row gormstore.SummaryModel
+	if err := s.DB().First(&row, "session_id = ?", "summary-bytes").Error; err != nil {
+		t.Fatal(err)
+	}
+	var extended map[string]any
+	if err := json.Unmarshal(row.Payload, &extended); err != nil {
+		t.Fatal(err)
+	}
+	extended["future_field"] = strings.Repeat("x", 4096)
+	raw, err := json.Marshal(extended)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extra := len(raw) - len(row.Payload)
+	if err := s.DB().Model(&row).Update("payload", raw).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Model(&gormstore.SessionModel{}).Where("id = ?", "summary-bytes").Update("stored_bytes", gorm.Expr("stored_bytes + ?", extra)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Model(&gormstore.TenantUsageModel{}).Where("tenant_id = ?", a.Subject.TenantID).Update("stored_bytes", gorm.Expr("stored_bytes + ?", extra)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddHistoryToTurn(ctx, a, "summary-bytes", active.TurnID, ai.NewUserTextMessage("second")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteInteraction(ctx, a, "summary-bytes", active.InteractionID, active.TurnID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	next, err := s.PrepareInteraction(ctx, a, "summary-bytes", "active", "active", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sessionBefore gormstore.SessionModel
+	if err := s.DB().First(&sessionBefore, "id = ?", "summary-bytes").Error; err != nil {
+		t.Fatal(err)
+	}
+	var tenantBefore gormstore.TenantUsageModel
+	if err := s.DB().First(&tenantBefore, "tenant_id = ?", a.Subject.TenantID).Error; err != nil {
+		t.Fatal(err)
+	}
+	result, err = service.Advance(ctx, a, "summary-bytes", next.InteractionID, next.TurnID, 1)
+	if err != nil || result.Backlog {
+		t.Fatalf("updated summary: %+v %v", result, err)
+	}
+	if err := s.DB().First(&row, "session_id = ?", "summary-bytes").Error; err != nil {
+		t.Fatal(err)
+	}
+	delta := int64(len(row.Payload) - len(raw))
+	if delta >= 0 {
+		t.Fatalf("test did not exercise negative delta: %d", delta)
+	}
+	wantSession := sessionBefore.StoredBytes + store.SummaryInspectionBytes + delta
+	wantTenant := tenantBefore.StoredBytes + store.SummaryInspectionBytes + delta
+	var sessionAfter gormstore.SessionModel
+	if err := s.DB().First(&sessionAfter, "id = ?", "summary-bytes").Error; err != nil {
+		t.Fatal(err)
+	}
+	var tenantAfter gormstore.TenantUsageModel
+	if err := s.DB().First(&tenantAfter, "tenant_id = ?", a.Subject.TenantID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if sessionAfter.StoredBytes != wantSession || tenantAfter.StoredBytes != wantTenant {
+		t.Fatalf("payload accounting drift: session=%d want=%d tenant=%d want=%d", sessionAfter.StoredBytes, wantSession, tenantAfter.StoredBytes, wantTenant)
+	}
+}
+
+func TestHistoryPageIndexAndContextTurnPositions(t *testing.T) {
+	s := newSQLiteStore(t, filepath.Join(t.TempDir(), "history-page.db"), 20)
+	indexes, err := s.DB().Migrator().GetIndexes(&gormstore.HistoryEntryModel{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, index := range indexes {
+		if index.Name() == "idx_ai_history_page" {
+			found = true
+			if strings.Join(index.Columns(), ",") != "session_id,sequence" {
+				t.Fatalf("history page index columns = %v", index.Columns())
+			}
+		}
+	}
+	if !found {
+		t.Fatal("history page index missing")
+	}
+	ctx := context.Background()
+	a := testutils.TestAccess()
+	if err := s.Create(ctx, a, testutils.TestSession("history-page", time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		key := string(rune('a' + i))
+		p, err := s.PrepareInteraction(ctx, a, "history-page", key, key, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.AddHistoryToTurn(ctx, a, "history-page", p.TurnID, ai.NewUserTextMessage(key)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.CompleteInteraction(ctx, a, "history-page", p.InteractionID, p.TurnID, "done"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	active, err := s.PrepareInteraction(ctx, a, "history-page", "active", "active", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turns, err := s.ContextTurns(ctx, a, "history-page", active.TurnID, 10, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(turns) != 4 || turns[0].Sequence == 0 || turns[0].PreviousSequence != 0 {
+		t.Fatalf("invalid history positions: %+v", turns)
+	}
+	for i := 1; i < 3; i++ {
+		if turns[i].PreviousSequence != turns[i-1].Sequence {
+			t.Fatalf("invalid previous sequence at %d: %+v", i, turns)
+		}
 	}
 }

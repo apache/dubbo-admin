@@ -39,9 +39,9 @@ import (
 
 const expirationCleanupBatchSize = 100
 
-// usageBackfillMigration identifies the one-time rebuild of absolute usage
-// counters. It must run exactly once per database: re-running it while other
-// replicas serve traffic would overwrite counters those replicas are updating.
+// usageBackfillMigration identifies the current one-time rebuild of absolute
+// usage counters. Each version must run exactly once per database: re-running
+// one while other replicas serve traffic would overwrite live counters.
 const usageBackfillMigration = "backfill_conversation_usage_v2"
 
 // DefaultMaxTurns matches MemorySpec's default conversation limit.
@@ -265,7 +265,9 @@ func (s *GormStore) migrateLegacyRows(tx *gorm.DB) error {
 			return err
 		}
 	}
-	// Backfill summary metadata only, preserving the old completed-at/id ordering.
+	// Backfill summary history metadata only, preserving the old completed-at/id
+	// ordering. Released tool records have no Turn to reconstruct their original
+	// terminal order, so they take a stable trailing position.
 	var legacy []TurnModel
 	if err := tx.Where("completed_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ai_history_entries h WHERE h.session_id = ai_turns.session_id AND h.turn_id = ai_turns.id)").Order("completed_at ASC").Order("id ASC").Find(&legacy).Error; err != nil {
 		return err

@@ -22,6 +22,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"dubbo-admin-ai/security"
 )
 
 func TestSummaryInspectionPreservesCrossBoundarySecretDetection(t *testing.T) {
@@ -58,5 +60,18 @@ func TestInterruptedSummaryInspectionCannotBeReused(t *testing.T) {
 	})
 	if !errors.Is(err, context.DeadlineExceeded) || check.Valid(1) {
 		t.Fatalf("incomplete scan became reusable: %+v %v", check, err)
+	}
+}
+
+func TestSummaryPayloadRejectsTruncatedPrivateKeysAndCertificates(t *testing.T) {
+	for _, text := range []string{
+		"-----BEGIN PRIVATE KEY-----\ntruncated",
+		"-----BEGIN RSA PRIVATE KEY-----\ntruncated",
+		"-----BEGIN CERTIFICATE-----\ntruncated",
+	} {
+		payload := SummaryPayload{Goals: []SummaryStatement{{Text: text, Sources: []string{"user:turn:s:1:record:0:offset:0"}}}}
+		if err := ValidateSummaryPayload(payload, []string{"user:turn:s:1:record:0:offset:0"}); !errors.Is(err, security.ErrSensitiveDerivedData) {
+			t.Fatalf("ValidateSummaryPayload(%q) error = %v", text, err)
+		}
 	}
 }

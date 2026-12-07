@@ -20,6 +20,7 @@ package summary
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -197,5 +198,108 @@ func TestSummaryTimeoutAndMalformedOutputKeepCoverage(t *testing.T) {
 				t.Fatal("summary exceeded total time bound")
 			}
 		})
+	}
+}
+
+func TestSummaryRecoveryAfterPreviouslyCaughtUp(t *testing.T) {
+	ctx := context.Background()
+	a := testutils.TestAccess()
+	backend := memorystore.NewMemoryStore()
+	if err := backend.Create(ctx, a, testutils.TestSession("recovery-after-caught-up", time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	generator := GenerateFunc(func(_ context.Context, r GenerateRequest) (string, error) {
+		payload := r.Previous
+		if len(payload.Goals) == 0 {
+			payload.Goals = []store.SummaryStatement{{Text: "retain", Sources: []string{r.Batch.Source}}}
+		}
+		data, err := json.Marshal(payload)
+		return string(data), err
+	})
+	service := Service{Store: backend, Generator: generator, Config: Config{Enabled: true, Model: "test", MaxCalls: 1, RecoveryMaxCalls: 3, TriggerHeadroomTurns: 1}}
+	first, err := backend.PrepareInteraction(ctx, a, "recovery-after-caught-up", "first", "first", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.AddHistoryToTurn(ctx, a, "recovery-after-caught-up", first.TurnID, ai.NewUserTextMessage("first")); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.CompleteInteraction(ctx, a, "recovery-after-caught-up", first.InteractionID, first.TurnID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	active, err := backend.PrepareInteraction(ctx, a, "recovery-after-caught-up", "second", "second", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := service.Advance(ctx, a, "recovery-after-caught-up", active.InteractionID, active.TurnID, 1)
+	if err != nil || result.Backlog || result.Calls != 1 || result.Summary == nil || result.Summary.Covered != result.Summary.Target {
+		t.Fatalf("initial summary did not catch up: %+v %v", result, err)
+	}
+	if err := backend.AddHistoryToTurn(ctx, a, "recovery-after-caught-up", active.TurnID, ai.NewUserTextMessage("second")); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.CompleteInteraction(ctx, a, "recovery-after-caught-up", active.InteractionID, active.TurnID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	third, err := backend.PrepareInteraction(ctx, a, "recovery-after-caught-up", "third", "third", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.AddHistoryToTurn(ctx, a, "recovery-after-caught-up", third.TurnID, ai.NewUserTextMessage("third")); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.CompleteInteraction(ctx, a, "recovery-after-caught-up", third.InteractionID, third.TurnID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	active, err = backend.PrepareInteraction(ctx, a, "recovery-after-caught-up", "active", "active", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err = service.Advance(ctx, a, "recovery-after-caught-up", active.InteractionID, active.TurnID, 1)
+	if err != nil || result.Backlog || result.Calls != 2 || result.Summary == nil || result.Summary.Covered != result.Snapshot.Target {
+		t.Fatalf("new backlog did not use recovery calls: %+v %v", result, err)
+	}
+}
+
+type failingHistoryCountStore struct {
+	store.SummaryStore
+}
+
+func (failingHistoryCountStore) CountHistoryEntries(context.Context, security.AccessContext, store.HistorySnapshot, uint64) (int, error) {
+	return 0, errors.New("history count unavailable")
+}
+
+func TestSummaryHistoryCountFailureReportsBacklog(t *testing.T) {
+	ctx := context.Background()
+	a := testutils.TestAccess()
+	backend := memorystore.NewMemoryStore()
+	if err := backend.Create(ctx, a, testutils.TestSession("history-count-failure", time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	terminal, err := backend.PrepareInteraction(ctx, a, "history-count-failure", "terminal", "terminal", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.AddHistoryToTurn(ctx, a, "history-count-failure", terminal.TurnID, ai.NewUserTextMessage("objective")); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.CompleteInteraction(ctx, a, "history-count-failure", terminal.InteractionID, terminal.TurnID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	active, err := backend.PrepareInteraction(ctx, a, "history-count-failure", "active", "active", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := Service{
+		Store:  failingHistoryCountStore{SummaryStore: backend},
+		Config: Config{Enabled: true, Model: "test", TriggerHeadroomTurns: 1},
+		Generator: GenerateFunc(func(context.Context, GenerateRequest) (string, error) {
+			t.Fatal("generator called after history count failure")
+			return "", nil
+		}),
+	}
+	result, err := service.Advance(ctx, a, "history-count-failure", active.InteractionID, active.TurnID, 1)
+	if err != nil || !result.Backlog || result.Reason != "SUMMARY_SOURCE_UNAVAILABLE" || result.Calls != 0 {
+		t.Fatalf("history count failure result = %+v, %v", result, err)
 	}
 }

@@ -161,6 +161,7 @@ type SummaryCommit struct {
 
 type SummaryStore interface {
 	OpenHistorySnapshot(context.Context, security.AccessContext, string, uint64, int) (HistorySnapshot, error)
+	CountHistoryEntries(context.Context, security.AccessContext, HistorySnapshot, uint64) (int, error)
 	ReadSummaryBatch(context.Context, security.AccessContext, SummaryReadRequest) (SummaryBatch, error)
 	GetSummary(context.Context, security.AccessContext, string) (*Summary, error)
 	CommitSummary(context.Context, security.AccessContext, SummaryCommit) error
@@ -258,10 +259,7 @@ func ValidateSummaryPayload(p SummaryPayload, sources []string) error {
 	if err != nil || len(encoded) > MaxSummaryBytes {
 		return ErrResourceExhausted
 	}
-	if _, found := security.DefaultSanitizer().ContainsSecret(string(encoded)); found {
-		return security.ErrSensitiveDerivedData
-	}
-	if summarySensitiveKey.Match(encoded) {
+	if containsSummarySensitive(string(encoded)) {
 		return security.ErrSensitiveDerivedData
 	}
 	allowed := make(map[string]bool, len(sources))

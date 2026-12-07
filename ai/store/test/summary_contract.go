@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -36,6 +37,8 @@ import (
 func RunSummaryContractTests(t *testing.T, newStore func() store.BackendStore) {
 	t.Helper()
 	runSummaryPackedTurnContractTests(t, newStore)
+	runSummaryToolSensitivityContractTests(t, newStore)
+	runSummaryPruneProgressContractTests(t, newStore)
 	for _, scenario := range []string{"advance", "fragments", "tools", "CAS", "deleted", "delete race", "released", "ownership", "invalid", "failure recovery", "sensitive"} {
 		t.Run(scenario, func(t *testing.T) {
 			s := newStore()
@@ -103,6 +106,9 @@ func RunSummaryContractTests(t *testing.T, newStore func() store.BackendStore) {
 			snap, err := backend.OpenHistorySnapshot(ctx, a, "summary", active.TurnID, 0)
 			if err != nil || snap.Count != 3 {
 				t.Fatalf("snapshot %+v: %v", snap, err)
+			}
+			if _, err := backend.OpenHistorySnapshot(ctx, a, "summary", active.TurnID, 1<<30); err != nil {
+				t.Fatalf("oversized keep was not clamped: %v", err)
 			}
 			read := store.SummaryReadRequest{Snapshot: snap, MaxBytes: 256}
 			batch, err := backend.ReadSummaryBatch(ctx, a, read)
@@ -391,6 +397,188 @@ func runSummaryPackedTurnContractTests(t *testing.T, newStore func() store.Backe
 			result, err := (summary.Service{Store: s.(store.SummaryStore), Generator: generator, Config: summary.Config{Enabled: true, Model: "test", MaxCalls: 1, RecoveryMaxCalls: 1, TriggerHeadroomTurns: 1}}).Advance(ctx, a, "packed", active.InteractionID, active.TurnID, 1)
 			if err != nil || calls != 1 || result.Backlog || result.Summary == nil || result.Summary.Progress != nil || result.Summary.Covered != result.Snapshot.Target {
 				t.Fatalf("one short Turn required multiple summary calls: %+v calls=%d err=%v", result, calls, err)
+			}
+		})
+	}
+}
+
+func runSummaryToolSensitivityContractTests(t *testing.T, newStore func() store.BackendStore) {
+	for _, scenario := range []struct {
+		name   string
+		secret string
+	}{
+		{name: "redacted bearer", secret: "Bearer summary-fixture-secret"},
+		{name: "private key beyond evidence limit", secret: strings.Repeat("x", 2100) + "-----BEGIN PRIVATE KEY-----\ntruncated"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			s := newStore()
+			ctx, a := context.Background(), contractAccess
+			if err := s.Create(ctx, a, &store.Session{ID: "summary-tool-sensitive", TenantID: a.Subject.TenantID, OwnerID: a.Subject.UserID, Version: 1, Status: store.SessionStatusActive, CreatedAt: time.Now(), UpdatedAt: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+			terminal, err := s.PrepareInteraction(ctx, a, "summary-tool-sensitive", "terminal", "terminal", time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			batch := store.ToolBatch{ID: "sensitive-tool", TenantID: a.Subject.TenantID, OwnerID: a.Subject.UserID, SessionID: "summary-tool-sensitive", TurnID: terminal.TurnID, InteractionID: terminal.InteractionID, Sequence: 1, Version: 1, SchemaVersion: "v1", Calls: []store.ToolCall{{ID: "call", Name: "lookup", Input: json.RawMessage(`{}`), Status: "pending"}}}
+			ledger := s.(store.CompilationStore)
+			if err := ledger.CreateToolBatch(ctx, a, batch); err != nil {
+				t.Fatal(err)
+			}
+			output, err := json.Marshal(map[string]string{"stdout": scenario.secret})
+			if err != nil {
+				t.Fatal(err)
+			}
+			call := batch.Calls[0]
+			call.Status, call.Output = "succeeded", output
+			if err := ledger.CompleteToolCall(ctx, a, "summary-tool-sensitive", batch.ID, 1, 0, call); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.FailInteraction(ctx, a, "summary-tool-sensitive", terminal.InteractionID, terminal.TurnID); err != nil {
+				t.Fatal(err)
+			}
+			completed, err := s.PrepareInteraction(ctx, a, "summary-tool-sensitive", "completed", "completed", time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.AddHistoryToTurn(ctx, a, "summary-tool-sensitive", completed.TurnID, ai.NewUserTextMessage("completed")); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CompleteInteraction(ctx, a, "summary-tool-sensitive", completed.InteractionID, completed.TurnID, "done"); err != nil {
+				t.Fatal(err)
+			}
+			active, err := s.PrepareInteraction(ctx, a, "summary-tool-sensitive", "active", "active", time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			backend := s.(store.SummaryStore)
+			snap, err := backend.OpenHistorySnapshot(ctx, a, "summary-tool-sensitive", active.TurnID, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for read := range 2 {
+				evidence, err := backend.ReadSummaryBatch(ctx, a, store.SummaryReadRequest{Snapshot: snap, MaxBytes: store.MaxSummaryFragmentBytes})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(evidence.Text, "Sensitive canonical record excluded") || strings.Contains(evidence.Text, "summary-fixture-secret") || strings.Contains(evidence.Text, "BEGIN PRIVATE KEY") {
+					t.Fatalf("sensitive tool record was not excluded: %s", evidence.Text)
+				}
+				if !strings.HasPrefix(evidence.Source, "tool_uncertain:turn:") || strings.Contains(evidence.Text, "[tool_success:") {
+					t.Fatalf("read %d retained successful provenance for a sensitive record: %s", read, evidence.Text)
+				}
+				for _, promotion := range []struct {
+					name    string
+					payload store.SummaryPayload
+				}{
+					{name: "confirmed fact", payload: store.SummaryPayload{ConfirmedFacts: []store.SummaryStatement{{Text: "lookup succeeded", Sources: []string{evidence.Source}, Basis: "tool_evidence"}}}},
+					{name: "completed action", payload: store.SummaryPayload{CompletedActions: []store.SummaryStatement{{Text: "lookup succeeded", Sources: []string{evidence.Source}}}}},
+				} {
+					if err := store.ValidateSummaryPayload(promotion.payload, evidence.Sources); !errors.Is(err, store.ErrContextConflict) {
+						t.Fatalf("read %d allowed %s from sensitive provenance: %v", read, promotion.name, err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func runSummaryPruneProgressContractTests(t *testing.T, newStore func() store.BackendStore) {
+	for _, batches := range []int{1, 2} {
+		t.Run(fmt.Sprintf("batches=%d", batches), func(t *testing.T) {
+			s := newStore()
+			backend := s.(store.SummaryStore)
+			ctx, a := context.Background(), contractAccess
+			if err := s.Create(ctx, a, &store.Session{ID: "summary-prune-progress", TenantID: a.Subject.TenantID, OwnerID: a.Subject.UserID, Version: 1, Status: store.SessionStatusActive, CreatedAt: time.Now(), UpdatedAt: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+			first, err := s.PrepareInteraction(ctx, a, "summary-prune-progress", "first", "first", time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < batches; i++ {
+				id := fmt.Sprintf("original-%d", i)
+				batch := store.ToolBatch{ID: id, TenantID: a.Subject.TenantID, OwnerID: a.Subject.UserID, SessionID: "summary-prune-progress", TurnID: first.TurnID, InteractionID: first.InteractionID, Sequence: uint64(i + 1), Version: 1, SchemaVersion: "v1", Calls: []store.ToolCall{{ID: id, Name: "lookup", Input: json.RawMessage(`{}`), Status: "pending"}}}
+				ledger := s.(store.CompilationStore)
+				if err := ledger.CreateToolBatch(ctx, a, batch); err != nil {
+					t.Fatal(err)
+				}
+				output, _ := json.Marshal(map[string]string{"stdout": strings.Repeat("evidence", 200)})
+				call := batch.Calls[0]
+				call.Status, call.Output = "succeeded", output
+				if err := ledger.CompleteToolCall(ctx, a, "summary-prune-progress", id, 1, 0, call); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.FailInteraction(ctx, a, "summary-prune-progress", first.InteractionID, first.TurnID); err != nil {
+				t.Fatal(err)
+			}
+			completed, err := s.PrepareInteraction(ctx, a, "summary-prune-progress", "completed", "completed", time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.AddHistoryToTurn(ctx, a, "summary-prune-progress", completed.TurnID, ai.NewUserTextMessage("completed")); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CompleteInteraction(ctx, a, "summary-prune-progress", completed.InteractionID, completed.TurnID, "done"); err != nil {
+				t.Fatal(err)
+			}
+			active, err := s.PrepareInteraction(ctx, a, "summary-prune-progress", "active", "active", time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			generator := summary.GenerateFunc(func(_ context.Context, r summary.GenerateRequest) (string, error) {
+				payload := r.Previous
+				if len(payload.Goals) == 0 {
+					payload.Goals = []store.SummaryStatement{{Text: "retain", Sources: []string{r.Batch.Source}}}
+				}
+				data, err := json.Marshal(payload)
+				return string(data), err
+			})
+			service := summary.Service{Store: backend, Generator: generator, Config: summary.Config{Enabled: true, Model: "test", FragmentBytes: 256, MaxCalls: 1, RecoveryMaxCalls: 1, TriggerHeadroomTurns: 1}}
+			partial, err := service.Advance(ctx, a, "summary-prune-progress", active.InteractionID, active.TurnID, 1)
+			if err != nil || partial.Summary == nil || partial.Summary.Progress == nil {
+				t.Fatalf("summary did not create partial progress: %+v %v", partial, err)
+			}
+			version := partial.Summary.Version
+			if err := s.FailInteraction(ctx, a, "summary-prune-progress", active.InteractionID, active.TurnID); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < store.MaxRecoveryToolBatches+1-batches; i++ {
+				key := fmt.Sprintf("release-%d", i)
+				terminal, err := s.PrepareInteraction(ctx, a, "summary-prune-progress", key, key, time.Hour)
+				if err != nil {
+					t.Fatal(err)
+				}
+				batch := store.ToolBatch{ID: key, TenantID: a.Subject.TenantID, OwnerID: a.Subject.UserID, SessionID: "summary-prune-progress", TurnID: terminal.TurnID, InteractionID: terminal.InteractionID, Sequence: 1, Version: 1, SchemaVersion: "v1", Calls: []store.ToolCall{{ID: key, Name: "lookup", Input: json.RawMessage(`{}`), Status: "pending"}}}
+				if err := s.(store.CompilationStore).CreateToolBatch(ctx, a, batch); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.FailInteraction(ctx, a, "summary-prune-progress", terminal.InteractionID, terminal.TurnID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			current, err := backend.GetSummary(ctx, a, "summary-prune-progress")
+			if err != nil || current.Progress != nil || current.Version != version+1 || current.Covered != 0 {
+				t.Fatalf("pruning did not reset partial progress: %+v %v", current, err)
+			}
+			active, err = s.PrepareInteraction(ctx, a, "summary-prune-progress", "final", "final", time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			service.Config.RecoveryMaxCalls = 64
+			var result summary.Result
+			for range 4 {
+				result, err = service.Advance(ctx, a, "summary-prune-progress", active.InteractionID, active.TurnID, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !result.Backlog {
+					break
+				}
+			}
+			if result.Backlog || result.Summary == nil || result.Summary.Progress != nil || result.Summary.Covered != result.Snapshot.Target {
+				t.Fatalf("summary did not recover after pruning: %+v", result)
 			}
 		})
 	}

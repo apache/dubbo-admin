@@ -62,8 +62,11 @@ func (m *MemoryStore) validateSummarySnapshotLocked(a security.AccessContext, sn
 	if h == nil || h.active[snap.ActiveTurn] == nil {
 		return store.ErrContextConflict
 	}
-	if interaction := m.interactions[h.active[snap.ActiveTurn].interactionID]; interaction.ID != "" && !interaction.LeaseExpiresAt.After(time.Now()) {
-		return store.ErrContextConflict
+	if interactionID := h.active[snap.ActiveTurn].interactionID; interactionID != "" {
+		interaction, ok := m.interactions[interactionID]
+		if !ok || interaction.SessionID != snap.SessionID || interaction.TurnID != snap.ActiveTurn || interaction.Status != store.InteractionStatusRunning || !interaction.LeaseExpiresAt.After(time.Now()) {
+			return store.ErrContextConflict
+		}
 	}
 	if snap.Upper > uint64(len(m.summaryHistory[snap.SessionID])) || snap.Target > snap.Upper {
 		return store.ErrContextConflict
@@ -83,6 +86,7 @@ func (m *MemoryStore) OpenHistorySnapshot(ctx context.Context, a security.Access
 	if keep < 0 {
 		return snap, store.ErrContextConflict
 	}
+	keep = min(keep, m.quota.MaxTurnsPerSession)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.validateSessionLocked(a, id); err != nil {
@@ -110,6 +114,24 @@ func (m *MemoryStore) OpenHistorySnapshot(ctx context.Context, a security.Access
 		}
 	}
 	return snap, m.validateSummarySnapshotLocked(a, snap)
+}
+
+func (m *MemoryStore) CountHistoryEntries(ctx context.Context, a security.AccessContext, snap store.HistorySnapshot, after uint64) (int, error) {
+	if err := checkContext(ctx); err != nil {
+		return 0, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if err := m.validateSummarySnapshotLocked(a, snap); err != nil {
+		return 0, err
+	}
+	if after > snap.Target {
+		return 0, store.ErrContextConflict
+	}
+	entries := m.summaryHistory[snap.SessionID]
+	start := sort.Search(len(entries), func(i int) bool { return entries[i].Sequence > after })
+	end := sort.Search(len(entries), func(i int) bool { return entries[i].Sequence > snap.Target })
+	return end - start, nil
 }
 
 func (m *MemoryStore) readSummaryBatchLocked(ctx context.Context, a security.AccessContext, req store.SummaryReadRequest) (store.SummaryBatch, error) {
@@ -171,36 +193,45 @@ func (m *MemoryStore) readSummaryBatchLocked(ctx context.Context, a security.Acc
 	order := store.SummaryRecordOrder(classes[:messageCount], len(batches))
 	return store.BuildSummaryBatch(req, entry, len(records), func(index, offset, limit int) (string, int, error) {
 		index = order[index]
-		var b []byte
+		var b, inspection []byte
 		var err error
 		version := uint64(1)
+		tool := false
 		key := fmt.Sprintf("message:%d:%d", entry.TurnID, index)
 		if batch, ok := records[index].(store.ToolBatch); ok {
+			tool = true
 			version = batch.Version
 			key = "batch:" + batch.ID
-			b, err = store.SummaryToolEvidence(batch)
+			inspection, err = json.Marshal(batch)
+			if err == nil {
+				b, err = store.SummaryToolEvidence(batch)
+			}
 		} else {
 			b, err = json.Marshal(records[index])
+			inspection = b
 		}
 		if err != nil {
 			return "", 0, err
 		}
-		read := func(start, size int) (string, int, error) {
-			if err := checkContext(ctx); err != nil {
-				return "", 0, err
+		readBytes := func(data []byte) func(int, int) (string, int, error) {
+			return func(start, size int) (string, int, error) {
+				if err := checkContext(ctx); err != nil {
+					return "", 0, err
+				}
+				if start > len(data) {
+					return "", len(data), store.ErrContextConflict
+				}
+				return string(data[start:min(start+size, len(data))]), len(data), nil
 			}
-			if start > len(b) {
-				return "", len(b), store.ErrContextConflict
-			}
-			return string(b[start:min(start+size, len(b))]), len(b), nil
 		}
+		read, inspectRead := readBytes(b), readBytes(inspection)
 		check := m.summaryChecks[entry.SessionID][key]
 		if !check.Valid(version) {
-			check, err = store.InspectSummaryRecord(version, read)
+			check, err = store.InspectSummaryRecord(version, inspectRead)
 			if err != nil {
 				return "", 0, err
 			}
-			if m.summaryChecks[entry.SessionID][key].Rule == "" && (m.sessionBytesLocked(entry.SessionID)+store.SummaryInspectionBytes > m.quota.MaxSessionBytes || m.tenantBytesLocked(a.Subject.TenantID)+store.SummaryInspectionBytes > m.quota.MaxTenantBytes || m.entityCountLocked()+1 > m.quota.MaxInMemoryEntities) {
+			if m.summaryChecks[entry.SessionID][key].Rule == "" && (m.sessionBytesLocked(entry.SessionID)+store.SummaryInspectionBytes > m.quota.MaxSessionBytes || m.tenantBytesLocked(req.Snapshot.TenantID)+store.SummaryInspectionBytes > m.quota.MaxTenantBytes || m.entityCountLocked()+1 > m.quota.MaxInMemoryEntities) {
 				return "", 0, store.ErrResourceExhausted
 			}
 			if m.summaryChecks == nil {
@@ -210,6 +241,9 @@ func (m *MemoryStore) readSummaryBatchLocked(ctx context.Context, a security.Acc
 				m.summaryChecks[entry.SessionID] = map[string]store.SummaryInspection{}
 			}
 			m.summaryChecks[entry.SessionID][key] = check
+		}
+		if tool && check.Sensitive {
+			classes[index] = "tool_uncertain"
 		}
 		return store.ReadInspectedSummaryFragment(check, version, offset, limit, read)
 	}, func(index int) string { return classes[order[index]] })
@@ -280,7 +314,8 @@ func (m *MemoryStore) CommitSummary(ctx context.Context, a security.AccessContex
 		raw, _ := json.Marshal(physicalOld)
 		delta -= int64(len(raw))
 	}
-	if m.sessionBytesLocked(c.Value.SessionID)+delta > m.quota.MaxSessionBytes || m.tenantBytesLocked(c.Value.TenantID)+delta > m.quota.MaxTenantBytes || (old == nil && m.entityCountLocked()+1 > m.quota.MaxInMemoryEntities) {
+	overBytes := delta > 0 && (m.sessionBytesLocked(c.Value.SessionID)+delta > m.quota.MaxSessionBytes || m.tenantBytesLocked(c.Value.TenantID)+delta > m.quota.MaxTenantBytes)
+	if overBytes || (old == nil && m.entityCountLocked()+1 > m.quota.MaxInMemoryEntities) {
 		return store.ErrResourceExhausted
 	}
 	if m.summaries == nil {
