@@ -404,6 +404,40 @@ func TestResolveCompat_MergeSemantics(t *testing.T) {
 			t.Errorf("ThinkingTags = %v, want %v", got.ThinkingTags, DefaultThinkingTags)
 		}
 	})
+
+	t.Run("model overrides preserve_thinking", func(t *testing.T) {
+		provider := &Compat{ThinkingFormat: ThinkingFormatQwenChatTemplate, PreserveThinking: bp(true)}
+		model := &Compat{PreserveThinking: bp(false)}
+		got := ResolveCompat(provider, model)
+		if got.PreserveThinking {
+			t.Error("PreserveThinking should be overridden to false by the model")
+		}
+	})
+
+	t.Run("model leaves preserve_thinking unset keeps the provider value", func(t *testing.T) {
+		provider := &Compat{PreserveThinking: bp(false)}
+		got := ResolveCompat(provider, nil)
+		if got.PreserveThinking {
+			t.Error("an unset model override must not reset the provider PreserveThinking")
+		}
+	})
+
+	t.Run("model overrides enable_thinking", func(t *testing.T) {
+		provider := &Compat{ThinkingFormat: ThinkingFormatQwen, EnableThinking: EnableThinkingAlways}
+		model := &Compat{EnableThinking: EnableThinkingNever}
+		got := ResolveCompat(provider, model)
+		if got.EnableThinking != EnableThinkingNever {
+			t.Errorf("EnableThinking = %q, want never (model override dropped)", got.EnableThinking)
+		}
+	})
+
+	t.Run("model leaves enable_thinking unset keeps the provider value", func(t *testing.T) {
+		provider := &Compat{EnableThinking: EnableThinkingWhenRequested}
+		got := ResolveCompat(provider, nil)
+		if got.EnableThinking != EnableThinkingWhenRequested {
+			t.Errorf("EnableThinking = %q, want the provider value", got.EnableThinking)
+		}
+	})
 }
 
 func TestSupportsForced(t *testing.T) {
@@ -914,6 +948,39 @@ func TestApplyRequest_EnableThinkingReachesTheChatTemplateFormats(t *testing.T) 
 		}
 		if kwargs["enable_thinking"] != true {
 			t.Errorf("enable_thinking = %v, want true", kwargs["enable_thinking"])
+		}
+	})
+}
+
+// A model-level thinking override has to reach the request through the same
+// two-level ResolveCompat(provider, model) path production uses. A field the
+// merge drops keeps the provider value and leaks it onto the wire.
+func TestApplyRequest_ModelThinkingOverrideReachesRequestThroughResolveCompat(t *testing.T) {
+	t.Run("preserve_thinking=false on the model wins over the provider", func(t *testing.T) {
+		provider := &Compat{ThinkingFormat: ThinkingFormatQwenChatTemplate, PreserveThinking: bp(true)}
+		model := &Compat{PreserveThinking: bp(false)}
+		cfg := newParams()
+		ResolveCompat(provider, model).ApplyRequest(cfg, 0, "high")
+
+		body := requestBody(t, cfg)
+		kwargs, ok := body["chat_template_kwargs"].(map[string]any)
+		if !ok {
+			t.Fatalf("chat_template_kwargs = %v, want a map", body["chat_template_kwargs"])
+		}
+		if kwargs["preserve_thinking"] != false {
+			t.Errorf("preserve_thinking = %v, want false (provider value leaked through)", kwargs["preserve_thinking"])
+		}
+	})
+
+	t.Run("enable_thinking=never on the model suppresses the switch", func(t *testing.T) {
+		provider := &Compat{ThinkingFormat: ThinkingFormatQwen, EnableThinking: EnableThinkingAlways}
+		model := &Compat{EnableThinking: EnableThinkingNever}
+		cfg := newParams()
+		ResolveCompat(provider, model).ApplyRequest(cfg, 0, "high")
+
+		body := requestBody(t, cfg)
+		if value, present := body["enable_thinking"]; present {
+			t.Errorf("enable_thinking = %v, want it absent (provider always leaked through)", value)
 		}
 	})
 }

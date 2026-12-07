@@ -695,6 +695,12 @@ func mergeCompat(base, override *Compat) {
 	if override.MaxTokensField != "" {
 		base.MaxTokensField = override.MaxTokensField
 	}
+	if override.PreserveThinking != nil {
+		base.PreserveThinking = override.PreserveThinking
+	}
+	if override.EnableThinking != "" {
+		base.EnableThinking = override.EnableThinking
+	}
 	if override.SupportsDeveloperRole != nil {
 		base.SupportsDeveloperRole = override.SupportsDeveloperRole
 	}
