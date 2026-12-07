@@ -30,19 +30,10 @@ func ServerFactory(spec *yaml.Node) (runtime.Component, error) {
 		return nil, fmt.Errorf("spec is nil")
 	}
 
-	var cfg ServerSpec
+	cfg := *DefaultServerSpec()
 	if err := spec.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("failed to decode server spec: %w", err)
 	}
-	cfg.Authentication.applyDefaults()
 
-	return NewServerComponentWithAuthentication(
-		cfg.Port,
-		cfg.Host,
-		cfg.Debug,
-		cfg.CORSOrigins,
-		cfg.ReadTimeout,
-		cfg.WriteTimeout,
-		cfg.Authentication,
-	)
+	return NewServerComponent(cfg)
 }

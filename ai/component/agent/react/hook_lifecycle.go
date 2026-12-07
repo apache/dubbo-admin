@@ -19,18 +19,24 @@ package react
 
 import (
 	"context"
+	comp "dubbo-admin-ai/component/context"
 	"dubbo-admin-ai/component/hooks"
 	toolEngine "dubbo-admin-ai/component/tools/engine"
+	"dubbo-admin-ai/providerusage"
 	"dubbo-admin-ai/runtime"
+	"dubbo-admin-ai/security"
 	"errors"
 	"fmt"
 	"github.com/firebase/genkit/go/ai"
+	"github.com/google/uuid"
 	"time"
 )
 
 // interactionTrace holds per-interaction hook metadata and token accounting.
 // It does not drive the loop or retain model/tool payloads.
 type interactionTrace struct {
+	ModelCallID    string
+	Compilation    *comp.CompilationReport
 	Session        string
 	InteractionID  string
 	Iteration      int
@@ -41,6 +47,7 @@ type interactionTrace struct {
 	FallbackUsed   bool
 	FallbackReason string
 	Degraded       bool
+	FinalAnswer    string
 }
 
 func emitStageEnd(s *interactionTrace, ctx context.Context, startedAt time.Time, err error) {
@@ -89,6 +96,8 @@ func executeModelCall(
 	opts ...ai.PromptExecuteOption,
 ) (resp *ai.ModelResponse, err error) {
 	startedAt := time.Now()
+	callID := uuid.NewString()
+	s.ModelCallID = callID
 	startState := hooks.State{
 		Event:         hooks.EventModelCallStart,
 		InteractionID: s.InteractionID,
@@ -96,19 +105,22 @@ func executeModelCall(
 		Iteration:     s.Iteration,
 		Stage:         s.Stage,
 		Model:         s.Model,
+		CallID:        callID,
 		StartedAt:     startedAt,
 	}
 	startState = withHookInput(s.hookManager, hooks.EventModelCallStart, "", startState, func() any {
 		return genAIInputMessages(input)
 	})
 	ctx = emitHook(s.hookManager, ctx, startState)
+	ctx = providerusage.WithObservation(ctx)
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("model call panicked: %v", recovered)
-			emitModelCallEnd(ctx, s, startedAt, resp, err)
+			runtime.GetLogger().Error("model call panicked", "panic_type", fmt.Sprintf("%T", recovered))
+			err = errors.New("model call panicked")
+			emitModelCallEnd(ctx, s, callID, startedAt, resp, err)
 			panic(recovered)
 		}
-		emitModelCallEnd(ctx, s, startedAt, resp, err)
+		emitModelCallEnd(ctx, s, callID, startedAt, resp, err)
 	}()
 	resp, err = prompt.Execute(ctx, opts...)
 	if err == nil && resp == nil {
@@ -120,7 +132,7 @@ func executeModelCall(
 	return resp, err
 }
 
-func emitModelCallEnd(ctx context.Context, s *interactionTrace, startedAt time.Time, output any, err error) {
+func emitModelCallEnd(ctx context.Context, s *interactionTrace, callID string, startedAt time.Time, output any, err error) {
 	now := time.Now()
 	// Emit error event if the call failed
 	if err != nil {
@@ -131,6 +143,7 @@ func emitModelCallEnd(ctx context.Context, s *interactionTrace, startedAt time.T
 			Iteration:      s.Iteration,
 			Stage:          s.Stage,
 			Model:          s.Model,
+			CallID:         callID,
 			Error:          hooks.ErrorMessage(err),
 			ErrorType:      hooks.ErrorType(err),
 			FallbackUsed:   s.FallbackUsed,
@@ -148,12 +161,19 @@ func emitModelCallEnd(ctx context.Context, s *interactionTrace, startedAt time.T
 		Iteration:      s.Iteration,
 		Stage:          s.Stage,
 		Model:          s.Model,
+		CallID:         callID,
 		Error:          hooks.ErrorMessage(err),
 		ErrorType:      hooks.ErrorType(err),
 		FallbackUsed:   s.FallbackUsed,
 		FallbackReason: s.FallbackReason,
 		StartedAt:      startedAt,
 		EndedAt:        now,
+	}
+	if s.Compilation != nil {
+		endState.EstimatedInputTokens = s.Compilation.InputTokens
+		endState.TemplateRef = s.Compilation.TemplateRef
+		endState.CompilerVersion = s.Compilation.CompilerVersion
+		endState.EstimatorVersion = s.Compilation.EstimatorVersion
 	}
 	endState = withHookOutput(s.hookManager, hooks.EventModelCallEnd, "", endState, func() any {
 		return genAIOutputMessages(output)
@@ -162,6 +182,14 @@ func emitModelCallEnd(ctx context.Context, s *interactionTrace, startedAt time.T
 		endState.InputTokens = response.Usage.InputTokens
 		endState.OutputTokens = response.Usage.OutputTokens
 		endState.TotalTokens = response.Usage.TotalTokens
+		endState.UsagePresent = true
+	}
+	if tokens, observed := providerusage.FromContext(ctx); observed {
+		endState.UsagePresent = tokens != nil
+		endState.InputTokens, endState.OutputTokens, endState.TotalTokens = 0, 0, 0
+		if tokens != nil {
+			endState.InputTokens, endState.OutputTokens, endState.TotalTokens = tokens.Input, tokens.Output, tokens.Total
+		}
 	}
 	emitHook(s.hookManager, ctx, endState)
 }
@@ -185,7 +213,8 @@ func (ra *ReActAgent) executeToolCall(ctx context.Context, s *interactionTrace, 
 	ctx = emitHook(s.hookManager, ctx, startState)
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			callErr = fmt.Errorf("tool call panicked: %v", recovered)
+			runtime.GetLogger().Error("tool call panicked", "tool", security.DefaultSanitizer().SanitizeText(req.Name).Value, "panic_type", fmt.Sprintf("%T", recovered))
+			callErr = errors.New("tool call panicked")
 			emitToolCallEnd(ctx, s, req, startedAt, output, callErr)
 			panic(recovered)
 		}
@@ -197,10 +226,10 @@ func (ra *ReActAgent) executeToolCall(ctx context.Context, s *interactionTrace, 
 		// Degrade instead of aborting: record the failure as a tool output so the
 		// next iteration can still compose an answer from the remaining context.
 		runtime.GetLogger().Warn("tool call failed, continuing with degraded context",
-			"tool", req.Name, "error", callErr)
+			"tool", security.DefaultSanitizer().SanitizeText(req.Name).Value, "error_type", hooks.ErrorType(callErr))
 		output = toolEngine.ToolOutput{
 			ToolName: req.Name,
-			Summary:  fmt.Sprintf("tool %q failed: %v", req.Name, callErr),
+			Summary:  fmt.Sprintf("tool %q failed (%s)", req.Name, hooks.ErrorType(callErr)),
 		}
 	}
 	return output, callErr

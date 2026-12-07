@@ -17,15 +17,61 @@
 
 package server
 
+import (
+	"dubbo-admin-ai/config"
+	"dubbo-admin-ai/security"
+	"fmt"
+	"net/url"
+	"strings"
+)
+
+type AuthSpec struct {
+	Enabled  bool   `yaml:"enabled"`
+	JWKSURL  string `yaml:"jwks_url"`
+	Issuer   string `yaml:"issuer"`
+	Audience string `yaml:"audience"`
+	TenantID string `yaml:"tenant_id"`
+}
+
+const defaultTenantID = "default"
+
+func (a *AuthSpec) applyDefaults() {
+	if a.TenantID == "" {
+		a.TenantID = defaultTenantID
+	}
+}
+
+func (a AuthSpec) Validate() error {
+	if !a.Enabled {
+		return nil
+	}
+	parsed, err := url.Parse(a.JWKSURL)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return fmt.Errorf("%w: auth jwks_url must be a valid HTTP or HTTPS URL", security.ErrAuthMisconfigured)
+	}
+	if strings.TrimSpace(a.Issuer) == "" {
+		return fmt.Errorf("%w: auth issuer is required", security.ErrAuthMisconfigured)
+	}
+	if strings.TrimSpace(a.Audience) == "" {
+		return fmt.Errorf("%w: auth audience is required", security.ErrAuthMisconfigured)
+	}
+	if strings.TrimSpace(a.TenantID) == "" {
+		return fmt.Errorf("%w: auth tenant_id is required", security.ErrAuthMisconfigured)
+	}
+	return nil
+}
+
 // ServerSpec defines server configuration
 type ServerSpec struct {
-	Port           int                `yaml:"port"`
-	Host           string             `yaml:"host"`
-	Debug          bool               `yaml:"debug"`
-	CORSOrigins    []string           `yaml:"cors_origins"`
-	ReadTimeout    int                `yaml:"read_timeout"`
-	WriteTimeout   int                `yaml:"write_timeout"`
-	Authentication AuthenticationSpec `yaml:"authentication"`
+	Port           int                 `yaml:"port"`
+	Host           string              `yaml:"host"`
+	Debug          bool                `yaml:"debug"`
+	CORSOrigins    []string            `yaml:"cors_origins"`
+	ReadTimeout    int                 `yaml:"read_timeout"`
+	WriteTimeout   int                 `yaml:"write_timeout"`
+	Authentication AuthenticationSpec  `yaml:"authentication"`
+	Auth           AuthSpec            `yaml:"auth"`
+	Features       config.FeatureFlags `yaml:"features"`
 }
 
 // AuthenticationSpec configures the trusted identity used by the AI HTTP
@@ -50,6 +96,8 @@ func DefaultServerSpec() *ServerSpec {
 		CORSOrigins:  []string{},
 		ReadTimeout:  30,
 		WriteTimeout: 30,
+		Auth:         AuthSpec{TenantID: defaultTenantID},
+		Features:     config.DefaultFeatureFlags(),
 		Authentication: AuthenticationSpec{
 			Mode:     "static",
 			TenantID: "default",

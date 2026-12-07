@@ -45,6 +45,71 @@
           "minimum": 1,
           "default": 30
         },
+        "features": {
+          "type": "object",
+          "additionalProperties": false,
+          "default": {
+            "usage_persistence": true,
+            "audit_events": true
+          },
+          "properties": {
+            "usage_persistence": {
+              "type": "boolean",
+              "default": true
+            },
+            "audit_events": {
+              "type": "boolean",
+              "default": true
+            }
+          }
+        },
+        "auth": {
+          "type": "object",
+          "additionalProperties": false,
+          "default": {
+            "enabled": false,
+            "tenant_id": "default"
+          },
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "jwks_url": {
+              "type": "string",
+              "format": "uri",
+              "pattern": "^https?://"
+            },
+            "issuer": {
+              "type": "string",
+              "minLength": 1
+            },
+            "audience": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenant_id": {
+              "type": "string",
+              "minLength": 1,
+              "default": "default"
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "enabled": {
+                    "const": true
+                  }
+                },
+                "required": ["enabled"]
+              },
+              "then": {
+                "required": ["jwks_url", "issuer", "audience"]
+              }
+            }
+          ]
+        },
         "authentication": {
           "type": "object",
           "additionalProperties": false,
