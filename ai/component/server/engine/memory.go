@@ -16,6 +16,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -156,6 +157,35 @@ func strictJSONWithLimit(c *gin.Context, value any, limit int64) error {
 	}
 	return nil
 }
+
+func chatJSONWithLimit(c *gin.Context, value *ChatRequest, limit int64) error {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+	var raw struct {
+		MatchContext json.RawMessage `json:"matchContext"`
+		Message      string          `json:"message"`
+		SessionID    string          `json:"sessionID"`
+	}
+	d := json.NewDecoder(c.Request.Body)
+	if err := d.Decode(&raw); err != nil {
+		return err
+	}
+	var extra any
+	if err := d.Decode(&extra); err != io.EOF {
+		return errors.New("multiple JSON documents")
+	}
+	value.Message = raw.Message
+	value.SessionID = raw.SessionID
+	value.MatchContext = store.MatchContext{}
+	if len(raw.MatchContext) == 0 {
+		return nil
+	}
+	matchDecoder := json.NewDecoder(bytes.NewReader(raw.MatchContext))
+	matchDecoder.DisallowUnknownFields()
+	if err := matchDecoder.Decode(&value.MatchContext); err != nil {
+		return store.ErrMemoryInvalid
+	}
+	return nil
+}
 func (h *AgentHandler) validateMatch(c *gin.Context, a security.AccessContext, m store.MatchContext) (store.MatchContext, error) {
 	v := h.matchValidator
 	if v == nil {
@@ -237,6 +267,10 @@ func (h *AgentHandler) SaveMemory(c *gin.Context) {
 		return
 	}
 	w.ID = c.Param("memoryId")
+	if w.ID != "" && w.ExpectedVersion == 0 {
+		memoryError(c, store.ErrMemoryInvalid)
+		return
+	}
 	var err error
 	w.Applicability, err = h.validateMatch(c, a, w.Applicability)
 	if err != nil {
@@ -261,7 +295,7 @@ func (h *AgentHandler) DeleteMemory(c *gin.Context) {
 		return
 	}
 	var w store.MemoryMutation
-	if err := strictJSON(c, &w); err != nil || w.Enabled != nil {
+	if err := strictJSON(c, &w); err != nil || w.Enabled != nil || w.Version == 0 {
 		memoryError(c, store.ErrMemoryInvalid)
 		return
 	}

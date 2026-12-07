@@ -75,7 +75,11 @@ func (m *MemoryStore) putMemoryLedgerLocked(a security.AccessContext, l store.Me
 	if !exists {
 		additional++
 	}
-	if m.tenantBytesLocked(a.Subject.TenantID)+afterBytes-beforeBytes > m.quota.MaxTenantBytes || m.entityCountLocked()+additional > m.quota.MaxInMemoryEntities {
+	byteDelta := afterBytes - beforeBytes
+	if byteDelta > 0 && m.tenantBytesLocked(a.Subject.TenantID)+byteDelta > m.quota.MaxTenantBytes {
+		return store.ErrResourceExhausted
+	}
+	if additional > 0 && m.entityCountLocked()+additional > m.quota.MaxInMemoryEntities {
 		return store.ErrResourceExhausted
 	}
 	if m.explicitMemory == nil {
@@ -97,12 +101,18 @@ func (m *MemoryStore) SaveMemory(ctx context.Context, a security.AccessContext, 
 		return nil, security.ErrResourceNotAccessible
 	}
 	l := m.memoryLedgerLocked(a)
+	previous := append([]store.ExplicitMemory(nil), l.Records...)
 	r, err := l.Save(a, w, m.quota.ExplicitMemory, time.Now())
 	if err != nil {
 		return nil, err
 	}
 	if err = m.putMemoryLedgerLocked(a, l); err != nil {
 		return nil, err
+	}
+	for _, old := range previous {
+		if old.ID == r.ID && old.SourceSessionID != "" && old.SourceSessionID != r.SourceSessionID {
+			delete(m.derivedArtifacts, store.MemoryArtifactID(old.ID))
+		}
 	}
 	if r.SourceSessionID != "" {
 		id := store.MemoryArtifactID(r.ID)
@@ -156,34 +166,66 @@ func (m *MemoryStore) RecallMemories(ctx context.Context, a security.AccessConte
 	r, err := store.MemoryRecall(l, match, limit, bytes, time.Now(), func(id string) bool { return m.memorySourceLiveLocked(a, id) })
 	return r, l.MemorySettings, err
 }
-func (m *MemoryStore) validateMemoryDependenciesLocked(a security.AccessContext, id string, deps []store.MemoryDependency) error {
-	if len(deps) == 0 {
-		return nil
+func (m *MemoryStore) validateMemoryDependencyGroupsLocked(a security.AccessContext, id string, groups [][]store.MemoryDependency) ([]bool, error) {
+	valid := make([]bool, len(groups))
+	hasDependencies := false
+	for i, deps := range groups {
+		valid[i] = true
+		hasDependencies = hasDependencies || len(deps) > 0
+	}
+	if !hasDependencies {
+		return valid, nil
 	}
 	s, ok := m.sessions[id]
 	if !ok || !a.CanAccessOwner(s.TenantID, s.OwnerID) {
-		return security.ErrResourceNotAccessible
+		return nil, security.ErrResourceNotAccessible
 	}
-	// Memory ownership is stricter than the Session administrator permission.
 	owner := security.MustAccessContext(security.Subject{TenantID: s.TenantID, UserID: s.OwnerID, AuthMethod: "internal-owner"})
 	l := m.memoryLedgerLocked(owner)
-	for _, d := range deps {
-		if !store.MemoryDependencyValid(l, d, time.Now(), func(source string) bool { return m.memorySourceLiveLocked(owner, source) }) {
-			return store.ErrMemoryDependency
+	now := time.Now()
+	for i, deps := range groups {
+		for _, d := range deps {
+			if !store.MemoryDependencyValid(l, d, now, func(source string) bool { return m.memorySourceLiveLocked(owner, source) }) {
+				valid[i] = false
+				break
+			}
 		}
+	}
+	return valid, nil
+}
+
+func (m *MemoryStore) validateMemoryDependenciesLocked(a security.AccessContext, id string, deps []store.MemoryDependency) error {
+	valid, err := m.validateMemoryDependencyGroupsLocked(a, id, [][]store.MemoryDependency{deps})
+	if err != nil {
+		return err
+	}
+	if !valid[0] {
+		return store.ErrMemoryDependency
 	}
 	return nil
 }
+
 func (m *MemoryStore) ValidateMemoryDependencies(ctx context.Context, a security.AccessContext, id string, deps []store.MemoryDependency) error {
-	if err := memoryAccess(ctx, a); err != nil {
+	valid, err := m.ValidateMemoryDependencyGroups(ctx, a, id, [][]store.MemoryDependency{deps})
+	if err != nil {
 		return err
+	}
+	if !valid[0] {
+		return store.ErrMemoryDependency
+	}
+	return nil
+}
+
+func (m *MemoryStore) ValidateMemoryDependencyGroups(ctx context.Context, a security.AccessContext, id string, groups [][]store.MemoryDependency) ([]bool, error) {
+	if err := memoryAccess(ctx, a); err != nil {
+		return nil, err
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if err := m.validateSessionLocked(a, id); err != nil {
-		return err
+		return nil, err
 	}
-	return m.validateMemoryDependenciesLocked(a, id, deps)
+	return m.validateMemoryDependencyGroupsLocked(a, id, groups)
 }
 func (m *MemoryStore) RecordTurnMemoryDependencies(ctx context.Context, a security.AccessContext, id string, turnID uint64, deps []store.MemoryDependency) error {
 	if err := memoryAccess(ctx, a); err != nil {
@@ -200,6 +242,9 @@ func (m *MemoryStore) RecordTurnMemoryDependencies(ctx context.Context, a securi
 	h := m.history[id]
 	if h == nil || h.active[turnID] == nil {
 		return store.ErrTurnNotFound
+	}
+	if len(deps) == 0 {
+		return nil
 	}
 	// Persist the actual old dependencies even if they changed during Provider IO.
 	merged := store.MergeMemoryDependencies(h.active[turnID].dependencies, deps)

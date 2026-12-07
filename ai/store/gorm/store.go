@@ -42,7 +42,7 @@ const expirationCleanupBatchSize = 100
 // usageBackfillMigration identifies the current one-time rebuild of absolute
 // usage counters. Each version must run exactly once per database: re-running
 // one while other replicas serve traffic would overwrite live counters.
-const usageBackfillMigration = "backfill_conversation_usage_v2"
+const usageBackfillMigration = "backfill_conversation_usage_v3"
 
 // DefaultMaxTurns matches MemorySpec's default conversation limit.
 const DefaultMaxTurns = 100

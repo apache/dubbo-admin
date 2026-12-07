@@ -189,6 +189,7 @@ type ExplicitMemoryStore interface {
 	ChangeMemorySettings(context.Context, security.AccessContext, MemoryMutation, bool) (MemorySettings, error)
 	RecallMemories(context.Context, security.AccessContext, MatchContext, int, int) ([]ExplicitMemory, MemorySettings, error)
 	ValidateMemoryDependencies(context.Context, security.AccessContext, string, []MemoryDependency) error
+	ValidateMemoryDependencyGroups(context.Context, security.AccessContext, string, [][]MemoryDependency) ([]bool, error)
 	RecordTurnMemoryDependencies(context.Context, security.AccessContext, string, uint64, []MemoryDependency) error
 }
 type ExplicitMemoryMaintenanceStore interface {
@@ -293,15 +294,19 @@ func (l *MemoryLedger) Save(a security.AccessContext, w MemoryWrite, p MemoryPol
 	}
 	if target >= 0 && target != index {
 		r := l.Records[target]
-		if w.ID == "" && r.Value == w.Value && r.SourceSessionID == w.SourceSessionID && sameMemoryTime(r.ExpiresAt, w.ExpiresAt) && r.MemoryType == w.MemoryType && r.FactKey == w.FactKey && r.Applicability == w.Applicability {
-			return &r, nil
+		if w.ID == "" && r.ExpiresAt != nil && !r.ExpiresAt.After(now) {
+			index = target
+		} else {
+			if w.ID == "" && r.Value == w.Value && r.SourceSessionID == w.SourceSessionID && sameMemoryTime(r.ExpiresAt, w.ExpiresAt) && r.MemoryType == w.MemoryType && r.FactKey == w.FactKey && r.Applicability == w.Applicability {
+				return &r, nil
+			}
+			return nil, ErrMemoryConflict
 		}
-		return nil, ErrMemoryConflict
 	}
 	r := ExplicitMemory{ID: uuid.NewString(), TenantID: a.Subject.TenantID, OwnerID: a.Subject.UserID, ScopeType: "user", ScopeID: a.Subject.UserID, MemoryType: w.MemoryType, FactKey: w.FactKey, KeyVersion: "v1", CanonicalKey: key, Value: w.Value, Applicability: w.Applicability, Status: "confirmed", Version: 1, Generation: l.Generation, SourceSessionID: w.SourceSessionID, Provenance: "explicit-user-confirmation", CreatedAt: now, UpdatedAt: now, ExpiresAt: w.ExpiresAt}
 	if index >= 0 {
 		old := l.Records[index]
-		if old.SourceSessionID != w.SourceSessionID {
+		if old.SourceSessionID != w.SourceSessionID && w.ID != "" {
 			return nil, ErrMemoryInvalid
 		}
 		if old.CanonicalKey == key && old.Value == r.Value && old.SourceSessionID == r.SourceSessionID && sameMemoryTime(old.ExpiresAt, r.ExpiresAt) {
@@ -439,6 +444,8 @@ func MemoryList(l MemoryLedger, cursor string, limit int, now time.Time, sourceL
 			// record, but never expose content after its source is inaccessible.
 			r.Value = ""
 			r.Status = "source_unavailable"
+		} else if r.ExpiresAt != nil && !r.ExpiresAt.After(now) {
+			r.Status = "expired"
 		}
 		out.Records = append(out.Records, r)
 	}

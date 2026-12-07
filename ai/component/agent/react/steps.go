@@ -172,6 +172,22 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 		if compileErr != nil {
 			return false, compileErr
 		}
+		if ra.memoryStore != nil {
+			validationErr := ra.memoryStore.ValidateMemoryDependencies(ctx, state.access, s.Session, compiled.Dependencies)
+			if errors.Is(validationErr, store.ErrMemoryDependency) {
+				resetInvalidMemory(state)
+				compiled, compileErr = ra.compile(ctx, state, s, forceAnswer)
+				if compileErr == nil {
+					validationErr = ra.memoryStore.ValidateMemoryDependencies(ctx, state.access, s.Session, compiled.Dependencies)
+				}
+			}
+			if compileErr != nil {
+				return false, compileErr
+			}
+			if validationErr != nil {
+				return false, validationErr
+			}
+		}
 		adapter := compiledPrompt{registry: ra.registry, request: compiled}
 		view, renderErr := adapter.Render(ctx, nil)
 		if renderErr != nil {
@@ -186,9 +202,6 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 			return false, err
 		}
 		if ra.memoryStore != nil {
-			if err := ra.memoryStore.ValidateMemoryDependencies(ctx, state.access, s.Session, compiled.Dependencies); err != nil {
-				return false, err
-			}
 			state.usedMemory = store.MergeMemoryDependencies(state.usedMemory, compiled.Dependencies)
 			if len(state.usedMemory) > 0 {
 				if err := ra.memoryStore.RecordTurnMemoryDependencies(ctx, state.access, s.Session, state.turnID, state.usedMemory); err != nil {
