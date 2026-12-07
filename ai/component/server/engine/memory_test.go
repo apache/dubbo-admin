@@ -12,6 +12,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -84,10 +85,23 @@ func TestMemoryAPIAndChatMatching(t *testing.T) {
 	if changed.Code != 409 || !strings.Contains(changed.Body.String(), "IDEMPOTENCY_CONFLICT") {
 		t.Fatal("matching omitted from idempotency", changed.Code, changed.Body.String())
 	}
-	for _, match := range []string{`{"projectRef":"missing"}`, `{"taskType":"unknown"}`, `{"owner_id":"someone"}`} {
-		w := request("POST", "/chat/stream", `{"sessionID":"matching","message":"hello","matchContext":`+match+`}`, "invalid-match")
-		if w.Code < 400 {
-			t.Fatal("invalid match accepted", w.Code, w.Body.String())
+	invalidMatches := []struct {
+		match  string
+		status int
+		code   string
+	}{
+		{`{"projectRef":"missing"}`, http.StatusNotFound, "RESOURCE_NOT_ACCESSIBLE"},
+		{`{"taskType":"unknown"}`, http.StatusBadRequest, "MEMORY_INVALID"},
+		{`{"owner_id":"someone"}`, http.StatusBadRequest, "MEMORY_INVALID"},
+	}
+	for i, scenario := range invalidMatches {
+		sessionID := fmt.Sprintf("invalid-match-%d", i)
+		if err := backend.Create(ctx, a, testutils.TestSession(sessionID, time.Now())); err != nil {
+			t.Fatal(err)
+		}
+		w := request("POST", "/chat/stream", `{"sessionID":"`+sessionID+`","message":"hello","matchContext":`+scenario.match+`}`, sessionID)
+		if w.Code != scenario.status || !strings.Contains(w.Body.String(), `"code":"`+scenario.code+`"`) {
+			t.Fatalf("invalid match response = %d %s, want %d %s", w.Code, w.Body.String(), scenario.status, scenario.code)
 		}
 	}
 	clear := request("POST", "/memories/clear", `{"generation":1,"state_version":1}`, "")
@@ -131,6 +145,14 @@ func TestMemoryAPIAndChatMatching(t *testing.T) {
 	fresh := request("POST", "/memories", `{"generation":2,"state_version":3,"scope_type":"user","memory_type":"preference","fact_key":"response.language","value":"English"}`, "")
 	if fresh.Code != http.StatusOK || json.Unmarshal(fresh.Body.Bytes(), &result) != nil {
 		t.Fatal("fresh Memory", fresh.Code, fresh.Body.String())
+	}
+	invalidUpdate := request("PUT", "/memories/"+result.Data.ID, `{"generation":2,"state_version":3,"version":0,"scope_type":"user","memory_type":"preference","fact_key":"response.language","value":"French"}`, "")
+	if invalidUpdate.Code != http.StatusBadRequest || !strings.Contains(invalidUpdate.Body.String(), "MEMORY_INVALID") {
+		t.Fatal("zero-version update", invalidUpdate.Code, invalidUpdate.Body.String())
+	}
+	invalidDelete := request("DELETE", "/memories/"+result.Data.ID, `{"generation":2,"state_version":3}`, "")
+	if invalidDelete.Code != http.StatusBadRequest || !strings.Contains(invalidDelete.Body.String(), "MEMORY_INVALID") {
+		t.Fatal("missing-version delete", invalidDelete.Code, invalidDelete.Body.String())
 	}
 	other := a
 	other.Subject.UserID = "other-user"

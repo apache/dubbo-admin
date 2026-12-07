@@ -170,6 +170,10 @@ func (h *AgentHandler) SaveMemory(c *gin.Context) {
 		return
 	}
 	w.ID = c.Param("memoryId")
+	if w.ID != "" && w.ExpectedVersion == 0 {
+		memoryError(c, store.ErrMemoryInvalid)
+		return
+	}
 	var err error
 	w.Applicability, err = h.validateMatch(c, a, w.Applicability)
 	if err != nil {
@@ -194,7 +198,7 @@ func (h *AgentHandler) DeleteMemory(c *gin.Context) {
 		return
 	}
 	var w store.MemoryMutation
-	if err := strictJSON(c, &w); err != nil || w.Enabled != nil {
+	if err := strictJSON(c, &w); err != nil || w.Enabled != nil || w.Version == 0 {
 		memoryError(c, store.ErrMemoryInvalid)
 		return
 	}

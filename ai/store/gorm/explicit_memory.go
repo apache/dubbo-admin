@@ -395,6 +395,9 @@ func (s *GormStore) RecordTurnMemoryDependencies(ctx context.Context, a security
 		if err := tx.Where("id = ? AND session_id = ? AND completed_at IS NULL", turn, id).First(&t).Error; err != nil {
 			return store.ErrTurnNotFound
 		}
+		if len(deps) == 0 {
+			return nil
+		}
 		var previous []store.MemoryDependency
 		if len(t.Dependencies) > 0 {
 			if err := json.Unmarshal(t.Dependencies, &previous); err != nil {

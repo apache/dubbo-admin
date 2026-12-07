@@ -183,6 +183,7 @@ func (ra *ReActAgent) compile(ctx context.Context, state *interactionState, s *i
 		if readErr != nil || current == nil || current.Version != request.Summary.Version || current.Covered != request.Summary.Covered {
 			request.Summary = nil
 			request.SummaryReason = "SUMMARY_VERSION_CHANGED"
+			request.NotAfter = time.Now()
 			result, err = ra.compiler.Compile(ctx, request)
 			if err != nil {
 				return nil, err
@@ -206,6 +207,7 @@ func (ra *ReActAgent) compile(ctx context.Context, state *interactionState, s *i
 			if err != nil {
 				return nil, err
 			}
+			request.NotAfter = time.Now()
 			result, err = ra.compiler.Compile(ctx, request)
 			if err != nil {
 				return nil, err

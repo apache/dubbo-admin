@@ -381,10 +381,24 @@ func (s *GormStore) backfillUsage(tx *gorm.DB) error {
 	if err != nil {
 		return err
 	}
+	turnDependencyBytes, err := groupedByteTotals(tx, "ai_turns", "session_id", "dependencies", "")
+	if err != nil {
+		return err
+	}
+	journalDependencyBytes, err := groupedByteTotals(tx, "ai_history_entries", "session_id", "dependencies", "")
+	if err != nil {
+		return err
+	}
 	type usage struct{ sessions, bytes int64 }
 	byTenant := make(map[string]usage)
 	for i := range sessions {
-		storedBytes := messageBytes[sessions[i].ID] + messageInspection[sessions[i].ID] + resultBytes[sessions[i].ID] + toolBytes[sessions[i].ID] + toolInspection[sessions[i].ID] + summaryBytes[sessions[i].ID]
+		// Active Turns prepay their future terminal-journal copy.
+		var activeDependencyBytes int64
+		dependencyLength := byteLengthSQL(tx, "dependencies")
+		if err := tx.Model(&TurnModel{}).Select("COALESCE(SUM("+dependencyLength+"),0)").Where("session_id = ? AND completed_at IS NULL", sessions[i].ID).Scan(&activeDependencyBytes).Error; err != nil {
+			return err
+		}
+		storedBytes := messageBytes[sessions[i].ID] + messageInspection[sessions[i].ID] + resultBytes[sessions[i].ID] + toolBytes[sessions[i].ID] + toolInspection[sessions[i].ID] + summaryBytes[sessions[i].ID] + turnDependencyBytes[sessions[i].ID] + journalDependencyBytes[sessions[i].ID] + activeDependencyBytes
 		if sessions[i].Status == conversationstore.SessionStatusDeleted {
 			storedBytes = 0
 		}

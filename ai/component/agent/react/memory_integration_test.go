@@ -218,6 +218,38 @@ func TestCompileReselectsAfterDeterministicMemoryInvalidation(t *testing.T) {
 	}
 }
 
+func TestCompileReselectsUpdatedMemoryAfterDeterministicInvalidation(t *testing.T) {
+	const updatedValue = "updated-memory-value"
+	ra, mem, _, _, _ := compilerAgentFixture(t, &providerFixture{})
+	a := testutils.TestAccess()
+	ctx := testutils.ContextWithTestAccess(context.Background())
+	r, err := mem.SaveMemory(ctx, a, store.MemoryWrite{Generation: 1, StateVersion: 1, ScopeType: "user", MemoryType: "preference", FactKey: "response.style", Value: "original-memory-value"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ra.compilerSpec.ExplicitMemory.Enabled = true
+	ctx, state, err := ra.newInteraction(ctx, &schema.UserInput{Content: "current"}, "compiled")
+	if err != nil {
+		t.Fatal(err)
+	}
+	updating := &updatingMemoryStore{ExplicitMemoryStore: mem, record: *r, value: updatedValue}
+	ra.memoryStore = updating
+	compiled, err := ra.compile(ctx, state, &interactionTrace{Session: "compiled", InteractionID: "interaction"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages := stringMustJSON(compiled.Messages)
+	if !strings.Contains(messages, updatedValue) || strings.Contains(messages, "original-memory-value") {
+		t.Fatalf("updated Memory was not reselected: %+v", compiled)
+	}
+	if len(compiled.Dependencies) != 1 || compiled.Dependencies[0].Version != 2 {
+		t.Fatalf("updated dependencies = %+v, want version 2", compiled.Dependencies)
+	}
+	if updating.calls < 2 || !strings.Contains(strings.Join(compiled.Report.DegradationReasons, ","), "MEMORY_VERSION_CHANGED") {
+		t.Fatalf("update reselection not observed: calls=%d report=%+v", updating.calls, compiled.Report)
+	}
+}
+
 func TestRunIterationFiltersInvalidatedActiveToolBatch(t *testing.T) {
 	const value = "invalidated-turn-memory-value"
 	provider := &providerFixture{first: `{"role":"assistant","tool_calls":[{"id":"memory-derived-call","type":"function","function":{"name":"lookup","arguments":"{\"name\":\"invalidated-turn-memory-value\"}"}}]}`}
@@ -272,6 +304,27 @@ func (s *invalidatingMemoryStore) ValidateMemoryDependencies(ctx context.Context
 	}
 	return s.ExplicitMemoryStore.ValidateMemoryDependencies(ctx, a, id, deps)
 }
+
+type updatingMemoryStore struct {
+	store.ExplicitMemoryStore
+	record store.ExplicitMemory
+	value  string
+	calls  int
+}
+
+func (s *updatingMemoryStore) ValidateMemoryDependencies(ctx context.Context, a security.AccessContext, id string, deps []store.MemoryDependency) error {
+	s.calls++
+	if s.calls == 1 {
+		updated, err := s.SaveMemory(ctx, a, store.MemoryWrite{ID: s.record.ID, ExpectedVersion: s.record.Version, Generation: s.record.Generation, StateVersion: 1, ScopeType: "user", MemoryType: s.record.MemoryType, FactKey: s.record.FactKey, Value: s.value, Applicability: s.record.Applicability, SourceSessionID: s.record.SourceSessionID, ExpiresAt: s.record.ExpiresAt})
+		if err != nil {
+			return err
+		}
+		s.record = *updated
+		return store.ErrMemoryDependency
+	}
+	return s.ExplicitMemoryStore.ValidateMemoryDependencies(ctx, a, id, deps)
+}
+
 func TestLegacyHistoryToolAvailabilityFollowsMemoryMode(t *testing.T) {
 	for _, scenario := range []struct {
 		name    string

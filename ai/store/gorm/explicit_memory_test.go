@@ -12,6 +12,7 @@ package gormstore_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -64,6 +65,43 @@ func TestExplicitMemoryDeleteClampsAccountingUnderflow(t *testing.T) {
 	}
 	if usage.StoredBytes != 0 {
 		t.Fatalf("tenant stored_bytes = %d, want 0", usage.StoredBytes)
+	}
+}
+
+func TestRecordTurnMemoryDependenciesIgnoresEmptyInput(t *testing.T) {
+	s := newSQLiteStore(t, filepath.Join(t.TempDir(), "memory-empty-dependencies.db"), 20)
+	ctx := context.Background()
+	a := testutils.TestAccess()
+	if err := s.Create(ctx, a, testutils.TestSession("empty-dependencies", time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := s.PrepareInteraction(ctx, a, "empty-dependencies", "empty", "empty", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordTurnMemoryDependencies(ctx, a, "empty-dependencies", prepared.TurnID, nil); err != nil {
+		t.Fatal(err)
+	}
+	var turn gormstore.TurnModel
+	if err := s.DB().First(&turn, "id = ?", prepared.TurnID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(turn.Dependencies) != 0 || turn.StoredBytes != 0 {
+		t.Fatalf("empty dependencies changed Turn accounting: %+v", turn)
+	}
+	var session gormstore.SessionModel
+	if err := s.DB().First(&session, "id = ?", "empty-dependencies").Error; err != nil {
+		t.Fatal(err)
+	}
+	var usage gormstore.TenantUsageModel
+	if err := s.DB().First(&usage, "tenant_id = ?", a.Subject.TenantID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if session.StoredBytes != 0 || usage.StoredBytes != 0 {
+		t.Fatalf("empty dependencies changed usage: session=%d tenant=%d", session.StoredBytes, usage.StoredBytes)
+	}
+	if err := s.RecordTurnMemoryDependencies(ctx, a, "empty-dependencies", prepared.TurnID+1, nil); !errors.Is(err, store.ErrTurnNotFound) {
+		t.Fatalf("empty dependencies skipped active Turn validation: %v", err)
 	}
 }
 

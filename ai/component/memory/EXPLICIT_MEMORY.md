@@ -83,8 +83,10 @@ Example creation:
 ```
 
 The server supplies tenant, owner, scope ID, canonical key, confirmation status
-and provenance. Unknown JSON fields and extra JSON documents are rejected. Chat
-and Memory mutation request bodies are capped at 32 KiB. Secret findings, obvious
+and provenance. Unknown JSON fields and extra JSON documents are rejected by
+Memory mutation endpoints and within Chat's `matchContext`; unknown top-level Chat
+fields remain compatible with legacy clients. Memory mutation request bodies are
+capped at 32 KiB. Secret findings, obvious
 policy override syntax, invalid types/scopes/keys and overlong values are rejected.
 This lexical validation is not a general prompt-injection detector: content stays
 untrusted data, never system policy or tool authorization.

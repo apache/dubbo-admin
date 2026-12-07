@@ -237,6 +237,9 @@ func (m *MemoryStore) RecordTurnMemoryDependencies(ctx context.Context, a securi
 	if h == nil || h.active[turnID] == nil {
 		return store.ErrTurnNotFound
 	}
+	if len(deps) == 0 {
+		return nil
+	}
 	// Persist the actual old dependencies even if they changed during Provider IO.
 	merged := store.MergeMemoryDependencies(h.active[turnID].dependencies, deps)
 	if len(merged) > 256 {

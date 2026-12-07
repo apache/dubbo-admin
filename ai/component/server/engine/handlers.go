@@ -79,6 +79,10 @@ func (h *AgentHandler) StreamChat(c *gin.Context) {
 
 	// Parse request
 	if err = c.ShouldBindJSON(&req); err != nil {
+		if errors.Is(err, conversationstore.ErrMemoryInvalid) {
+			memoryError(c, err)
+			return
+		}
 		rt.GetLogger().Warn("Invalid stream request", "error_type", fmt.Sprintf("%T", err))
 		c.JSON(http.StatusBadRequest, NewErrorResponse(clientInvalidRequest))
 		return
