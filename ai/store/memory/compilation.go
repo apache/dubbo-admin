@@ -189,12 +189,23 @@ func (m *MemoryStore) pruneReleasedToolBatchesLocked(sessionID string) {
 		keptBytes += int64(len(data))
 		keep++
 	}
+	expiredTurns := make(map[uint64]bool)
 	for _, b := range released[keep:] {
 		delete(m.toolBatches, b.ID)
 		delete(m.summaryChecks[sessionID], "batch:"+b.ID)
+		expiredTurns[b.TurnID] = true
 	}
 	if len(m.summaryChecks[sessionID]) == 0 {
 		delete(m.summaryChecks, sessionID)
+	}
+	if summary, ok := m.summaries[sessionID]; ok && summary.Progress != nil && len(expiredTurns) > 0 {
+		entries := m.summaryHistory[sessionID]
+		index := sort.Search(len(entries), func(i int) bool { return entries[i].Sequence > summary.Covered })
+		if index < len(entries) && expiredTurns[entries[index].TurnID] {
+			summary.Progress = nil
+			summary.Version++
+			m.summaries[sessionID] = summary
+		}
 	}
 }
 
