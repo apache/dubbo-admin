@@ -28,13 +28,14 @@ Remove-Item Env:RUN_DUBBO_GO_E2E
 
 ## L3: authenticated real discovery (experimental against v3.3.0)
 
-> **Status note**: Against released `dubbo-go v3.3.0`, isolated ZooKeeper discovery currently returns 0 provider instances and methods (consistent with missing v3.3.0 metadata publication later addressed on `dubbo-go` `develop`), so the L3 positive invocation sequence below has not yet passed end-to-end against `v3.3.0` and should be treated as experimental until Provider metadata discovery aligns.
+> **Status note**: Against released `dubbo-go v3.3.0`, isolated ZooKeeper discovery currently returns 0 provider instances and methods (consistent with missing v3.3.0 metadata publication later addressed on `dubbo-go` `develop`), so the L3 positive invocation sequence below has not yet passed end-to-end against `v3.3.0` and is gated behind `RUN_DUBBO_GO_L3=1` in `run-discovery-e2e.sh`. Without `RUN_DUBBO_GO_L3=1`, the runner still executes the standalone `admin-unreachable` check (verifying exit 42) and then exits cleanly with a skip notice.
 
 Admin must discover the same isolated ZooKeeper used by the Provider. Configure a zookeeper discovery with ID `generic-go`, registry `zookeeper://127.0.0.1:2181` (or the isolated service DNS inside a cluster), memory store, and mock engine for standalone discovery. The engine is independent of registry discovery; no cluster RBAC is required. Use an independently built Admin from the reviewed current branch and a deployment-specific session secret of at least 32 bytes. Supply your own user/password at runtime; never commit credentials or deployment-specific configuration.
 
 For an already running Admin/Provider:
 
 ```sh
+export RUN_DUBBO_GO_L3=1
 export ADMIN_URL=http://127.0.0.1:8888
 export ZOOKEEPER_ADDR=127.0.0.1:2181
 export MESH=generic-go
@@ -46,7 +47,7 @@ unset ADMIN_PASSWORD
 
 `ZOOKEEPER_ADDR` configures locally launched Provider/Admin; external mode never reconfigures an existing Admin. `MESH` must equal its discovery ID. The Provider's advertised IP must be reachable from the Admin process. L2 port-forward overrides do not rewrite the L3 discovered target.
 
-For local startup, leave `SKIP_LOCAL_START` unset and set `ADMIN_BIN` to the absolute path of your freshly built branch Admin binary. The runner starts isolated ZooKeeper, compiles/starts the independent Provider and starts the supplied Admin at port 8888, writes runtime configuration/logs only in a private system temporary directory, then stops only its own processes/container and removes that directory on exit. Go/Docker may require network access for initial dependencies/images. Keep custom `ZOOKEEPER_PORT` and `ZOOKEEPER_ADDR` consistent. `PYTHON` defaults to `python3` and can point to a Python 3 executable. When the script owns local startup, use default `ADMIN_URL` or a URL pointing to that same local port 8888.
+For local startup, set `RUN_DUBBO_GO_L3=1`, leave `SKIP_LOCAL_START` unset, and set `ADMIN_BIN` to the absolute path of your freshly built branch Admin binary. The runner starts isolated ZooKeeper, compiles/starts the independent Provider and starts the supplied Admin at port 8888, writes runtime configuration/logs only in a private system temporary directory, then stops only its own processes/container and removes that directory on exit. Go/Docker may require network access for initial dependencies/images. Keep custom `ZOOKEEPER_PORT` and `ZOOKEEPER_ADDR` consistent. `PYTHON` defaults to `python3` and can point to a Python 3 executable. When the script owns local startup, use default `ADMIN_URL` or a URL pointing to that same local port 8888.
 
 The verifier sends `POST /api/v1/auth/login` as form fields `user` and `password`, retains the session cookie only in memory, polls real provider instances and method signatures for up to 90 seconds (retrying transient HTTP/API errors while discovery warms up), fetches method detail and invokes the API. Matching L2, the `delay(1000)` / `timeoutMs=100` check is skipped by default unless `RUN_DUBBO_GO_E2E_TIMEOUT=1` is set; when enabled, it also checks `GO_PROVIDER_OBSERVATION_URL/count` (default `http://127.0.0.1:18090/count`) to ensure the timed-out call reached the Provider. No cookie, token, config or logs are written to the repository. Normal API failures exit nonzero. Negative cases deliberately return exit 42 only for the exact expected API error; the driver rejects any other exit code.
 
