@@ -19,6 +19,7 @@ package trace
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -62,7 +63,7 @@ func SearchTraces(ctx consolectx.Context, args map[string]any) (*common.ToolResu
 // SearchProperties returns the MCP input schema properties for trace search.
 func SearchProperties() map[string]common.PropertyDef {
 	return map[string]common.PropertyDef{
-		"service":       {Type: "string", Description: "Service name used as the trace search anchor"},
+		"service":       {Type: "string", Description: "Service name used as the trace search anchor; optional when a traceId is given, in which case it only filters the resolved trace"},
 		"operation":     {Type: "string", Description: "Optional root operation name filter"},
 		"traceId":       {Type: "string", Description: "Optional Jaeger 64-bit or 128-bit hexadecimal TraceID anchor; it selects a single trace and the other filters still decide whether it is part of the result"},
 		"tags":          {Type: "string", Description: "Optional tag filter formatted as key=value pairs separated by commas"},
@@ -79,9 +80,7 @@ func SearchProperties() map[string]common.PropertyDef {
 func buildTraceSearchQuery(args map[string]any) (TraceSearchQuery, error) {
 	helper := common.NewArgsHelper(args)
 	service := strings.TrimSpace(helper.GetString("service", ""))
-	if service == "" {
-		return TraceSearchQuery{}, fmt.Errorf("service is required for trace search")
-	}
+
 	query := TraceSearchQuery{Service: service}
 	query.Operation = strings.TrimSpace(helper.GetString("operation", ""))
 
@@ -90,6 +89,9 @@ func buildTraceSearchQuery(args map[string]any) (TraceSearchQuery, error) {
 			return TraceSearchQuery{}, fmt.Errorf("traceId must be a 16 or 32 character hexadecimal value")
 		}
 		query.TraceID = traceID
+	}
+	if service == "" && query.TraceID == "" {
+		return TraceSearchQuery{}, fmt.Errorf("service is required for trace search")
 	}
 
 	tags, err := parseSearchTags(helper.GetString("tags", ""))
@@ -116,6 +118,12 @@ func buildTraceSearchQuery(args map[string]any) (TraceSearchQuery, error) {
 	minDurationMs := helper.GetInt("minDurationMs", 0)
 	if minDurationMs < 0 {
 		return TraceSearchQuery{}, fmt.Errorf("minDurationMs must not be negative")
+	}
+	// Duration is int64 nanoseconds; a millisecond count near the int64 maximum
+	// overflows the multiplication into a negative duration. A negative minDuration
+	// is dropped by the query builder, so the filter would disappear silently.
+	if int64(minDurationMs) > math.MaxInt64/int64(time.Millisecond) {
+		return TraceSearchQuery{}, fmt.Errorf("minDurationMs exceeds the supported maximum")
 	}
 	query.MinDuration = time.Duration(minDurationMs) * time.Millisecond
 

@@ -141,7 +141,7 @@ type timelineInterval struct {
 // AnalyzeTrace diagnoses a single distributed trace and returns a structured report.
 func AnalyzeTrace(ctx consolectx.Context, args map[string]any) (*common.ToolResult, error) {
 	helper := common.NewArgsHelper(args)
-	traceID := helper.GetString("traceId", "")
+	traceID := strings.TrimSpace(helper.GetString("traceId", ""))
 	if !traceIDPattern.MatchString(traceID) {
 		return common.ErrorResult(fmt.Errorf("traceId must be a 16 or 32 character hexadecimal value")), nil
 	}
@@ -219,7 +219,8 @@ func BuildTraceAnalysis(trace *Trace) *TraceAnalysis {
 
 // buildAnalysisTree links the spans into a parent/child forest. A span whose parent
 // is missing from the trace degrades into an orphan root: it still contributes to the
-// aggregate statistics but it cannot extend a parent chain.
+// aggregate statistics but it cannot extend a parent chain. The root rule is the
+// shared isRootSpan check used by the provider normalization as well.
 func buildAnalysisTree(spans []Span) []*analysisSpan {
 	nodes := make([]*analysisSpan, 0, len(spans))
 	index := make(map[string]*analysisSpan, len(spans))
@@ -240,15 +241,11 @@ func buildAnalysisTree(spans []Span) []*analysisSpan {
 	}
 	for _, node := range nodes {
 		parentID := node.span.ParentSpanID
-		if parentID == "" {
-			continue
-		}
 		parent, ok := index[parentID]
-		if !ok || parent == node {
-			continue
+		if !isRootSpan(parentID, ok) && parent != node {
+			node.parent = parent
+			parent.children = append(parent.children, node)
 		}
-		node.parent = parent
-		parent.children = append(parent.children, node)
 	}
 	return nodes
 }
@@ -800,6 +797,12 @@ func buildDependencyEdges(nodes []*analysisSpan, analysis *TraceAnalysis) []Depe
 	aggregates := map[string]*DependencyEdge{}
 	for _, node := range nodes {
 		if node.parent == nil {
+			continue
+		}
+		if !isBlockingRelation(node.span.ParentRelation) {
+			// A follows_from link is a causal hint rather than a blocking
+			// dependency, so the background span must not be counted as call
+			// latency of its caller.
 			continue
 		}
 		caller := node.parent.span.ServiceName

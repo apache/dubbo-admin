@@ -225,7 +225,7 @@ func (p *jaegerProvider) fetchJaegerTrace(ctx context.Context, traceID string) (
 // The summaries are computed from the raw spans so that no information is lost to
 // the normalization applied by the single trace lookup.
 func (p *jaegerProvider) SearchTraces(ctx context.Context, query TraceSearchQuery) (*TraceSearchResult, error) {
-	if strings.TrimSpace(query.Service) == "" {
+	if query.TraceID == "" && strings.TrimSpace(query.Service) == "" {
 		return nil, fmt.Errorf("service is required for trace search")
 	}
 	if query.TraceID != "" {
@@ -362,7 +362,7 @@ func matchesTraceSearch(summary TraceSummary, startMicros int64, raw jaegerTrace
 			return false
 		}
 	}
-	serviceMatched := false
+	serviceMatched := query.Service == ""
 	operationMatched := query.Operation == ""
 	tagsMatched := len(query.Tags) == 0
 	for _, rawSpan := range raw.Spans {
@@ -391,7 +391,7 @@ func spanHasTags(tags []jaegerKeyValue, wanted map[string]string) bool {
 	for key, value := range wanted {
 		found := false
 		for _, tag := range tags {
-			if strings.EqualFold(tag.Key, key) && formatAttributeValue(tag.Value) == value {
+			if strings.EqualFold(tag.Key, key) && attributeValueMatches(tag.Value, value) {
 				found = true
 				break
 			}
@@ -401,6 +401,50 @@ func spanHasTags(tags []jaegerKeyValue, wanted map[string]string) bool {
 		}
 	}
 	return true
+}
+
+// attributeValueMatches reports whether the provider tag value equals the
+// requested filter value.
+//
+// JSON numbers decode into float64, and the human readable formatter renders
+// large floats with scientific notation: 1500000 becomes "1.5e+06" instead of
+// "1500000". A plain string comparison would then never match a decimal filter,
+// so after the direct comparison a numeric tag is compared against a numeric
+// filter as a number as well.
+func attributeValueMatches(tagValue any, wanted string) bool {
+	if formatAttributeValue(tagValue) == wanted {
+		return true
+	}
+	tagNumber, ok := numericAttributeValue(tagValue)
+	if !ok {
+		return false
+	}
+	wantedNumber, err := strconv.ParseFloat(strings.TrimSpace(wanted), 64)
+	if err != nil {
+		return false
+	}
+	return tagNumber == wantedNumber
+}
+
+// numericAttributeValue extracts the numeric value of a provider tag, when the
+// tag itself carries a number.
+func numericAttributeValue(value any) (float64, bool) {
+	switch typed := value.(type) {
+	case float64:
+		return typed, true
+	case float32:
+		return float64(typed), true
+	case int:
+		return float64(typed), true
+	case int32:
+		return float64(typed), true
+	case int64:
+		return float64(typed), true
+	case json.Number:
+		parsed, err := typed.Float64()
+		return parsed, err == nil
+	}
+	return 0, false
 }
 
 // jaegerTraceSummary keeps the numeric start time next to the summary so the result
@@ -525,18 +569,22 @@ func summarizeJaegerTrace(input jaegerTrace) (TraceSummary, int64) {
 	return summary, minStart
 }
 
-// isJaegerRootSpan reports whether the span roots the trace. A span is a root when
-// it has no parent reference at all, or when the referenced parent is not part of
-// the trace. The latter happens for orphans whose parent was dropped by the
-// sampling or by the span limit. The analyzer uses the same rule, so the search
-// summary and the diagnosis agree on the root of a trace.
+// isRootSpan reports whether a span roots the trace. A span roots the trace when
+// it has no parent reference at all, or when the referenced parent is not part
+// of the retained span list. The latter are orphans whose parent was dropped by
+// the sampling or by the span limit; they are the topmost spans still visible,
+// so they have to root the trace on their own. The search summary, the detail
+// lookup and the analyzer share this rule, otherwise the same trace would be
+// reported with different roots by the three tools.
+func isRootSpan(parentID string, parentPresent bool) bool {
+	return parentID == "" || !parentPresent
+}
+
+// isJaegerRootSpan reports whether the raw provider span roots the trace.
 func isJaegerRootSpan(rawSpan jaegerSpan, spanIDs map[string]struct{}) bool {
 	parentID, _ := parentLink(rawSpan.References)
-	if parentID == "" {
-		return true
-	}
 	_, present := spanIDs[parentID]
-	return !present
+	return isRootSpan(parentID, present)
 }
 
 // betterJaegerRoot prefers the root span that finishes last, because that span
@@ -570,6 +618,12 @@ func normalizeJaegerTrace(input jaegerTrace) *Trace {
 	var minStart, maxEnd int64
 	spans := input.Spans
 	sort.SliceStable(spans, func(i, j int) bool { return spans[i].StartTime < spans[j].StartTime })
+	spanIDs := make(map[string]struct{}, len(spans))
+	for _, rawSpan := range spans {
+		if rawSpan.SpanID != "" {
+			spanIDs[rawSpan.SpanID] = struct{}{}
+		}
+	}
 	for _, rawSpan := range spans {
 		process := input.Processes[rawSpan.ProcessID]
 		if rawSpan.Process != nil {
@@ -581,7 +635,9 @@ func normalizeJaegerTrace(input jaegerTrace) *Trace {
 		if errorSpan, _ := spanStatus(rawSpan.Tags); errorSpan {
 			result.ErrorSpanCount++
 		}
-		if parentID, _ := parentLink(rawSpan.References); parentID == "" {
+		parentID, _ := parentLink(rawSpan.References)
+		_, parentPresent := spanIDs[parentID]
+		if isRootSpan(parentID, parentPresent) {
 			if len(result.RootSpanIDs) < maxTraceRoots {
 				result.RootSpanIDs = append(result.RootSpanIDs, rawSpan.SpanID)
 			} else {

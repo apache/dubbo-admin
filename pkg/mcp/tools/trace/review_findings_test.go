@@ -19,6 +19,7 @@ package trace
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -291,6 +292,176 @@ func TestClippedSpanListDoesNotNameARootCause(t *testing.T) {
 	}
 	if !strings.Contains(analysis.Summary, "root cause undetermined") {
 		t.Fatalf("expected the summary to qualify the verdict: %q", analysis.Summary)
+	}
+}
+
+// TestSpanHasTagsMatchesLargeNumericTag protects the tag filter against the
+// scientific notation formatting: a JSON number above 1e6 is rendered with an
+// exponent, so a decimal filter has to compare the values numerically instead
+// of comparing the human readable strings.
+func TestSpanHasTagsMatchesLargeNumericTag(t *testing.T) {
+	tags := []jaegerKeyValue{
+		{Key: "bytes", Type: "number", Value: 1500000.0},
+		{Key: "ratio", Type: "number", Value: 1500000.5},
+		{Key: "small", Type: "number", Value: 0.5},
+		{Key: "method", Type: "string", Value: "GET"},
+	}
+	if !spanHasTags(tags, map[string]string{"bytes": "1500000"}) {
+		t.Fatalf("expected the large integer tag to match: %#v", tags)
+	}
+	if !spanHasTags(tags, map[string]string{"ratio": "1500000.5"}) {
+		t.Fatalf("expected the large fractional tag to match: %#v", tags)
+	}
+	if !spanHasTags(tags, map[string]string{"small": "0.5"}) {
+		t.Fatalf("expected the fractional tag to match: %#v", tags)
+	}
+	if !spanHasTags(tags, map[string]string{"method": "GET"}) {
+		t.Fatalf("expected the string tag to match: %#v", tags)
+	}
+	if spanHasTags(tags, map[string]string{"bytes": "1500001"}) {
+		t.Fatal("expected a different numeric value not to match")
+	}
+}
+
+// TestNormalizeJaegerTraceReportsOrphanAsRoot protects the root identification of
+// the detail lookup: when the parent of a span was dropped from the retained
+// span list, the orphan has to be reported as a root, the same way the search
+// summary and the analyzer treat it.
+func TestNormalizeJaegerTraceReportsOrphanAsRoot(t *testing.T) {
+	input := jaegerTrace{
+		TraceID: testTraceID,
+		Spans: []jaegerSpan{{
+			SpanID:        "02",
+			OperationName: "orphan",
+			References:    []jaegerReference{{RefType: "CHILD_OF", SpanID: "missing"}},
+			StartTime:     1000000,
+			Duration:      1000,
+			ProcessID:     "p1",
+		}},
+		Processes: map[string]jaegerProcess{"p1": {ServiceName: "shop-order"}},
+	}
+	result := normalizeJaegerTrace(input)
+	if len(result.RootSpanIDs) != 1 || result.RootSpanIDs[0] != "02" {
+		t.Fatalf("expected the orphan to be listed as a root: %#v", result.RootSpanIDs)
+	}
+}
+
+// TestBuildAnalysisTreeTreatsMissingParentAsRoot locks the analyzer side of the
+// shared root rule: a span without a resolvable parent stays a root node of the
+// forest.
+func TestBuildAnalysisTreeTreatsMissingParentAsRoot(t *testing.T) {
+	nodes := buildAnalysisTree([]Span{
+		spanAt(0, "01", "", "frontend", "root", 100000),
+		spanAt(10000, "02", "missing", "order-service", "orphan", 40000),
+	})
+	byID := map[string]*analysisSpan{}
+	for _, node := range nodes {
+		byID[node.span.SpanID] = node
+	}
+	if byID["01"].parent != nil {
+		t.Fatalf("expected the span without references to stay a root node: %#v", byID["01"])
+	}
+	if byID["02"].parent != nil {
+		t.Fatalf("expected the orphan to stay a root node: %#v", byID["02"])
+	}
+}
+
+// TestBuildTraceSearchQueryRejectsOverflowingMinDuration protects the duration
+// filter: a millisecond count far above the representable range overflows the
+// duration multiplication into a negative value, which the query builder drops
+// silently. The count stays a positive int64, so it reaches the multiplication
+// instead of being rejected by the negative check.
+func TestBuildTraceSearchQueryRejectsOverflowingMinDuration(t *testing.T) {
+	_, err := buildTraceSearchQuery(map[string]any{
+		"service":       "shop-order",
+		"minDurationMs": float64(10_000_000_000_000_000),
+	})
+	if err == nil {
+		t.Fatal("expected the overflowing duration to be rejected")
+	}
+}
+
+// TestBuildTraceSearchQueryServiceIsOptionalWithTraceID protects the lookup by
+// identifier: the service anchor is a filter then, not a required argument.
+func TestBuildTraceSearchQueryServiceIsOptionalWithTraceID(t *testing.T) {
+	query, err := buildTraceSearchQuery(map[string]any{"traceId": testSearchTraceID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if query.TraceID != testSearchTraceID || query.Service != "" {
+		t.Fatalf("unexpected query: %#v", query)
+	}
+}
+
+// TestMatchesTraceSearchEmptyServiceMatchesAnySpan protects the local filter:
+// with no service predicate the resolved trace matches regardless of its
+// service names.
+func TestMatchesTraceSearchEmptyServiceMatchesAnySpan(t *testing.T) {
+	raw := jaegerTraceAt(testSearchTraceID, 2000000)
+	summary, startMicros := summarizeJaegerTrace(raw)
+	if !matchesTraceSearch(summary, startMicros, raw, TraceSearchQuery{TraceID: testSearchTraceID}) {
+		t.Fatal("expected an empty service filter to match any trace")
+	}
+}
+
+// TestSearchByTraceIDWorksWithoutService protects the provider path: resolving
+// a trace by identifier must not require a service anchor.
+func TestSearchByTraceIDWorksWithoutService(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"traceID":"` + testSearchTraceID + `","spans":[{"traceID":"` + testSearchTraceID + `","spanID":"01","operationName":"root","references":[],"startTime":2000000,"duration":3000,"tags":[],"logs":[],"processID":"p1"}],"processes":{"p1":{"serviceName":"shop-order","tags":[]}}}]}`))
+	}))
+	defer server.Close()
+
+	provider := newSearchProvider(t, server.URL)
+	result, err := provider.SearchTraces(context.Background(), TraceSearchQuery{TraceID: testSearchTraceID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Traces) != 1 || result.Total != 1 {
+		t.Fatalf("unexpected search result: %#v", result)
+	}
+}
+
+// TestAnalyzeTraceTrimsTraceID protects the argument handling of analyze_trace:
+// a trace identifier padded with spaces has to be trimmed, the same way the
+// search tool treats the same parameter.
+func TestAnalyzeTraceTrimsTraceID(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(traceToolTestPayload))
+	}))
+	defer server.Close()
+
+	result, err := AnalyzeTrace(newTraceToolTestContext(server.URL), map[string]any{"traceId": "  " + testSearchTraceID + "  "})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.IsError {
+		t.Fatalf("unexpected error result: %s", result.Content[0].Text)
+	}
+	var payload TraceAnalysis
+	if err := json.Unmarshal([]byte(result.Content[0].Text), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.TraceID != testSearchTraceID {
+		t.Fatalf("unexpected trace id: %#v", payload)
+	}
+}
+
+// TestBuildDependencyEdgesSkipsFollowsFromRelations protects the dependency
+// graph: a follows_from link is a non-blocking causal hint, so its cross-service
+// child must not be counted as caller latency.
+func TestBuildDependencyEdgesSkipsFollowsFromRelations(t *testing.T) {
+	trace := &Trace{
+		TraceID: testTraceID,
+		Spans: []Span{
+			spanAt(0, "01", "", "frontend", "root", 100000),
+			spanAt(10000, "02", "01", "background-worker", "tick", 900000),
+		},
+	}
+	trace.Spans[1].ParentRelation = relationFollowsFrom
+	analysis := BuildTraceAnalysis(trace)
+	if len(analysis.Dependencies) != 0 {
+		t.Fatalf("expected the follows_from span not to become a dependency edge: %#v", analysis.Dependencies)
 	}
 }
 
