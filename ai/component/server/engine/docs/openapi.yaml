@@ -341,7 +341,6 @@ paths:
             schema: {$ref: '#/components/schemas/MemoryWrite'}
       responses:
         '200': {description: 'data 返回当前记录及 version'}
-        '400': {description: 'MEMORY_INVALID；version 必须大于 0'}
         '409': {description: 'MEMORY_VERSION_CONFLICT 或 MEMORY_DISABLED'}
     delete:
       summary: 删除单条记忆
@@ -352,7 +351,6 @@ paths:
             schema: {$ref: '#/components/schemas/MemoryMutation'}
       responses:
         '200': {description: '删除成功；规范聊天历史保留'}
-        '400': {description: 'MEMORY_INVALID；version 必须大于 0'}
         '409': {description: 'MEMORY_VERSION_CONFLICT'}
   /ai/memories/clear:
     post:

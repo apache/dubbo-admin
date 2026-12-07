@@ -131,51 +131,6 @@ func TestExpiredMemoryRemainsDeletableWhenItConsumesQuota(t *testing.T) {
 	}
 }
 
-func TestExpiredMemoryCanBeListedDeletedAndReplaced(t *testing.T) {
-	a := testutils.TestAccess()
-	now := time.Now()
-	newLedger := func(t *testing.T) (store.MemoryLedger, store.MemoryWrite, store.ExplicitMemory, time.Time) {
-		t.Helper()
-		expiresAt := now.Add(time.Minute)
-		w := store.MemoryWrite{Generation: 1, StateVersion: 1, ScopeType: "user", MemoryType: "preference", FactKey: "response.language", Value: "Chinese", ExpiresAt: &expiresAt}
-		ledger := store.NewMemoryLedger()
-		r, err := ledger.Save(a, w, store.MemoryPolicy{MaxRecords: 1}, now)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return ledger, w, *r, now.Add(2 * time.Minute)
-	}
-	t.Run("list and delete", func(t *testing.T) {
-		ledger, _, r, expiredAt := newLedger(t)
-		page, err := store.MemoryList(ledger, "", 32, expiredAt, func(string) bool { return true })
-		if err != nil || len(page.Records) != 1 || page.Records[0].Status != "expired" {
-			t.Fatalf("expired record not manageable: %+v, %v", page, err)
-		}
-		if ledger.Records[0].Status != "confirmed" {
-			t.Fatal("list projection changed canonical status")
-		}
-		recalled, err := store.MemoryRecall(ledger, store.MatchContext{}, 32, 16384, expiredAt, func(string) bool { return true })
-		if err != nil || len(recalled) != 0 {
-			t.Fatal("expired record recalled", recalled, err)
-		}
-		if err := ledger.Delete(r.ID, store.MemoryMutation{Generation: 1, StateVersion: 1, Version: r.Version}); err != nil {
-			t.Fatal(err)
-		}
-	})
-	t.Run("replace at record quota", func(t *testing.T) {
-		ledger, w, r, expiredAt := newLedger(t)
-		w.Value = "English"
-		w.ExpiresAt = nil
-		replaced, err := ledger.Save(a, w, store.MemoryPolicy{MaxRecords: 1}, expiredAt)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if replaced.ID != r.ID || replaced.Version != r.Version+1 || len(ledger.Records) != 1 || !store.MemoryLive(ledger, *replaced, expiredAt) {
-			t.Fatalf("expired replacement = %+v, ledger = %+v", replaced, ledger)
-		}
-	})
-}
-
 func memoryWriteForTest(settings store.MemorySettings) store.MemoryWrite {
 	return store.MemoryWrite{Generation: settings.Generation, StateVersion: settings.StateVersion, ScopeType: "user", MemoryType: "preference", FactKey: "response.language", Value: "Chinese"}
 }

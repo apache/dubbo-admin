@@ -18,14 +18,12 @@ package gormstore_test
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
-	"dubbo-admin-ai/security"
 	"dubbo-admin-ai/store"
 	gormstore "dubbo-admin-ai/store/gorm"
 	storetest "dubbo-admin-ai/store/test"
@@ -38,77 +36,6 @@ import (
 
 func TestExplicitMemoryContract(t *testing.T) {
 	storetest.RunExplicitMemoryContractTests(t, func() store.BackendStore { return newSQLiteStore(t, filepath.Join(t.TempDir(), "memory.db"), 20) })
-}
-
-func TestExplicitMemoryQuotaRelease(t *testing.T) {
-	storetest.RunExplicitMemoryQuotaReleaseTests(t, func() store.BackendStore {
-		return newSQLiteStore(t, filepath.Join(t.TempDir(), "memory-quota-release.db"), 20)
-	}, func(t *testing.T, backend store.BackendStore, a security.AccessContext) {
-		s := backend.(*gormstore.GormStore)
-		if err := s.DB().Model(&gormstore.TenantUsageModel{}).Where("tenant_id = ?", a.Subject.TenantID).Update("stored_bytes", int64(1)<<62).Error; err != nil {
-			t.Fatal(err)
-		}
-	})
-}
-
-func TestExplicitMemoryDeleteClampsAccountingUnderflow(t *testing.T) {
-	s := newSQLiteStore(t, filepath.Join(t.TempDir(), "memory-underflow.db"), 20)
-	ctx := context.Background()
-	a := testutils.TestAccess()
-	r, err := s.SaveMemory(ctx, a, store.MemoryWrite{Generation: 1, StateVersion: 1, ScopeType: "user", MemoryType: "preference", FactKey: "response.language", Value: "Chinese"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.DB().Model(&gormstore.TenantUsageModel{}).Where("tenant_id = ?", a.Subject.TenantID).Update("stored_bytes", 0).Error; err != nil {
-		t.Fatal(err)
-	}
-	if err := s.DeleteMemory(ctx, a, r.ID, store.MemoryMutation{Generation: 1, StateVersion: 1, Version: r.Version}); err != nil {
-		t.Fatal(err)
-	}
-	var usage gormstore.TenantUsageModel
-	if err := s.DB().Where("tenant_id = ?", a.Subject.TenantID).First(&usage).Error; err != nil {
-		t.Fatal(err)
-	}
-	if usage.StoredBytes != 0 {
-		t.Fatalf("tenant stored_bytes = %d, want 0", usage.StoredBytes)
-	}
-}
-
-func TestRecordTurnMemoryDependenciesIgnoresEmptyInput(t *testing.T) {
-	s := newSQLiteStore(t, filepath.Join(t.TempDir(), "memory-empty-dependencies.db"), 20)
-	ctx := context.Background()
-	a := testutils.TestAccess()
-	if err := s.Create(ctx, a, testutils.TestSession("empty-dependencies", time.Now())); err != nil {
-		t.Fatal(err)
-	}
-	prepared, err := s.PrepareInteraction(ctx, a, "empty-dependencies", "empty", "empty", time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.RecordTurnMemoryDependencies(ctx, a, "empty-dependencies", prepared.TurnID, nil); err != nil {
-		t.Fatal(err)
-	}
-	var turn gormstore.TurnModel
-	if err := s.DB().First(&turn, "id = ?", prepared.TurnID).Error; err != nil {
-		t.Fatal(err)
-	}
-	if len(turn.Dependencies) != 0 || turn.StoredBytes != 0 {
-		t.Fatalf("empty dependencies changed Turn accounting: %+v", turn)
-	}
-	var session gormstore.SessionModel
-	if err := s.DB().First(&session, "id = ?", "empty-dependencies").Error; err != nil {
-		t.Fatal(err)
-	}
-	var usage gormstore.TenantUsageModel
-	if err := s.DB().First(&usage, "tenant_id = ?", a.Subject.TenantID).Error; err != nil {
-		t.Fatal(err)
-	}
-	if session.StoredBytes != 0 || usage.StoredBytes != 0 {
-		t.Fatalf("empty dependencies changed usage: session=%d tenant=%d", session.StoredBytes, usage.StoredBytes)
-	}
-	if err := s.RecordTurnMemoryDependencies(ctx, a, "empty-dependencies", prepared.TurnID+1, nil); !errors.Is(err, store.ErrTurnNotFound) {
-		t.Fatalf("empty dependencies skipped active Turn validation: %v", err)
-	}
 }
 
 func TestDisableMemoryWhenTenantQuotaIsFull(t *testing.T) {

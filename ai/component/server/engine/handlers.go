@@ -95,14 +95,10 @@ func (h *AgentHandler) StreamChat(c *gin.Context) {
 	)
 
 	// Parse request
-	if err = chatJSONWithLimit(c, &req, chatRequestMaxBytes); err != nil || req.Message == "" || req.SessionID == "" {
+	if err = strictJSONWithLimit(c, &req, chatRequestMaxBytes); err != nil || req.Message == "" || req.SessionID == "" {
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
 			c.JSON(http.StatusRequestEntityTooLarge, NewAPIErrorResponse("MESSAGE_TOO_LARGE", clientMessageTooLarge))
-			return
-		}
-		if errors.Is(err, conversationstore.ErrMemoryInvalid) {
-			memoryError(c, err)
 			return
 		}
 		rt.GetLogger().Warn("Invalid stream request", "error_type", fmt.Sprintf("%T", err))

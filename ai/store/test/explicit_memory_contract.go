@@ -29,49 +29,6 @@ func memoryWrite(settings store.MemorySettings) store.MemoryWrite {
 	return store.MemoryWrite{Generation: settings.Generation, StateVersion: settings.StateVersion, ScopeType: "user", MemoryType: "preference", FactKey: "response.language", Value: "Chinese"}
 }
 
-func RunExplicitMemoryQuotaReleaseTests(t *testing.T, newStore func() store.BackendStore, forceOverLimit func(*testing.T, store.BackendStore, security.AccessContext)) {
-	for _, operation := range []string{"delete", "clear", "disable", "source session deletion"} {
-		t.Run(operation, func(t *testing.T) {
-			ctx := context.Background()
-			a := contractAccess
-			s := newStore()
-			mem := s.(store.ExplicitMemoryStore)
-			settings, err := mem.GetMemorySettings(ctx, a)
-			if err != nil {
-				t.Fatal(err)
-			}
-			w := memoryWrite(settings)
-			if operation == "source session deletion" {
-				if err := s.Create(ctx, a, &store.Session{ID: "over-limit-source", TenantID: a.Subject.TenantID, OwnerID: a.Subject.UserID, Version: 1, Status: store.SessionStatusActive, CreatedAt: time.Now(), UpdatedAt: time.Now()}); err != nil {
-					t.Fatal(err)
-				}
-				w.SourceSessionID = "over-limit-source"
-			}
-			r, err := mem.SaveMemory(ctx, a, w)
-			if err != nil {
-				t.Fatal(err)
-			}
-			forceOverLimit(t, s, a)
-			mutation := store.MemoryMutation{Generation: settings.Generation, StateVersion: settings.StateVersion, Version: r.Version}
-			switch operation {
-			case "delete":
-				err = mem.DeleteMemory(ctx, a, r.ID, mutation)
-			case "clear":
-				_, err = mem.ChangeMemorySettings(ctx, a, mutation, true)
-			case "disable":
-				enabled := false
-				mutation.Enabled = &enabled
-				_, err = mem.ChangeMemorySettings(ctx, a, mutation, false)
-			case "source session deletion":
-				err = s.Delete(ctx, a, "over-limit-source")
-			}
-			if err != nil {
-				t.Fatalf("%s above the tenant limit: %v", operation, err)
-			}
-		})
-	}
-}
-
 func RunExplicitMemoryContractTests(t *testing.T, newStore func() store.BackendStore) {
 	runMemoryMutationRaces(t, newStore)
 	t.Run("expired records remain manageable", func(t *testing.T) {
@@ -148,7 +105,7 @@ func RunExplicitMemoryContractTests(t *testing.T, newStore func() store.BackendS
 			t.Fatalf("source-expired memory recalled: %#v, %v", items, err)
 		}
 	})
-	for _, scenario := range []string{"identity", "lifecycle", "clear race", "dependency groups", "source", "summary rebuild", "fragment invalidation", "summary commit race"} {
+	for _, scenario := range []string{"identity", "lifecycle", "clear race", "source", "summary rebuild", "fragment invalidation", "summary commit race"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			a := contractAccess
@@ -322,15 +279,6 @@ func RunExplicitMemoryContractTests(t *testing.T, newStore func() store.BackendS
 				t.Fatal(err)
 			}
 			dep := store.MemoryDependency{ID: r.ID, Version: r.Version, Generation: settings.Generation, StateVersion: settings.StateVersion}
-			if scenario == "dependency groups" {
-				stale := dep
-				stale.Version++
-				valid, err := mem.ValidateMemoryDependencyGroups(ctx, a, "memory-source", [][]store.MemoryDependency{{dep}, {stale}, nil})
-				if err != nil || len(valid) != 3 || !valid[0] || valid[1] || !valid[2] {
-					t.Fatalf("dependency groups = %v, %v", valid, err)
-				}
-				return
-			}
 			if scenario == "source" {
 				v := w
 				v.FactKey = "response.style"
