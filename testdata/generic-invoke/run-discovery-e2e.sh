@@ -39,7 +39,7 @@ work=$(mktemp -d)
 pids=()
 cleanup() {
  trap - EXIT INT TERM
- for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; done
+ for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; done
  if [[ ${started_zk:-0} == 1 ]]; then bash "$root/testdata/generic-invoke/go-v330/zookeeper.sh" stop; fi
  rm -rf -- "$work"
 }
