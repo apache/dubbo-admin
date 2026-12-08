@@ -227,6 +227,7 @@ describe('Memory panel', () => {
     await cancel!.trigger('click')
     expect(wrapper.findComponent(MemoryEditor).exists()).toBe(false)
     await wrapper.find('[data-testid="memory-edit"]').trigger('click')
+    await flushPromises()
     expect(wrapper.find('textarea').element.value).toBe('my corrected draft')
 
     await wrapper.find('[data-testid="memory-retry-latest"]').trigger('click')
@@ -244,18 +245,70 @@ describe('Memory panel', () => {
     )
   })
 
-  it('blocks latest-version retry while refresh is pending or failed', async () => {
-    let rejectRefresh!: (reason: AIAPIError) => void
+  it('starts a fresh refresh when a conflict draft is reopened during a pending refresh', async () => {
+    const latestSettings = { generation: 9, state_version: 10, enabled: true }
+    const latestRecord = { ...record, value: 'latest server value', version: 5 }
+    let rejectStaleRefresh!: (reason: AIAPIError) => void
     vi.mocked(aiMemoryService.list)
       .mockResolvedValueOnce({ ...settings, records: [record] })
       .mockReturnValueOnce(
         new Promise<Awaited<ReturnType<typeof aiMemoryService.list>>>((_, reject) => {
-          rejectRefresh = reject
+          rejectStaleRefresh = reject
         })
       )
-    vi.mocked(aiMemoryService.save).mockRejectedValueOnce(
-      new AIAPIError('MEMORY_VERSION_CONFLICT', 409)
+      .mockResolvedValue({ ...latestSettings, records: [latestRecord] })
+    vi.mocked(aiMemoryService.save)
+      .mockRejectedValueOnce(new AIAPIError('MEMORY_VERSION_CONFLICT', 409))
+      .mockResolvedValue(latestRecord)
+    wrapper = mount(MemoryPanel, {
+      props: { open: true, options: options as never },
+      global: globalOptions()
+    })
+    await flushPromises()
+    await wrapper.find('[data-testid="memory-edit"]').trigger('click')
+    await wrapper.find('input[type="datetime-local"]').setValue('')
+    await wrapper.find('textarea').setValue('draft survives reopen')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="memory-retry-latest"]').attributes('disabled')).toBeDefined()
+
+    const cancel = wrapper
+      .findComponent(MemoryEditor)
+      .findAll('button')
+      .find((button) => button.text() === 'Cancel')
+    await cancel!.trigger('click')
+    rejectStaleRefresh(new AIAPIError('MEMORY_UNAVAILABLE', 503))
+    await flushPromises()
+    await wrapper.find('[data-testid="memory-edit"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('textarea').element.value).toBe('draft survives reopen')
+
+    const retry = wrapper.find('[data-testid="memory-retry-latest"]')
+    expect(retry.attributes('disabled')).toBeUndefined()
+    await retry.trigger('click')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(aiMemoryService.save).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        generation: 9,
+        state_version: 10,
+        version: 5,
+        value: 'draft survives reopen'
+      }),
+      'memory-1'
     )
+  })
+
+  it('recovers from a failed refresh without losing the draft', async () => {
+    const latestSettings = { generation: 9, state_version: 10, enabled: true }
+    const latestRecord = { ...record, value: 'latest server value', version: 5 }
+    vi.mocked(aiMemoryService.list)
+      .mockResolvedValueOnce({ ...settings, records: [record] })
+      .mockRejectedValueOnce(new AIAPIError('MEMORY_UNAVAILABLE', 503))
+      .mockResolvedValue({ ...latestSettings, records: [latestRecord] })
+    vi.mocked(aiMemoryService.save)
+      .mockRejectedValueOnce(new AIAPIError('MEMORY_VERSION_CONFLICT', 409))
+      .mockResolvedValue(latestRecord)
     wrapper = mount(MemoryPanel, {
       props: { open: true, options: options as never },
       global: globalOptions()
@@ -266,21 +319,24 @@ describe('Memory panel', () => {
     await wrapper.find('textarea').setValue('draft survives failed refresh')
     await wrapper.find('form').trigger('submit')
     await flushPromises()
-
-    expect(wrapper.find('[data-testid="memory-retry-latest"]').attributes('disabled')).toBeDefined()
-    rejectRefresh(new AIAPIError('MEMORY_UNAVAILABLE', 503))
-    await flushPromises()
     expect(wrapper.text()).toContain('Memory storage is unavailable')
-    expect(wrapper.find('[data-testid="memory-retry-latest"]').attributes('disabled')).toBeDefined()
 
-    const cancel = wrapper
-      .findComponent(MemoryEditor)
-      .findAll('button')
-      .find((button) => button.text() === 'Cancel')
-    await cancel!.trigger('click')
-    await wrapper.find('[data-testid="memory-edit"]').trigger('click')
-    expect(wrapper.find('textarea').element.value).toBe('draft survives failed refresh')
-    expect(wrapper.find('[data-testid="memory-retry-latest"]').attributes('disabled')).toBeDefined()
+    await wrapper.find('[data-testid="memory-retry-refresh"]').trigger('click')
+    await flushPromises()
+    const retry = wrapper.find('[data-testid="memory-retry-latest"]')
+    expect(retry.attributes('disabled')).toBeUndefined()
+    await retry.trigger('click')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(aiMemoryService.save).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        generation: 9,
+        state_version: 10,
+        version: 5,
+        value: 'draft survives failed refresh'
+      }),
+      'memory-1'
+    )
   })
 
   it('clears a load error after a later refresh succeeds', async () => {

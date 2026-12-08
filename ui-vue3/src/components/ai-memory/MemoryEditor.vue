@@ -28,6 +28,15 @@
     <a-alert v-if="conflict" type="warning" :message="t('aiMemory.conflictHint')" class="mb-3">
       <template v-if="conflictCode === 'MEMORY_VERSION_CONFLICT' && record" #action>
         <a-button
+          v-if="refreshState === 'failed'"
+          size="small"
+          data-testid="memory-retry-refresh"
+          @click="emit('stale')"
+        >
+          {{ t('aiMemory.retryRefresh') }}
+        </a-button>
+        <a-button
+          v-else
           size="small"
           data-testid="memory-retry-latest"
           :loading="refreshState === 'refreshing'"
@@ -196,8 +205,7 @@ function draftSnapshot(): MemoryEditorDraft {
     expiry: expiry.value,
     baseline: { ...baseline.value },
     recordVersion: recordVersion.value,
-    conflictCode: conflictCode.value || undefined,
-    refreshState: props.refreshState
+    conflictCode: conflictCode.value || undefined
   }
 }
 function close() {

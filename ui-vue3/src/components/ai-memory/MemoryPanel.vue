@@ -172,7 +172,13 @@ import {
   type MemoryOptions,
   type MemorySettings
 } from '@/api/service/aiMemory'
-import { categoryOf, errorKey, type MemoryEditorDraft, type MemoryRefreshState } from './model'
+import {
+  categoryOf,
+  errorKey,
+  type MemoryEditorDraft,
+  type MemoryLoadResult,
+  type MemoryRefreshState
+} from './model'
 import MemoryEditor from './MemoryEditor.vue'
 
 const props = defineProps<{ open: boolean; options: MemoryOptions }>()
@@ -196,10 +202,12 @@ const pending = ref<{
   settings: MemorySettings
 }>()
 let requestVersion = 0
+let editorRefreshVersion = 0
 watch(
   () => props.open,
   (open) => {
     requestVersion++
+    editorRefreshVersion++
     editorOpen.value = false
     editorDraft.value = undefined
     editorRefreshState.value = 'idle'
@@ -216,12 +224,12 @@ watch(
   },
   { immediate: true }
 )
-async function load(cursor = ''): Promise<boolean> {
+async function load(cursor = ''): Promise<MemoryLoadResult> {
   const version = ++requestVersion
   loading.value = true
   try {
     const page = await aiMemoryService.list(cursor)
-    if (version !== requestVersion) return false
+    if (version !== requestVersion) return 'superseded'
     // A clear/disable in another tab invalidates pagination and requires a fresh view.
     if (
       cursor &&
@@ -249,18 +257,20 @@ async function load(cursor = ''): Promise<boolean> {
       const latest = records.value.find((record) => record.id === editing.value?.id)
       if (latest) editing.value = latest
     }
-    return true
+    return 'success'
   } catch (cause) {
     if (version === requestVersion) loadError.value = t(errorKey(cause))
-    return false
+    return 'failed'
   } finally {
     if (version === requestVersion) loading.value = false
   }
 }
 async function refreshEditor() {
+  const version = ++editorRefreshVersion
   editorRefreshState.value = 'refreshing'
-  const refreshed = await load()
-  editorRefreshState.value = refreshed ? 'ready' : 'failed'
+  const result = await load()
+  if (version !== editorRefreshVersion || result === 'superseded') return
+  editorRefreshState.value = result === 'success' ? 'ready' : 'failed'
 }
 function categoryLabel(record: ExplicitMemory) {
   const category = categoryOf(record)
@@ -270,12 +280,15 @@ function edit(record?: ExplicitMemory) {
   if (record?.status === 'source_unavailable') return
   editing.value = record
   editorDraft.value = drafts.value[record?.id || 'new']
-  editorRefreshState.value = editorDraft.value?.refreshState || 'idle'
+  editorRefreshState.value = 'idle'
   editorOpen.value = true
   mutationError.value = ''
+  if (editorDraft.value?.conflictCode === 'MEMORY_VERSION_CONFLICT') void refreshEditor()
 }
 function closeEditor(draft: MemoryEditorDraft) {
   editorOpen.value = false
+  editorRefreshVersion++
+  editorRefreshState.value = 'idle'
   if (draft.conflictCode) drafts.value[draft.key] = draft
   else delete drafts.value[draft.key]
   editorDraft.value = undefined
@@ -290,6 +303,7 @@ async function saved() {
   editorOpen.value = false
   delete drafts.value[editing.value?.id || 'new']
   editorDraft.value = undefined
+  editorRefreshVersion++
   editorRefreshState.value = 'idle'
   mutationError.value = ''
   await load()
