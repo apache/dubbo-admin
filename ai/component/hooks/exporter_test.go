@@ -25,7 +25,9 @@ import (
 	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/genkit"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // recordingExporter keeps the spans that were exported.
@@ -39,6 +41,44 @@ func (e *recordingExporter) ExportSpans(_ context.Context, spans []sdktrace.Read
 }
 
 func (e *recordingExporter) Shutdown(_ context.Context) error { return nil }
+
+// TestExporterDropsGenkitActionSpans pins which spans the genkit_spans policy
+// removes: only the spans Genkit opens for its own actions, identified by
+// genkit:path. The spans the hook opens never carry it and always survive.
+func TestExporterDropsGenkitActionSpans(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		drop     bool
+		wantKept int
+	}{
+		{"keep", false, 2},
+		{"drop", true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exporter := &recordingExporter{}
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sdktrace.NewSimpleSpanProcessor(&contentScrubbingExporter{
+				inner:            exporter,
+				captureContent:   CaptureNone,
+				captureReasoning: CaptureNone,
+				dropGenkitSpans:  tc.drop,
+			})))
+			t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+			tracer := provider.Tracer("test")
+			_, genkitSpan := tracer.Start(context.Background(), "generate", trace.WithAttributes(attribute.String("genkit:path", "/{generate,t:util}")))
+			genkitSpan.End()
+			_, hookSpan := tracer.Start(context.Background(), "chat model", trace.WithAttributes(attribute.String("gen_ai.operation.name", "chat")))
+			hookSpan.End()
+			if len(exporter.spans) != tc.wantKept {
+				t.Fatalf("exported spans = %d, want %d", len(exporter.spans), tc.wantKept)
+			}
+			for _, span := range exporter.spans {
+				if tc.drop && span.Name() == "generate" {
+					t.Fatal("a genkit action span survived the drop policy")
+				}
+			}
+		})
+	}
+}
 
 // TestGenkitContentAttributesFollowCapturePolicy pins the scope of the
 // capture policies over the whole trace.

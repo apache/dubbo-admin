@@ -152,20 +152,20 @@ func TestTracingHookRecordsGenAIExceptionEvent(t *testing.T) {
 	if len(spans) != 1 {
 		t.Fatalf("ended spans = %d, want 1", len(spans))
 	}
-	event := findSpanEvent(t, spans[0], "gen_ai.client.operation.exception")
+	event := findSpanEvent(t, spans[0], "gen_ai.client.inference.exception")
 	assertEventAttribute(t, event, "exception.type", "example.ModelError")
 	assertEventAttribute(t, event, "exception.message", "model failed")
 	assertSpanAttribute(t, spans[0].Attributes(), "error.type", "example.ModelError")
 	if spans[0].Status().Code != codes.Error {
 		t.Fatalf("span status = %v, want ERROR", spans[0].Status().Code)
 	}
-	if countSpanEvents(spans[0], "gen_ai.client.operation.exception") != 1 {
-		t.Fatalf("exception events = %d, want 1", countSpanEvents(spans[0], "gen_ai.client.operation.exception"))
+	if countSpanEvents(spans[0], "gen_ai.client.inference.exception") != 1 {
+		t.Fatalf("exception events = %d, want 1", countSpanEvents(spans[0], "gen_ai.client.inference.exception"))
 	}
-	// The standard error event stays in place: the hook records it for every
-	// event that carries the error.
-	if countSpanEvents(spans[0], "exception") == 0 {
-		t.Fatal("the standard error event is missing")
+	// The operation-specific event replaces the generic one: a model call
+	// must not end up with two exception events that say the same thing.
+	if countSpanEvents(spans[0], "exception") != 0 {
+		t.Fatalf("generic exception events = %d, want 0", countSpanEvents(spans[0], "exception"))
 	}
 }
 
@@ -191,14 +191,13 @@ func TestTracingHookFallsBackToOtherErrorType(t *testing.T) {
 		t.Fatalf("ended spans = %d, want 1", len(spans))
 	}
 	assertSpanAttribute(t, spans[0].Attributes(), "error.type", "_OTHER")
-	// A tool call is an operation of the agent and not of a client, so the
-	// GenAI client-operation exception event does not apply to it. The
-	// standard exception event stays, and so does the error type.
-	if countSpanEvents(spans[0], "gen_ai.client.operation.exception") != 0 {
-		t.Fatal("the tool span carries the client-operation exception event")
+	// A tool execution has an exception event of its own, and the generic
+	// one is not recorded next to it.
+	if countSpanEvents(spans[0], "gen_ai.execute_tool.exception") != 1 {
+		t.Fatalf("tool exception events = %d, want 1", countSpanEvents(spans[0], "gen_ai.execute_tool.exception"))
 	}
-	if countSpanEvents(spans[0], "exception") == 0 {
-		t.Fatal("the standard error event is missing")
+	if countSpanEvents(spans[0], "exception") != 0 {
+		t.Fatalf("generic exception events = %d, want 0", countSpanEvents(spans[0], "exception"))
 	}
 }
 
@@ -455,6 +454,165 @@ func TestStateAttributesExposeFallbackAndErrorType(t *testing.T) {
 			assertSpanAttribute(t, attrs, "error.type", "example.ParseError")
 		})
 	}
+}
+
+func newRecordingTracer(t *testing.T) (*Manager, *tracetest.SpanRecorder) {
+	t.Helper()
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+	manager := testManager()
+	if err := manager.Register(NewTracingRegistration(provider.Tracer("test"), CaptureNone)); err != nil {
+		t.Fatalf("register tracing hook: %v", err)
+	}
+	return manager, recorder
+}
+
+func TestTracingHookEmitsAgentSpanConventions(t *testing.T) {
+	manager, recorder := newRecordingTracer(t)
+	interactionCtx := manager.Emit(context.Background(), State{
+		Event: EventInteractionStart, InteractionID: "interaction", SessionID: "session", Model: "test/model",
+	})
+	manager.Emit(interactionCtx, State{
+		Event: EventInteractionEnd, InteractionID: "interaction", SessionID: "session", Model: "test/model",
+		InputTokens: 7, OutputTokens: 11,
+	})
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("ended spans = %d, want 1", len(spans))
+	}
+	attrs := spans[0].Attributes()
+	assertSpanBoolAttribute(t, attrs, "gen_ai.agent.invocation.root", true)
+	assertSpanAttribute(t, attrs, "gen_ai.request.model", "model")
+	assertSpanIntAttribute(t, attrs, "gen_ai.usage.input_tokens", 7)
+	assertSpanIntAttribute(t, attrs, "gen_ai.usage.output_tokens", 11)
+}
+
+func TestTracingHookEmitsModelRequestAndResponseAttributes(t *testing.T) {
+	manager, recorder := newRecordingTracer(t)
+	start := State{
+		Event: EventModelCallStart, InteractionID: "interaction", SessionID: "session", Model: "test/model",
+		Temperature: 0.2, TopP: 0.9, MaxTokens: 512, TemplateRef: "react@1:abcdef",
+	}
+	modelCtx := manager.Emit(context.Background(), start)
+	end := start
+	end.Event = EventModelCallEnd
+	end.ResponseID = "chatcmpl-123"
+	end.ResponseModel = "model-0613"
+	end.FinishReasons = []string{"stop"}
+	manager.Emit(modelCtx, end)
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("ended spans = %d, want 1", len(spans))
+	}
+	attrs := spans[0].Attributes()
+	assertSpanFloatAttribute(t, attrs, "gen_ai.request.temperature", 0.2)
+	assertSpanFloatAttribute(t, attrs, "gen_ai.request.top_p", 0.9)
+	assertSpanIntAttribute(t, attrs, "gen_ai.request.max_tokens", 512)
+	assertSpanAttribute(t, attrs, "gen_ai.prompt.name", "react")
+	assertSpanAttribute(t, attrs, "gen_ai.prompt.version", "1")
+	assertSpanAttribute(t, attrs, "gen_ai.response.id", "chatcmpl-123")
+	assertSpanAttribute(t, attrs, "gen_ai.response.model", "model-0613")
+	var finishReasons []string
+	for _, attr := range attrs {
+		if string(attr.Key) == "gen_ai.response.finish_reasons" {
+			finishReasons = attr.Value.AsStringSlice()
+		}
+	}
+	if len(finishReasons) != 1 || finishReasons[0] != "stop" {
+		t.Fatalf("gen_ai.response.finish_reasons = %v, want [stop]", finishReasons)
+	}
+}
+
+func TestTracingHookEmitsToolDescriptionAndType(t *testing.T) {
+	manager, recorder := newRecordingTracer(t)
+	start := State{
+		Event: EventToolCallStart, ToolName: "lookup", ToolCallID: "call-1",
+		ToolDescription: "looks things up", ToolType: "function",
+	}
+	toolCtx := manager.Emit(context.Background(), start)
+	end := start
+	end.Event = EventToolCallEnd
+	manager.Emit(toolCtx, end)
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("ended spans = %d, want 1", len(spans))
+	}
+	assertSpanAttribute(t, spans[0].Attributes(), "gen_ai.tool.description", "looks things up")
+	assertSpanAttribute(t, spans[0].Attributes(), "gen_ai.tool.type", "function")
+}
+
+func TestTracingHookClassifiesErrorType(t *testing.T) {
+	for _, tc := range []struct {
+		name, errorType, want string
+	}{
+		{"untyped", "errors.errorString", "_OTHER"},
+		{"timeout", "context.deadlineExceededError", "timeout"},
+		{"cancelled", "context.canceledError", "cancelled"},
+		{"typed", "openai.Error", "openai.Error"},
+		{"missing", "", "_OTHER"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager, recorder := newRecordingTracer(t)
+			modelCtx := manager.Emit(context.Background(), State{
+				Event: EventModelCallStart, InteractionID: "interaction", Model: "test/model",
+			})
+			manager.Emit(modelCtx, State{
+				Event: EventModelCallEnd, InteractionID: "interaction", Model: "test/model",
+				Error: "failed", ErrorType: tc.errorType,
+			})
+			spans := recorder.Ended()
+			assertSpanAttribute(t, spans[0].Attributes(), "error.type", tc.want)
+		})
+	}
+}
+
+func TestTracingHookRecordsAgentAndToolExceptionEvents(t *testing.T) {
+	manager, recorder := newRecordingTracer(t)
+	interactionCtx := manager.Emit(context.Background(), State{
+		Event: EventInteractionStart, InteractionID: "interaction", SessionID: "session",
+	})
+	manager.Emit(interactionCtx, State{
+		Event: EventInteractionEnd, InteractionID: "interaction", SessionID: "session",
+		Error: "interaction failed", ErrorType: "example.AgentError",
+	})
+	toolCtx := manager.Emit(context.Background(), State{
+		Event: EventToolCallStart, InteractionID: "interaction", ToolName: "lookup",
+	})
+	manager.Emit(toolCtx, State{
+		Event: EventToolCallEnd, InteractionID: "interaction", ToolName: "lookup",
+		Error: "tool failed", ErrorType: "example.ToolError",
+	})
+	spans := recorder.Ended()
+	if len(spans) != 2 {
+		t.Fatalf("ended spans = %d, want 2", len(spans))
+	}
+	for _, span := range spans {
+		name := "gen_ai.execute_tool.exception"
+		wantType := "example.ToolError"
+		if span.Name() == "invoke_agent "+AgentName {
+			name = "gen_ai.invoke_agent.exception"
+			wantType = "example.AgentError"
+		}
+		event := findSpanEvent(t, span, name)
+		assertEventAttribute(t, event, "exception.type", wantType)
+		if countSpanEvents(span, "exception") != 0 {
+			t.Fatalf("span %q carries %d generic exception events, want 0", span.Name(), countSpanEvents(span, "exception"))
+		}
+	}
+}
+
+func assertSpanFloatAttribute(t *testing.T, attrs []attribute.KeyValue, key string, want float64) {
+	t.Helper()
+	for _, attr := range attrs {
+		if string(attr.Key) == key {
+			if got := attr.Value.AsFloat64(); got != want {
+				t.Fatalf("attribute %s = %v, want %v", key, got, want)
+			}
+			return
+		}
+	}
+	t.Fatalf("attribute %s not found in %v", key, attrs)
 }
 
 func assertSpanAttribute(t *testing.T, attrs []attribute.KeyValue, key, want string) {

@@ -135,6 +135,7 @@ type tracingOptions struct {
 	SampleRatio      float64 `yaml:"sample_ratio"`
 	CaptureContent   string  `yaml:"capture_content"`
 	CaptureReasoning string  `yaml:"capture_reasoning"`
+	GenkitSpans      string  `yaml:"genkit_spans"`
 }
 
 func (s Spec) normalizedHooks() ([]configuredHook, error) {
@@ -239,11 +240,11 @@ func (s HookSpec) normalized() (configuredHook, error) {
 		if len(h.tools) != 1 || h.tools[0] != AllTools {
 			return h, fmt.Errorf("tracing requires all tools (tools: [\"*\"])")
 		}
-		options := tracingOptions{Protocol: ProtocolGRPC, ServiceName: "dubbo-admin-ai", SampleRatio: 1, CaptureContent: CaptureNone, CaptureReasoning: CaptureNone}
+		options := tracingOptions{Protocol: ProtocolGRPC, ServiceName: "dubbo-admin-ai", SampleRatio: 1, CaptureContent: CaptureNone, CaptureReasoning: CaptureNone, GenkitSpans: GenkitSpansKeep}
 		if err := decodeHookConfig(&s.Config, &options); err != nil {
 			return h, err
 		}
-		h.tracing = TracingSpec{Enabled: h.enabled, Protocol: options.Protocol, ServiceName: options.ServiceName, SampleRatio: options.SampleRatio, CaptureContent: options.CaptureContent, CaptureReasoning: options.CaptureReasoning}
+		h.tracing = TracingSpec{Enabled: h.enabled, Protocol: options.Protocol, ServiceName: options.ServiceName, SampleRatio: options.SampleRatio, CaptureContent: options.CaptureContent, CaptureReasoning: options.CaptureReasoning, GenkitSpans: options.GenkitSpans}
 		if err := h.tracing.validate(); err != nil {
 			return h, err
 		}

@@ -58,9 +58,15 @@ const (
 // "invoke_agent {gen_ai.agent.name}".
 const AgentName = "dubbo-admin-sre-agent"
 
-// genAIExceptionEvent is the GenAI semantic convention event name for an
-// exception raised during a generative AI client operation.
-const genAIExceptionEvent = "gen_ai.client.operation.exception"
+// The generative AI semantic conventions give every operation its own
+// exception event. The generic gen_ai.client.operation.exception is reserved
+// for client operations other than inference, embeddings, agent invocation
+// and response fetching, so the operation-specific names are used here.
+const (
+	genAIInferenceExceptionEvent   = "gen_ai.client.inference.exception"
+	genAIExecuteToolExceptionEvent = "gen_ai.execute_tool.exception"
+	genAIInvokeAgentExceptionEvent = "gen_ai.invoke_agent.exception"
+)
 
 // errorTypeOther is the well-known fallback value of error.type used when the
 // instrumentation cannot classify the failure.
@@ -133,14 +139,8 @@ func newTracingHook(tracer trace.Tracer, captureContent string) Hook {
 			span.SetAttributes(contentAttributes(state, captureContent, true)...)
 		}
 		if state.Error != "" {
-			// The standard exception event keeps the redacted text: the
-			// baseline policy wants the spans to stay metadata-only. The GenAI
-			// exception event carries the message, because the semantic
-			// conventions ask for it, but sanitized and bounded by the same
-			// sanitizer the other span strings go through.
-			span.RecordError(errors.New("operation failed"))
 			span.SetStatus(codes.Error, "operation failed")
-			recordGenAIException(span, state, exceptions)
+			recordException(span, state, exceptions)
 		}
 		switch state.Event {
 		case EventInteractionEnd, EventIterationEnd, EventStageEnd, EventModelCallEnd, EventToolCallEnd:
@@ -159,7 +159,15 @@ func newTracingHook(tracer trace.Tracer, captureContent string) Hook {
 // exception reported exactly once per failing operation.
 type exceptionRecorder struct {
 	mu    sync.Mutex
-	spans map[spanKey]struct{}
+	spans map[spanKey]recordedExceptions
+}
+
+// recordedExceptions tracks the exception events a span already carries. The
+// standard event and the operation-specific generative AI event are claimed
+// independently.
+type recordedExceptions struct {
+	genai    bool
+	standard bool
 }
 
 // spanKey identifies a span across traces so recycled span identifiers never
@@ -174,19 +182,28 @@ func keyOf(span trace.Span) spanKey {
 	return spanKey{traceID: spanContext.TraceID(), spanID: spanContext.SpanID()}
 }
 
-// claim reports whether the caller owns recording the exception event for the
-// span. Only the first caller for a span is granted ownership.
-func (r *exceptionRecorder) claim(span trace.Span) bool {
+// claim reports whether the caller owns recording one kind of exception event
+// for the span. Only the first caller per kind is granted ownership.
+func (r *exceptionRecorder) claim(span trace.Span, genai bool) bool {
 	key := keyOf(span)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.spans == nil {
-		r.spans = make(map[spanKey]struct{})
+		r.spans = make(map[spanKey]recordedExceptions)
 	}
-	if _, claimed := r.spans[key]; claimed {
-		return false
+	recorded := r.spans[key]
+	if genai {
+		if recorded.genai {
+			return false
+		}
+		recorded.genai = true
+	} else {
+		if recorded.standard {
+			return false
+		}
+		recorded.standard = true
 	}
-	r.spans[key] = struct{}{}
+	r.spans[key] = recorded
 	return true
 }
 
@@ -198,8 +215,15 @@ func (r *exceptionRecorder) release(span trace.Span) {
 	delete(r.spans, key)
 }
 
-// recordGenAIException records the GenAI semantic convention exception event
-// on a failing model call or tool call span.
+// recordException records the exception event the semantic conventions ask for
+// on a failing span.
+//
+// A generative AI operation carries its own exception event: inference, tool
+// execution and agent invocation each have one, and the conventions say the
+// operation-specific event is recorded instead of the generic one. The
+// generic "exception" event is therefore only used for the spans that are not
+// a generative AI operation (an iteration or a stage), so a failing model call
+// does not end up with two exception events that say the same thing.
 //
 // The severity the conventions ask for (WARN, severity number 13) cannot be
 // expressed on a span event: the OpenTelemetry Go SDK models an event without
@@ -207,11 +231,21 @@ func (r *exceptionRecorder) release(span trace.Span) {
 // and trace.EventOption only accepts attributes and a timestamp. The span
 // status is therefore left at Error, which is the fallback the GenAI
 // "Recording Errors" document prescribes.
-func recordGenAIException(span trace.Span, state State, exceptions *exceptionRecorder) {
-	if !genAIClientOperation(state.Event) || !span.IsRecording() {
+func recordException(span trace.Span, state State, exceptions *exceptionRecorder) {
+	if !span.IsRecording() {
 		return
 	}
-	if !exceptions.claim(span) {
+	name := genAIExceptionEventFor(state.Event)
+	if name == "" {
+		if !exceptions.claim(span, false) {
+			return
+		}
+		// The redacted text keeps the spans that are not a generative AI
+		// operation metadata-only.
+		span.RecordError(errors.New("operation failed"))
+		return
+	}
+	if !exceptions.claim(span, true) {
 		return
 	}
 	attrs := []attribute.KeyValue{
@@ -227,22 +261,22 @@ func recordGenAIException(span trace.Span, state State, exceptions *exceptionRec
 	// where the failure happened. The semantic conventions list the attribute
 	// as Recommended, so leaving it out stays within the specification; the
 	// span status and exception.type carry the classification.
-	span.AddEvent(genAIExceptionEvent, trace.WithAttributes(attrs...))
+	span.AddEvent(name, trace.WithAttributes(attrs...))
 }
 
-// genAIClientOperation reports whether the event belongs to a generative AI
-// client operation, which is the only operation the pinned semantic
-// conventions describe with an exception event: "an exception that occurred
-// during a Generative AI client operation, such as API errors, rate
-// limiting, model errors, timeouts". A tool call is an operation of the
-// agent, not of a client, so it keeps the standard exception event until the
-// conventions give it an event of its own.
-func genAIClientOperation(event Event) bool {
+// genAIExceptionEventFor returns the operation-specific exception event of a
+// generative AI span, or an empty string for a span that is not a generative
+// AI operation.
+func genAIExceptionEventFor(event Event) string {
 	switch event {
 	case EventModelCallError, EventModelCallEnd:
-		return true
+		return genAIInferenceExceptionEvent
+	case EventToolCallError, EventToolCallEnd:
+		return genAIExecuteToolExceptionEvent
+	case EventInteractionError, EventInteractionEnd:
+		return genAIInvokeAgentExceptionEvent
 	default:
-		return false
+		return ""
 	}
 }
 
@@ -254,6 +288,42 @@ func exceptionType(state State) string {
 		return state.ErrorType
 	}
 	return errorTypeOther
+}
+
+// errorType returns the value of the error.type attribute. The semantic
+// conventions ask for a low-cardinality class of the failure that matches the
+// provider or client library error code where one exists. A Go type name
+// carries that for a typed error, but the untyped errors.New value would
+// report every plain failure as "errors.errorString", which classifies
+// nothing, so it reports the well-known fallback instead.
+func errorType(state State) string {
+	switch state.ErrorType {
+	case "":
+		return errorTypeOther
+	case "context.deadlineExceededError":
+		return "timeout"
+	case "context.canceledError":
+		return "cancelled"
+	case "errors.errorString":
+		return errorTypeOther
+	default:
+		return state.ErrorType
+	}
+}
+
+// promptIdentity splits a compiled template reference of the form
+// "<id>@<version>:<hash>" into the prompt name and version the semantic
+// conventions ask for. An empty or unparsable reference yields no identity.
+func promptIdentity(ref string) (name, version string, ok bool) {
+	name, rest, found := strings.Cut(ref, "@")
+	if !found || name == "" {
+		return "", "", false
+	}
+	version, _, found = strings.Cut(rest, ":")
+	if !found || version == "" {
+		return "", "", false
+	}
+	return name, version, true
 }
 
 func eventStartsSpan(event Event) bool {
@@ -313,7 +383,20 @@ func stateAttributes(state State) []attribute.KeyValue {
 		attrs = append(attrs,
 			attribute.String("gen_ai.operation.name", "invoke_agent"),
 			attribute.String("gen_ai.agent.name", AgentName),
+			// The agent span is the outermost invocation: nothing nests above it.
+			attribute.Bool("gen_ai.agent.invocation.root", true),
 		)
+		// The conventions ask for the model configured for the agent and for the
+		// token totals of the whole invocation on this span.
+		if model := modelName(state.Model); model != "" {
+			attrs = append(attrs, attribute.String("gen_ai.request.model", safeSpanString(model)))
+		}
+		if state.InputTokens > 0 {
+			attrs = append(attrs, attribute.Int("gen_ai.usage.input_tokens", state.InputTokens))
+		}
+		if state.OutputTokens > 0 {
+			attrs = append(attrs, attribute.Int("gen_ai.usage.output_tokens", state.OutputTokens))
+		}
 	case EventModelCallStart, EventModelCallEnd:
 		attrs = append(attrs, attribute.String("gen_ai.operation.name", "chat"))
 		if model := modelName(state.Model); model != "" {
@@ -321,6 +404,33 @@ func stateAttributes(state State) []attribute.KeyValue {
 		}
 		if provider := providerName(state.Model); provider != "" {
 			attrs = append(attrs, attribute.String("gen_ai.provider.name", safeSpanString(provider)))
+		}
+		// The request parameters the agent configures for every call. The
+		// temperature is always sent; top_p and max_tokens only when set. The
+		// provider compatibility layer can drop the sampling parameters for the
+		// endpoints that reject them alongside reasoning; the span reports what
+		// the agent configured.
+		attrs = append(attrs, attribute.Float64("gen_ai.request.temperature", state.Temperature))
+		if state.TopP > 0 {
+			attrs = append(attrs, attribute.Float64("gen_ai.request.top_p", state.TopP))
+		}
+		if state.MaxTokens > 0 {
+			attrs = append(attrs, attribute.Int("gen_ai.request.max_tokens", state.MaxTokens))
+		}
+		if name, version, ok := promptIdentity(state.TemplateRef); ok {
+			attrs = append(attrs,
+				attribute.String("gen_ai.prompt.name", safeSpanString(name)),
+				attribute.String("gen_ai.prompt.version", safeSpanString(version)),
+			)
+		}
+		if state.ResponseID != "" {
+			attrs = append(attrs, attribute.String("gen_ai.response.id", safeSpanString(state.ResponseID)))
+		}
+		if state.ResponseModel != "" {
+			attrs = append(attrs, attribute.String("gen_ai.response.model", safeSpanString(state.ResponseModel)))
+		}
+		if len(state.FinishReasons) > 0 {
+			attrs = append(attrs, attribute.StringSlice("gen_ai.response.finish_reasons", state.FinishReasons))
 		}
 	case EventToolCallStart, EventToolCallEnd:
 		attrs = append(attrs, attribute.String("gen_ai.operation.name", "execute_tool"))
@@ -335,6 +445,12 @@ func stateAttributes(state State) []attribute.KeyValue {
 		if state.ToolCallID != "" {
 			attrs = append(attrs, attribute.String("gen_ai.tool.call.id", safeSpanString(state.ToolCallID)))
 		}
+		if state.ToolDescription != "" {
+			attrs = append(attrs, attribute.String("gen_ai.tool.description", safeSpanString(state.ToolDescription)))
+		}
+		if state.ToolType != "" {
+			attrs = append(attrs, attribute.String("gen_ai.tool.type", state.ToolType))
+		}
 	}
 	if state.Degraded {
 		attrs = append(attrs, attribute.Bool("agent.degraded", true))
@@ -345,13 +461,10 @@ func stateAttributes(state State) []attribute.KeyValue {
 	if state.FallbackReason != "" {
 		attrs = append(attrs, attribute.String("agent.fallback.reason", safeSpanString(state.FallbackReason)))
 	}
-	switch {
-	case state.ErrorType != "":
-		attrs = append(attrs, attribute.String("error.type", state.ErrorType))
-	case state.Error != "":
+	if state.Error != "" || state.ErrorType != "" {
 		// The GenAI semantic conventions require a low-cardinality error.type
 		// on every span that ended in an error.
-		attrs = append(attrs, attribute.String("error.type", errorTypeOther))
+		attrs = append(attrs, attribute.String("error.type", errorType(state)))
 	}
 	if state.EstimatorVersion != "" {
 		attrs = append(attrs, attribute.Int("ai.context.estimated_input_tokens", state.EstimatedInputTokens), attribute.String("ai.context.template_ref", state.TemplateRef), attribute.String("ai.context.compiler_version", state.CompilerVersion), attribute.String("ai.context.estimator_version", state.EstimatorVersion))

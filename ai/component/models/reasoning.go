@@ -45,6 +45,22 @@ type reasoningCaptureKey struct{}
 type reasoningCapture struct {
 	mu       sync.Mutex
 	contents []string
+	id       string
+	model    string
+}
+
+// setIdentity records the completion id and the model name of the response.
+func (c *reasoningCapture) setIdentity(id, model string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.id, c.model = id, model
+}
+
+// identity returns the completion id and the model name of the response.
+func (c *reasoningCapture) identity() (string, string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.id, c.model
 }
 
 // add records the reasoning content of one response.
@@ -101,6 +117,7 @@ func captureReasoningMiddleware(req *http.Request, next option.MiddlewareNext) (
 	for _, content := range reasoningContents(body) {
 		capture.add(content)
 	}
+	capture.setIdentity(completionIdentity(body))
 	return resp, nil
 }
 
@@ -135,6 +152,20 @@ func reasoningContents(body []byte) []string {
 		}
 	}
 	return contents
+}
+
+// completionIdentity reads the completion id and the model name from a chat
+// completion response body. The adapter does not map them onto the response,
+// and the semantic conventions ask for both on the inference span.
+func completionIdentity(body []byte) (string, string) {
+	var completion struct {
+		ID    string `json:"id"`
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(body, &completion); err != nil {
+		return "", ""
+	}
+	return completion.ID, completion.Model
 }
 
 // reasoningModel adds the reasoning content of a response to the parts of the
@@ -191,6 +222,22 @@ func (m reasoningModel) generate(ctx context.Context, req *ai.ModelRequest, cb a
 	response, err := m.inner.Generate(ctx, req, cb)
 	if err != nil || response == nil || response.Message == nil {
 		return response, err
+	}
+	// The completion id and the model name are parked on Custom: the adapter
+	// drops them, and the inference span reports them as gen_ai.response.id
+	// and gen_ai.response.model.
+	if id, model := capture.identity(); id != "" || model != "" {
+		custom, _ := response.Custom.(map[string]any)
+		if custom == nil {
+			custom = map[string]any{}
+		}
+		if id != "" {
+			custom["id"] = id
+		}
+		if model != "" {
+			custom["model"] = model
+		}
+		response.Custom = custom
 	}
 	reasoning := capture.content()
 	if reasoning == "" {

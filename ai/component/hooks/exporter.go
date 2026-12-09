@@ -33,6 +33,7 @@ import (
 const (
 	genkitInputAttribute  = "genkit:input"
 	genkitOutputAttribute = "genkit:output"
+	genkitPathAttribute   = "genkit:path"
 )
 
 // contentScrubbingExporter applies the capture policy to the content
@@ -52,6 +53,8 @@ type contentScrubbingExporter struct {
 	inner            sdktrace.SpanExporter
 	captureContent   string
 	captureReasoning string
+	// dropGenkitSpans removes the spans Genkit opens for its own actions.
+	dropGenkitSpans bool
 }
 
 // ExportSpans scrubs the Genkit content attributes of the batch and hands the
@@ -63,10 +66,29 @@ type contentScrubbingExporter struct {
 // faithful.
 func (e *contentScrubbingExporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpan) error {
 	stubs := tracetest.SpanStubsFromReadOnlySpans(spans)
+	kept := stubs[:0]
 	for i := range stubs {
+		if e.dropGenkitSpans && isGenkitActionSpan(stubs[i].Attributes) {
+			continue
+		}
 		stubs[i].Attributes = e.scrubAttributes(stubs[i].Attributes)
+		kept = append(kept, stubs[i])
 	}
-	return e.inner.ExportSpans(ctx, stubs.Snapshots())
+	return e.inner.ExportSpans(ctx, kept.Snapshots())
+}
+
+// isGenkitActionSpan reports whether a span was opened by Genkit for one of
+// its own actions. Every such span carries genkit:path; the spans the hook
+// opens never do. They repeat what the hook spans already say, in a shape the
+// semantic conventions do not describe, so a deployment can drop them to keep
+// the trace tree readable.
+func isGenkitActionSpan(attrs []attribute.KeyValue) bool {
+	for _, attr := range attrs {
+		if string(attr.Key) == genkitPathAttribute {
+			return true
+		}
+	}
+	return false
 }
 
 // Shutdown shuts the wrapped exporter down.

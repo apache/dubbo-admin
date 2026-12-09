@@ -45,8 +45,12 @@ const (
 	CaptureNone      = "none"
 	CaptureTruncated = "truncated"
 	CaptureFull      = "full"
-	ProtocolGRPC     = "grpc"
-	ProtocolHTTP     = "http/protobuf"
+	// GenkitSpansKeep exports the spans Genkit opens for its own actions;
+	// GenkitSpansDrop removes them.
+	GenkitSpansKeep = "keep"
+	GenkitSpansDrop = "drop"
+	ProtocolGRPC    = "grpc"
+	ProtocolHTTP    = "http/protobuf"
 )
 
 type TracingSpec struct {
@@ -56,6 +60,7 @@ type TracingSpec struct {
 	SampleRatio      float64 `yaml:"sample_ratio"`
 	CaptureContent   string  `yaml:"capture_content"`
 	CaptureReasoning string  `yaml:"capture_reasoning"`
+	GenkitSpans      string  `yaml:"genkit_spans"`
 }
 
 type Component struct {
@@ -116,7 +121,21 @@ func (s TracingSpec) validate() error {
 	default:
 		return fmt.Errorf("tracing capture_reasoning must be one of %q, %q, or %q", CaptureNone, CaptureTruncated, CaptureFull)
 	}
+	switch s.genkitSpansPolicy() {
+	case GenkitSpansKeep, GenkitSpansDrop:
+	default:
+		return fmt.Errorf("tracing genkit_spans must be %q or %q", GenkitSpansKeep, GenkitSpansDrop)
+	}
 	return nil
+}
+
+// genkitSpansPolicy returns whether the spans Genkit opens for its own
+// actions are exported. An unset value keeps them.
+func (s TracingSpec) genkitSpansPolicy() string {
+	if s.GenkitSpans == "" {
+		return GenkitSpansKeep
+	}
+	return s.GenkitSpans
 }
 
 // captureReasoningPolicy returns the configured reasoning capture policy. An
@@ -207,6 +226,7 @@ func (c *Component) initTracing(rt *runtime.Runtime, spec TracingSpec) error {
 		inner:            exporter,
 		captureContent:   spec.CaptureContent,
 		captureReasoning: spec.captureReasoningPolicy(),
+		dropGenkitSpans:  spec.genkitSpansPolicy() == GenkitSpansDrop,
 	}
 	res := resource.NewSchemaless(attribute.String("service.name", spec.ServiceName))
 	provider := sdktrace.NewTracerProvider(

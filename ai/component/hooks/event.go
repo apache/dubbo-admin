@@ -160,10 +160,22 @@ type State struct {
 	OutputTokens         int
 	TotalTokens          int
 	UsagePresent         bool
-	StartedAt            time.Time
-	EndedAt              time.Time
-	inputContent         *lazyContentSnapshot
-	outputContent        *lazyContentSnapshot
+
+	// Request parameters the agent configures for every model call.
+	Temperature float64
+	TopP        float64
+	MaxTokens   int
+	// Response metadata of the model call.
+	ResponseID    string
+	ResponseModel string
+	FinishReasons []string
+	// Tool metadata.
+	ToolDescription string
+	ToolType        string
+	StartedAt       time.Time
+	EndedAt         time.Time
+	inputContent    *lazyContentSnapshot
+	outputContent   *lazyContentSnapshot
 	// reasoningPolicy filters the reasoning parts of the captured content.
 	// The Manager sets it from the registration that captured the content.
 	reasoningPolicy string

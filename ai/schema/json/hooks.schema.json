@@ -70,6 +70,14 @@
                     "full"
                   ],
                   "default": "none"
+                },
+                "genkit_spans": {
+                  "type": "string",
+                  "enum": [
+                    "keep",
+                    "drop"
+                  ],
+                  "default": "keep"
                 }
               }
             }
@@ -167,6 +175,14 @@
             "full"
           ],
           "default": "none"
+        },
+        "genkit_spans": {
+          "type": "string",
+          "enum": [
+            "keep",
+            "drop"
+          ],
+          "default": "keep"
         }
       }
     },

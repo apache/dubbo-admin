@@ -40,3 +40,5 @@ spec:
         # Reasoning (thinking) policy, independent of capture_content:
         # none | truncated | full.
         capture_reasoning: none
+        # Genkit's own action spans: keep | drop.
+        genkit_spans: keep

@@ -37,6 +37,16 @@ import (
 // The step that matters is the adapter: it maps the body of a message onto a
 // text part and leaves the reasoning field behind, so a reasoning capture
 // policy would have nothing to filter without the adaptation.
+func TestCompletionIdentityReadsIdAndModel(t *testing.T) {
+	id, model := completionIdentity([]byte(`{"id":"chatcmpl-123","model":"qwen3.8-flash","choices":[]}`))
+	if id != "chatcmpl-123" || model != "qwen3.8-flash" {
+		t.Fatalf("completionIdentity() = %q, %q", id, model)
+	}
+	if id, model = completionIdentity([]byte("not json")); id != "" || model != "" {
+		t.Fatalf("completionIdentity(not json) = %q, %q, want empty", id, model)
+	}
+}
+
 func TestReasoningContentReachesTheMessage(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
