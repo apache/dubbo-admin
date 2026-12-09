@@ -150,6 +150,6 @@ if os.environ.get('RUN_DUBBO_GO_E2E_TIMEOUT') == '1':
         raise SystemExit('timeout did not reach Provider; transport failure cannot pass as timeout')
     print('Authenticated discovery, signature details, RPC values and timeout passed')
 else:
-    print('Authenticated discovery, signature details and RPC values passed (timeout check skipped; set RUN_DUBBO_GO_E2E_TIMEOUT=1 to enable)')
+    print('Authenticated discovery, signature details and RPC values passed (timeout check skipped — tracked in #1654/#1655; set RUN_DUBBO_GO_E2E_TIMEOUT=1 to enable)')
 # TODO(#1631/#1647): overflow (including nested integer values), without rounded-value acceptance.
 # TODO(#1632): business exception classification, without weakening transport assertions.

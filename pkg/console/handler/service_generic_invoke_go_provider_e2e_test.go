@@ -87,6 +87,8 @@ func TestGenericInvokeGoProvider(t *testing.T) {
 			}
 			metadata := meshresource.NewServiceProviderMetadataResourceWithAttributes("go-metadata", "test-mesh")
 			metadata.Spec.ServiceName = "example.GoEchoService"
+			// L2 seeds deterministic hand-crafted Java-style signatures to verify real RPC transport
+			// and Hessian2 codec behavior; real discovered Go-provider signature mapping is covered by L3.
 			metadata.Spec.Methods = []*meshproto.Method{
 				{Name: "echo", ParameterTypes: []string{"java.lang.String"}, ReturnType: "java.lang.String"},
 				{Name: "echoInt", ParameterTypes: []string{"int"}, ReturnType: "int"},
@@ -212,7 +214,7 @@ func TestGenericInvokeGoProvider(t *testing.T) {
 			}
 			t.Run("timeout", func(t *testing.T) {
 				if os.Getenv("RUN_DUBBO_GO_E2E_TIMEOUT") != "1" {
-					t.Skip("per-request Dubbo timeout propagation is not yet enabled on current develop; set RUN_DUBBO_GO_E2E_TIMEOUT=1 once fixed")
+					t.Skip("per-request Dubbo timeout propagation is tracked in #1654/#1655; set RUN_DUBBO_GO_E2E_TIMEOUT=1 once fixed")
 				}
 				started := time.Now()
 				beforeTimeout := count()
