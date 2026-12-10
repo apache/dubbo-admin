@@ -114,7 +114,12 @@
                           异常类: {{ invokeOutcome.exceptionClass }}
                         </div>
                         <div>
-                          异常信息: {{ invokeOutcome.exceptionMessage ?? invokeOutcome.message }}
+                          异常信息:
+                          {{
+                            invokeOutcome.errorType === 'business_exception'
+                              ? invokeOutcome.exceptionMessage || '（无异常消息）'
+                              : invokeOutcome.message
+                          }}
                         </div>
                       </template>
                     </a-alert>

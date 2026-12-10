@@ -134,6 +134,21 @@ describe('generic invoke result display', () => {
     wrapper.unmount()
   })
 
+  it.each(['', undefined])('preserves an empty Java message (%s)', async (exceptionMessage) => {
+    invoke.mockRejectedValueOnce({
+      errorType: 'business_exception',
+      exceptionClass: 'java.lang.NullPointerException',
+      exceptionMessage,
+      message: 'generic invoke failed, please check server logs'
+    })
+    const wrapper = await openDebug()
+    await submit(wrapper)
+    expect(wrapper.get('aside').text()).toContain('异常类: java.lang.NullPointerException')
+    expect(wrapper.get('aside').text()).toContain('异常信息: （无异常消息）')
+    expect(wrapper.get('aside').text()).not.toContain('generic invoke failed')
+    wrapper.unmount()
+  })
+
   it.each(['timeout', 'serialization_error', 'validation_error'])(
     'shows %s without a Java class',
     async (errorType) => {
