@@ -22,7 +22,224 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	hessian "github.com/apache/dubbo-go-hessian2"
 )
+
+func TestDecodeGenericInvokeChar(t *testing.T) {
+	for _, javaType := range []string{"char", "java.lang.Character"} {
+		t.Run(javaType, func(t *testing.T) {
+			for _, tt := range []struct {
+				name string
+				raw  string
+				want string
+			}{
+				{"ASCII", `"a"`, "a"},
+				{"non-ASCII BMP", `"中"`, "中"},
+				{"numeric ASCII", `97`, "a"},
+				{"numeric BMP", `20013`, "中"},
+				{"exact decimal", `97.0`, "a"},
+				{"scientific integer", `9.7e1`, "a"},
+				{"NUL string", `"\u0000"`, "\x00"},
+				{"NUL number", `0`, "\x00"},
+				{"max BMP string", `"\uffff"`, "\uffff"},
+				{"max BMP number", `65535`, "\uffff"},
+				{"before surrogates", `55295`, "\ud7ff"},
+				{"after surrogates", `57344`, "\ue000"},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					got, err := decodeGenericInvokeArgs([]string{javaType}, []json.RawMessage{json.RawMessage(tt.raw)})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !reflect.DeepEqual(got, []any{tt.want}) {
+						t.Fatalf("want string %q, got %#v", tt.want, got)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestDecodeGenericInvokeCharRejectsInvalidValues(t *testing.T) {
+	for _, javaType := range []string{"char", "java.lang.Character"} {
+		t.Run(javaType, func(t *testing.T) {
+			for _, tt := range []struct {
+				name   string
+				raw    string
+				actual string
+			}{
+				{"empty", `""`, "string"},
+				{"multiple runes", `"ab"`, "string"},
+				{"numeric string", `"97"`, "string"},
+				{"combining sequence", `"e\u0301"`, "string"},
+				{"supplementary emoji", `"😀"`, "string"},
+				{"negative", `-1`, "number"},
+				{"overflow", `65536`, "number"},
+				{"fractional", `97.5`, "number"},
+				{"exact fractional", `97.00000000000000000001`, "number"},
+				{"first surrogate", `55296`, "number"},
+				{"last surrogate", `57343`, "number"},
+				{"boolean", `true`, "boolean"},
+				{"object", `{}`, "object"},
+				{"array", `[]`, "array"},
+				{"invalid JSON string", `"\x"`, "invalid JSON"},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					got, err := decodeGenericInvokeArgs([]string{javaType}, []json.RawMessage{json.RawMessage(tt.raw)})
+					var fieldErr *GenericInvokeArgumentError
+					if !errors.As(err, &fieldErr) {
+						t.Fatalf("expected structured error, got %#v, %v", got, err)
+					}
+					if got != nil || fieldErr.Field != "args[0]" || fieldErr.Expected != javaType || fieldErr.Actual != tt.actual || fieldErr.Kind != ArgumentErrorType || fieldErr.Cause == nil {
+						t.Fatalf("unexpected result %#v or structured error: %+v", got, fieldErr)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestDecodeGenericInvokeCharNull(t *testing.T) {
+	for _, javaType := range []string{"char", "java.lang.Character", "char[]", "java.lang.Character[]"} {
+		t.Run(javaType, func(t *testing.T) {
+			got, err := decodeGenericInvokeArgs([]string{javaType}, []json.RawMessage{json.RawMessage(`null`)})
+			if javaType == "char" {
+				var fieldErr *GenericInvokeArgumentError
+				if !errors.As(err, &fieldErr) || got != nil {
+					t.Fatalf("expected primitive null argument error, got %#v, %v", got, err)
+				}
+				if fieldErr.Field != "args[0]" || fieldErr.Expected != javaType || fieldErr.Actual != "null" || fieldErr.Kind != ArgumentErrorType || fieldErr.Cause == nil {
+					t.Fatalf("unexpected structured error: %+v", fieldErr)
+				}
+			} else if err != nil || !reflect.DeepEqual(got, []any{nil}) {
+				t.Fatalf("expected nullable wrapper or array, got %#v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestDecodeGenericInvokeCharArray(t *testing.T) {
+	for _, javaType := range []string{"char[]", "java.lang.Character[]"} {
+		t.Run(javaType, func(t *testing.T) {
+			for _, tt := range []struct {
+				name string
+				raw  string
+				want []any
+			}{
+				{"strings", `["a","中","\u0000","\uffff"]`, []any{"a", "中", "\x00", "\uffff"}},
+				{"numbers", `[97,20013,0,65535]`, []any{"a", "中", "\x00", "\uffff"}},
+				{"mixed", `["a",20013]`, []any{"a", "中"}},
+				{"empty", `[]`, []any{}},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					got, err := decodeGenericInvokeArgs([]string{javaType}, []json.RawMessage{json.RawMessage(tt.raw)})
+					if err != nil || !reflect.DeepEqual(got, []any{tt.want}) {
+						t.Fatalf("want %#v, got %#v, %v", tt.want, got, err)
+					}
+				})
+			}
+			// Both array types currently reject null elements, including Character[].
+			for _, raw := range []string{`["a",null]`, `["a",""]`, `["a","ab"]`, `["a","😀"]`, `["a",-1]`, `["a",65536]`, `["a",97.5]`, `["a",55296]`, `["a",57343]`, `["a",true]`} {
+				t.Run(raw, func(t *testing.T) {
+					got, err := decodeGenericInvokeArgs([]string{javaType}, []json.RawMessage{json.RawMessage(raw)})
+					var fieldErr *GenericInvokeArgumentError
+					if !errors.As(err, &fieldErr) {
+						t.Fatalf("expected structured array error, got %#v, %v", got, err)
+					}
+					if got != nil || fieldErr.Field != "args[0]" || fieldErr.Expected != javaType || fieldErr.Actual != "array" || fieldErr.Kind != ArgumentErrorType || fieldErr.Cause == nil || !strings.Contains(err.Error(), "invalid array element at index 1") {
+						t.Fatalf("unexpected result %#v or array error: %+v", got, fieldErr)
+					}
+				})
+			}
+		})
+	}
+}
+
+// This checks the pinned Go Hessian2 codec's wire representation; Java provider
+// interoperability requires the separate opt-in E2E test.
+func TestDecodeGenericInvokeCharHessian2(t *testing.T) {
+	for _, javaType := range []string{"char", "java.lang.Character", "char[]", "java.lang.Character[]"} {
+		t.Run(javaType, func(t *testing.T) {
+			for _, tt := range []struct {
+				name string
+				raw  string
+				want string
+			}{
+				{"ASCII string", `"a"`, "a"},
+				{"numeric ASCII", `97`, "a"},
+				{"BMP string", `"中"`, "中"},
+				{"numeric BMP", `20013`, "中"},
+				{"NUL", `0`, "\x00"},
+				{"max BMP", `65535`, "\uffff"},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					raw := tt.raw
+					var want any = tt.want
+					isArray := strings.HasSuffix(javaType, "[]")
+					if isArray {
+						raw = "[" + raw + "]"
+						want = []any{tt.want}
+					}
+					args, err := decodeGenericInvokeArgs([]string{javaType}, []json.RawMessage{json.RawMessage(raw)})
+					if err != nil {
+						t.Fatal(err)
+					}
+					encoder := hessian.NewEncoder()
+					if err := encoder.Encode(args[0]); err != nil {
+						t.Fatal(err)
+					}
+					if isArray && encoder.Buffer()[0] != 0x58 {
+						t.Errorf("expected untyped Hessian2 list marker 0x58, got wire %x", encoder.Buffer())
+					}
+					got, err := hessian.NewDecoder(encoder.Buffer()).Decode()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !reflect.DeepEqual(got, want) {
+						t.Fatalf("Hessian2 must carry strings: want %#v (%T), got %#v (%T), wire %x", want, want, got, got, encoder.Buffer())
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestDecodeGenericInvokeCharHessian2ArrayBoundaries(t *testing.T) {
+	for _, javaType := range []string{"char[]", "java.lang.Character[]"} {
+		t.Run(javaType, func(t *testing.T) {
+			for _, tt := range []struct {
+				name string
+				raw  string
+				want []any
+			}{
+				{"mixed boundaries", `["a",20013,0,65535]`, []any{"a", "中", "\x00", "\uffff"}},
+				{"empty", `[]`, []any{}},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					args, err := decodeGenericInvokeArgs([]string{javaType}, []json.RawMessage{json.RawMessage(tt.raw)})
+					if err != nil {
+						t.Fatal(err)
+					}
+					encoder := hessian.NewEncoder()
+					if err := encoder.Encode(args[0]); err != nil {
+						t.Fatal(err)
+					}
+					if encoder.Buffer()[0] != 0x58 {
+						t.Errorf("expected untyped Hessian2 list marker 0x58, got wire %x", encoder.Buffer())
+					}
+					got, err := hessian.NewDecoder(encoder.Buffer()).Decode()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !reflect.DeepEqual(got, tt.want) {
+						t.Fatalf("want string elements %#v (%T), got %#v (%T), wire %x", tt.want, tt.want, got, got, encoder.Buffer())
+					}
+				})
+			}
+		})
+	}
+}
 
 func TestDecodeGenericInvokeArgsCountMismatch(t *testing.T) {
 	parameterTypes := []string{"int", "int"}

@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -254,4 +255,82 @@ func TestInvokeServiceGenericRealJavaProvider(t *testing.T) {
 
 func TestInvokeServiceGenericRealJavaProviderTriple(t *testing.T) {
 	runInvokeServiceGenericJavaE2E(t, dubboconstant.TriProtocol, 50051, true)
+}
+
+// Requires an external Dubbo 3.3.6 / OpenJDK 21 provider on port 20880 with
+// Hessian2 serialization and interface example.CharService. Its four overloads
+// String query(char), query(Character), query(char[]), query(Character[]) return
+// unsigned UTF-16 code units in decimal, comma-separated for arrays, "" for an
+// empty array and "null" for a null wrapper or array. No registry is required.
+// This is separately opt-in because the existing EchoService fixture only has
+// echo(String). A Go codec round trip does not prove Java array realization.
+func TestGenericInvokeCharRealJavaProvider(t *testing.T) {
+	if os.Getenv("RUN_DUBBO_CHAR_E2E") != "1" {
+		t.Skip("set RUN_DUBBO_CHAR_E2E=1 and start the Dubbo 3.3.6 / OpenJDK 21 example.CharService provider")
+	}
+
+	for _, javaType := range []string{"char", "java.lang.Character", "char[]", "java.lang.Character[]"} {
+		t.Run(javaType, func(t *testing.T) {
+			tests := []struct {
+				name string
+				raw  string
+				want string
+			}{
+				{"ASCII string", `"a"`, "97"},
+				{"numeric ASCII", `97`, "97"},
+				{"BMP string", `"\u4e2d"`, "20013"},
+				{"numeric BMP", `20013`, "20013"},
+				{"NUL", `0`, "0"},
+				{"max BMP", `65535`, "65535"},
+			}
+			if strings.HasSuffix(javaType, "[]") {
+				tests = []struct {
+					name string
+					raw  string
+					want string
+				}{
+					{"strings", `["a","\u4e2d","\u0000","\uffff"]`, "97,20013,0,65535"},
+					{"numbers", `[97,20013,0,65535]`, "97,20013,0,65535"},
+					{"mixed", `["a",20013]`, "97,20013"},
+					{"empty", `[]`, ""},
+					{"null", `null`, "null"},
+				}
+			} else if javaType == "java.lang.Character" {
+				tests = append(tests, struct {
+					name string
+					raw  string
+					want string
+				}{"null", `null`, "null"})
+			}
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					args, err := decodeGenericInvokeArgs([]string{javaType}, []json.RawMessage{json.RawMessage(tt.raw)})
+					if err != nil {
+						t.Fatal(err)
+					}
+					objects := make([]hessian.Object, len(args))
+					for index, arg := range args {
+						objects[index] = arg
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					defer cancel()
+					got, err := invokeGenericServiceRPC(ctx, genericInvocation{
+						URL:            "dubbo://127.0.0.1:20880",
+						Protocol:       dubboconstant.DubboProtocol,
+						Serialization:  dubboconstant.Hessian2Serialization,
+						ServiceName:    "example.CharService",
+						MethodName:     "query",
+						ParameterTypes: []string{javaType},
+						Args:           objects,
+					})
+					if err != nil {
+						t.Fatalf("Java %s invocation failed: %v", javaType, err)
+					}
+					if got != tt.want {
+						t.Fatalf("Java %s: want %q, got %#v (%T)", javaType, tt.want, got, got)
+					}
+				})
+			}
+		})
+	}
 }
