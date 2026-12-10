@@ -22,6 +22,7 @@ import (
 
 	"dubbo-admin-ai/component/hooks"
 	"dubbo-admin-ai/component/memory"
+	"dubbo-admin-ai/component/skill"
 	"dubbo-admin-ai/component/tools"
 	"dubbo-admin-ai/runtime"
 	conversationstore "dubbo-admin-ai/store"
@@ -102,7 +103,18 @@ func (a *AgentComponent) Init(rt *runtime.Runtime) error {
 		// become visible to the already initialized Agent.
 		hookManager = component.GetManager()
 	}
-	reactAgent, err := NewReActAgentWithStore(rt.GetGenkitRegistry(), messageStore, &a.spec, toolTimeouts, hookManager, toolRefs)
+	// The skill component is optional. When it is present, its rules explain
+	// the mechanism to the agent; when it is absent, the agent simply has no
+	// skill tools.
+	var skillRules string
+	if skillComp, skillErr := rt.GetComponent("skill"); skillErr == nil {
+		component, ok := skillComp.(*skill.Component)
+		if !ok {
+			return fmt.Errorf("invalid skill component type")
+		}
+		skillRules = component.GetSkillRules()
+	}
+	reactAgent, err := NewReActAgentWithStore(rt.GetGenkitRegistry(), messageStore, &a.spec, toolTimeouts, hookManager, toolRefs, skillRules)
 	if err != nil {
 		return fmt.Errorf("failed to create ReAct agent: %w", err)
 	}

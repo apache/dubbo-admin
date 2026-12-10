@@ -1,0 +1,160 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package skill
+
+import (
+	"embed"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// builtinSkills carries the product's own skills in the binary. They have the
+// lowest priority: a deployment that mounts its own skill with the same name
+// overrides them.
+//
+//go:embed builtin
+var builtinSkills embed.FS
+
+// Source discovers the skills of one origin.
+type Source interface {
+	// Name is the source identifier, one of SourceBuiltin, SourceEnterprise,
+	// SourceCustomer or SourceUser.
+	Name() string
+	// Priority orders the sources against each other. A lower value wins.
+	Priority() int
+	// Discover returns the skills this source holds.
+	Discover() ([]Skill, error)
+}
+
+// EmbeddedSource serves the skills carried by the binary.
+type EmbeddedSource struct {
+	fsys     fs.FS
+	root     string
+	priority int
+}
+
+// NewEmbeddedSource returns the source of the built-in skills.
+func NewEmbeddedSource() *EmbeddedSource {
+	return &EmbeddedSource{fsys: builtinSkills, root: "builtin", priority: 100}
+}
+
+// Name returns SourceBuiltin.
+func (s *EmbeddedSource) Name() string { return SourceBuiltin }
+
+// Priority returns the priority of the built-in skills, the lowest one.
+func (s *EmbeddedSource) Priority() int { return s.priority }
+
+// Discover walks the embedded tree and parses every SKILL.md it finds.
+func (s *EmbeddedSource) Discover() ([]Skill, error) {
+	var skills []Skill
+	err := fs.WalkDir(s.fsys, s.root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || d.Name() != SkillFileName {
+			return nil
+		}
+		data, readErr := fs.ReadFile(s.fsys, p)
+		if readErr != nil {
+			return readErr
+		}
+		parsed, parseErr := ParseSkillFile(data)
+		if parseErr != nil {
+			return fmt.Errorf("builtin skill %s: %w", path.Dir(p), parseErr)
+		}
+		parsed.Dir = path.Dir(p)
+		parsed.Source = SourceBuiltin
+		if validateErr := validateSkill(s.fsys, parsed.Dir, parsed.Body); validateErr != nil {
+			return fmt.Errorf("builtin skill %s: %w", path.Dir(p), validateErr)
+		}
+		skills = append(skills, parsed)
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("scan builtin skills: %w", err)
+	}
+	return skills, nil
+}
+
+// DirSource serves the skills found in a directory of the deployment.
+type DirSource struct {
+	root     string
+	source   string
+	priority int
+}
+
+// NewDirSource returns a source that scans root. The source identifier is one
+// of SourceEnterprise or SourceCustomer.
+func NewDirSource(root, source string, priority int) *DirSource {
+	return &DirSource{root: root, source: source, priority: priority}
+}
+
+// Name returns the source identifier.
+func (s *DirSource) Name() string { return s.source }
+
+// Priority returns the priority of the source.
+func (s *DirSource) Priority() int { return s.priority }
+
+// Root returns the directory the source scans.
+func (s *DirSource) Root() string { return s.root }
+
+// Discover scans the root for skill directories. A directory without a
+// SKILL.md is not a skill and is ignored. A SKILL.md that cannot be read or
+// parsed, or that fails the startup validation, fails the scan: skill assets
+// are troubleshooting knowledge, and a half-loaded catalog is harder to
+// diagnose than a failed startup. The error names the skill and the file.
+func (s *DirSource) Discover() ([]Skill, error) {
+	entries, err := os.ReadDir(s.root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read skills directory %s: %w", s.root, err)
+	}
+	fsys := os.DirFS(s.root)
+	var skills []Skill
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		name := entry.Name()
+		dir := filepath.Join(s.root, name)
+		if _, statErr := os.Stat(filepath.Join(dir, SkillFileName)); statErr != nil {
+			continue
+		}
+		parsed, parseErr := ReadSkillFile(dir)
+		if parseErr != nil {
+			return nil, fmt.Errorf("skill %q in %s: %w", name, s.root, parseErr)
+		}
+		if nameErr := ValidateSkillName(parsed.Name, name); nameErr != nil {
+			return nil, fmt.Errorf("skill %q in %s: %w", name, s.root, nameErr)
+		}
+		if validateErr := validateSkill(fsys, name, parsed.Body); validateErr != nil {
+			return nil, fmt.Errorf("skill %q in %s: %w", name, s.root, validateErr)
+		}
+		parsed.Source = s.source
+		skills = append(skills, parsed)
+	}
+	sort.Slice(skills, func(i, j int) bool { return skills[i].Name < skills[j].Name })
+	return skills, nil
+}

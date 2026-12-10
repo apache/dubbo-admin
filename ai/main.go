@@ -17,6 +17,7 @@ import (
 	"dubbo-admin-ai/component/models"
 	compRag "dubbo-admin-ai/component/rag"
 	"dubbo-admin-ai/component/server"
+	"dubbo-admin-ai/component/skill"
 	"dubbo-admin-ai/component/tools"
 	"dubbo-admin-ai/runtime"
 	"dubbo-admin-ai/security"
@@ -38,7 +39,11 @@ func registerFactorys(rt *runtime.Runtime) {
 	// RAG components (depend on models)
 	rt.RegisterFactory("rag", compRag.RAGFactory)
 
-	// Tools components (depend on models, memory, rag)
+	// Skill components (depend on nothing, but the tools and the agent read
+	// the catalog, so they must be initialized first)
+	rt.RegisterFactory("skill", skill.SkillFactory)
+
+	// Tools components (depend on models, memory, rag, skill)
 	rt.RegisterFactory("tools", tools.ToolsFactory)
 
 	// Agent components (depend on tools, rag)
