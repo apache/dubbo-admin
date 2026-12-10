@@ -30,6 +30,23 @@ import (
 	"github.com/openai/openai-go/option"
 )
 
+// TestCompletionIdentityReadsTheRawResponseFields pins the fields the
+// inference span takes from the response body: the completion id, the model
+// name and the reason each generation stopped, in the order of the choices.
+func TestCompletionIdentityReadsTheRawResponseFields(t *testing.T) {
+	id, model, finishReasons := completionIdentity([]byte(
+		`{"id":"chatcmpl-123","model":"qwen3.8-flash","choices":[{"finish_reason":"tool_calls"},{"finish_reason":""}]}`))
+	if id != "chatcmpl-123" || model != "qwen3.8-flash" {
+		t.Fatalf("completionIdentity() = %q, %q", id, model)
+	}
+	if len(finishReasons) != 2 || finishReasons[0] != "tool_calls" || finishReasons[1] != "interrupted" {
+		t.Fatalf("completionIdentity() finish reasons = %v, want [tool_calls interrupted]", finishReasons)
+	}
+	if id, model, finishReasons = completionIdentity([]byte("not json")); id != "" || model != "" || finishReasons != nil {
+		t.Fatalf("completionIdentity(not json) = %q, %q, %v, want empty", id, model, finishReasons)
+	}
+}
+
 // TestReasoningContentReachesTheMessage walks the whole path the reasoning
 // content takes: the endpoint reports it, the adapter parses the response,
 // and the message the agent receives carries it as a reasoning part.
@@ -37,16 +54,6 @@ import (
 // The step that matters is the adapter: it maps the body of a message onto a
 // text part and leaves the reasoning field behind, so a reasoning capture
 // policy would have nothing to filter without the adaptation.
-func TestCompletionIdentityReadsIdAndModel(t *testing.T) {
-	id, model := completionIdentity([]byte(`{"id":"chatcmpl-123","model":"qwen3.8-flash","choices":[]}`))
-	if id != "chatcmpl-123" || model != "qwen3.8-flash" {
-		t.Fatalf("completionIdentity() = %q, %q", id, model)
-	}
-	if id, model = completionIdentity([]byte("not json")); id != "" || model != "" {
-		t.Fatalf("completionIdentity(not json) = %q, %q, want empty", id, model)
-	}
-}
-
 func TestReasoningContentReachesTheMessage(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -92,6 +99,55 @@ func TestReasoningContentReachesTheMessage(t *testing.T) {
 	}
 	if text != "answer" {
 		t.Fatalf("text part = %q, want the answer of the response", text)
+	}
+	custom, ok := response.Custom.(map[string]any)
+	if !ok || custom["id"] != "1" || custom["model"] != "review-model" {
+		t.Fatalf("response custom = %#v, want the completion id and the model name", response.Custom)
+	}
+	if reasons, _ := custom["finish_reasons"].([]string); len(reasons) != 1 || reasons[0] != "stop" {
+		t.Fatalf("finish reasons = %v, want [stop]", custom["finish_reasons"])
+	}
+}
+
+// TestToolCallFinishReasonSurvivesTheAdapter pins the reason the span reports
+// for a response that carries tool calls: the adapter maps the reason of the
+// endpoint onto "stop", so the span has to take the reason from the body.
+func TestToolCallFinishReasonSurvivesTheAdapter(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id": "1", "object": "chat.completion", "created": 1, "model": "review-model",
+			"choices": [{"index": 0, "finish_reason": "tool_calls",
+				"message": {"role": "assistant", "content": null, "tool_calls": [
+					{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]}}],
+			"usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+		}`))
+	}))
+	defer server.Close()
+
+	plugin := &compat_oai.OpenAICompatible{
+		Provider: "review",
+		Opts: []option.RequestOption{
+			option.WithAPIKey("review-key"),
+			option.WithBaseURL(server.URL + "/v1"),
+			option.WithMiddleware(captureReasoningMiddleware),
+		},
+	}
+	genkit.Init(context.Background(), genkit.WithPlugins(plugin))
+	model := reasoningModel{inner: plugin.DefineModel("review", "review-model", ai.ModelOptions{
+		Supports: &ai.ModelSupports{Multiturn: true, Tools: true},
+	})}
+
+	response, err := model.Generate(context.Background(), &ai.ModelRequest{
+		Messages: []*ai.Message{ai.NewMessage(ai.RoleUser, nil, ai.NewTextPart("hello"))},
+		Tools:    []*ai.ToolDefinition{{Name: "lookup", Description: "looks things up", InputSchema: map[string]any{"type": "object"}}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	custom, _ := response.Custom.(map[string]any)
+	if reasons, _ := custom["finish_reasons"].([]string); len(reasons) != 1 || reasons[0] != "tool_calls" {
+		t.Fatalf("finish reasons = %v, want [tool_calls]", custom["finish_reasons"])
 	}
 }
 

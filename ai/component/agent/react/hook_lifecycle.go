@@ -29,6 +29,8 @@ import (
 	"fmt"
 	"github.com/firebase/genkit/go/ai"
 	"github.com/google/uuid"
+	"github.com/openai/openai-go"
+	"strconv"
 	"time"
 )
 
@@ -77,6 +79,7 @@ func emitStageEnd(s *interactionTrace, ctx context.Context, startedAt time.Time,
 			Model:          s.Model,
 			Error:          hooks.ErrorMessage(err),
 			ErrorType:      hooks.ErrorType(err),
+			ErrorCode:      errorCode(err),
 			FallbackUsed:   s.FallbackUsed,
 			FallbackReason: s.FallbackReason,
 			StartedAt:      startedAt,
@@ -92,6 +95,7 @@ func emitStageEnd(s *interactionTrace, ctx context.Context, startedAt time.Time,
 		Model:          s.Model,
 		Error:          hooks.ErrorMessage(err),
 		ErrorType:      hooks.ErrorType(err),
+		ErrorCode:      errorCode(err),
 		FallbackUsed:   s.FallbackUsed,
 		FallbackReason: s.FallbackReason,
 		StartedAt:      startedAt,
@@ -164,6 +168,7 @@ func emitModelCallEnd(ctx context.Context, s *interactionTrace, callID string, s
 			CallID:         callID,
 			Error:          hooks.ErrorMessage(err),
 			ErrorType:      hooks.ErrorType(err),
+			ErrorCode:      errorCode(err),
 			FallbackUsed:   s.FallbackUsed,
 			FallbackReason: s.FallbackReason,
 			StartedAt:      startedAt,
@@ -182,6 +187,7 @@ func emitModelCallEnd(ctx context.Context, s *interactionTrace, callID string, s
 		CallID:         callID,
 		Error:          hooks.ErrorMessage(err),
 		ErrorType:      hooks.ErrorType(err),
+		ErrorCode:      errorCode(err),
 		FallbackUsed:   s.FallbackUsed,
 		FallbackReason: s.FallbackReason,
 		StartedAt:      startedAt,
@@ -217,9 +223,17 @@ func emitModelCallEnd(ctx context.Context, s *interactionTrace, callID string, s
 	emitHook(s.hookManager, ctx, endState)
 }
 
-// finishReasons returns the reason the model stopped generating, in the shape
-// the semantic conventions ask for: one entry per generation received.
+// finishReasons returns the reason each generation stopped, in the shape the
+// semantic conventions ask for: one entry per generation received, in the
+// order of the choices. The reasons the endpoint reported win over the single
+// value the adapter maps them onto, which reports "stop" for a response that
+// carries tool calls.
 func finishReasons(response *ai.ModelResponse) []string {
+	if custom, ok := response.Custom.(map[string]any); ok {
+		if raw, _ := custom["finish_reasons"].([]string); len(raw) > 0 {
+			return raw
+		}
+	}
 	if response.FinishReason == "" {
 		return nil
 	}
@@ -238,6 +252,32 @@ func responseIdentity(response *ai.ModelResponse) (string, string) {
 	id, _ := custom["id"].(string)
 	model, _ := custom["model"].(string)
 	return id, model
+}
+
+// errorCode returns the low-cardinality error identifier the semantic
+// conventions ask for in error.type: the error code the provider returned for
+// a failed model call, or the well-known value of a deadline or a
+// cancellation. An empty result leaves the classification to the error type.
+func errorCode(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	}
+	var apiErr *openai.Error
+	if !errors.As(err, &apiErr) {
+		return ""
+	}
+	if apiErr.Code != "" {
+		return apiErr.Code
+	}
+	if apiErr.StatusCode != 0 {
+		return strconv.Itoa(apiErr.StatusCode)
+	}
+	return ""
 }
 
 func (ra *ReActAgent) executeToolCall(ctx context.Context, s *interactionTrace, req *ai.ToolRequest) (output toolEngine.ToolOutput, callErr error) {
@@ -300,6 +340,7 @@ func emitToolCallEnd(ctx context.Context, s *interactionTrace, req *ai.ToolReque
 			ToolType:        "function",
 			Error:           hooks.ErrorMessage(err),
 			ErrorType:       hooks.ErrorType(err),
+			ErrorCode:       errorCode(err),
 			Degraded:        true,
 			StartedAt:       startedAt,
 			EndedAt:         now,
@@ -320,6 +361,7 @@ func emitToolCallEnd(ctx context.Context, s *interactionTrace, req *ai.ToolReque
 		ToolType:        "function",
 		Error:           hooks.ErrorMessage(err),
 		ErrorType:       hooks.ErrorType(err),
+		ErrorCode:       errorCode(err),
 		Degraded:        err != nil,
 		StartedAt:       startedAt,
 		EndedAt:         now,
@@ -340,6 +382,7 @@ func emitIterationEnd(s *interactionTrace, ctx context.Context, startedAt time.T
 		Iteration:     s.Iteration,
 		Error:         hooks.ErrorMessage(err),
 		ErrorType:     hooks.ErrorType(err),
+		ErrorCode:     errorCode(err),
 		StartedAt:     startedAt,
 		EndedAt:       time.Now(),
 	})

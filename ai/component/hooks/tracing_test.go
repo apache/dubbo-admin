@@ -544,13 +544,14 @@ func TestTracingHookEmitsToolDescriptionAndType(t *testing.T) {
 
 func TestTracingHookClassifiesErrorType(t *testing.T) {
 	for _, tc := range []struct {
-		name, errorType, want string
+		name, errorType, code, want string
 	}{
-		{"untyped", "errors.errorString", "_OTHER"},
-		{"timeout", "context.deadlineExceededError", "timeout"},
-		{"cancelled", "context.canceledError", "cancelled"},
-		{"typed", "openai.Error", "openai.Error"},
-		{"missing", "", "_OTHER"},
+		{"untyped", "errors.errorString", "", "_OTHER"},
+		{"timeout", "context.deadlineExceededError", "", "timeout"},
+		{"cancelled", "context.canceledError", "", "cancelled"},
+		{"typed", "openai.Error", "", "openai.Error"},
+		{"missing", "", "", "_OTHER"},
+		{"provider code", "openai.Error", "rate_limit_exceeded", "rate_limit_exceeded"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			manager, recorder := newRecordingTracer(t)
@@ -559,7 +560,7 @@ func TestTracingHookClassifiesErrorType(t *testing.T) {
 			})
 			manager.Emit(modelCtx, State{
 				Event: EventModelCallEnd, InteractionID: "interaction", Model: "test/model",
-				Error: "failed", ErrorType: tc.errorType,
+				Error: "failed", ErrorType: tc.errorType, ErrorCode: tc.code,
 			})
 			spans := recorder.Ended()
 			assertSpanAttribute(t, spans[0].Attributes(), "error.type", tc.want)

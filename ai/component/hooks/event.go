@@ -153,6 +153,7 @@ type State struct {
 	Output               string
 	Error                string
 	ErrorType            string
+	ErrorCode            string
 	Degraded             bool
 	FallbackUsed         bool
 	FallbackReason       string

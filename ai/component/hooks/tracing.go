@@ -292,11 +292,15 @@ func exceptionType(state State) string {
 
 // errorType returns the value of the error.type attribute. The semantic
 // conventions ask for a low-cardinality class of the failure that matches the
-// provider or client library error code where one exists. A Go type name
-// carries that for a typed error, but the untyped errors.New value would
-// report every plain failure as "errors.errorString", which classifies
-// nothing, so it reports the well-known fallback instead.
+// provider or client library error code where one exists, so the code the
+// producer reports in State.ErrorCode wins. What is left is the Go type name: it carries the
+// class for a typed error, but the untyped errors.New value would report
+// every plain failure as "errors.errorString", which classifies nothing, so
+// it reports the well-known fallback instead.
 func errorType(state State) string {
+	if state.ErrorCode != "" {
+		return state.ErrorCode
+	}
 	switch state.ErrorType {
 	case "":
 		return errorTypeOther
