@@ -124,7 +124,7 @@ This document defines required-field policy for configuration schemas.
 | `spec.prompt_base_path` | yes | Non-empty string. |
 | `spec.stages` | yes | Array with at least one stage. |
 | `spec.agent_type` | no | Default: `react` (current supported value). |
-| `spec.max_iterations` | no | Default: `10`, integer `>= 1`. |
+| `spec.max_iterations` | no | Default: `5`, integer `>= 1`. |
 | `spec.stage_channel_buffer_size` | no | Default: `5`, integer `>= 1`. |
 | `spec.mcp_host_name` | no | Default: `mcp_host`. |
 | `spec.stages[].name` | yes | Non-empty string. |
