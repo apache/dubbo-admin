@@ -17,7 +17,13 @@
 
 package service
 
-import "reflect"
+import (
+	"reflect"
+	"time"
+
+	"github.com/apache/dubbo-go-hessian2/java_sql_time"
+	big "github.com/dubbogo/gost/math/big"
+)
 
 // genericInvokeResultKind describes the SDK result before JSON normalization.
 // Metadata alone does not prove that a generic map was realized as a typed value.
@@ -28,6 +34,12 @@ func genericInvokeResultKind(value any) string {
 	}
 	for typ.Kind() == reflect.Pointer || typ.Kind() == reflect.Slice || typ.Kind() == reflect.Array {
 		typ = typ.Elem()
+	}
+	// Hessian scalar wrappers are not realized business objects.
+	switch typ {
+	case reflect.TypeFor[time.Time](), reflect.TypeFor[java_sql_time.Time](),
+		reflect.TypeFor[big.Integer](), reflect.TypeFor[big.Decimal]():
+		return "generic"
 	}
 	if typ.Kind() == reflect.Struct {
 		return "typed"

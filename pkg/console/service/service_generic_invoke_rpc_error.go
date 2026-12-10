@@ -36,14 +36,14 @@ type GenericException = dubbohessian.GenericException
 type GenericInvokeRPCError struct {
 	ErrorType        string `json:"errorType"`
 	ExceptionClass   string `json:"exceptionClass,omitempty"`
-	ExceptionMessage string `json:"exceptionMessage,omitempty"`
+	ExceptionMessage string `json:"exceptionMessage"`
 	Cause            error  `json:"-"`
 }
 
 func (e *GenericInvokeRPCError) Error() string {
 	switch e.ErrorType {
 	case "business_exception":
-		return e.ExceptionMessage
+		return "generic invoke failed, please check server logs"
 	case "timeout":
 		return "RPC invocation timed out"
 	case "canceled":

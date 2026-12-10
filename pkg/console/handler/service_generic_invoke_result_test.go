@@ -50,7 +50,7 @@ func TestGenericInvokeRPCErrorHTTPEnvelope(t *testing.T) {
 		if kind == "business_exception" {
 			require.Equal(t, "com.example.UserNotFoundException", response["exceptionClass"])
 			require.Equal(t, "用户不存在", response["exceptionMessage"])
-			require.Equal(t, "用户不存在", response["message"])
+			require.Equal(t, "generic invoke failed, please check server logs", response["message"])
 		} else {
 			require.NotContains(t, response, "exceptionClass")
 		}
@@ -79,4 +79,17 @@ func TestGenericInvokeMalformedJSONHasErrorType(t *testing.T) {
 	require.Equal(t, "InvalidArgument", response["code"])
 	require.Equal(t, "validation_error", response["errorType"])
 	require.Equal(t, "request", response["field"])
+}
+
+func TestGenericInvokeEmptyBusinessMessage(t *testing.T) {
+	for _, class := range []string{"java.lang.NullPointerException", ""} {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		writeGenericInvokeError(ctx, &service.GenericInvokeRPCError{ErrorType: "business_exception", ExceptionClass: class})
+		var response map[string]any
+		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+		require.Equal(t, "generic invoke failed, please check server logs", response["message"])
+		require.Equal(t, "", response["exceptionMessage"])
+		require.Equal(t, "business_exception", response["errorType"])
+	}
 }

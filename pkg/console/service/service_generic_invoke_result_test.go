@@ -27,8 +27,11 @@ import (
 	"net"
 	"reflect"
 	"testing"
+	"time"
 
 	dubbohessian "dubbo.apache.org/dubbo-go/v3/protocol/dubbo/hessian2"
+	"github.com/apache/dubbo-go-hessian2/java_sql_time"
+	big "github.com/dubbogo/gost/math/big"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -42,6 +45,8 @@ func TestGenericInvokeResultKind(t *testing.T) {
 		value any
 		kind  string
 	}{
+		{time.Time{}, "generic"}, {[]time.Time{}, "generic"}, {(*time.Time)(nil), "generic"},
+		{java_sql_time.Time{}, "generic"}, {&big.Integer{}, "generic"}, {[]big.Decimal{}, "generic"},
 		{nil, "generic"}, {"hello", "generic"}, {map[string]any{"name": "snap"}, "generic"},
 		{[]any{map[string]any{"name": "snap"}}, "generic"},
 		{&user{Name: "snap"}, "typed"}, {[]user{}, "typed"}, {(*user)(nil), "typed"},
@@ -157,4 +162,40 @@ func TestGenericInvokeOpaqueErrorAfterDeadline(t *testing.T) {
 	require.Equal(t, "timeout", failure.ErrorType)
 	require.ErrorIs(t, err, opaque)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestIDLInvokeStructuredRPCErrors(t *testing.T) {
+	ctx, req := idlFixtureCatalog(t, idlFixtureServer(t, "v1"))
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := InvokeServiceGeneric(&idlContext{testContext: ctx, parent: canceled}, req)
+	var failure *GenericInvokeRPCError
+	require.ErrorAs(t, err, &failure)
+	require.Equal(t, "canceled", failure.ErrorType)
+	require.ErrorIs(t, err, context.Canceled)
+	req.TimeoutMs = -1
+	_, err = InvokeServiceGeneric(ctx, req)
+	require.ErrorAs(t, err, &failure)
+	require.Equal(t, "timeout", failure.ErrorType)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	ctx, req = idlFixtureCatalog(t, idlFixtureServer(t, "none"))
+	_, err = InvokeServiceGeneric(ctx, req)
+	require.ErrorAs(t, err, &failure)
+	require.Equal(t, "rpc_error", failure.ErrorType)
+}
+
+func TestIDLCallErrorPreservesGRPCStatus(t *testing.T) {
+	for _, tc := range []struct {
+		code codes.Code
+		kind string
+	}{
+		{codes.DeadlineExceeded, "timeout"}, {codes.Canceled, "canceled"},
+	} {
+		original := status.Error(tc.code, "provider detail")
+		err := idlCallError(context.Background(), "IDL unary invocation failed", original)
+		var failure *GenericInvokeRPCError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, tc.kind, failure.ErrorType)
+		require.ErrorIs(t, err, original)
+	}
 }
