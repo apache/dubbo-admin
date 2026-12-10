@@ -311,7 +311,7 @@ func (p *jaegerProvider) SearchTraces(ctx context.Context, query TraceSearchQuer
 		return nil, fmt.Errorf("jaeger trace search failed: %s", upstream.Errors[0].Message)
 	}
 	result := summarizeJaegerTraces(upstream.Data, query.Limit)
-	logger.Sugar().Infow("trace search completed", "provider", p.config.Name, "engine", p.config.Type, "service", query.Service, "elapsed_ms", time.Since(startedAt).Milliseconds(), "traces", len(result.Traces), "total", result.Total, "truncated", result.Truncated)
+	logger.Sugar().Infow("trace search completed", "provider", p.config.Name, "engine", p.config.Type, "service", query.Service, "elapsed_ms", time.Since(startedAt).Milliseconds(), "traces", len(result.Traces), "returned", result.Returned, "truncated", result.Truncated)
 	return result, nil
 }
 
@@ -337,9 +337,9 @@ func (p *jaegerProvider) searchByTraceID(ctx context.Context, query TraceSearchQ
 	result := &TraceSearchResult{Traces: []TraceSummary{}, SourceEngine: "jaeger"}
 	if matchesTraceSearch(summary, startMicros, raw, query) {
 		result.Traces = append(result.Traces, summary)
-		result.Total = 1
+		result.Returned = len(result.Traces)
 	}
-	logger.Sugar().Infow("trace search completed", "provider", p.config.Name, "engine", p.config.Type, "service", query.Service, "trace_id", maskedTraceID(query.TraceID), "elapsed_ms", time.Since(startedAt).Milliseconds(), "traces", len(result.Traces), "total", result.Total, "truncated", result.Truncated)
+	logger.Sugar().Infow("trace search completed", "provider", p.config.Name, "engine", p.config.Type, "service", query.Service, "trace_id", maskedTraceID(query.TraceID), "elapsed_ms", time.Since(startedAt).Milliseconds(), "traces", len(result.Traces), "returned", result.Returned, "truncated", result.Truncated)
 	return result, nil
 }
 
@@ -465,11 +465,9 @@ func summarizeJaegerTraces(traces []jaegerTrace, limit int) *TraceSearchResult {
 	// The provider was asked for one trace more than the caller wants, so a
 	// result that reached that limit proves that more traces match than were
 	// returned. Without the extra trace a full result would look complete.
-	total := len(traces)
 	if limit > 0 && len(summaries) > limit {
 		result.Truncated = true
 		summaries = newestJaegerTraceSummaries(summaries, limit)
-		total = limit
 	}
 	if len(summaries) > maxSearchTraceSummaries {
 		summaries = newestJaegerTraceSummaries(summaries, maxSearchTraceSummaries)
@@ -485,7 +483,7 @@ func summarizeJaegerTraces(traces []jaegerTrace, limit int) *TraceSearchResult {
 	for _, item := range summaries {
 		result.Traces = append(result.Traces, item.summary)
 	}
-	result.Total = total
+	result.Returned = len(result.Traces)
 	return result
 }
 

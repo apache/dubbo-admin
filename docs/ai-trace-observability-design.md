@@ -384,7 +384,7 @@ wait(S)    = covered(S)
 | | `StartTime` / `EndTime` | `time.Time`，零值表示不限 |
 | | `Limit` | 限制返回条数，非正值表示 Provider 默认 |
 | | `MinDuration` | `time.Duration`，过滤短于阈值的 trace |
-| `TraceSearchResult` | `traces` / `total` / `truncated` / `sourceEngine` | 搜索结果聚合 |
+| `TraceSearchResult` | `traces` / `returned` / `truncated` / `sourceEngine` | 搜索结果聚合；`returned` 是返回条数，不是命中总数 |
 | `TraceSummary` | `traceId` | trace 标识 |
 | | `rootService` / `rootOperation` | 根 span 的服务名与操作名 |
 | | `startTime` / `durationMicros` | trace 墙钟包络 |

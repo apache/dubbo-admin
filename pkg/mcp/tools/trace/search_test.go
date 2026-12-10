@@ -105,7 +105,7 @@ func TestJaegerProviderSearchTracesBuildsRequest(t *testing.T) {
 	if query.Get("limit") != "18" {
 		t.Fatalf("unexpected limit: %v", query)
 	}
-	if result.Total != 1 || len(result.Traces) != 1 || result.SourceEngine != "jaeger" {
+	if result.Returned != 1 || len(result.Traces) != 1 || result.SourceEngine != "jaeger" {
 		t.Fatalf("unexpected search result: %#v", result)
 	}
 	summary := result.Traces[0]
@@ -142,7 +142,7 @@ func TestJaegerProviderSearchTracesOmitsEmptyParameters(t *testing.T) {
 	if query.Get("service") != "shop-order" {
 		t.Fatalf("unexpected service filter: %v", query)
 	}
-	if result.Total != 0 || len(result.Traces) != 0 || result.Truncated {
+	if result.Returned != 0 || len(result.Traces) != 0 || result.Truncated {
 		t.Fatalf("expected an empty but successful result, got %#v", result)
 	}
 }
@@ -246,8 +246,8 @@ func TestJaegerProviderSearchTracesTruncatesSummaries(t *testing.T) {
 	if len(result.Traces) != maxSearchTraceSummaries {
 		t.Fatalf("unexpected number of summaries: %d", len(result.Traces))
 	}
-	if result.Total != maxSearchTraceSummaries+5 {
-		t.Fatalf("expected the backend total to be preserved, got %d", result.Total)
+	if result.Returned != maxSearchTraceSummaries {
+		t.Fatalf("expected returned to equal the summaries kept, got %d", result.Returned)
 	}
 }
 
@@ -431,7 +431,7 @@ func TestSearchTracesToolResultIsSerializable(t *testing.T) {
 	if err := json.Unmarshal([]byte(result.Content[0].Text), &payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload.Total != 1 || len(payload.Traces) != 1 {
+	if payload.Returned != 1 || len(payload.Traces) != 1 {
 		t.Fatalf("unexpected payload: %#v", payload)
 	}
 	if payload.Traces[0].TraceID != testSearchTraceID {
@@ -477,8 +477,8 @@ func TestJaegerProviderSearchTracesReportsTruncationAtTheBackendLimit(t *testing
 	if result.Truncated {
 		t.Fatal("did not expect the result to be truncated")
 	}
-	if len(result.Traces) != available || result.Total != available {
-		t.Fatalf("unexpected result: %d traces, total %d", len(result.Traces), result.Total)
+	if len(result.Traces) != available || result.Returned != available {
+		t.Fatalf("unexpected result: %d traces, returned %d", len(result.Traces), result.Returned)
 	}
 
 	// The backend reached the requested limit, so more traces match than were
@@ -490,7 +490,36 @@ func TestJaegerProviderSearchTracesReportsTruncationAtTheBackendLimit(t *testing
 	if !result.Truncated {
 		t.Fatal("expected the result to be marked as truncated")
 	}
-	if len(result.Traces) != 20 || result.Total != 20 {
-		t.Fatalf("unexpected result: %d traces, total %d", len(result.Traces), result.Total)
+	if len(result.Traces) != 20 || result.Returned != 20 {
+		t.Fatalf("unexpected result: %d traces, returned %d", len(result.Traces), result.Returned)
+	}
+}
+
+// TestTraceSearchResultPayloadUsesReturnedCount pins the wire shape: an agent
+// reading the payload must not mistake the number of summaries for the number
+// of matching traces. `returned` is the count it can see; `truncated` says
+// whether more may exist.
+func TestTraceSearchResultPayloadUsesReturnedCount(t *testing.T) {
+	result := TraceSearchResult{
+		Traces:    []TraceSummary{{TraceID: "trace-1"}},
+		Returned:  1,
+		Truncated: true,
+	}
+	payload, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(payload, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := decoded["total"]; ok {
+		t.Fatalf("payload still exposes a misleading total: %s", payload)
+	}
+	if got, ok := decoded["returned"].(float64); !ok || got != 1 {
+		t.Fatalf("returned = %v, want 1: %s", decoded["returned"], payload)
+	}
+	if decoded["truncated"] != true {
+		t.Fatalf("truncated = %v, want true: %s", decoded["truncated"], payload)
 	}
 }

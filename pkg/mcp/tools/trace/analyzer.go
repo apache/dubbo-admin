@@ -261,13 +261,13 @@ func computeSelfTimes(nodes []*analysisSpan, analysis *TraceAnalysis) {
 			// account for the same time a second time.
 			node.selfMicros = 0
 			node.waitMicros = 0
-			analysis.Truncated = true
+			analysis.TimeAxisUnreliable = true
 			continue
 		}
 		intervals := make([]timelineInterval, 0, len(node.children))
 		for _, child := range node.children {
 			if !child.timeValid {
-				analysis.Truncated = true
+				analysis.TimeAxisUnreliable = true
 				continue
 			}
 			if !isBlockingRelation(child.span.ParentRelation) {
@@ -684,8 +684,8 @@ func buildErrorSpans(nodes []*analysisSpan, analysis *TraceAnalysis, spansTrunca
 //   - error.message is only the last resort because it is not an OpenTelemetry
 //     standard attribute: the registry only defines error.type, and the stable
 //     attribute for the exception text is exception.message. error.message is a
-//     habit of the Java ecosystem and of some collectors, so it is used only when
-//     no typed error is available, and it then degrades into the error type.
+//     habit of the Java ecosystem and of some collectors, so it fills
+//     ErrorMessage when no exception text is available; it never becomes the type.
 func errorDetails(span *Span) (string, string) {
 	errorType := ""
 	if value, ok := lookupAttributeOK(span.Attributes, errorTypeAttribute); ok {
@@ -701,12 +701,10 @@ func errorDetails(span *Span) (string, string) {
 			errorMessage = strings.TrimSpace(value)
 		}
 	}
-	if errorType == "" && errorMessage != "" {
-		// Degraded classification: without a typed error the message is the only
-		// signal left, so it degrades into the error type.
-		errorType = errorMessage
-	}
 	if errorType == "" {
+		// The message is not a type: copying it here produced one "type" per
+		// request (ports, trace fragments, durations) and grouped one fault into
+		// dozens. Keep the type stable and leave the detail in ErrorMessage.
 		errorType = "unknown"
 	}
 	return truncateRunes(errorType, maxErrorTypeChars), truncateRunes(errorMessage, maxErrorMessageChars)

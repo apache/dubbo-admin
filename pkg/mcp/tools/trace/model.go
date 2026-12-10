@@ -94,10 +94,13 @@ type TraceSummary struct {
 
 // TraceSearchResult aggregates the outcome of a trace search.
 type TraceSearchResult struct {
-	Traces       []TraceSummary `json:"traces"`
-	Total        int            `json:"total"`
-	Truncated    bool           `json:"truncated"`
-	SourceEngine string         `json:"sourceEngine"`
+	Traces []TraceSummary `json:"traces"`
+	// Returned is the number of summaries in Traces. It is not the number of
+	// matching traces: the provider may hold more, and Truncated reports that.
+	// A field named "total" made an agent read 20 returned traces as 20 matches.
+	Returned     int    `json:"returned"`
+	Truncated    bool   `json:"truncated"`
+	SourceEngine string `json:"sourceEngine"`
 }
 
 // CriticalPathEntry is one hop of the latency-determining root-to-leaf chain.
@@ -222,6 +225,11 @@ type TraceAnalysis struct {
 	Dependencies     []DependencyEdge    `json:"dependencies,omitempty"`
 	GenAI            *GenAISummary       `json:"genai,omitempty"`
 	Truncated        bool                `json:"truncated"`
+	// TimeAxisUnreliable reports that at least one span had an unparseable
+	// start time. Its self/wait time is omitted, so the timeline-derived fields
+	// must not be trusted. This is deliberately separate from Truncated, which
+	// only means that data was cut by a budget.
+	TimeAxisUnreliable bool `json:"timeAxisUnreliable,omitempty"`
 	// SpansTruncated reports that the span list the analysis was built from was
 	// clipped. The parent/child relations can then be incomplete, so the analyzer
 	// does not name a root cause: the failed spans stay candidates instead.

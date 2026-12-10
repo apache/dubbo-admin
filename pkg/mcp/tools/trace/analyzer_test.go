@@ -418,8 +418,8 @@ func TestBuildTraceAnalysisPrefersGenAIExceptionEventOverStandardExceptionEvent(
 }
 
 func TestBuildTraceAnalysisFallsBackToErrorMessageAttribute(t *testing.T) {
-	// error.message is the only signal left, so it provides the message and
-	// degrades into the error type as well.
+	// error.message fills the message; it must not become the type, or every
+	// request with a different message becomes a new high-cardinality type.
 	trace := &Trace{
 		TraceID: testTraceID,
 		Spans:   []Span{spanAt(0, "01", "", "payment-service", "charge", 50000)},
@@ -431,8 +431,8 @@ func TestBuildTraceAnalysisFallsBackToErrorMessageAttribute(t *testing.T) {
 	if analysis.ErrorSpans[0].ErrorMessage != "payment gateway timeout" {
 		t.Fatalf("unexpected error message: %#v", analysis.ErrorSpans[0])
 	}
-	if analysis.ErrorSpans[0].ErrorType != "payment gateway timeout" {
-		t.Fatalf("expected the message to degrade into the error type: %#v", analysis.ErrorSpans[0])
+	if analysis.ErrorSpans[0].ErrorType != "unknown" {
+		t.Fatalf("expected a stable error type, got %#v", analysis.ErrorSpans[0])
 	}
 }
 
@@ -509,8 +509,11 @@ func TestBuildTraceAnalysisSurvivesMalformedStartTime(t *testing.T) {
 	if analysis.SpanCount != 2 {
 		t.Fatalf("unexpected span count: %d", analysis.SpanCount)
 	}
-	if !analysis.Truncated {
-		t.Fatal("expected the analysis to be marked as truncated")
+	if !analysis.TimeAxisUnreliable {
+		t.Fatal("expected the analysis to report an unreliable time axis")
+	}
+	if analysis.Truncated {
+		t.Fatal("an unparsable timestamp is not a data-budget truncation")
 	}
 }
 
@@ -722,8 +725,11 @@ func TestBuildTraceAnalysisSkipsSelfTimeForUnparsableStartTime(t *testing.T) {
 		},
 	}
 	analysis := BuildTraceAnalysis(trace)
-	if !analysis.Truncated {
-		t.Fatal("expected the analysis to be marked as truncated")
+	if !analysis.TimeAxisUnreliable {
+		t.Fatal("expected the analysis to report an unreliable time axis")
+	}
+	if analysis.Truncated {
+		t.Fatal("an unparsable timestamp is not a data-budget truncation")
 	}
 	// The span without a timestamp must not claim a time of its own, otherwise
 	// the parent would account for the same 50ms a second time.

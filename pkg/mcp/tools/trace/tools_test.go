@@ -89,7 +89,7 @@ func TestSearchTracesToolReturnsSummaries(t *testing.T) {
 	if err := json.Unmarshal([]byte(result.Content[0].Text), &payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload.Total != 1 || len(payload.Traces) != 1 {
+	if payload.Returned != 1 || len(payload.Traces) != 1 {
 		t.Fatalf("unexpected payload: %#v", payload)
 	}
 	if payload.Traces[0].TraceID != testSearchTraceID || !payload.Traces[0].HasError {
@@ -159,7 +159,7 @@ func TestSearchTracesToolReturnsEmptyResultWithoutError(t *testing.T) {
 	if err := json.Unmarshal([]byte(result.Content[0].Text), &payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload.Total != 0 || len(payload.Traces) != 0 {
+	if payload.Returned != 0 || len(payload.Traces) != 0 {
 		t.Fatalf("unexpected payload: %#v", payload)
 	}
 }

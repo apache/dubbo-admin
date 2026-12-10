@@ -95,7 +95,7 @@ func TestSearchByTraceIDResolvesTheTraceWithoutForwardingTheIdentifier(t *testin
 	if captured.URL.Query().Get("traceID") != "" {
 		t.Fatalf("the identifier must not be forwarded to the search API: %v", captured.URL.Query())
 	}
-	if len(result.Traces) != 1 || result.Total != 1 {
+	if len(result.Traces) != 1 || result.Returned != 1 {
 		t.Fatalf("unexpected search result: %#v", result)
 	}
 }
@@ -118,7 +118,7 @@ func TestSearchByTraceIDAppliesTheFiltersLocally(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Traces) != 0 || result.Total != 0 {
+	if len(result.Traces) != 0 || result.Returned != 0 {
 		t.Fatalf("expected the filter to exclude the trace: %#v", result)
 	}
 }
@@ -417,7 +417,7 @@ func TestSearchByTraceIDWorksWithoutService(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Traces) != 1 || result.Total != 1 {
+	if len(result.Traces) != 1 || result.Returned != 1 {
 		t.Fatalf("unexpected search result: %#v", result)
 	}
 }
