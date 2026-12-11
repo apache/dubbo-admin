@@ -18,10 +18,12 @@
 package skill
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -96,5 +98,25 @@ func TestSpecValidateRejectsARelativeUserPath(t *testing.T) {
 	err := spec.Validate()
 	if err == nil {
 		t.Fatal("Validate() accepted a relative user path")
+	}
+}
+
+func TestSpecValidateRejectsAMalformedPrivateCIDR(t *testing.T) {
+	spec := Spec{AllowedPrivateCIDRs: []string{"10.96.0.0/33"}}
+	err := spec.Validate()
+	if err == nil || !strings.Contains(err.Error(), "not a CIDR") {
+		t.Fatalf("Validate() error = %v, want a CIDR error", err)
+	}
+}
+
+func TestSpecContentPolicyParsesTheAllowlist(t *testing.T) {
+	spec := Spec{AllowedPrivateCIDRs: []string{"10.96.0.0/12", "not-a-cidr"}}
+	policy := spec.contentPolicy()
+	if len(policy.AllowedPrivateCIDRs) != 1 {
+		t.Fatalf("contentPolicy() = %+v, want only the valid network", policy)
+	}
+	ip := net.ParseIP("10.96.0.10")
+	if ip == nil || !policy.AllowedPrivateCIDRs[0].Contains(ip) {
+		t.Fatalf("contentPolicy() = %+v, want 10.96.0.10 allowed", policy)
 	}
 }

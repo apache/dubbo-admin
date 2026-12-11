@@ -19,6 +19,7 @@ package skill
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -67,6 +68,11 @@ type Spec struct {
 	// The environment variable named by SkillsDirsEnv overrides them; when
 	// neither is set, DefaultUserSkillsDir under the home directory is used.
 	UserPaths []string `yaml:"user_paths,omitempty"`
+	// AllowedPrivateCIDRs lists private IPv4 ranges the skills may mention,
+	// for example the service CIDR of a Kubernetes cluster (10.96.0.0/12).
+	// An address inside one of these ranges is not a sensitive-content
+	// finding. The allowlist applies to every source.
+	AllowedPrivateCIDRs []string `yaml:"allowed_private_cidrs,omitempty"`
 	// CatalogMode selects how the catalog reaches the agent.
 	CatalogMode string `yaml:"catalog_mode,omitempty"`
 	// InlineThreshold is the catalog size at which the automatic mode stops
@@ -123,7 +129,31 @@ func (s *Spec) Validate() error {
 			return fmt.Errorf("skill path %q must be absolute", path)
 		}
 	}
+	for _, raw := range s.AllowedPrivateCIDRs {
+		if strings.TrimSpace(raw) == "" {
+			return fmt.Errorf("allowed_private_cidrs must not contain blank entries")
+		}
+		if _, _, err := net.ParseCIDR(strings.TrimSpace(raw)); err != nil {
+			return fmt.Errorf("allowed_private_cidrs entry %q is not a CIDR: %w", raw, err)
+		}
+	}
 	return nil
+}
+
+// contentPolicy builds the sensitive-content policy from the configuration.
+// Spec.Validate rejects malformed CIDRs; this method stays quiet about them so
+// that a component initialized without validation does not fail on config
+// parsing.
+func (s *Spec) contentPolicy() ContentPolicy {
+	networks := make([]*net.IPNet, 0, len(s.AllowedPrivateCIDRs))
+	for _, raw := range s.AllowedPrivateCIDRs {
+		_, network, err := net.ParseCIDR(strings.TrimSpace(raw))
+		if err != nil {
+			continue
+		}
+		networks = append(networks, network)
+	}
+	return ContentPolicy{AllowedPrivateCIDRs: networks}
 }
 
 // userPaths resolves the user-level skill directories. An explicit environment

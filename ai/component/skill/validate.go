@@ -52,7 +52,7 @@ func referencedFiles(body string) []string {
 // not carry credentials, private keys or environment-specific identifiers:
 // all of them can enter the model context. A failure names the file and the
 // problem so that the operator can fix the asset.
-func validateSkill(fsys fs.FS, dir string, skill Skill) error {
+func validateSkill(fsys fs.FS, dir string, skill Skill, policy ContentPolicy) error {
 	for _, ref := range referencedFiles(skill.Body) {
 		clean, err := safeReferencePath(ref)
 		if err != nil {
@@ -66,13 +66,13 @@ func validateSkill(fsys fs.FS, dir string, skill Skill) error {
 			return fmt.Errorf("%s references %q, which is a directory, not a file", SkillFileName, ref)
 		}
 	}
-	if kinds := ValidateSkillContent(skill.Description); len(kinds) > 0 {
+	if kinds := ValidateSkillContent(skill.Description, policy); len(kinds) > 0 {
 		return fmt.Errorf("%s description carries sensitive content: %s", SkillFileName, strings.Join(kinds, ", "))
 	}
-	if kinds := ValidateSkillContent(skill.Body); len(kinds) > 0 {
+	if kinds := ValidateSkillContent(skill.Body, policy); len(kinds) > 0 {
 		return fmt.Errorf("%s body carries sensitive content: %s", SkillFileName, strings.Join(kinds, ", "))
 	}
-	return validateReferenceFiles(fsys, dir)
+	return validateReferenceFiles(fsys, dir, policy)
 }
 
 // validateReferenceFiles applies the sensitive-content detector to every file
@@ -80,7 +80,7 @@ func validateSkill(fsys fs.FS, dir string, skill Skill) error {
 // the skill directory, not only the ones the body names, so all of them are
 // checked. Files with other extensions are skipped because the tool refuses
 // them.
-func validateReferenceFiles(fsys fs.FS, dir string) error {
+func validateReferenceFiles(fsys fs.FS, dir string, policy ContentPolicy) error {
 	return fs.WalkDir(fsys, dir, func(p string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -95,7 +95,7 @@ func validateReferenceFiles(fsys fs.FS, dir string) error {
 		if err != nil {
 			return fmt.Errorf("reference file %q: %w", p, err)
 		}
-		if kinds := ValidateSkillContent(string(data)); len(kinds) > 0 {
+		if kinds := ValidateSkillContent(string(data), policy); len(kinds) > 0 {
 			return fmt.Errorf("reference file %q carries sensitive content: %s", p, strings.Join(kinds, ", "))
 		}
 		return nil

@@ -21,6 +21,7 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -51,6 +52,7 @@ type EmbeddedSource struct {
 	fsys     fs.FS
 	root     string
 	priority int
+	policy   ContentPolicy
 }
 
 // NewEmbeddedSource returns the source of the built-in skills.
@@ -84,7 +86,7 @@ func (s *EmbeddedSource) Discover() ([]Skill, error) {
 		}
 		parsed.Dir = path.Dir(p)
 		parsed.Source = SourceBuiltin
-		if validateErr := validateSkill(s.fsys, parsed.Dir, parsed); validateErr != nil {
+		if validateErr := validateSkill(s.fsys, parsed.Dir, parsed, s.policy); validateErr != nil {
 			return fmt.Errorf("builtin skill %s: %w", path.Dir(p), validateErr)
 		}
 		skills = append(skills, parsed)
@@ -101,6 +103,8 @@ type DirSource struct {
 	root     string
 	source   string
 	priority int
+	logger   *slog.Logger
+	policy   ContentPolicy
 }
 
 // NewDirSource returns a source that scans root. The source identifier is one
@@ -119,10 +123,15 @@ func (s *DirSource) Priority() int { return s.priority }
 func (s *DirSource) Root() string { return s.root }
 
 // Discover scans the root for skill directories. A directory without a
-// SKILL.md is not a skill and is ignored. A SKILL.md that cannot be read or
-// parsed, or that fails the startup validation, fails the scan: skill assets
-// are troubleshooting knowledge, and a half-loaded catalog is harder to
-// diagnose than a failed startup. The error names the skill and the file.
+// SKILL.md is not a skill and is ignored.
+//
+// The enterprise, customer and built-in assets are curated knowledge shipped
+// to every deployment, so a SKILL.md that cannot be read or parsed, or that
+// fails the startup validation, fails the scan: a half-loaded catalog is
+// harder to diagnose than a failed startup. The user-level directory is
+// different: it belongs to whoever runs the process, and a false positive in
+// its prose must not keep the whole AI component from starting. A user-level
+// skill that fails validation is logged at ERROR and skipped.
 func (s *DirSource) Discover() ([]Skill, error) {
 	entries, err := os.ReadDir(s.root)
 	if err != nil {
@@ -142,12 +151,26 @@ func (s *DirSource) Discover() ([]Skill, error) {
 		}
 		parsed, err := s.discoverSkill(name)
 		if err != nil {
+			if s.source == SourceUser {
+				s.loggerOrDefault().Error("Skipping a user-level skill that failed validation",
+					"skill", name, "root", s.root, "error", err)
+				continue
+			}
 			return nil, fmt.Errorf("skill %q in %s: %w", name, s.root, err)
 		}
 		skills = append(skills, parsed)
 	}
 	sort.Slice(skills, func(i, j int) bool { return skills[i].Name < skills[j].Name })
 	return skills, nil
+}
+
+// loggerOrDefault returns the logger of the source, or the process logger when
+// the source was built without one.
+func (s *DirSource) loggerOrDefault() *slog.Logger {
+	if s.logger != nil {
+		return s.logger
+	}
+	return slog.Default()
 }
 
 // discoverSkill reads and validates one skill. The files are read through an
@@ -174,7 +197,7 @@ func (s *DirSource) discoverSkill(name string) (Skill, error) {
 	if err := ValidateSkillName(parsed.Name, name); err != nil {
 		return Skill{}, err
 	}
-	if err := validateSkill(fsys, ".", parsed); err != nil {
+	if err := validateSkill(fsys, ".", parsed, s.policy); err != nil {
 		return Skill{}, err
 	}
 	parsed.Source = s.source

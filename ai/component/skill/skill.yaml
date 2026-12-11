@@ -39,6 +39,14 @@ spec:
   # not exist is an empty source, not an error.
   # user_paths:
   #   - /home/ops/.dubbo-admin/skills
+  # Private IPv4 ranges the skills may mention, for example the service CIDR
+  # of the Kubernetes cluster. An address inside one of these ranges is not a
+  # sensitive-content finding. The allowlist applies to every source.
+  # allowed_private_cidrs:
+  #   - 10.96.0.0/12
+  # A skill whose content fails validation is fatal for the built-in,
+  # enterprise and customer sources; a user-level skill that fails validation
+  # is logged at ERROR and skipped.
   # auto keeps the catalog in the prompt while it is small and switches to the
   # retrieval tool once it grows.
   catalog_mode: auto

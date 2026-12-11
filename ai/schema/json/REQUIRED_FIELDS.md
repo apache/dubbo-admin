@@ -146,7 +146,8 @@ This document defines required-field policy for configuration schemas.
 | `spec.builtin` | no | Default: `true`; serves the skills carried by the binary. |
 | `spec.enterprise_paths` | no | Default: `[]`; absolute paths of the customer architecture manual, earlier paths win over later ones. |
 | `spec.customer_paths` | no | Default: `[]`; absolute paths of the skills the deployment accumulated, earlier paths win over later ones. |
-| `spec.user_paths` | no | Default: `[]`; absolute paths of user-level skills, earlier paths win over later ones. `DUBBO_ADMIN_SKILLS_DIRS` (OS path-list separated) overrides this; when neither is set, `~/.dubbo-admin/skills` is scanned. Missing directories are empty sources. |
+| `spec.user_paths` | no | Default: `[]`; absolute paths of user-level skills, earlier paths win over later ones. `DUBBO_ADMIN_SKILLS_DIRS` (OS path-list separated) overrides this; when neither is set, `~/.dubbo-admin/skills` is scanned. Missing directories are empty sources. A user-level skill that fails validation is logged at ERROR and skipped. |
+| `spec.allowed_private_cidrs` | no | Default: `[]`; private IPv4 ranges (CIDR notation) that skills may mention without a sensitive-content finding, for example `10.96.0.0/12`. Applies to every source. |
 | `spec.catalog_mode` | no | Default: `auto`; supported values: `auto`, `inline`, `search`. |
 | `spec.inline_threshold` | no | Default: `20`, integer `>= 0`; the catalog size at which `auto` stops inlining. |
 | `spec.search_top_k` | no | Default: `5`, integer `>= 0`; the number of candidates the retrieval returns. |

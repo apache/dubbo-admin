@@ -51,6 +51,15 @@
             "pattern": "/.*"
           }
         },
+        "allowed_private_cidrs": {
+          "type": "array",
+          "default": [],
+          "description": "Private IPv4 ranges skills may mention without failing sensitive-content validation.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
         "catalog_mode": {
           "type": "string",
           "enum": [

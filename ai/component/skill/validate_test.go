@@ -18,6 +18,8 @@
 package skill
 
 import (
+	"bytes"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -126,6 +128,44 @@ func TestCatalogRefreshRejectsASensitiveUnreferencedFile(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "notes/extra.txt") ||
 		!strings.Contains(err.Error(), "credential assignment") {
 		t.Fatalf("Refresh() error = %v, want the unreferenced file rejection", err)
+	}
+}
+
+func TestCatalogSkipsAnInvalidUserSkill(t *testing.T) {
+	root := t.TempDir()
+	writeSkillDir(t, root, "leaky-user", "Use when the user skill leaks.", "Set password: hunter2 before retrying.")
+	writeSkillDir(t, root, "clean-user", "Use when the user skill is clean.", "body")
+
+	var logs bytes.Buffer
+	source := NewDirSource(root, SourceUser, 0)
+	source.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	catalog := NewCatalog(source)
+	if err := catalog.Refresh(); err != nil {
+		t.Fatalf("Refresh() error = %v, want the user skill skipped", err)
+	}
+	if _, ok := catalog.Get("leaky-user"); ok {
+		t.Fatal("the invalid user-level skill entered the catalog")
+	}
+	if _, ok := catalog.Get("clean-user"); !ok {
+		t.Fatal("the clean user-level skill is missing from the catalog")
+	}
+	if got := logs.String(); !strings.Contains(got, "Skipping a user-level skill") || !strings.Contains(got, "leaky-user") {
+		t.Fatalf("the skip was not logged at ERROR with the skill name: %q", got)
+	}
+}
+
+func TestCatalogFailsOnAnInvalidCuratedSkill(t *testing.T) {
+	for _, source := range []string{SourceEnterprise, SourceCustomer} {
+		t.Run(source, func(t *testing.T) {
+			root := t.TempDir()
+			writeSkillDir(t, root, "leaky", "Use when the curated skill leaks.", "Set password: hunter2 before retrying.")
+
+			catalog := NewCatalog(NewDirSource(root, source, 0))
+			err := catalog.Refresh()
+			if err == nil || !strings.Contains(err.Error(), "sensitive content") {
+				t.Fatalf("Refresh() error = %v, want the invalid curated skill to fail the scan", err)
+			}
+		})
 	}
 }
 

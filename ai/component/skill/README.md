@@ -33,8 +33,8 @@ Skill component initialized skills=3 sources=enterprise=/opt/dubbo-admin/ai/ente
 
 ## Startup validation
 
-Every discovered skill is validated when the component initializes. `Init`
-fails and names the skill, the file and the problem when:
+Every discovered skill is validated when the component initializes. The check
+names the skill, the file and the problem when:
 
 - `SKILL.md` cannot be read or parsed, or the frontmatter lacks `name` or
   `description`;
@@ -43,11 +43,28 @@ fails and names the skill, the file and the problem when:
   `` `references/network.md` ``;
 - a reference path escapes the skill directory or is not a `.md` / `.txt` file
   (the same rule `read_skill_file` enforces);
-- the body carries sensitive content: a credential assignment, a PEM private
-  key, URL userinfo, or a private-range IPv4 address.
+- the description, the body, or any `.md` / `.txt` file under the skill
+  directory carries sensitive content: a credential assignment, a PEM private
+  key, URL userinfo, or a private-range IPv4 address. The description and the
+  reference contents are checked because they also enter the model context.
 
-A skill is troubleshooting knowledge shipped to every deployment, so a broken
-or leaky asset is a startup failure rather than a silently skipped entry.
+Reference files are read through `os.Root` rooted at the skill directory, so a
+symbolic link that points outside the directory cannot be used to read another
+file, and reads are capped at 256 KiB before the content is buffered.
+
+The credential check is heuristic and must not turn ordinary documentation
+into a startup failure. It ignores values that are visibly placeholders
+(`<token>`, `${TOKEN}`, `xxx`, `***`, `REDACTED`, `changeme`, …) and non-ASCII
+prose, so `password: <injected by the secret manager>` and a translated
+explanation of where a secret comes from are accepted. A legitimate
+private-network example, such as `kube-dns` at `10.96.0.10`, is accepted when
+its range is listed in `allowed_private_cidrs`.
+
+A built-in, enterprise or customer skill is curated knowledge shipped to every
+deployment, so a broken or leaky asset fails `Init`. The user-level directory
+is different: a user-level skill that fails validation is logged at ERROR with
+the skill name and the reason, and is skipped, so a false positive in a
+personal skill cannot keep the whole AI component from starting.
 
 ## Configuration
 
@@ -62,13 +79,15 @@ spec:
     - /etc/dubbo-admin/ai/skills
   user_paths:
     - /home/ops/.dubbo-admin/skills
+  allowed_private_cidrs:
+    - 10.96.0.0/12
   builtin: true
   catalog_mode: auto
 ```
 
-`catalog_mode` is `auto` (inline while the catalog is under `inline_threshold`
-= 20, search-only above it), `inline` or `search`. `search_top_k` defaults to
-5.
+`allowed_private_cidrs` is optional and applies to every source. `catalog_mode`
+is `auto` (inline while the catalog is under `inline_threshold` = 20,
+search-only above it), `inline` or `search`. `search_top_k` defaults to 5.
 
 ## Scope
 

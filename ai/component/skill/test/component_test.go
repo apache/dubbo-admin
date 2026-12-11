@@ -30,11 +30,17 @@ import (
 // writeSkill creates a skill directory with the given name and description.
 func writeSkill(t *testing.T, root, name, description string) {
 	t.Helper()
+	writeSkillWithBody(t, root, name, description, "body")
+}
+
+// writeSkillWithBody creates a skill directory with the given body.
+func writeSkillWithBody(t *testing.T, root, name, description, body string) {
+	t.Helper()
 	dir := filepath.Join(root, name)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		t.Fatalf("create skill directory: %v", err)
 	}
-	content := "---\nname: " + name + "\ndescription: " + description + "\n---\n\nbody\n"
+	content := "---\nname: " + name + "\ndescription: " + description + "\n---\n\n" + body + "\n"
 	if err := os.WriteFile(filepath.Join(dir, compSkill.SkillFileName), []byte(content), 0o600); err != nil {
 		t.Fatalf("write skill file: %v", err)
 	}
@@ -159,6 +165,52 @@ func TestSkillComponentDiscoversTheEnvironmentSkillsDirectory(t *testing.T) {
 	}
 	if _, ok := catalog.Get("configured-skill"); ok {
 		t.Fatalf("the configured user path was scanned although the environment variable was set: %+v", catalog.List())
+	}
+}
+
+func TestSkillComponentInitSkipsAnInvalidUserSkill(t *testing.T) {
+	t.Setenv(compSkill.SkillsDirsEnv, "")
+	root := t.TempDir()
+	writeSkill(t, root, "clean-user", "Use when the user skill is clean.")
+	writeSkillWithBody(t, root, "leaky-user", "Use when the user skill leaks.", "Set password: hunter2 before retrying.")
+
+	spec := compSkill.Spec{UserPaths: []string{root}}
+	spec.ApplyDefaults()
+	component := compSkill.NewComponent(spec)
+	if err := component.Init(runtime.NewRuntime()); err != nil {
+		t.Fatalf("Init() error = %v, want the invalid user skill skipped", err)
+	}
+	catalog := component.GetCatalog()
+	if catalog == nil {
+		t.Fatal("GetCatalog() returned nil")
+	}
+	if _, ok := catalog.Get("leaky-user"); ok {
+		t.Fatalf("the invalid user-level skill entered the catalog: %+v", catalog.List())
+	}
+	if _, ok := catalog.Get("clean-user"); !ok {
+		t.Fatalf("the clean user-level skill is missing: %+v", catalog.List())
+	}
+}
+
+func TestSkillComponentAllowsConfiguredPrivateNetworks(t *testing.T) {
+	root := t.TempDir()
+	writeSkillWithBody(t, root, "kube-dns", "Use when CoreDNS resolution fails.", "kube-dns listens on 10.96.0.10.")
+
+	spec := compSkill.Spec{
+		CustomerPaths:       []string{root},
+		AllowedPrivateCIDRs: []string{"10.96.0.0/12"},
+	}
+	spec.ApplyDefaults()
+	if err := spec.Validate(); err != nil {
+		t.Fatalf("Validate() error: %v", err)
+	}
+	component := compSkill.NewComponent(spec)
+	if err := component.Init(runtime.NewRuntime()); err != nil {
+		t.Fatalf("Init() error: %v", err)
+	}
+	catalog := component.GetCatalog()
+	if _, ok := catalog.Get("kube-dns"); !ok {
+		t.Fatalf("the skill with an allowlisted address is missing: %+v", catalog.List())
 	}
 }
 
