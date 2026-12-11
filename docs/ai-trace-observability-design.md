@@ -259,7 +259,7 @@ wait(S)    = covered(S)
 
 `SlowSpan` 则按 **self time 降序**取前 N（默认 10），并用 `onCriticalPath` 标记该 span 是否落在关键路径上。self time 排名与 critical path 互补：前者回答「谁自己最慢」，后者回答「请求是怎么被拖长的」。
 
-> 注：`ServiceLatency.SharePercent` 的语义是「该服务的 span duration 之和占 trace 墙钟时长的比例」，分母是墙钟、分子是各 span 时长之和，因此在并发场景下可能超过 100%。这是刻意的「工作量占比」语义而非「时间占比」，调用方需要按此理解，不能把它当成互斥的时间切片。
+> 注：`ServiceLatency.SharePercent` 的语义是「该服务各 span 的 **self time 之和**占 trace 墙钟时长的比例」，分子是独占耗时（扣除阻塞子 span 覆盖的时间），因此嵌套 span 不会被重复计入。`TotalMicros` 仍保留「工作量」语义（各 span duration 之和），用于观察服务承载的调用量。并发分支（包括同一服务的并发 span）各自消耗 self time，所以单个服务的占比仍可能超过 100%；这是刻意的「独占耗时占比」而非互斥时间切片，调用方不能把它当成时间分区。
 
 ### 5.4 错误归因与根因检测
 
@@ -403,8 +403,9 @@ wait(S)    = covered(S)
 | `CriticalPathEntry` | `spanId` / `serviceName` / `operationName` / `startTime` / `durationMicros` | 关键路径一跳 |
 | | `selfMicros` / `waitMicros` | self time 与等待子 span 的时间 |
 | `ServiceLatency` | `serviceName` / `spanCount` / `errorSpanCount` | 服务的 span 规模 |
-| | `totalMicros` / `maxMicros` / `avgMicros` | 服务的耗时统计 |
-| | `sharePercent` | 占 trace 墙钟时长的比例（可为 > 100，见 5.3.3） |
+| | `totalMicros` / `maxMicros` / `avgMicros` | 工作量统计：span 完整 duration 之和 / 最大值 / 均值，嵌套 span 会重复计入祖先已覆盖的时间 |
+| | `selfMicros` | 独占耗时之和：span duration 扣除阻塞子 span 覆盖部分，嵌套 span 不重复计入 |
+| | `sharePercent` | 服务 self time 之和占 trace 墙钟时长的比例（可为 > 100，见 5.3.3） |
 | `SlowSpan` | `spanId` / `serviceName` / `operationName` / `durationMicros` | 慢 span 标识 |
 | | `sharePercent` / `onCriticalPath` | 占比与是否在关键路径上 |
 | `ErrorSpan` | `spanId` / `serviceName` / `operationName` | 错误 span 标识 |
@@ -498,7 +499,7 @@ wait(S)    = covered(S)
 | 文件 | 覆盖点 |
 | -- | -- |
 | `pkg/mcp/tools/trace/search_test.go` | `tags` 字符串解析（`k=v,k2=v2`、空串、缺 `=`、重复键、含空格）；`startTime`/`endTime` 的 RFC3339 解析与非法值；`minDurationMs` → `MinDuration` 换算；`limit` 默认值与上限裁剪；`traceId` 格式校验；provider 未配置 / 指定 provider 不存在；空结果返回 `total=0` 且 `isError=false`；`traceKind` 判定（含含 `gen_ai.*` 与不含两种用例）；`truncated` 标记 |
-| `pkg/mcp/tools/trace/analyzer_test.go` | span 树构建（正常父子、孤儿 span、`ParentSpanID` 悬空）；**self time**：单子 span、两个**重叠**并发子 span（验证并集而非求和）、三层嵌套、子 span 越界、负值归零；**critical path**：多分支取 `end` 最大者、多根取 `end` 最大根、叶子终止；`serviceBreakdown` 的 `totalMicros`/`maxMicros`/`avgMicros`/`sharePercent`；`slowSpans` 按 self time 排序与 `onCriticalPath` 标记；**错误归因**：`error.type` 优先、`exception.type` 次之、`error.message` 兜底、全缺失时为 `unknown`；**根因检测**：最深层失败 `rootCause=true`、传播型错误 `rootCause=false`；**依赖边**：去重、`spanCount`/`totalMicros`/`errorCount` 聚合、按 `totalMicros` 排序；`truncated` 传播；时间解析失败时降级不 panic |
+| `pkg/mcp/tools/trace/analyzer_test.go` | span 树构建（正常父子、孤儿 span、`ParentSpanID` 悬空）；**self time**：单子 span、两个**重叠**并发子 span（验证并集而非求和）、三层嵌套、子 span 越界、负值归零；**critical path**：多分支取 `end` 最大者、多根取 `end` 最大根、叶子终止；`serviceBreakdown` 的 `selfMicros`/`totalMicros`/`maxMicros`/`avgMicros`/`sharePercent`（嵌套 span 不重复计入 self time）；`slowSpans` 按 self time 排序与 `onCriticalPath` 标记；**错误归因**：`error.type` 优先、`exception.type` 次之、`error.message` 兜底、全缺失时为 `unknown`；**根因检测**：最深层失败 `rootCause=true`、传播型错误 `rootCause=false`；**依赖边**：去重、`spanCount`/`totalMicros`/`errorCount` 聚合、按 `totalMicros` 排序；`truncated` 传播；时间解析失败时降级不 panic |
 | `pkg/mcp/tools/trace/genai_test.go` | `gen_ai.operation.name` 到模型调用/工具调用/Agent 的分类；`gen_ai.provider.name`/`gen_ai.request.model`/`gen_ai.response.model` 提取；`gen_ai.usage.input_tokens`/`output_tokens` 解析与求和；`gen_ai.conversation.id` 去重；`gen_ai.agent.name`/`gen_ai.agent.id` 提取；无 `gen_ai.*` 属性时 `GenAI` 为 `nil`；`error.type` 分类 |
 | `pkg/mcp/tools/trace/jaeger_test.go` | 保持现有 4 个用例不变（回归保护） |
 

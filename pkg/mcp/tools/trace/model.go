@@ -116,13 +116,26 @@ type CriticalPathEntry struct {
 
 // ServiceLatency aggregates the spans contributed by one service.
 type ServiceLatency struct {
-	ServiceName    string  `json:"serviceName"`
-	SpanCount      int     `json:"spanCount"`
-	ErrorSpanCount int     `json:"errorSpanCount"`
-	TotalMicros    int64   `json:"totalMicros"`
-	MaxMicros      int64   `json:"maxMicros"`
-	AvgMicros      int64   `json:"avgMicros"`
-	SharePercent   float64 `json:"sharePercent"`
+	ServiceName    string `json:"serviceName"`
+	SpanCount      int    `json:"spanCount"`
+	ErrorSpanCount int    `json:"errorSpanCount"`
+	// TotalMicros is the service workload: the sum of the full durations of its
+	// spans. A nested span repeats time its ancestor already accounts for, so this
+	// figure makes the entry service dominate and is not the time the service
+	// actually spent.
+	TotalMicros int64 `json:"totalMicros"`
+	// SelfMicros is the exclusive time of the service: the sum of the span
+	// durations that are not covered by blocking children. This is the time the
+	// service itself spent, without the double counting of nested spans.
+	SelfMicros int64 `json:"selfMicros"`
+	MaxMicros  int64 `json:"maxMicros"`
+	AvgMicros  int64 `json:"avgMicros"`
+	// SharePercent is SelfMicros relative to the trace wall clock. It is a time
+	// share, so the shares are additive only on a sequential timeline. Concurrent
+	// branches (including concurrent spans of the same service) spend their self
+	// time in the same window, so the sum of the shares and even a single service
+	// share can exceed 100 percent. The value is deliberately not clamped.
+	SharePercent float64 `json:"sharePercent"`
 }
 
 // SlowSpan is a span ranked by the time it consumed on its own.

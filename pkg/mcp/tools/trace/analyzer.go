@@ -519,6 +519,20 @@ func analysisEnvelope(nodes []*analysisSpan, trace *Trace) (int64, string) {
 }
 
 // buildServiceBreakdown aggregates the spans per service.
+//
+// Two totals answer different questions and both are kept:
+//   - TotalMicros is the service workload, the sum of the full span durations. A
+//     nested span repeats time its ancestor already counted, so the entry service
+//     dominates this figure without necessarily spending that time itself.
+//   - SelfMicros is the exclusive time, the sum of node.selfMicros. It excludes the
+//     time covered by blocking children, so nested spans are not double counted.
+//
+// The ranking and SharePercent use SelfMicros, because they answer how much time
+// each service itself consumed. SharePercent divides by the trace wall clock and is
+// not bounded to 100 percent: concurrent branches, including concurrent spans of
+// the same service, each spend their own self time inside the same window. The
+// shares are additive only on a sequential timeline and must not be read as
+// disjoint time slices.
 func buildServiceBreakdown(nodes []*analysisSpan, wallClock int64, analysis *TraceAnalysis) []ServiceLatency {
 	aggregates := map[string]*ServiceLatency{}
 	for _, node := range nodes {
@@ -533,6 +547,7 @@ func buildServiceBreakdown(nodes []*analysisSpan, wallClock int64, analysis *Tra
 			entry.ErrorSpanCount++
 		}
 		entry.TotalMicros += span.DurationMicros
+		entry.SelfMicros += node.selfMicros
 		if span.DurationMicros > entry.MaxMicros {
 			entry.MaxMicros = span.DurationMicros
 		}
@@ -542,14 +557,12 @@ func buildServiceBreakdown(nodes []*analysisSpan, wallClock int64, analysis *Tra
 		if entry.SpanCount > 0 {
 			entry.AvgMicros = entry.TotalMicros / int64(entry.SpanCount)
 		}
-		// The share is the service workload relative to the wall clock of the trace.
-		// Concurrent spans can push it above 100 percent on purpose.
-		entry.SharePercent = percentOf(entry.TotalMicros, wallClock)
+		entry.SharePercent = percentOf(entry.SelfMicros, wallClock)
 		result = append(result, *entry)
 	}
 	sort.SliceStable(result, func(i, j int) bool {
-		if result[i].TotalMicros != result[j].TotalMicros {
-			return result[i].TotalMicros > result[j].TotalMicros
+		if result[i].SelfMicros != result[j].SelfMicros {
+			return result[i].SelfMicros > result[j].SelfMicros
 		}
 		return result[i].ServiceName < result[j].ServiceName
 	})

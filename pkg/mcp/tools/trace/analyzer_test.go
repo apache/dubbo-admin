@@ -18,6 +18,7 @@
 package trace
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -169,31 +170,35 @@ func TestBuildTraceAnalysisServiceBreakdown(t *testing.T) {
 	if len(analysis.ServiceBreakdown) != 2 {
 		t.Fatalf("unexpected breakdown: %#v", analysis.ServiceBreakdown)
 	}
+	// order-service runs two leaf spans, so its exclusive time equals its workload.
 	order := analysis.ServiceBreakdown[0]
-	if order.ServiceName != "frontend" || order.TotalMicros != 100000 || order.SpanCount != 1 {
+	if order.ServiceName != "order-service" || order.TotalMicros != 90000 || order.SelfMicros != 90000 || order.SpanCount != 2 {
 		t.Fatalf("unexpected breakdown entry: %#v", order)
 	}
-	if order.MaxMicros != 100000 || order.AvgMicros != 100000 {
+	if order.MaxMicros != 60000 || order.AvgMicros != 45000 {
 		t.Fatalf("unexpected breakdown statistics: %#v", order)
 	}
-	if order.SharePercent != 100 {
+	// The workload of order-service is 90ms against a 100ms wall clock. Concurrent
+	// spans may push the self-time share above 100 percent but never below the
+	// real ratio.
+	if order.SharePercent != 90 {
 		t.Fatalf("unexpected share: %v", order.SharePercent)
 	}
-	second := analysis.ServiceBreakdown[1]
-	if second.ServiceName != "order-service" || second.TotalMicros != 90000 || second.SpanCount != 2 {
-		t.Fatalf("unexpected breakdown entry: %#v", second)
+	// The frontend root covers 100ms in total but waits 60ms for its children, so
+	// only 40ms are exclusive.
+	frontend := analysis.ServiceBreakdown[1]
+	if frontend.ServiceName != "frontend" || frontend.TotalMicros != 100000 || frontend.SelfMicros != 40000 || frontend.SpanCount != 1 {
+		t.Fatalf("unexpected breakdown entry: %#v", frontend)
 	}
-	if second.MaxMicros != 60000 || second.AvgMicros != 45000 {
-		t.Fatalf("unexpected breakdown statistics: %#v", second)
+	if frontend.MaxMicros != 100000 || frontend.AvgMicros != 100000 {
+		t.Fatalf("unexpected breakdown statistics: %#v", frontend)
 	}
-	// The service workload is 90ms against a 100ms wall clock, concurrent spans may
-	// push the share above 100 percent but never below the real ratio.
-	if second.SharePercent != 90 {
-		t.Fatalf("unexpected share: %v", second.SharePercent)
+	if frontend.SharePercent != 40 {
+		t.Fatalf("unexpected share: %v", frontend.SharePercent)
 	}
 }
 
-func TestBuildTraceAnalysisServiceBreakdownSortsByTotalTime(t *testing.T) {
+func TestBuildTraceAnalysisServiceBreakdownSortsBySelfTime(t *testing.T) {
 	trace := &Trace{
 		TraceID: testTraceID,
 		Spans: []Span{
@@ -203,8 +208,60 @@ func TestBuildTraceAnalysisServiceBreakdownSortsByTotalTime(t *testing.T) {
 		},
 	}
 	analysis := BuildTraceAnalysis(trace)
-	if analysis.ServiceBreakdown[1].ServiceName != "alpha-service" {
-		t.Fatalf("expected equal totals to be sorted by service name: %#v", analysis.ServiceBreakdown)
+	// The frontend waits for its children, so its exclusive time (40ms) ranks
+	// below the two leaf services (50ms each). Equal self times fall back to the
+	// service name, not to the workload total.
+	if len(analysis.ServiceBreakdown) != 3 ||
+		analysis.ServiceBreakdown[0].ServiceName != "alpha-service" ||
+		analysis.ServiceBreakdown[1].ServiceName != "beta-service" ||
+		analysis.ServiceBreakdown[2].ServiceName != "frontend" {
+		t.Fatalf("expected the ranking to follow self time: %#v", analysis.ServiceBreakdown)
+	}
+}
+
+func TestBuildTraceAnalysisServiceBreakdownUsesExclusiveTime(t *testing.T) {
+	// Nested spans of the same service must not be double counted. The workload
+	// total sums the full durations (130ms), while the exclusive time only counts
+	// the 80ms the service actually spent inside the 100ms trace.
+	trace := &Trace{
+		TraceID: testTraceID,
+		Spans: []Span{
+			spanAt(0, "01", "", "frontend", "root", 100000),
+			spanAt(10000, "02", "01", "order-service", "handler", 80000),
+			spanAt(20000, "03", "02", "order-service", "repository", 50000),
+		},
+	}
+	analysis := BuildTraceAnalysis(trace)
+	var order *ServiceLatency
+	for i := range analysis.ServiceBreakdown {
+		if analysis.ServiceBreakdown[i].ServiceName == "order-service" {
+			order = &analysis.ServiceBreakdown[i]
+		}
+	}
+	if order == nil {
+		t.Fatalf("expected an order-service entry in the breakdown: %#v", analysis.ServiceBreakdown)
+	}
+	if order.TotalMicros != 130000 {
+		t.Fatalf("totalMicros = %d, want the workload sum 130000", order.TotalMicros)
+	}
+	if order.SelfMicros != 80000 {
+		t.Fatalf("selfMicros = %d, want the exclusive time 80000", order.SelfMicros)
+	}
+	if order.SharePercent != 80 {
+		t.Fatalf("sharePercent = %v, want 80", order.SharePercent)
+	}
+}
+
+func TestServiceLatencyPayloadExposesSelfMicros(t *testing.T) {
+	payload, err := json.Marshal(ServiceLatency{ServiceName: "frontend", TotalMicros: 100, SelfMicros: 42, SharePercent: 4.2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(payload), `"selfMicros":42`) {
+		t.Fatalf("expected the payload to expose selfMicros: %s", payload)
+	}
+	if !strings.Contains(string(payload), `"totalMicros":100`) {
+		t.Fatalf("expected the workload total to stay in the payload: %s", payload)
 	}
 }
 
@@ -645,8 +702,8 @@ func TestBuildTraceAnalysisUsesProviderEnvelopeForClippedSpans(t *testing.T) {
 	if analysis.DurationMicros != 500000 {
 		t.Fatalf("duration = %d, want %d", analysis.DurationMicros, 500000)
 	}
-	// The service breakdown divides by the envelope, so the frontend service
-	// covers a fifth of the whole trace and not of the retained spans only.
+	// The service breakdown divides the exclusive time by the envelope, so only
+	// the frontend's 20ms self time counts, which is 4% of the whole 500ms trace.
 	var frontend *ServiceLatency
 	for _, entry := range analysis.ServiceBreakdown {
 		if entry.ServiceName == "frontend" {
@@ -657,8 +714,11 @@ func TestBuildTraceAnalysisUsesProviderEnvelopeForClippedSpans(t *testing.T) {
 	if frontend == nil {
 		t.Fatalf("expected a frontend entry in the breakdown: %#v", analysis.ServiceBreakdown)
 	}
-	if frontend.SharePercent != 20 {
-		t.Fatalf("frontend share = %v, want 20", frontend.SharePercent)
+	if frontend.TotalMicros != 100000 || frontend.SelfMicros != 20000 {
+		t.Fatalf("unexpected frontend times: %#v", frontend)
+	}
+	if frontend.SharePercent != 4 {
+		t.Fatalf("frontend share = %v, want 4", frontend.SharePercent)
 	}
 }
 
@@ -824,8 +884,8 @@ func TestBuildTraceAnalysisSummaryUsesSingularForms(t *testing.T) {
 
 func TestBuildTraceAnalysisServiceShareCanExceedHundred(t *testing.T) {
 	// Two concurrent children each cover the whole window of the parent, so the
-	// service workload is twice the wall clock of the trace. The share is a
-	// workload ratio and not a time slice, so it may exceed 100 percent.
+	// exclusive time of the service is twice the wall clock of the trace. The
+	// share is a time ratio and not a disjoint slice, so it may exceed 100 percent.
 	trace := &Trace{
 		TraceID: testTraceID,
 		Spans: []Span{
