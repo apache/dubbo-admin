@@ -47,11 +47,13 @@ func referencedFiles(body string) []string {
 }
 
 // validateSkill checks a skill at startup. The body must only point at
-// reference files that really exist inside the skill directory, and it must
-// not carry credentials or environment-specific identifiers. A failure names
-// the file and the problem so that the operator can fix the asset.
-func validateSkill(fsys fs.FS, dir, body string) error {
-	for _, ref := range referencedFiles(body) {
+// reference files that really exist inside the skill directory. The
+// description, the body and every file that read_skill_file can serve must
+// not carry credentials, private keys or environment-specific identifiers:
+// all of them can enter the model context. A failure names the file and the
+// problem so that the operator can fix the asset.
+func validateSkill(fsys fs.FS, dir string, skill Skill) error {
+	for _, ref := range referencedFiles(skill.Body) {
 		clean, err := safeReferencePath(ref)
 		if err != nil {
 			return fmt.Errorf("%s references %q: %w", SkillFileName, ref, err)
@@ -64,8 +66,38 @@ func validateSkill(fsys fs.FS, dir, body string) error {
 			return fmt.Errorf("%s references %q, which is a directory, not a file", SkillFileName, ref)
 		}
 	}
-	if kinds := ValidateSkillContent(body); len(kinds) > 0 {
+	if kinds := ValidateSkillContent(skill.Description); len(kinds) > 0 {
+		return fmt.Errorf("%s description carries sensitive content: %s", SkillFileName, strings.Join(kinds, ", "))
+	}
+	if kinds := ValidateSkillContent(skill.Body); len(kinds) > 0 {
 		return fmt.Errorf("%s body carries sensitive content: %s", SkillFileName, strings.Join(kinds, ", "))
 	}
-	return nil
+	return validateReferenceFiles(fsys, dir)
+}
+
+// validateReferenceFiles applies the sensitive-content detector to every file
+// that read_skill_file can serve. The tool accepts any .md or .txt file under
+// the skill directory, not only the ones the body names, so all of them are
+// checked. Files with other extensions are skipped because the tool refuses
+// them.
+func validateReferenceFiles(fsys fs.FS, dir string) error {
+	return fs.WalkDir(fsys, dir, func(p string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() || !allowedReferenceExtensions[strings.ToLower(path.Ext(p))] {
+			return nil
+		}
+		if path.Clean(p) == path.Join(dir, SkillFileName) {
+			return nil
+		}
+		data, err := readLimitedFile(fsys, p, maxReferenceFileSize)
+		if err != nil {
+			return fmt.Errorf("reference file %q: %w", p, err)
+		}
+		if kinds := ValidateSkillContent(string(data)); len(kinds) > 0 {
+			return fmt.Errorf("reference file %q carries sensitive content: %s", p, strings.Join(kinds, ", "))
+		}
+		return nil
+	})
 }

@@ -84,6 +84,51 @@ func TestCatalogRefreshRejectsAnUnexpectedReferenceType(t *testing.T) {
 	}
 }
 
+func TestCatalogRefreshRejectsASensitiveDescription(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "leaky-description")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("create skill directory: %v", err)
+	}
+	content := "---\nname: leaky-description\ndescription: \"Set password: hunter2 before retrying.\"\n---\n\nbody\n"
+	if err := os.WriteFile(filepath.Join(dir, SkillFileName), []byte(content), 0o600); err != nil {
+		t.Fatalf("write skill file: %v", err)
+	}
+
+	catalog := NewCatalog(NewDirSource(root, SourceCustomer, 0))
+	err := catalog.Refresh()
+	if err == nil || !strings.Contains(err.Error(), "description carries sensitive content") ||
+		!strings.Contains(err.Error(), "credential assignment") {
+		t.Fatalf("Refresh() error = %v, want the description rejection", err)
+	}
+}
+
+func TestCatalogRefreshRejectsASensitiveReferencedFile(t *testing.T) {
+	root := t.TempDir()
+	dir := writeSkillDir(t, root, "leaky-reference", "Use when a reference leaks.", "Read `references/detail.md` before acting.")
+	writeReference(t, dir, "references/detail.md", "Set password: hunter2 before retrying.")
+
+	catalog := NewCatalog(NewDirSource(root, SourceCustomer, 0))
+	err := catalog.Refresh()
+	if err == nil || !strings.Contains(err.Error(), "references/detail.md") ||
+		!strings.Contains(err.Error(), "sensitive content") || !strings.Contains(err.Error(), "credential assignment") {
+		t.Fatalf("Refresh() error = %v, want the reference rejection", err)
+	}
+}
+
+func TestCatalogRefreshRejectsASensitiveUnreferencedFile(t *testing.T) {
+	root := t.TempDir()
+	dir := writeSkillDir(t, root, "leaky-extra", "Use when an unreferenced file leaks.", "body without references")
+	writeReference(t, dir, "notes/extra.txt", "api_key: hunter2")
+
+	catalog := NewCatalog(NewDirSource(root, SourceCustomer, 0))
+	err := catalog.Refresh()
+	if err == nil || !strings.Contains(err.Error(), "notes/extra.txt") ||
+		!strings.Contains(err.Error(), "credential assignment") {
+		t.Fatalf("Refresh() error = %v, want the unreferenced file rejection", err)
+	}
+}
+
 func TestCatalogRefreshRejectsSensitiveContent(t *testing.T) {
 	tests := []struct {
 		name string

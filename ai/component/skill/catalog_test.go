@@ -259,7 +259,7 @@ func TestCatalogReadFileRejectsAnUnknownSkill(t *testing.T) {
 	}
 }
 
-func TestCatalogReadFileRejectsAnOversizedFile(t *testing.T) {
+func TestCatalogRefreshRejectsAnOversizedReference(t *testing.T) {
 	root := t.TempDir()
 	dir := writeSkillDir(t, root, "huge", "Use when the file is too large.", "body")
 	oversized := make([]byte, maxReferenceFileSize+1)
@@ -267,6 +267,23 @@ func TestCatalogReadFileRejectsAnOversizedFile(t *testing.T) {
 		t.Fatalf("write oversized file: %v", err)
 	}
 	catalog := NewCatalog(NewDirSource(root, SourceCustomer, 0))
+	if err := catalog.Refresh(); err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("Refresh() error = %v, want a size error", err)
+	}
+}
+
+func TestCatalogReadFileRejectsAnOversizedFile(t *testing.T) {
+	root := t.TempDir()
+	dir := writeSkillDir(t, root, "huge", "Use when the file grows after the scan.", "body")
+	catalog := NewCatalog(NewDirSource(root, SourceCustomer, 0))
+	if err := catalog.Refresh(); err != nil {
+		t.Fatalf("Refresh() error: %v", err)
+	}
+	// The file appears after the scan: read_skill_file must still cap it.
+	oversized := make([]byte, maxReferenceFileSize+1)
+	if err := os.WriteFile(filepath.Join(dir, "large.md"), oversized, 0o600); err != nil {
+		t.Fatalf("write oversized file: %v", err)
+	}
 	if _, err := catalog.ReadFile("huge", "large.md"); err == nil || !strings.Contains(err.Error(), "larger than") {
 		t.Fatalf("ReadFile() error = %v, want a size error", err)
 	}

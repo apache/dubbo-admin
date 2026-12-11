@@ -84,7 +84,7 @@ func (s *EmbeddedSource) Discover() ([]Skill, error) {
 		}
 		parsed.Dir = path.Dir(p)
 		parsed.Source = SourceBuiltin
-		if validateErr := validateSkill(s.fsys, parsed.Dir, parsed.Body); validateErr != nil {
+		if validateErr := validateSkill(s.fsys, parsed.Dir, parsed); validateErr != nil {
 			return fmt.Errorf("builtin skill %s: %w", path.Dir(p), validateErr)
 		}
 		skills = append(skills, parsed)
@@ -174,7 +174,7 @@ func (s *DirSource) discoverSkill(name string) (Skill, error) {
 	if err := ValidateSkillName(parsed.Name, name); err != nil {
 		return Skill{}, err
 	}
-	if err := validateSkill(fsys, ".", parsed.Body); err != nil {
+	if err := validateSkill(fsys, ".", parsed); err != nil {
 		return Skill{}, err
 	}
 	parsed.Source = s.source
