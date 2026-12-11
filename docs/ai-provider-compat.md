@@ -196,6 +196,21 @@ The fields are kept in the struct rather than deleted, so the design is not
 lost and wiring one up later is a matter of reading it. The merge rules stay
 one-to-one with the configuration either way.
 
+## Integration notes
+
+`react.NewReActAgentWithStore` is exported and now takes a required
+`compat models.ResolvedCompat` as its last argument. External callers of the
+constructor must pass it explicitly — `models.ResolvedCompat{}` for the
+conservative defaults, or the value from `ModelsComponent.CompatFor` for the
+configured provider and model quirks.
+
+Qwen receives `reasoning_effort` as the boolean `enable_thinking: true`,
+because the format drops the level. Some non-streaming DashScope Qwen3
+endpoints may reject that switch — the open-weight "only supports streaming"
+limit — so the same abstract effort can work on one Qwen3 deployment and fail
+on another. The hosted `qwen3.5-plus` measurement below returned HTTP 200 with
+`stream: false`; treat non-streaming support as endpoint-specific.
+
 ## What was measured
 
 Measured against DashScope compatible-mode with `qwen3.5-plus`, 2026-10-04.
