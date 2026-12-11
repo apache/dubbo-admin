@@ -41,6 +41,13 @@ import (
 // bare stream markers.
 const fallbackAnswer = "抱歉，我暂时无法生成回答，请稍后再试。"
 
+// answerPersistFailurePlaceholder is recorded as the assistant's reply when the
+// final answer could not be persisted. Without it the next question's context
+// window would end on a user turn that was never answered, and the model could
+// answer that question again or contradict the answer the user already saw. It
+// is history-only: the user has the real answer and must never see this.
+const answerPersistFailurePlaceholder = "[answer could not be saved]"
+
 // run drives the reason-and-act loop for one interaction. Each iteration is a
 // single model call: with native function calling the model either requests
 // tools (whose results are fed back as context for the next iteration) or
@@ -258,7 +265,7 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 		answer = fallbackAnswer
 	}
 	s.FinalAnswer = answer
-	if err := ra.finish(ctx, chans, history, s.Session, turnID, answer); err != nil {
+	if err := ra.finish(ctx, chans, history, s, turnID, answer); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -316,7 +323,7 @@ func (ra *ReActAgent) execTools(ctx context.Context, history *memory.HistoryMemo
 // finish records the answer into history and streams it to the user, closing the
 // content block exactly once.
 
-func (ra *ReActAgent) finish(ctx context.Context, chans *agent.Channels, history *memory.HistoryMemory, sessionID string, turnID uint64, answer string) error {
+func (ra *ReActAgent) finish(ctx context.Context, chans *agent.Channels, history *memory.HistoryMemory, s *interactionTrace, turnID uint64, answer string) error {
 	if answer != "" {
 		message := ai.NewMessage(ai.RoleModel, nil, ai.NewTextPart(answer))
 		if ra.messageStore != nil {
@@ -325,12 +332,37 @@ func (ra *ReActAgent) finish(ctx context.Context, chans *agent.Channels, history
 				return err
 			}
 			persistCtx, cancel := persistenceContext(ctx)
-			defer cancel()
-			if err := ra.messageStore.AddHistoryToTurn(persistCtx, access, sessionID, turnID, message); err != nil {
-				return fmt.Errorf("failed to persist final answer: %w", err)
+			persistErr := ra.messageStore.AddHistoryToTurn(persistCtx, access, s.Session, turnID, message)
+			cancel()
+			if persistErr != nil {
+				// The answer was produced, so hiding it from the user because the
+				// store was unhealthy is the wrong trade. Returning an error here
+				// discards the answer that is about to be streamed below.
+				//
+				// The interaction degrades instead: the answer still reaches the
+				// user, the turn is closed by the caller, and the rest of the
+				// conversation is kept. Only this turn's history is missing.
+				// The degradation is flagged so hooks and usage auditing can tell
+				// this interaction apart from a fully persisted one.
+				s.Degraded = true
+				runtime.GetLogger().Error("react: failed to persist final answer",
+					"session_id", s.Session, "turn_id", turnID, "error_type", hooks.ErrorType(persistErr))
+				// Keep the conversation structurally complete: record a short
+				// placeholder as the assistant's reply so the next context window
+				// does not end on an unanswered user turn. It gets its own write
+				// budget, and failing again is not fatal - the answer is already
+				// on its way to the user.
+				placeholderCtx, cancelPlaceholder := persistenceContext(ctx)
+				placeholder := ai.NewMessage(ai.RoleModel, nil, ai.NewTextPart(answerPersistFailurePlaceholder))
+				placeholderErr := ra.messageStore.AddHistoryToTurn(placeholderCtx, access, s.Session, turnID, placeholder)
+				cancelPlaceholder()
+				if placeholderErr != nil {
+					runtime.GetLogger().Error("react: failed to persist the answer placeholder",
+						"session_id", s.Session, "turn_id", turnID, "error_type", hooks.ErrorType(placeholderErr))
+				}
 			}
 		} else {
-			history.AddHistory(sessionID, message)
+			history.AddHistory(s.Session, message)
 		}
 	}
 	if chans == nil {
