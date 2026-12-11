@@ -22,6 +22,7 @@ import (
 	"dubbo-admin-ai/runtime"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/core/api"
@@ -36,6 +37,10 @@ type ModelsComponent struct {
 	defaultModel     string
 	defaultEmbedding string
 	providers        map[string]ProviderConfig
+	// compatByModel holds the fully resolved compatibility settings for every
+	// configured model, keyed by "<provider>/<name>" — the same spelling
+	// default_model uses. Populated during Init.
+	compatByModel map[string]ResolvedCompat
 }
 
 // NewModelsComponent creates a Models component instance
@@ -44,11 +49,16 @@ func NewModelsComponent(
 	defaultEmbedding string,
 	providers map[string]ProviderConfig,
 ) (runtime.Component, error) {
-	return &ModelsComponent{
+	component := &ModelsComponent{
 		defaultModel:     defaultModel,
 		defaultEmbedding: defaultEmbedding,
 		providers:        providers,
-	}, nil
+	}
+	// The lookup table depends on the configuration alone, so it is built
+	// here rather than waiting for the initialization: the table is what the
+	// agent reads, and it has to be there before the agent starts.
+	component.buildCompatIndex()
+	return component, nil
 }
 
 func (m *ModelsComponent) Name() string {
@@ -76,12 +86,102 @@ func (m *ModelsComponent) Validate() error {
 		if provider.BaseURL == "" {
 			return fmt.Errorf("provider %s base_url is required", name)
 		}
+		// Reject cross-field compat mistakes here rather than letting them
+		// surface as an unexplained 400 in the middle of a conversation
+		// (see docs/ai-provider-compat.md#startup-validation).
+		if provider.Compat != nil {
+			if err := provider.Compat.Validate(name); err != nil {
+				return err
+			}
+		}
+		// The rules that relate two fields are decided on the merged view, so
+		// every model is checked against the provider block it inherits from.
+		// A provider without models of its own is checked on its own, because
+		// its own block is what its models would resolve to.
+		if len(provider.Models) == 0 {
+			if err := ResolveCompat(provider.Compat, nil).Validate(name); err != nil {
+				return err
+			}
+			continue
+		}
+		for _, model := range provider.Models {
+			modelName := fmt.Sprintf("%s/%s", name, model.Name)
+			if model.Compat != nil {
+				if err := model.Compat.Validate(modelName); err != nil {
+					return err
+				}
+			}
+			if err := ResolveCompat(provider.Compat, model.Compat).Validate(modelName); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
 
+// CompatFor returns the resolved compatibility settings for a model spelled
+// "<provider>/<name>", matching the default_model format. Models with no
+// config entry fall back to their provider's settings, and then to the
+// conservative defaults, so callers never have to handle a missing entry.
+//
+// The lookup is keyed by the name the model is registered under, which is the
+// key rather than the display name — the two differ for several models (for
+// example qwen3-coder is registered as qwen3-coder-plus) and the agent refers
+// to a model by the name it is registered under. The display name is kept as
+// an alias, so both spellings find the same settings.
+func (m *ModelsComponent) CompatFor(modelName string) ResolvedCompat {
+	if resolved, ok := m.compatByModel[modelName]; ok {
+		return resolved
+	}
+	providerName, _, found := strings.Cut(modelName, "/")
+	if !found {
+		return ResolveCompat(nil, nil)
+	}
+	if provider, ok := m.providers[providerName]; ok {
+		return ResolveCompat(provider.Compat, nil)
+	}
+	return ResolveCompat(nil, nil)
+}
+
+// buildCompatIndex fills the lookup table the agent uses to find the
+// compatibility settings of a model.
+//
+// The table is keyed by the name the model is registered under, which is the
+// key rather than the display name: the two differ for several models (for
+// example qwen3-coder is registered as qwen3-coder-plus) and the agent refers
+// to a model by the name it is registered under. Keying by the display name
+// made every model-level override unreachable, because the lookup never hit.
+//
+// The display name is kept as an alias, so both spellings find the same
+// settings.
+func (m *ModelsComponent) buildCompatIndex() {
+	m.compatByModel = make(map[string]ResolvedCompat, len(m.providers))
+	for providerName, cfg := range m.providers {
+		// The registered names come first, so that they always win over an
+		// alias a different model might claim.
+		for _, modelCfg := range cfg.Models {
+			m.compatByModel[fmt.Sprintf("%s/%s", providerName, modelCfg.Key)] =
+				ResolveCompat(cfg.Compat, modelCfg.Compat)
+		}
+		for _, modelCfg := range cfg.Models {
+			if modelCfg.Name == "" || modelCfg.Name == modelCfg.Key {
+				continue
+			}
+			alias := fmt.Sprintf("%s/%s", providerName, modelCfg.Name)
+			if _, taken := m.compatByModel[alias]; taken {
+				continue
+			}
+			m.compatByModel[alias] = ResolveCompat(cfg.Compat, modelCfg.Compat)
+		}
+	}
+}
+
 func (m *ModelsComponent) Init(rt *runtime.Runtime) error {
 	var plugins []api.Plugin
+
+	// Resolve compatibility settings up front so the agent can look them up by
+	// model name without re-reading the config on every model call.
+	m.buildCompatIndex()
 
 	for providerName, cfg := range m.providers {
 		if cfg.APIKey == "" {

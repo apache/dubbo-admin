@@ -30,6 +30,7 @@ import (
 	"dubbo-admin-ai/component/hooks"
 	"dubbo-admin-ai/component/memory"
 	"dubbo-admin-ai/component/memory/summary"
+	"dubbo-admin-ai/component/models"
 	rt "dubbo-admin-ai/runtime"
 	"dubbo-admin-ai/schema"
 	"dubbo-admin-ai/security"
@@ -65,6 +66,10 @@ type ReActAgent struct {
 	toolTimeouts toolTimeoutResolver
 	hookManager  *hooks.Manager
 	model        string
+	// compat holds the endpoint's request-shaping quirks, resolved once at
+	// construction so every model call in the loop spells the same fields the
+	// same way.
+	compat models.ResolvedCompat
 
 	maxIterations      int
 	contextWindowTurns int
@@ -133,11 +138,12 @@ type interactionState struct {
 // NewReActAgent retains the old constructor signature for callers migrating to
 // explicit conversation storage. Model calls now require NewReActAgentWithStore.
 func NewReActAgent(g *genkit.Genkit, spec *AgentSpec, toolTimeouts toolTimeoutResolver, hookManager *hooks.Manager, toolRefs []ai.ToolRef) (*ReActAgent, error) {
-	return NewReActAgentWithStore(g, nil, spec, toolTimeouts, hookManager, toolRefs)
+	return NewReActAgentWithStore(g, nil, spec, toolTimeouts, hookManager, toolRefs, models.ResolveCompat(nil, nil))
 }
 
-// NewReActAgentWithStore shares conversation storage with memory and tools.
-func NewReActAgentWithStore(g *genkit.Genkit, messageStore conversationstore.MessageStore, spec *AgentSpec, toolTimeouts toolTimeoutResolver, hookManager *hooks.Manager, toolRefs []ai.ToolRef) (*ReActAgent, error) {
+// NewReActAgentWithStore shares conversation storage with memory and tools, and
+// applies the model's resolved compatibility settings to every request.
+func NewReActAgentWithStore(g *genkit.Genkit, messageStore conversationstore.MessageStore, spec *AgentSpec, toolTimeouts toolTimeoutResolver, hookManager *hooks.Manager, toolRefs []ai.ToolRef, compat models.ResolvedCompat) (*ReActAgent, error) {
 	if messageStore == nil {
 		return nil, fmt.Errorf("conversation store is required; use NewReActAgentWithStore")
 	}
@@ -157,6 +163,7 @@ func NewReActAgentWithStore(g *genkit.Genkit, messageStore conversationstore.Mes
 		toolTimeouts:       toolTimeouts,
 		hookManager:        hookManager,
 		model:              spec.Model,
+		compat:             compat,
 		maxIterations:      spec.MaxIterations,
 		contextWindowTurns: contextWindowTurns,
 		callTimeout:        time.Duration(spec.Timeout) * time.Second,

@@ -35,6 +35,7 @@ import (
 
 	comp "dubbo-admin-ai/component/context"
 	"dubbo-admin-ai/component/hooks"
+	"dubbo-admin-ai/component/models"
 	"dubbo-admin-ai/schema"
 	"dubbo-admin-ai/security"
 	"dubbo-admin-ai/store"
@@ -136,7 +137,7 @@ func compilerAgentFixture(t *testing.T, provider *providerFixture) (*ReActAgent,
 	spec.ApplyDefaults()
 	s := memorystore.NewMemoryStore(10)
 	createAgentSession(t, s, "compiled")
-	ra, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{tool})
+	ra, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{tool}, models.ResolvedCompat{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +221,7 @@ func TestPartialSuccessCancellationRecoveredInProviderRequest(t *testing.T) {
 					return "", ctx.Err()
 				})
 				refs := []ai.ToolRef{genkit.LookupTool(g, "lookup"), block}
-				ra, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, refs)
+				ra, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, refs, models.ResolvedCompat{})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -254,7 +255,7 @@ func TestPartialSuccessCancellationRecoveredInProviderRequest(t *testing.T) {
 					s = reopen()
 					defer s.(*gormstore.GormStore).Close()
 				}
-				restored, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, refs)
+				restored, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, refs, models.ResolvedCompat{})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -304,7 +305,7 @@ func TestPendingRecoveryReachesProviderAsUnknownEvidence(t *testing.T) {
 	if err := s.FailInteraction(ctx, a, "compiled", p.InteractionID, p.TurnID); err != nil {
 		t.Fatal(err)
 	}
-	ra, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{genkit.LookupTool(g, "lookup")})
+	ra, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{genkit.LookupTool(g, "lookup")}, models.ResolvedCompat{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -363,7 +364,7 @@ func TestLargeToolResultFitsProviderBudgetLiveAndAfterRecovery(t *testing.T) {
 				return output, nil
 			})
 			makeAgent := func() *ReActAgent {
-				ra, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{tool})
+				ra, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{tool}, models.ResolvedCompat{})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -505,7 +506,7 @@ func TestCompiledReActProviderReceivesNativeBatchAndRestoredHistory(t *testing.T
 	}
 	// Construct a fresh Agent to prove recovery comes from the Store ledger.
 	tool := genkit.LookupTool(g, "lookup")
-	restored, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{tool})
+	restored, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{tool}, models.ResolvedCompat{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -672,7 +673,7 @@ func TestCancellationPreservesPartialBatchWithoutReplaying(t *testing.T) {
 		return "", ctx.Err()
 	})
 	var err error
-	ra, err = NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{tool})
+	ra, err = NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{tool}, models.ResolvedCompat{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -729,7 +730,7 @@ func TestLargeToolResultIsTrimmedForTheRequestBudget(t *testing.T) {
 		}
 		return output, nil
 	})
-	restored, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{tool})
+	restored, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{tool}, models.ResolvedCompat{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -761,7 +762,7 @@ func TestToolResultPersistsTruncatedEvidenceAfterStorageFailure(t *testing.T) {
 	tool := genkit.DefineTool(g, "quota", "Quota fixture", func(ctx *ai.ToolContext, input struct{}) (string, error) {
 		return strings.Repeat("ordinary tool log ", 2000), nil
 	})
-	restored, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{tool})
+	restored, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{tool}, models.ResolvedCompat{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -793,7 +794,7 @@ func TestOversizedToolResultDegradesInsteadOfAborting(t *testing.T) {
 	huge := genkit.DefineTool(g, "huge", "Huge fixture", func(ctx *ai.ToolContext, input struct{}) (string, error) {
 		return strings.Repeat("ordinary tool log ", 128<<10), nil
 	})
-	restored, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{huge})
+	restored, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{huge}, models.ResolvedCompat{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -830,7 +831,7 @@ func TestRuntimeToolSetChangeKeepsPinnedSession(t *testing.T) {
 	extra := genkit.DefineTool(g, "extra", "Extra fixture", func(ctx *ai.ToolContext, input struct{}) (string, error) {
 		return "extra", nil
 	})
-	restored, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{genkit.LookupTool(g, "lookup"), extra})
+	restored, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{genkit.LookupTool(g, "lookup"), extra}, models.ResolvedCompat{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -856,7 +857,7 @@ func TestPinnedTemplateRequiresExactArchivedVersion(t *testing.T) {
 	spec.TemplateVersion = "2"
 	spec.TemplateVariables["Style"] = "concise-style"
 	tool := genkit.LookupTool(g, "lookup")
-	missing, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{tool})
+	missing, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{tool}, models.ResolvedCompat{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -877,7 +878,7 @@ func TestPinnedTemplateRequiresExactArchivedVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	spec.TemplateArchiveFiles = []string{archive}
-	restored, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{tool})
+	restored, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{tool}, models.ResolvedCompat{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -887,7 +888,7 @@ func TestPinnedTemplateRequiresExactArchivedVersion(t *testing.T) {
 	runCompiledInteraction(t, restored, s, "archived-answer")
 	freshStore := memorystore.NewMemoryStore(10)
 	createAgentSession(t, freshStore, "compiled")
-	fresh, err := NewReActAgentWithStore(g, freshStore, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{tool})
+	fresh, err := NewReActAgentWithStore(g, freshStore, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{tool}, models.ResolvedCompat{})
 	if err != nil {
 		t.Fatal(err)
 	}
