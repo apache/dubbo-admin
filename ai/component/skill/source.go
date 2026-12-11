@@ -131,30 +131,52 @@ func (s *DirSource) Discover() ([]Skill, error) {
 		}
 		return nil, fmt.Errorf("read skills directory %s: %w", s.root, err)
 	}
-	fsys := os.DirFS(s.root)
 	var skills []Skill
 	for _, entry := range entries {
 		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
 			continue
 		}
 		name := entry.Name()
-		dir := filepath.Join(s.root, name)
-		if _, statErr := os.Stat(filepath.Join(dir, SkillFileName)); statErr != nil {
+		if _, statErr := os.Stat(filepath.Join(s.root, name, SkillFileName)); statErr != nil {
 			continue
 		}
-		parsed, parseErr := ReadSkillFile(dir)
-		if parseErr != nil {
-			return nil, fmt.Errorf("skill %q in %s: %w", name, s.root, parseErr)
+		parsed, err := s.discoverSkill(name)
+		if err != nil {
+			return nil, fmt.Errorf("skill %q in %s: %w", name, s.root, err)
 		}
-		if nameErr := ValidateSkillName(parsed.Name, name); nameErr != nil {
-			return nil, fmt.Errorf("skill %q in %s: %w", name, s.root, nameErr)
-		}
-		if validateErr := validateSkill(fsys, name, parsed.Body); validateErr != nil {
-			return nil, fmt.Errorf("skill %q in %s: %w", name, s.root, validateErr)
-		}
-		parsed.Source = s.source
 		skills = append(skills, parsed)
 	}
 	sort.Slice(skills, func(i, j int) bool { return skills[i].Name < skills[j].Name })
 	return skills, nil
+}
+
+// discoverSkill reads and validates one skill. The files are read through an
+// os.Root confined to the skill directory, so a reference file that is, or
+// contains, a symbolic link pointing outside the directory is rejected instead
+// of being read.
+func (s *DirSource) discoverSkill(name string) (Skill, error) {
+	dir := filepath.Join(s.root, name)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return Skill{}, fmt.Errorf("open the skill directory: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+	fsys := root.FS()
+	data, err := fs.ReadFile(fsys, SkillFileName)
+	if err != nil {
+		return Skill{}, fmt.Errorf("read %s: %w", SkillFileName, err)
+	}
+	parsed, err := ParseSkillFile(data)
+	if err != nil {
+		return Skill{}, err
+	}
+	parsed.Dir = dir
+	if err := ValidateSkillName(parsed.Name, name); err != nil {
+		return Skill{}, err
+	}
+	if err := validateSkill(fsys, ".", parsed.Body); err != nil {
+		return Skill{}, err
+	}
+	parsed.Source = s.source
+	return parsed, nil
 }

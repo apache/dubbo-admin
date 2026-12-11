@@ -19,6 +19,7 @@ package skill
 
 import (
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -49,11 +50,13 @@ type catalog struct {
 	index   *index
 }
 
-// catalogEntry keeps the reading coordinates of a skill next to it.
+// catalogEntry keeps the reading coordinates of a skill next to it. The
+// source is kept instead of an fs.FS because a directory source must open a
+// root confined to the skill directory for every read; os.DirFS would follow
+// a symlink out of it.
 type catalogEntry struct {
-	skill Skill
-	fsys  fs.FS
-	dir   string
+	skill  Skill
+	source Source
 }
 
 // NewCatalog returns a catalog over the given sources. The sources are scanned
@@ -102,7 +105,7 @@ func (c *catalog) rebuild() error {
 				// a supported configuration, not an error.
 				continue
 			}
-			entries[skill.Name] = catalogEntry{skill: skill, fsys: sourceFS(source), dir: sourceDir(source, skill)}
+			entries[skill.Name] = catalogEntry{skill: skill, source: source}
 			names = append(names, skill.Name)
 			skills = append(skills, skill)
 		}
@@ -151,7 +154,8 @@ func (c *catalog) searchIndex(query string, topK int) []SkillDesc {
 }
 
 // readSkillFile returns the content of a file attached to a skill. The path is
-// relative to the skill directory and may not leave it.
+// relative to the skill directory and may not leave it, neither through ".."
+// components nor through a symbolic link.
 func (c *catalog) readSkillFile(name, relPath string) ([]byte, error) {
 	c.mu.RLock()
 	entry, ok := c.entries[name]
@@ -163,15 +167,53 @@ func (c *catalog) readSkillFile(name, relPath string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	full := path.Join(entry.dir, clean)
-	data, err := fs.ReadFile(entry.fsys, full)
+	fsys, dir, closeFS, err := openSkillFS(entry.source, entry.skill)
+	if err != nil {
+		return nil, fmt.Errorf("open the directory of skill %q: %w", name, err)
+	}
+	defer func() { _ = closeFS() }()
+	data, err := readLimitedFile(fsys, path.Join(dir, clean), maxReferenceFileSize)
 	if err != nil {
 		return nil, fmt.Errorf("read %s of skill %q: %w", relPath, name, err)
 	}
-	if len(data) > maxReferenceFileSize {
-		return nil, fmt.Errorf("reference file %s of skill %q is larger than %d bytes", relPath, name, maxReferenceFileSize)
+	return data, nil
+}
+
+// readLimitedFile reads a file from fsys and rejects it when it holds more than
+// max bytes. The read stops at max+1 bytes, so an oversized file is refused
+// without being buffered in memory first.
+func readLimitedFile(fsys fs.FS, name string, max int64) ([]byte, error) {
+	file, err := fsys.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = file.Close() }()
+	data, err := io.ReadAll(io.LimitReader(file, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > max {
+		return nil, fmt.Errorf("file is larger than %d bytes", max)
 	}
 	return data, nil
+}
+
+// openSkillFS returns a file system and the directory of the skill inside it.
+// A directory source is rooted at the skill directory itself, so a reference
+// path cannot escape it with a symbolic link. The caller must call closeFS.
+func openSkillFS(source Source, skill Skill) (fs.FS, string, func() error, error) {
+	switch s := source.(type) {
+	case *EmbeddedSource:
+		return s.fsys, path.Join(s.root, skill.Name), func() error { return nil }, nil
+	case *DirSource:
+		root, err := os.OpenRoot(filepath.Join(s.root, skill.Name))
+		if err != nil {
+			return nil, "", nil, err
+		}
+		return root.FS(), ".", root.Close, nil
+	default:
+		return nil, "", nil, fmt.Errorf("unsupported skill source %q", source.Name())
+	}
 }
 
 // safeReferencePath validates a reference path against the skill directory.
@@ -195,28 +237,4 @@ func safeReferencePath(relPath string) (string, error) {
 		return "", fmt.Errorf("reference file extension %q is not allowed; use %s", ext, ".md or .txt")
 	}
 	return clean, nil
-}
-
-// sourceFS returns the file system the source reads from.
-func sourceFS(source Source) fs.FS {
-	switch s := source.(type) {
-	case *EmbeddedSource:
-		return s.fsys
-	case *DirSource:
-		return os.DirFS(s.root)
-	default:
-		return nil
-	}
-}
-
-// sourceDir returns the directory of the skill inside the source file system.
-func sourceDir(source Source, skill Skill) string {
-	switch s := source.(type) {
-	case *EmbeddedSource:
-		return path.Join(s.root, skill.Name)
-	case *DirSource:
-		return skill.Name
-	default:
-		return skill.Dir
-	}
 }

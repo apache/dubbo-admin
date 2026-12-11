@@ -18,6 +18,9 @@
 package skill
 
 import (
+	"bytes"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -266,5 +269,100 @@ func TestCatalogReadFileRejectsAnOversizedFile(t *testing.T) {
 	catalog := NewCatalog(NewDirSource(root, SourceCustomer, 0))
 	if _, err := catalog.ReadFile("huge", "large.md"); err == nil || !strings.Contains(err.Error(), "larger than") {
 		t.Fatalf("ReadFile() error = %v, want a size error", err)
+	}
+}
+
+func TestCatalogReadFileAcceptsTheSizeLimit(t *testing.T) {
+	root := t.TempDir()
+	dir := writeSkillDir(t, root, "at-limit", "Use when the file is exactly at the limit.", "body")
+	content := bytes.Repeat([]byte("a"), maxReferenceFileSize)
+	if err := os.WriteFile(filepath.Join(dir, "limit.md"), content, 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	catalog := NewCatalog(NewDirSource(root, SourceCustomer, 0))
+	got, err := catalog.ReadFile("at-limit", "limit.md")
+	if err != nil {
+		t.Fatalf("ReadFile() error: %v", err)
+	}
+	if len(got) != maxReferenceFileSize {
+		t.Fatalf("ReadFile() returned %d bytes, want %d", len(got), maxReferenceFileSize)
+	}
+}
+
+// countingFile records how many bytes were consumed from its reader.
+type countingFile struct {
+	reader io.Reader
+	read   int
+}
+
+func (f *countingFile) Read(p []byte) (int, error) {
+	n, err := f.reader.Read(p)
+	f.read += n
+	return n, err
+}
+
+func (f *countingFile) Close() error { return nil }
+
+func (f *countingFile) Stat() (fs.FileInfo, error) { return nil, nil }
+
+type countingFS struct{ file *countingFile }
+
+func (c *countingFS) Open(string) (fs.File, error) { return c.file, nil }
+
+func TestReadLimitedFileStopsAtTheLimit(t *testing.T) {
+	content := bytes.Repeat([]byte("a"), maxReferenceFileSize+4096)
+	file := &countingFile{reader: bytes.NewReader(content)}
+	_, err := readLimitedFile(&countingFS{file: file}, "large.md", maxReferenceFileSize)
+	if err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("readLimitedFile() error = %v, want a size error", err)
+	}
+	if file.read > maxReferenceFileSize+1 {
+		t.Fatalf("readLimitedFile() consumed %d bytes, want at most %d", file.read, maxReferenceFileSize+1)
+	}
+}
+
+func TestCatalogRefreshRejectsAnEscapingSymlinkedReference(t *testing.T) {
+	root := t.TempDir()
+	dir := writeSkillDir(t, root, "symlink-escape", "Use when the reference symlink escapes.", "Read `references/escape.md` before acting.")
+	outside := filepath.Join(t.TempDir(), "outside.md")
+	if err := os.WriteFile(outside, []byte("# outside the skill directory\n"), 0o600); err != nil {
+		t.Fatalf("write the outside file: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "references"), 0o750); err != nil {
+		t.Fatalf("create references directory: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "references", "escape.md")); err != nil {
+		t.Skipf("symbolic links are not available: %v", err)
+	}
+
+	catalog := NewCatalog(NewDirSource(root, SourceCustomer, 0))
+	err := catalog.Refresh()
+	if err == nil || !strings.Contains(err.Error(), "symlink-escape") || !strings.Contains(err.Error(), "escapes") {
+		t.Fatalf("Refresh() error = %v, want the escaping symlink rejected", err)
+	}
+}
+
+func TestCatalogReadFileRejectsAnEscapingSymlink(t *testing.T) {
+	root := t.TempDir()
+	dir := writeSkillDir(t, root, "swapped", "Use when the reference changes after the scan.", "Read `references/detail.md` before acting.")
+	writeReference(t, dir, "references/detail.md", "the detail")
+	catalog := NewCatalog(NewDirSource(root, SourceCustomer, 0))
+	if err := catalog.Refresh(); err != nil {
+		t.Fatalf("Refresh() error: %v", err)
+	}
+
+	outside := filepath.Join(t.TempDir(), "outside.md")
+	if err := os.WriteFile(outside, []byte("the outside content"), 0o600); err != nil {
+		t.Fatalf("write the outside file: %v", err)
+	}
+	if err := os.Remove(filepath.Join(dir, "references", "detail.md")); err != nil {
+		t.Fatalf("remove the reference: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "references", "detail.md")); err != nil {
+		t.Skipf("symbolic links are not available: %v", err)
+	}
+
+	if _, err := catalog.ReadFile("swapped", "references/detail.md"); err == nil || !strings.Contains(err.Error(), "escapes") {
+		t.Fatalf("ReadFile() error = %v, want the escaping symlink rejected", err)
 	}
 }
