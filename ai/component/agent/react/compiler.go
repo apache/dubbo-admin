@@ -29,6 +29,7 @@ import (
 	"time"
 
 	comp "dubbo-admin-ai/component/context"
+	toolengine "dubbo-admin-ai/component/tools/engine"
 	"dubbo-admin-ai/security"
 	"dubbo-admin-ai/store"
 	"github.com/firebase/genkit/go/ai"
@@ -119,11 +120,20 @@ func (ra *ReActAgent) compile(ctx context.Context, state *interactionState, s *i
 	if answer {
 		phase = "answer"
 	}
+	memoryEnabled := ra.compilerSpec.ExplicitMemory.Enabled && ra.compilerSpec.ContextCompilerMode != "minimal"
+	if ra.memoryStore != nil && len(state.usedMemory) > 0 {
+		if err := ra.memoryStore.ValidateMemoryDependencies(ctx, state.access, s.Session, state.usedMemory); err != nil {
+			if !errors.Is(err, store.ErrMemoryDependency) {
+				return nil, err
+			}
+			resetInvalidMemory(state)
+		}
+	}
 	var tools []comp.Tool
 	for _, t := range ra.compiledTools {
 		// The legacy history tool returns canonical messages without transitive
 		// dependency attribution. Context history is now provided by Sources.
-		if t.Name == "memory_all_by_session_id" {
+		if memoryEnabled && t.Name == toolengine.GetAllMemoryTool {
 			continue
 		}
 		scope := ra.compilerSpec.ToolRequiredScopes[t.Name]
@@ -138,12 +148,7 @@ func (ra *ReActAgent) compile(ctx context.Context, state *interactionState, s *i
 	}
 	request.SummaryCalls = state.summaryResult.Calls
 	request.MatchContext = state.matchContext
-	request.MemoryEnabled = ra.compilerSpec.ExplicitMemory.Enabled && ra.compilerSpec.ContextCompilerMode != "minimal"
-	if ra.memoryStore != nil && len(state.usedMemory) > 0 {
-		if err := ra.memoryStore.ValidateMemoryDependencies(ctx, state.access, s.Session, state.usedMemory); err != nil {
-			return nil, err
-		}
-	}
+	request.MemoryEnabled = memoryEnabled
 	filtered, filterErr := ra.filterMemoryHistory(ctx, state, s.Session)
 	if filterErr != nil {
 		return nil, filterErr
@@ -178,6 +183,7 @@ func (ra *ReActAgent) compile(ctx context.Context, state *interactionState, s *i
 		if readErr != nil || current == nil || current.Version != request.Summary.Version || current.Covered != request.Summary.Covered {
 			request.Summary = nil
 			request.SummaryReason = "SUMMARY_VERSION_CHANGED"
+			request.NotAfter = time.Now()
 			result, err = ra.compiler.Compile(ctx, request)
 			if err != nil {
 				return nil, err
@@ -201,6 +207,7 @@ func (ra *ReActAgent) compile(ctx context.Context, state *interactionState, s *i
 			if err != nil {
 				return nil, err
 			}
+			request.NotAfter = time.Now()
 			result, err = ra.compiler.Compile(ctx, request)
 			if err != nil {
 				return nil, err
@@ -215,6 +222,13 @@ func (ra *ReActAgent) compile(ctx context.Context, state *interactionState, s *i
 		state.allowedTools[t.Name] = true
 	}
 	return result, nil
+}
+
+func resetInvalidMemory(state *interactionState) {
+	state.usedMemory = nil
+	state.summaryResult.Summary = nil
+	state.summaryResult.Backlog = true
+	state.summaryResult.Reason = "MEMORY_VERSION_CHANGED"
 }
 
 func summaryAccessFailure(err error) bool {

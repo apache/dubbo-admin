@@ -42,7 +42,7 @@ const expirationCleanupBatchSize = 100
 // usageBackfillMigration identifies the current one-time rebuild of absolute
 // usage counters. Each version must run exactly once per database: re-running
 // one while other replicas serve traffic would overwrite live counters.
-const usageBackfillMigration = "backfill_conversation_usage_v2"
+const usageBackfillMigration = "backfill_conversation_usage_v3"
 
 // DefaultMaxTurns matches MemorySpec's default conversation limit.
 const DefaultMaxTurns = 100
@@ -254,17 +254,6 @@ func (s *GormStore) migrateLegacyRows(tx *gorm.DB) error {
 	if err := tx.Model(&TurnModel{}).Where("completed_at IS NOT NULL AND status <> ?", conversationstore.InteractionStatusCompleted).Update("status", conversationstore.InteractionStatusCompleted).Error; err != nil {
 		return err
 	}
-	var sessions []SessionModel
-	if err := tx.Where("expires_at IS NULL").Find(&sessions).Error; err != nil {
-		return err
-	}
-	for i := range sessions {
-		expiresAt := sessions[i].UpdatedAt.Add(s.lifecycle.Retention)
-		// UpdateColumn keeps a backfill from masquerading as session activity.
-		if err := tx.Model(&SessionModel{}).Where("id = ?", sessions[i].ID).UpdateColumn("expires_at", expiresAt).Error; err != nil {
-			return err
-		}
-	}
 	// Backfill summary history metadata only, preserving the old completed-at/id
 	// ordering. Released tool records have no Turn to reconstruct their original
 	// terminal order, so they take a stable trailing position.
@@ -283,6 +272,17 @@ func (s *GormStore) migrateLegacyRows(tx *gorm.DB) error {
 	}
 	for _, b := range released {
 		if err := recordSummaryHistory(tx, b.SessionID, b.TurnID, conversationstore.InteractionStatusFailed); err != nil {
+			return err
+		}
+	}
+	var sessions []SessionModel
+	if err := tx.Where("expires_at IS NULL").Find(&sessions).Error; err != nil {
+		return err
+	}
+	for i := range sessions {
+		expiresAt := sessions[i].UpdatedAt.Add(s.lifecycle.Retention)
+		// UpdateColumn keeps a backfill from masquerading as session activity.
+		if err := tx.Model(&SessionModel{}).Where("id = ?", sessions[i].ID).UpdateColumn("expires_at", expiresAt).Error; err != nil {
 			return err
 		}
 	}
@@ -354,27 +354,37 @@ func (s *GormStore) backfillUsage(tx *gorm.DB) error {
 	}
 	// Read the byte totals in grouped queries instead of per-Session queries.
 	// This keeps the one-time lock window short on large databases.
-	messageBytes, err := groupedByteTotals(tx, "ai_messages", "ai_turns.session_id", "ai_messages.payload", "JOIN ai_turns ON ai_turns.id = ai_messages.turn_id", "ai_messages.summary_checked_rule")
+	messageBytes, err := groupedByteTotals(tx, "ai_messages", "ai_turns.session_id", "ai_messages.payload", "JOIN ai_turns ON ai_turns.id = ai_messages.turn_id")
 	if err != nil {
 		return err
 	}
-	resultBytes, err := groupedByteTotals(tx, "ai_interactions", "session_id", "result", "", "")
+	resultBytes, err := groupedByteTotals(tx, "ai_interactions", "session_id", "result", "")
 	if err != nil {
 		return err
 	}
-	toolBytes, err := groupedByteTotals(tx, "ai_tool_batches", "session_id", "payload", "", "summary_checked_rule")
+	toolBytes, err := groupedByteTotals(tx, "ai_tool_batches", "session_id", "payload", "")
 	if err != nil {
 		return err
 	}
-	summaryBytes, err := groupedByteTotals(tx, "ai_summaries", "session_id", "payload", "", "")
+	// Inspection metadata occupies per-record storage too. Count one inspection
+	// allowance for every message or tool batch carrying a checked rule.
+	messageInspection, err := groupedInspectionBytes(tx, "ai_messages", "ai_turns.session_id", "JOIN ai_turns ON ai_turns.id = ai_messages.turn_id")
 	if err != nil {
 		return err
 	}
-	turnDependencyBytes, err := groupedByteTotals(tx, "ai_turns", "session_id", "dependencies", "", "")
+	toolInspection, err := groupedInspectionBytes(tx, "ai_tool_batches", "session_id", "")
 	if err != nil {
 		return err
 	}
-	journalDependencyBytes, err := groupedByteTotals(tx, "ai_history_entries", "session_id", "dependencies", "", "")
+	summaryBytes, err := groupedByteTotals(tx, "ai_summaries", "session_id", "payload", "")
+	if err != nil {
+		return err
+	}
+	turnDependencyBytes, err := groupedByteTotals(tx, "ai_turns", "session_id", "dependencies", "")
+	if err != nil {
+		return err
+	}
+	journalDependencyBytes, err := groupedByteTotals(tx, "ai_history_entries", "session_id", "dependencies", "")
 	if err != nil {
 		return err
 	}
@@ -387,7 +397,7 @@ func (s *GormStore) backfillUsage(tx *gorm.DB) error {
 		if err := tx.Model(&TurnModel{}).Select("COALESCE(SUM("+dependencyLength+"),0)").Where("session_id = ? AND completed_at IS NULL", sessions[i].ID).Scan(&activeDependencyBytes).Error; err != nil {
 			return err
 		}
-		storedBytes := messageBytes[sessions[i].ID] + resultBytes[sessions[i].ID] + toolBytes[sessions[i].ID] + summaryBytes[sessions[i].ID] + turnDependencyBytes[sessions[i].ID] + journalDependencyBytes[sessions[i].ID] + activeDependencyBytes
+		storedBytes := messageBytes[sessions[i].ID] + messageInspection[sessions[i].ID] + resultBytes[sessions[i].ID] + toolBytes[sessions[i].ID] + toolInspection[sessions[i].ID] + summaryBytes[sessions[i].ID] + turnDependencyBytes[sessions[i].ID] + journalDependencyBytes[sessions[i].ID] + activeDependencyBytes
 		if sessions[i].Status == conversationstore.SessionStatusDeleted {
 			storedBytes = 0
 		}
@@ -402,7 +412,7 @@ func (s *GormStore) backfillUsage(tx *gorm.DB) error {
 		byTenant[sessions[i].TenantID] = current
 	}
 	var memories []MemoryLedgerModel
-	if err := tx.Select("id, tenant_id, payload").Find(&memories).Error; err != nil {
+	if err := tx.Select("id, tenant_id, payload").Where("tenant_id IN ?", tenantIDs).Find(&memories).Error; err != nil {
 		return err
 	}
 	for _, row := range memories {
@@ -437,18 +447,37 @@ func byteLengthSQL(tx *gorm.DB, column string) string {
 	return "OCTET_LENGTH(" + column + ")"
 }
 
-// groupedByteTotals sums byte lengths and any summary-inspection reservations per Session.
-func groupedByteTotals(tx *gorm.DB, table, groupColumn, byteColumn, join, inspectionColumn string) (map[string]int64, error) {
+// groupedInspectionBytes sums the per-record inspection allowance of every row
+// carrying a checked summary rule, grouped by Session.
+func groupedInspectionBytes(tx *gorm.DB, table, groupColumn, join string) (map[string]int64, error) {
 	var rows []struct {
 		SessionID string `gorm:"column:session_id"`
 		Total     int64  `gorm:"column:total"`
 	}
-	byteExpression := byteLengthSQL(tx, byteColumn)
-	if inspectionColumn != "" {
-		byteExpression += fmt.Sprintf(" + CASE WHEN %s IS NOT NULL AND %s <> '' THEN %d ELSE 0 END", inspectionColumn, inspectionColumn, conversationstore.SummaryInspectionBytes)
+	query := tx.Table(table).
+		Select(groupColumn + " AS session_id, COUNT(*) AS total").
+		Where("summary_checked_rule IS NOT NULL AND summary_checked_rule <> ''")
+	if join != "" {
+		query = query.Joins(join)
+	}
+	if err := query.Group(groupColumn).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	totals := make(map[string]int64, len(rows))
+	for i := range rows {
+		totals[rows[i].SessionID] = rows[i].Total * conversationstore.SummaryInspectionBytes
+	}
+	return totals, nil
+}
+
+// groupedByteTotals sums byte lengths per Session in one grouped query.
+func groupedByteTotals(tx *gorm.DB, table, groupColumn, byteColumn, join string) (map[string]int64, error) {
+	var rows []struct {
+		SessionID string `gorm:"column:session_id"`
+		Total     int64  `gorm:"column:total"`
 	}
 	query := tx.Table(table).
-		Select(groupColumn + " AS session_id, COALESCE(SUM(" + byteExpression + "), 0) AS total")
+		Select(groupColumn + " AS session_id, COALESCE(SUM(" + byteLengthSQL(tx, byteColumn) + "), 0) AS total")
 	if join != "" {
 		query = query.Joins(join)
 	}

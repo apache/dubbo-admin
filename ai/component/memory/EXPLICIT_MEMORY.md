@@ -85,8 +85,10 @@ Example creation:
 ```
 
 The server supplies tenant, owner, scope ID, canonical key, confirmation status
-and provenance. Unknown JSON fields and extra JSON documents are rejected. Chat
-and Memory mutation request bodies are capped at 32 KiB. Secret findings, obvious
+and provenance. Unknown JSON fields and extra JSON documents are rejected by
+Memory mutation endpoints and within Chat's `matchContext`; unknown top-level Chat
+fields remain compatible with legacy clients. Memory mutation request bodies are
+capped at 32 KiB, while Chat requests have a separate 8 MiB limit. Secret findings, obvious
 policy override syntax, invalid types/scopes/keys and overlong values are rejected.
 This lexical validation is not a general prompt-injection detector: content stays
 untrusted data, never system policy or tool authorization.
@@ -167,12 +169,22 @@ version and blocks writes. Saves carry both versions, so earlier requests cannot
 commit after clear/disable. A fresh explicit save after clear is allowed. The
 generation/state row survives clearing and GORM restart.
 
+Expired records remain stored and counted against the bounded user ledger, but are
+excluded from recall and dependency validation. Management lists expose them with
+`status: "expired"` so they can be deleted individually. A create with the same
+canonical key replaces an expired record without increasing the record count;
+automatic expired-record reclamation remains outside this change.
+
 Only Memory actually selected within the final budget contributes direct
 dependencies. Selected summaries and historical answers propagate their own
 dependencies, including through tool batches and released-attempt recovery.
 ReAct accumulates dependencies across calls and records them on the Turn before
-Provider dispatch. The compiler revalidates just before dispatch, with one bounded
-reselection when state changes. Repeated invalidation fails explicitly. No database
+Provider dispatch. Active-turn tool batches also carry their own dependencies;
+invalid batches are removed from temporary history views without rewriting the
+canonical ledger, while independent batches remain eligible for selection. The
+compiler merges selected batch dependencies into the final provenance check and
+revalidates just before dispatch, with one bounded reselection when state changes.
+Repeated invalidation fails explicitly. No database
 transaction is held across Provider IO; already sent input cannot be recalled.
 Answers finishing after a mutation keep their original dependencies.
 
@@ -185,7 +197,9 @@ old value after deletion. Rebuilding starts at the earliest cursor with existing
 time/call limits. Canonical chat records are never rewritten by these filters.
 
 The legacy `memory_all_by_session_id` tool is excluded from production ReAct's
-authorized tool set because its result has no transitive Memory attribution.
+authorized tool set while explicit Memory injection is active because its result
+has no transitive Memory attribution. It remains available when injection is
+disabled or the Compiler runs in `minimal` mode.
 History remains available through the bounded Source pipeline. Session admin
 permission does not grant Memory management or inject either user's direct
 Memory into another owner's Session.
@@ -204,11 +218,15 @@ resolved; the new state-version field prevents disable/re-enable from reviving
 older dependent answers. Empty legacy dependencies preserve previous behavior.
 The pure in-memory backend still loses all records/settings on process restart.
 
-Shared backend tests cover identities, replacement, ownership, clear races,
-source deletion, summary/fragment invalidation and atomic generation races. SQLite
-tests check restart and injected artifact-registration rollback. Compiler and HTTP
-Provider fixtures check matching, independent token budgets, message roles,
+Shared backend tests cover identities, replacement, expired-record management,
+above-quota cleanup, batched dependency groups, ownership, clear races, source
+deletion, summary/fragment invalidation and atomic generation races. SQLite tests
+check restart, counter underflow protection and injected artifact-registration
+rollback. Compiler and HTTP Provider fixtures check matching, independent token
+budgets, deterministic concurrent-invalidation reselection, message roles,
 cross-session injection and transitive old-answer filtering. HTTP tests cover
-matching validation, field propagation, stable errors and request-hash migration.
+CRUD/settings endpoints, disabled writes, cross-user isolation, legacy chat body
+compatibility, matching validation, field propagation, stable errors and
+request-hash migration.
 Production MySQL/PostgreSQL concurrency still needs deployment validation; SQLite
 fixtures do not establish production locking behavior or model quality.

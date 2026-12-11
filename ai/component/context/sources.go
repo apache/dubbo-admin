@@ -62,6 +62,7 @@ func (s SnapshotSource) Collect(ctx context.Context, req CollectRequest) (Collec
 					return result, err
 				}
 				batchItem := item
+				batchItem.Dependencies = store.MergeMemoryDependencies(item.Dependencies, batch.Dependencies)
 				batchItem.ID = fmt.Sprintf("tools:%d:%s", turn.ID, batch.ID)
 				batchItem.CanonicalID = fmt.Sprintf("tool_batch:%s:%s", req.SessionID, batch.ID)
 				batchItem.Version = batch.Version

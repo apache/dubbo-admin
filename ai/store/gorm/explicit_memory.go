@@ -1,18 +1,12 @@
-// Licensed to the Apache Software Foundation (ASF) under one or more
-// contributor license agreements.  See the NOTICE file distributed with
-// this work for additional information regarding copyright ownership.
-// The ASF licenses this file to You under the Apache License, Version 2.0
-// (the "License"); you may not use this file except in compliance with
-// the License.  You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
+/* Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements. See the NOTICE file distributed with this
+ * work for additional information regarding copyright ownership.
+ * The ASF licenses this file under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with it.
+ * You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
+ * Unless required by law or agreed in writing, software is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.
+ */
 package gormstore
 
 import (
@@ -118,11 +112,18 @@ func (s *GormStore) putMemoryLedger(tx *gorm.DB, a security.AccessContext, l sto
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&TenantUsageModel{TenantID: a.Subject.TenantID}).Error; err != nil {
 			return err
 		}
-		r := tx.Model(&TenantUsageModel{}).Where("tenant_id = ? AND stored_bytes + ? <= ?", a.Subject.TenantID, delta, s.quota.MaxTenantBytes).Update("stored_bytes", gorm.Expr("stored_bytes + ?", delta))
-		if r.Error != nil {
-			return r.Error
+		r := tx.Model(&TenantUsageModel{}).Where("tenant_id = ?", a.Subject.TenantID)
+		update := gorm.Expr("stored_bytes + ?", delta)
+		if delta > 0 {
+			r = r.Where("stored_bytes + ? <= ?", delta, s.quota.MaxTenantBytes)
+		} else {
+			update = gorm.Expr("CASE WHEN stored_bytes + ? < 0 THEN 0 ELSE stored_bytes + ? END", delta, delta)
 		}
-		if r.RowsAffected != 1 {
+		result := r.Update("stored_bytes", update)
+		if result.Error != nil {
+			return result.Error
+		}
+		if delta > 0 && result.RowsAffected != 1 {
 			return store.ErrResourceExhausted
 		}
 	}
@@ -135,9 +136,27 @@ func (s *GormStore) putMemoryLedger(tx *gorm.DB, a security.AccessContext, l sto
 	}
 	return nil
 }
-func (s *GormStore) memorySourceLive(tx *gorm.DB, a security.AccessContext, id string) bool {
-	var count int64
-	return tx.Model(&SessionModel{}).Where("id = ? AND tenant_id = ? AND owner_id = ? AND status = ? AND (expires_at IS NULL OR expires_at > ?)", id, a.Subject.TenantID, a.Subject.UserID, store.SessionStatusActive, time.Now()).Count(&count).Error == nil && count == 1
+func (s *GormStore) memorySourceLiveMap(tx *gorm.DB, a security.AccessContext, records []store.ExplicitMemory) (map[string]bool, error) {
+	ids := make([]string, 0)
+	seen := make(map[string]bool)
+	for _, r := range records {
+		if r.SourceSessionID != "" && !seen[r.SourceSessionID] {
+			seen[r.SourceSessionID] = true
+			ids = append(ids, r.SourceSessionID)
+		}
+	}
+	live := make(map[string]bool, len(ids))
+	if len(ids) == 0 {
+		return live, nil
+	}
+	var liveIDs []string
+	if err := tx.Model(&SessionModel{}).Where("id IN ? AND tenant_id = ? AND owner_id = ? AND status = ? AND (expires_at IS NULL OR expires_at > ?)", ids, a.Subject.TenantID, a.Subject.UserID, store.SessionStatusActive, time.Now()).Pluck("id", &liveIDs).Error; err != nil {
+		return nil, err
+	}
+	for _, id := range liveIDs {
+		live[id] = true
+	}
+	return live, nil
 }
 func (s *GormStore) GetMemorySettings(ctx context.Context, a security.AccessContext) (store.MemorySettings, error) {
 	if err := a.ValidateBusiness(); err != nil {
@@ -156,7 +175,11 @@ func (s *GormStore) ListMemories(ctx context.Context, a security.AccessContext, 
 		if err != nil {
 			return err
 		}
-		out, err = store.MemoryList(l, cursor, limit, time.Now(), func(id string) bool { return s.memorySourceLive(tx, a, id) })
+		sources, err := s.memorySourceLiveMap(tx, a, l.Records)
+		if err != nil {
+			return err
+		}
+		out, err = store.MemoryList(l, cursor, limit, time.Now(), func(id string) bool { return sources[id] })
 		return err
 	})
 	return out, err
@@ -180,12 +203,20 @@ func (s *GormStore) SaveMemory(ctx context.Context, a security.AccessContext, w 
 		if err != nil {
 			return err
 		}
+		previous := append([]store.ExplicitMemory(nil), l.Records...)
 		out, err = l.Save(a, w, s.quota.ExplicitMemory, time.Now())
 		if err != nil {
 			return err
 		}
 		if err = s.putMemoryLedger(tx, a, l, row); err != nil {
 			return err
+		}
+		for _, old := range previous {
+			if old.ID == out.ID && old.SourceSessionID != "" && old.SourceSessionID != out.SourceSessionID {
+				if err := tx.Where("id = ? AND tenant_id = ? AND kind = ?", store.MemoryArtifactID(old.ID), a.Subject.TenantID, store.MemoryArtifactKind).Delete(&DerivedArtifactModel{}).Error; err != nil {
+					return err
+				}
+			}
 		}
 		if out.SourceSessionID != "" {
 			now := time.Now()
@@ -253,42 +284,101 @@ func (s *GormStore) RecallMemories(ctx context.Context, a security.AccessContext
 		if err != nil {
 			return err
 		}
+		sources, err := s.memorySourceLiveMap(tx, a, l.Records)
+		if err != nil {
+			return err
+		}
 		settings = l.MemorySettings
-		out, err = store.MemoryRecall(l, match, limit, bytes, time.Now(), func(id string) bool { return s.memorySourceLive(tx, a, id) })
+		out, err = store.MemoryRecall(l, match, limit, bytes, time.Now(), func(id string) bool { return sources[id] })
 		return err
 	})
 	return out, settings, err
 }
-func (s *GormStore) validateMemoryDependencies(tx *gorm.DB, a security.AccessContext, id string, deps []store.MemoryDependency, lock bool) error {
-	if len(deps) == 0 {
-		return nil
+func (s *GormStore) validateMemoryDependencyGroups(tx *gorm.DB, a security.AccessContext, id string, groups [][]store.MemoryDependency, lock bool) ([]bool, error) {
+	valid := make([]bool, len(groups))
+	hasDependencies := false
+	for i, deps := range groups {
+		valid[i] = true
+		hasDependencies = hasDependencies || len(deps) > 0
+	}
+	if !hasDependencies {
+		return valid, nil
 	}
 	session, err := s.findActiveSession(tx, a, id, false)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	owner := security.MustAccessContext(security.Subject{TenantID: session.TenantID, UserID: session.OwnerID, AuthMethod: "internal-owner"})
 	l, _, err := s.memoryLedger(tx, owner, lock, false)
 	if err != nil {
+		return nil, err
+	}
+	sources, err := s.memorySourceLiveMap(tx, owner, l.Records)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	for i, deps := range groups {
+		for _, d := range deps {
+			if !store.MemoryDependencyValid(l, d, now, func(source string) bool { return sources[source] }) {
+				valid[i] = false
+				break
+			}
+		}
+	}
+	return valid, nil
+}
+
+func (s *GormStore) validateMemoryDependencies(tx *gorm.DB, a security.AccessContext, id string, deps []store.MemoryDependency, lock bool) error {
+	if len(deps) == 0 {
+		return nil
+	}
+	valid, err := s.validateMemoryDependencyGroups(tx, a, id, [][]store.MemoryDependency{deps}, lock)
+	if err != nil {
 		return err
 	}
-	for _, d := range deps {
-		if !store.MemoryDependencyValid(l, d, time.Now(), func(source string) bool { return s.memorySourceLive(tx, owner, source) }) {
-			return store.ErrMemoryDependency
-		}
+	if !valid[0] {
+		return store.ErrMemoryDependency
 	}
 	return nil
 }
+
 func (s *GormStore) ValidateMemoryDependencies(ctx context.Context, a security.AccessContext, id string, deps []store.MemoryDependency) error {
-	if err := a.ValidateBusiness(); err != nil {
+	valid, err := s.ValidateMemoryDependencyGroups(ctx, a, id, [][]store.MemoryDependency{deps})
+	if err != nil {
 		return err
 	}
-	return s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
-		if _, err := s.findActiveSession(tx, a, id, false); err != nil {
-			return err
+	if !valid[0] {
+		return store.ErrMemoryDependency
+	}
+	return nil
+}
+
+func (s *GormStore) ValidateMemoryDependencyGroups(ctx context.Context, a security.AccessContext, id string, groups [][]store.MemoryDependency) ([]bool, error) {
+	if err := a.ValidateBusiness(); err != nil {
+		return nil, err
+	}
+	var valid []bool
+	err := s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
+		hasDependencies := false
+		for _, deps := range groups {
+			hasDependencies = hasDependencies || len(deps) > 0
 		}
-		return s.validateMemoryDependencies(tx, a, id, deps, false)
+		if !hasDependencies {
+			if _, err := s.findActiveSession(tx, a, id, false); err != nil {
+				return err
+			}
+			valid = make([]bool, len(groups))
+			for i := range valid {
+				valid[i] = true
+			}
+			return nil
+		}
+		var err error
+		valid, err = s.validateMemoryDependencyGroups(tx, a, id, groups, false)
+		return err
 	})
+	return valid, err
 }
 func (s *GormStore) RecordTurnMemoryDependencies(ctx context.Context, a security.AccessContext, id string, turn uint64, deps []store.MemoryDependency) error {
 	if err := a.ValidateBusiness(); err != nil {
@@ -304,6 +394,9 @@ func (s *GormStore) RecordTurnMemoryDependencies(ctx context.Context, a security
 		var t TurnModel
 		if err := tx.Where("id = ? AND session_id = ? AND completed_at IS NULL", turn, id).First(&t).Error; err != nil {
 			return store.ErrTurnNotFound
+		}
+		if len(deps) == 0 {
+			return nil
 		}
 		var previous []store.MemoryDependency
 		if len(t.Dependencies) > 0 {

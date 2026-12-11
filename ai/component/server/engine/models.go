@@ -1,22 +1,9 @@
-// Licensed to the Apache Software Foundation (ASF) under one or more
-// contributor license agreements.  See the NOTICE file distributed with
-// this work for additional information regarding copyright ownership.
-// The ASF licenses this file to You under the Apache License, Version 2.0
-// (the "License"); you may not use this file except in compliance with
-// the License.  You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
 package engine
 
 import (
+	"bytes"
 	"dubbo-admin-ai/store"
+	"encoding/json"
 	"time"
 
 	"github.com/google/uuid"
@@ -64,6 +51,29 @@ type ChatRequest struct {
 	MatchContext store.MatchContext `json:"matchContext,omitempty"`
 	Message      string             `json:"message" binding:"required"`   // User message
 	SessionID    string             `json:"sessionID" binding:"required"` // Session ID
+}
+
+func (r *ChatRequest) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		MatchContext json.RawMessage `json:"matchContext"`
+		Message      string          `json:"message"`
+		SessionID    string          `json:"sessionID"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	r.Message = raw.Message
+	r.SessionID = raw.SessionID
+	r.MatchContext = store.MatchContext{}
+	if len(raw.MatchContext) == 0 {
+		return nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw.MatchContext))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&r.MatchContext); err != nil {
+		return store.ErrMemoryInvalid
+	}
+	return nil
 }
 
 // generateRequestID generates a request ID
