@@ -339,6 +339,142 @@ describe('Memory panel', () => {
     )
   })
 
+  it('refreshes and retries a conflicting new draft with the latest settings', async () => {
+    const latestSettings = { generation: 9, state_version: 10, enabled: true }
+    vi.mocked(aiMemoryService.list)
+      .mockResolvedValueOnce({ ...settings, records: [record] })
+      .mockResolvedValue({ ...latestSettings, records: [record] })
+    vi.mocked(aiMemoryService.save)
+      .mockRejectedValueOnce(new AIAPIError('MEMORY_VERSION_CONFLICT', 409))
+      .mockResolvedValue(record)
+    wrapper = mount(MemoryPanel, {
+      props: { open: true, options: options as never },
+      global: globalOptions()
+    })
+    await flushPromises()
+    await wrapper.find('[data-testid="memory-add"]').trigger('click')
+    await wrapper.find('textarea').setValue('new draft survives conflict')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+
+    const retry = wrapper.find('[data-testid="memory-retry-latest"]')
+    expect(retry.exists()).toBe(true)
+    expect(retry.attributes('disabled')).toBeUndefined()
+    await retry.trigger('click')
+    expect(wrapper.find('textarea').element.value).toBe('new draft survives conflict')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(aiMemoryService.save).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        generation: 9,
+        state_version: 10,
+        value: 'new draft survives conflict'
+      }),
+      undefined
+    )
+  })
+
+  it('discards a conflicting new draft instead of restoring it on reopen', async () => {
+    vi.mocked(aiMemoryService.save).mockRejectedValue(
+      new AIAPIError('MEMORY_VERSION_CONFLICT', 409)
+    )
+    wrapper = mount(MemoryPanel, {
+      props: { open: true, options: options as never },
+      global: globalOptions()
+    })
+    await flushPromises()
+    await wrapper.find('[data-testid="memory-add"]').trigger('click')
+    await wrapper.find('textarea').setValue('draft to discard')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    await wrapper.find('[data-testid="memory-discard-draft"]').trigger('click')
+    expect(wrapper.findComponent(MemoryEditor).exists()).toBe(false)
+
+    await wrapper.find('[data-testid="memory-add"]').trigger('click')
+    expect(wrapper.find('textarea').element.value).toBe('')
+    expect(wrapper.find('[data-testid="memory-discard-draft"]').exists()).toBe(false)
+  })
+
+  it('loads later pages until a conflicting record has a fresh version', async () => {
+    const latestRecord = { ...record, value: 'latest server value', version: 5 }
+    const otherRecord = { ...record, id: 'memory-other' }
+    vi.mocked(aiMemoryService.list)
+      .mockResolvedValueOnce({ ...settings, records: [record] })
+      .mockResolvedValueOnce({ ...settings, records: [otherRecord], next_cursor: 'page-2' })
+      .mockResolvedValue({ ...settings, records: [latestRecord] })
+    vi.mocked(aiMemoryService.save)
+      .mockRejectedValueOnce(new AIAPIError('MEMORY_VERSION_CONFLICT', 409))
+      .mockResolvedValue(latestRecord)
+    wrapper = mount(MemoryPanel, {
+      props: { open: true, options: options as never },
+      global: globalOptions()
+    })
+    await flushPromises()
+    await wrapper.find('[data-testid="memory-edit"]').trigger('click')
+    await wrapper.find('input[type="datetime-local"]').setValue('')
+    await wrapper.find('textarea').setValue('draft after paginated refresh')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+
+    expect(aiMemoryService.list).toHaveBeenCalledTimes(3)
+    expect(aiMemoryService.list).toHaveBeenLastCalledWith('page-2')
+    const retry = wrapper.find('[data-testid="memory-retry-latest"]')
+    expect(retry.attributes('disabled')).toBeUndefined()
+    await retry.trigger('click')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(aiMemoryService.save).toHaveBeenLastCalledWith(
+      expect.objectContaining({ version: 5, value: 'draft after paginated refresh' }),
+      record.id
+    )
+  })
+
+  it('marks a conflicting draft as missing when the record was deleted', async () => {
+    vi.mocked(aiMemoryService.list)
+      .mockResolvedValueOnce({ ...settings, records: [record] })
+      .mockResolvedValue({ ...settings, records: [] })
+    vi.mocked(aiMemoryService.save).mockRejectedValue(
+      new AIAPIError('MEMORY_VERSION_CONFLICT', 409)
+    )
+    wrapper = mount(MemoryPanel, {
+      props: { open: true, options: options as never },
+      global: globalOptions()
+    })
+    await flushPromises()
+    await wrapper.find('[data-testid="memory-edit"]').trigger('click')
+    await wrapper.find('input[type="datetime-local"]').setValue('')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('This memory was deleted')
+    expect(wrapper.find('[data-testid="memory-retry-latest"]').exists()).toBe(false)
+    await wrapper.find('[data-testid="memory-discard-draft"]').trigger('click')
+    expect(wrapper.findComponent(MemoryEditor).exists()).toBe(false)
+  })
+
+  it('does not retry a conflicting record whose source became unavailable', async () => {
+    const unavailable = { ...record, status: 'source_unavailable', value: '', version: 5 }
+    vi.mocked(aiMemoryService.list)
+      .mockResolvedValueOnce({ ...settings, records: [record] })
+      .mockResolvedValue({ ...settings, records: [unavailable] })
+    vi.mocked(aiMemoryService.save).mockRejectedValue(
+      new AIAPIError('MEMORY_VERSION_CONFLICT', 409)
+    )
+    wrapper = mount(MemoryPanel, {
+      props: { open: true, options: options as never },
+      global: globalOptions()
+    })
+    await flushPromises()
+    await wrapper.find('[data-testid="memory-edit"]').trigger('click')
+    await wrapper.find('input[type="datetime-local"]').setValue('')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('Source conversation unavailable; content hidden')
+    expect(wrapper.find('[data-testid="memory-retry-latest"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('[data-testid="memory-discard-draft"]').exists()).toBe(true)
+  })
+
   it('clears a load error after a later refresh succeeds', async () => {
     vi.mocked(aiMemoryService.list)
       .mockRejectedValueOnce(new AIAPIError('MEMORY_UNAVAILABLE', 503))

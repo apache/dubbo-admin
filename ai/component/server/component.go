@@ -69,7 +69,6 @@ func NewServerComponent(spec ServerSpec) (runtime.Component, error) {
 		auth:           spec.Auth,
 		authentication: spec.Authentication,
 		features:       spec.Features,
-		memoryProjects: spec.MemoryProjects,
 	}, nil
 }
 

@@ -48,6 +48,31 @@ type failingMessageStore struct {
 	failOn   int
 }
 
+type persistentFinalAnswerFailureStore struct {
+	conversationstore.Store
+	addCalls int
+}
+
+func (s *persistentFinalAnswerFailureStore) AddHistoryToTurn(ctx context.Context, access security.AccessContext, sessionID string, turnID uint64, messages ...*ai.Message) error {
+	s.addCalls++
+	if s.addCalls == 2 {
+		return errors.New("injected persistent history write failure")
+	}
+	return s.Store.AddHistoryToTurn(ctx, access, sessionID, turnID, messages...)
+}
+
+func (s *persistentFinalAnswerFailureStore) CompleteInteraction(context.Context, security.AccessContext, string, string, uint64, string) error {
+	return errors.New("injected completion failure")
+}
+
+func (s *persistentFinalAnswerFailureStore) AbortTurnForTurn(context.Context, security.AccessContext, string, uint64) error {
+	return errors.New("injected abort failure")
+}
+
+func (s *persistentFinalAnswerFailureStore) FailInteraction(context.Context, security.AccessContext, string, string, uint64) error {
+	return errors.New("injected cleanup failure")
+}
+
 func (s *failingMessageStore) AddHistoryToTurn(ctx context.Context, access security.AccessContext, sessionID string, turnID uint64, messages ...*ai.Message) error {
 	s.addCalls++
 	if s.addCalls == s.failOn {
@@ -487,6 +512,46 @@ func TestInteractKeepsAnswerVisibleWhenFinalAnswerWriteFails(t *testing.T) {
 	messages, err = baseStore.AllMemory(context.Background(), testutils.TestAccess(), "final-answer-failure-session")
 	if err != nil || len(messages) != 2 || messages[0].Role != ai.RoleUser || messages[1].Role != ai.RoleModel {
 		t.Fatalf("next Turn history = %#v, %v", messages, err)
+	}
+}
+
+func TestInteractKeepsAnswerVisibleWhenFinalizationAlsoFails(t *testing.T) {
+	for _, prepared := range []bool{false, true} {
+		name := "legacy"
+		if prepared {
+			name = "prepared"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := testutils.ContextWithTestAccess(context.Background())
+			baseStore := memorystore.NewMemoryStore(10)
+			sessionID := "persistent-final-answer-failure-" + name
+			createAgentSession(t, baseStore, sessionID)
+			store := &persistentFinalAnswerFailureStore{Store: baseStore}
+			script := &scriptPrompt{resps: []*ai.ModelResponse{textResp("answer survives persistent storage failure")}}
+			ra := &ReActAgent{
+				registry:           genkit.Init(ctx),
+				messageStore:       store,
+				actPrompt:          script,
+				answerPrompt:       script,
+				maxIterations:      1,
+				contextWindowTurns: 5,
+			}
+			if prepared {
+				preparedInteraction, err := baseStore.PrepareInteraction(ctx, testutils.TestAccess(), sessionID, "request", "hash", time.Minute)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx = conversationstore.WithPreparedInteraction(ctx, preparedInteraction)
+			}
+
+			text, final, err := collectInteraction(t, ra.Interact(ctx, &schema.UserInput{Content: "hello"}, sessionID))
+			if err != nil {
+				t.Fatalf("persistent finalization failure surfaced as an interaction error: %v", err)
+			}
+			if !strings.Contains(text, "answer survives persistent storage failure") || final == nil || !final.Degraded || final.DegradationReason != schema.DegradationReasonPersistenceUnavailable {
+				t.Fatalf("streamed text = %q, final = %+v", text, final)
+			}
+		})
 	}
 }
 

@@ -75,7 +75,7 @@
               busy ||
               loading ||
               !categoryOf(record) ||
-              record.status === 'source_unavailable'
+              (record.status === 'source_unavailable' && !drafts[record.id])
             "
             @click="edit(record)"
             >{{ t('aiMemory.edit') }}</a-button
@@ -267,17 +267,32 @@ async function load(cursor = ''): Promise<MemoryLoadResult> {
 }
 async function refreshEditor() {
   const version = ++editorRefreshVersion
+  const targetID = editing.value?.id
   editorRefreshState.value = 'refreshing'
-  const result = await load()
+  let result = await load()
+  while (
+    result === 'success' &&
+    targetID &&
+    !records.value.some((record) => record.id === targetID) &&
+    nextCursor.value
+  ) {
+    result = await load(nextCursor.value)
+    if (version !== editorRefreshVersion) return
+  }
   if (version !== editorRefreshVersion || result === 'superseded') return
-  editorRefreshState.value = result === 'success' ? 'ready' : 'failed'
+  if (result === 'failed') {
+    editorRefreshState.value = 'failed'
+    return
+  }
+  editorRefreshState.value =
+    targetID && !records.value.some((record) => record.id === targetID) ? 'missing' : 'ready'
 }
 function categoryLabel(record: ExplicitMemory) {
   const category = categoryOf(record)
   return category ? t(`aiMemory.categories.${category}`) : t('aiMemory.unknownCategory')
 }
 function edit(record?: ExplicitMemory) {
-  if (record?.status === 'source_unavailable') return
+  if (record?.status === 'source_unavailable' && !drafts.value[record.id]) return
   editing.value = record
   editorDraft.value = drafts.value[record?.id || 'new']
   editorRefreshState.value = 'idle'
@@ -286,10 +301,11 @@ function edit(record?: ExplicitMemory) {
   if (editorDraft.value?.conflictCode === 'MEMORY_VERSION_CONFLICT') void refreshEditor()
 }
 function closeEditor(draft: MemoryEditorDraft) {
+  const missing = editorRefreshState.value === 'missing'
   editorOpen.value = false
   editorRefreshVersion++
   editorRefreshState.value = 'idle'
-  if (draft.conflictCode) drafts.value[draft.key] = draft
+  if (draft.conflictCode && !missing) drafts.value[draft.key] = draft
   else delete drafts.value[draft.key]
   editorDraft.value = undefined
 }

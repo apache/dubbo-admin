@@ -441,11 +441,6 @@ async function sendMessage(options: SendOptions = {}) {
   isLoading.value = true
   isAiThinking.value = true // 立即设置AI思考状态
 
-  // 清空输入框（重试时保留用户草稿）
-  if (!isRetry && chatInputRef.value) {
-    chatInputRef.value.inputMessage = ''
-  }
-
   // 清空之前的使用情况信息
   usageInfo.value = null
 
@@ -460,6 +455,10 @@ async function sendMessage(options: SendOptions = {}) {
       context,
       idempotencyKey
     )
+    // Clear only after the request is accepted; rejected sends keep the draft.
+    if (!isRetry && chatInputRef.value) {
+      chatInputRef.value.inputMessage = ''
+    }
 
     // 处理SSE流
     const reader = stream.getReader()
@@ -704,14 +703,17 @@ function clearHistory() {
 async function handleNewChat() {
   if (isLoading.value) return
   isLoading.value = true
-  // 创建新对话
-  const session = await createNewSession()
-  isLoading.value = false
-  if (!session) return
-  resetRequest()
-  // 清空使用情况信息
-  usageInfo.value = null
-  message.success(resolvedLabels.value.newChatCreated)
+  try {
+    // 创建新对话
+    const session = await createNewSession()
+    if (!session) return
+    resetRequest()
+    // 清空使用情况信息
+    usageInfo.value = null
+    message.success(resolvedLabels.value.newChatCreated)
+  } finally {
+    isLoading.value = false
+  }
 }
 
 // 处理对话历史按钮点击
@@ -757,7 +759,6 @@ async function loadSession(sessionId: string) {
       currentSessionId.value = sessionId
       resetRequest()
       messages.value = sessionInfo.messages || []
-      resetRetryState()
       historyModalVisible.value = false
       // 加载会话后滚动到底部
       await scrollToBottom()
@@ -771,9 +772,7 @@ async function loadSession(sessionId: string) {
 }
 
 function resetRequest() {
-  lastUserMessage.value = ''
-  lastRequestContext.value = undefined
-  lastIdempotencyKey.value = ''
+  resetRetryState()
   emit('session-changed')
 }
 </script>

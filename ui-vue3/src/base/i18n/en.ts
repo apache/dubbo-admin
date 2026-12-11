@@ -56,9 +56,11 @@ const words: I18nType = {
     validation:
       'Enter content, select a project for project background, and use a future expiry date.',
     conflictHint:
-      'Your draft is preserved. Close this editor, refresh the list, and review the latest version before saving again.',
+      'Your draft is preserved. Review the refreshed version before retrying, or discard the draft.',
     retryLatest: 'Keep my draft and retry with the latest version',
     retryRefresh: 'Refresh the latest version',
+    discardDraft: 'Discard draft',
+    recordMissing: 'This memory was deleted. Discard the draft or close this editor.',
     deleteHint:
       'Delete this memory? It will stop being used as an active memory. Independent chat statements and earlier replies remain.',
     clearHint:

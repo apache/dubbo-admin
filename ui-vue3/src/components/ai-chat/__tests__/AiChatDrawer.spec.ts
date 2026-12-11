@@ -371,6 +371,24 @@ describe('AiChatDrawer', () => {
     expect(vi.mocked(service.sendChatMessage).mock.calls[1][0]).toBe('first message')
   })
 
+  it('keeps the composer draft when the server rejects an oversized request', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const service: ChatService<unknown> = {
+      createSession: vi.fn().mockResolvedValue('session-1'),
+      sendChatMessage: vi.fn().mockRejectedValue(new AIAPIError('MESSAGE_TOO_LARGE', 413))
+    }
+    const wrapper = mountDrawer(service)
+    const input = wrapper.findComponent(ChatInputStub)
+    const exposed = input.vm.$.exposed as { inputMessage: { value: string } }
+
+    exposed.inputMessage.value = 'near-limit message'
+    await input.find('.send-message').trigger('click')
+    await flushPromises()
+
+    expect(exposed.inputMessage.value).toBe('near-limit message')
+    expect(service.sendChatMessage).toHaveBeenCalledOnce()
+  })
+
   it('drops the trailing error bubble when retrying a failed session creation', async () => {
     const service: ChatService<unknown> = {
       createSession: vi
@@ -459,6 +477,26 @@ describe('AiChatDrawer', () => {
 
     // The stale key/message must not be replayed into the new Session.
     expect(service.sendChatMessage).toHaveBeenCalledTimes(1)
+  })
+
+  it('allows another new chat after session creation fails', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const service: ChatService<unknown> = {
+      createSession: vi
+        .fn()
+        .mockRejectedValueOnce(new Error('session failed'))
+        .mockResolvedValue('session-2'),
+      sendChatMessage: vi.fn().mockResolvedValue(createEmptyStream())
+    }
+    const wrapper = mountDrawer(service)
+    const input = wrapper.findComponent(ChatInputStub)
+
+    await input.find('.new-chat').trigger('click')
+    await flushPromises()
+    await input.find('.new-chat').trigger('click')
+    await flushPromises()
+
+    expect(service.createSession).toHaveBeenCalledTimes(2)
   })
 
   it('shows a persistence warning without hiding the generated answer', async () => {

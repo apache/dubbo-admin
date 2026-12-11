@@ -66,7 +66,7 @@ func (m *MemoryStore) putMemoryLedgerLocked(a security.AccessContext, l store.Me
 	after, _ := json.Marshal(l)
 	afterBytes := store.MemoryContentBytes(l)
 	additional := len(l.Records) - len(old.Records)
-	if !exists {
+	if !exists && len(l.Records) > 0 {
 		additional++
 	}
 	byteDelta := afterBytes - beforeBytes

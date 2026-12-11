@@ -337,6 +337,7 @@ func TestLargeToolResultFitsProviderBudgetLiveAndAfterRecovery(t *testing.T) {
 			f := &providerFixture{first: `{"role":"assistant","tool_calls":[{"id":"large-call","type":"function","function":{"name":"large","arguments":"{}"}}]}`}
 			unused, mem, spec, g, _ := compilerAgentFixture(t, f)
 			unused.Stop()
+			spec.Timeout = 30
 			spec.MaxContextBytes = 16 << 10
 			spec.MaxCollectBytes = 256 << 10
 			var s store.BackendStore = mem

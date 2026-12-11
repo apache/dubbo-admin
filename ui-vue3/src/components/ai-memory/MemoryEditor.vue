@@ -25,26 +25,31 @@
     @cancel="close"
   >
     <a-alert v-if="error" type="error" :message="error" show-icon class="mb-3" />
-    <a-alert v-if="conflict" type="warning" :message="t('aiMemory.conflictHint')" class="mb-3">
-      <template v-if="conflictCode === 'MEMORY_VERSION_CONFLICT' && record" #action>
-        <a-button
-          v-if="refreshState === 'failed'"
-          size="small"
-          data-testid="memory-retry-refresh"
-          @click="emit('stale')"
-        >
-          {{ t('aiMemory.retryRefresh') }}
-        </a-button>
-        <a-button
-          v-else
-          size="small"
-          data-testid="memory-retry-latest"
-          :loading="refreshState === 'refreshing'"
-          :disabled="!retryAllowed"
-          @click="retryLatest"
-        >
-          {{ t('aiMemory.retryLatest') }}
-        </a-button>
+    <a-alert v-if="conflict" type="warning" :message="conflictMessage" class="mb-3">
+      <template v-if="conflictCode === 'MEMORY_VERSION_CONFLICT'" #action>
+        <a-space>
+          <a-button
+            v-if="refreshState === 'failed'"
+            size="small"
+            data-testid="memory-retry-refresh"
+            @click="emit('stale')"
+          >
+            {{ t('aiMemory.retryRefresh') }}
+          </a-button>
+          <a-button
+            v-else-if="refreshState !== 'missing'"
+            size="small"
+            data-testid="memory-retry-latest"
+            :loading="refreshState === 'refreshing'"
+            :disabled="!retryAllowed"
+            @click="retryLatest"
+          >
+            {{ t('aiMemory.retryLatest') }}
+          </a-button>
+          <a-button size="small" data-testid="memory-discard-draft" @click="discardDraft">
+            {{ t('aiMemory.discardDraft') }}
+          </a-button>
+        </a-space>
       </template>
     </a-alert>
     <a-form layout="vertical" @submit="save">
@@ -176,12 +181,17 @@ const error = ref('')
 const baseline = ref({ ...(props.draft?.baseline || props.settings) })
 const recordVersion = ref(props.draft?.recordVersion ?? props.record?.version)
 const conflict = computed(() => Boolean(conflictCode.value))
+const conflictMessage = computed(() => {
+  if (props.refreshState === 'missing') return t('aiMemory.recordMissing')
+  if (props.record?.status === 'source_unavailable') return t('aiMemory.sourceUnavailable')
+  return t('aiMemory.conflictHint')
+})
 const retryAllowed = computed(
   () =>
     conflictCode.value === 'MEMORY_VERSION_CONFLICT' &&
-    Boolean(props.record) &&
     props.settings.enabled &&
-    props.refreshState === 'ready'
+    props.refreshState === 'ready' &&
+    props.record?.status !== 'source_unavailable'
 )
 const preference = computed(() => category.value === 'language' || category.value === 'style')
 const diagnostic = computed(() => category.value === 'priority' || category.value === 'readOnly')
@@ -210,6 +220,11 @@ function draftSnapshot(): MemoryEditorDraft {
 }
 function close() {
   if (!busy.value) emit('close', draftSnapshot())
+}
+function discardDraft() {
+  if (busy.value) return
+  conflictCode.value = ''
+  emit('close', draftSnapshot())
 }
 function retryLatest() {
   if (!retryAllowed.value) return

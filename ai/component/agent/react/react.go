@@ -339,11 +339,16 @@ func (ra *ReActAgent) Interact(parent context.Context, input *schema.UserInput, 
 			}
 			persistCancel()
 			if completeErr != nil {
-				interactionErr = fmt.Errorf("failed to complete turn: %w", completeErr)
-				chans.ErrorChan <- interactionErr
-				return
+				if !interactionState.FinalAnswerPersistenceFailed {
+					interactionErr = fmt.Errorf("failed to complete turn: %w", completeErr)
+					chans.ErrorChan <- interactionErr
+					return
+				}
+				rt.GetLogger().Error("Failed to finalize turn after final answer persistence failure",
+					"session_id", sessionID, "turn_id", state.turnID, "error_type", hooks.ErrorType(completeErr))
+			} else {
+				completed = true
 			}
-			completed = true
 		} else if history, ok := ctx.Value(memory.ChatHistoryKey).(*memory.HistoryMemory); ok {
 			history.NextTurn(sessionID)
 		}

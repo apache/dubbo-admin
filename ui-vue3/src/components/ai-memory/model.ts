@@ -32,7 +32,7 @@ export const memoryCategories = {
   readOnly: { type: 'diagnostic_constraint', key: 'diagnostic.read_only' }
 } as const
 export type MemoryCategory = keyof typeof memoryCategories
-export type MemoryRefreshState = 'idle' | 'refreshing' | 'ready' | 'failed'
+export type MemoryRefreshState = 'idle' | 'refreshing' | 'ready' | 'failed' | 'missing'
 export type MemoryLoadResult = 'success' | 'failed' | 'superseded'
 export interface MemoryEditorDraft {
   key: string
