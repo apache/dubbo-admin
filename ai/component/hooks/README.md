@@ -21,6 +21,7 @@ spec:
         service_name: dubbo-admin-ai
         sample_ratio: 1.0
         capture_content: none # payload capture is disabled by the baseline policy
+        capture_reasoning: none # none | truncated | full; opt-in model reasoning content
 ```
 
 ## Configuration-based registration
@@ -106,6 +107,34 @@ auditing and is not provided by this component. Configuring the previous
 `truncated` or `full` values now fails validation at startup; `hooks.schema.json`
 also constrains the field to `none`.
 
+`capture_reasoning` is an independent axis that controls only the model
+reasoning (thinking) content carried inside the message parts, which the
+OpenTelemetry generative AI conventions model as a `reasoning` part of
+`gen_ai.input.messages` and `gen_ai.output.messages`. It is orthogonal to
+`capture_content`:
+
+| `capture_content` | `capture_reasoning` | Effect |
+| --- | --- | --- |
+| `none` | any | No content attribute is exported at all |
+| `truncated` / `full` | `none` | Messages are exported without any reasoning part |
+| `truncated` / `full` | `truncated` | Reasoning parts are kept, their content is truncated |
+| `truncated` / `full` | `full` | Reasoning parts are kept verbatim |
+
+The reasoning policy is applied before the overall content truncation, so
+removing the reasoning parts also frees the content budget.
+
+The policies govern the whole trace, not only the spans the hook owns. Genkit
+records the request and the response of a model call on the span of its own
+action, and those attributes never reach the hook, so the exporter applies the
+same policies to them: a content attribute of Genkit is dropped when
+`capture_content` is `none`, and its reasoning parts follow the
+`capture_reasoning` policy.
+
+The reasoning policy is applied to the messages of a model and to nothing
+else. The arguments and the result of a tool call are business data: a tool
+that uses the field names of a message is reported in the trace as it was
+passed, because a rewritten argument would report a call that never happened.
+
 ## Available events
 
 Hooks observe lifecycle events. `hooks.schema.json` enumerates these 16 values
@@ -149,7 +178,7 @@ docker run --rm --name dubbo-admin-jaeger \
 Use `protocol: grpc`, set `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317`,
 start dubbo-admin, and complete one Agent interaction. Open
 `http://localhost:16686`, select the configured `service_name`, and verify the
-trace tree contains `invoke_agent`, `chat <model>`, and any
+trace tree contains `invoke_agent dubbo-admin-sre-agent`, `chat <model>`, and any
 `execute_tool <tool>` spans.
 
 The opt-in integration test loads hook registrations through the configuration

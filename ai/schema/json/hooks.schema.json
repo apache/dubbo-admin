@@ -61,6 +61,23 @@
                   "type": "string",
                   "const": "none",
                   "default": "none"
+                },
+                "capture_reasoning": {
+                  "type": "string",
+                  "enum": [
+                    "none",
+                    "truncated",
+                    "full"
+                  ],
+                  "default": "none"
+                },
+                "genkit_spans": {
+                  "type": "string",
+                  "enum": [
+                    "keep",
+                    "drop"
+                  ],
+                  "default": "keep"
                 }
               }
             }
@@ -149,6 +166,23 @@
           "type": "string",
           "const": "none",
           "default": "none"
+        },
+        "capture_reasoning": {
+          "type": "string",
+          "enum": [
+            "none",
+            "truncated",
+            "full"
+          ],
+          "default": "none"
+        },
+        "genkit_spans": {
+          "type": "string",
+          "enum": [
+            "keep",
+            "drop"
+          ],
+          "default": "keep"
         }
       }
     },
