@@ -27,7 +27,8 @@ wire. It reads these fields:
 ## When the thinking switch travels
 
 The formats whose thinking switch is a boolean — `qwen`, `qwen-chat-template`,
-`chat-template` — send it on every request, whatever the turn asked for. The
+`chat-template`, and `deepseek`, whose `thinking:{type}` is a boolean in a
+different shape — send it on every request, whatever the turn asked for. The
 reason is in [What was measured](#what-was-measured): some endpoints reason by
 default, and only an explicit `false` suppresses it.
 
@@ -40,9 +41,10 @@ request carrying the switch. `enable_thinking` makes the choice explicit:
 | `when_requested` | Only when the turn asked for reasoning. Otherwise the endpoint's own default applies. |
 | `never` | Never. The endpoint decides on its own whether to reason. |
 
-The setting has no effect on `openai`, `openrouter`, `deepseek` and
-`string-thinking`: their thinking switch is not a boolean, and `deepseek`
-sends `thinking:{type}` rather than a flag.
+The setting has no effect on `openai`, `openrouter` and `string-thinking`:
+their thinking switch is not a boolean. `deepseek` is gated like the other
+boolean formats: `thinking:{type:"enabled"}` counts as on and
+`thinking:{type:"disabled"}` as off.
 
 The default is unchanged, so a configuration that does not mention the key
 behaves exactly as it did before.

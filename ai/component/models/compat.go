@@ -868,7 +868,9 @@ func (r ResolvedCompat) ApplyRequest(cfg *openai.ChatCompletionNewParams, maxTok
 				}
 			}
 		case ThinkingFormatDeepSeek:
-			extra["thinking"] = map[string]any{"type": "enabled"}
+			if r.sendsThinkingSwitch(true) {
+				extra["thinking"] = map[string]any{"type": "enabled"}
+			}
 		case ThinkingFormatOpenRouter:
 			extra["reasoning"] = map[string]any{"effort": reasoningEffort}
 		case ThinkingFormatString:
@@ -894,7 +896,9 @@ func (r ResolvedCompat) ApplyRequest(cfg *openai.ChatCompletionNewParams, maxTok
 				extra["chat_template_kwargs"] = map[string]any{r.ChatTemplateKey: false}
 			}
 		case ThinkingFormatDeepSeek:
-			extra["thinking"] = map[string]any{"type": "disabled"}
+			if r.sendsThinkingSwitch(false) {
+				extra["thinking"] = map[string]any{"type": "disabled"}
+			}
 		}
 	}
 

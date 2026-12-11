@@ -138,6 +138,86 @@ func TestApplyRequest_ThinkingFormatSpelling(t *testing.T) {
 	}
 }
 
+// The deepseek format spells the switch as thinking:{type}, but it is still a
+// boolean switch: enable_thinking has to gate it like the other boolean
+// formats. Otherwise "never" leaves the switch on the wire and a pure
+// reasoning model that refuses it stays unreachable.
+func TestApplyRequest_DeepSeekHonoursEnableThinking(t *testing.T) {
+	tests := []struct {
+		name        string
+		mode        EnableThinkingMode
+		effort      string
+		wantPresent bool
+		wantType    string
+	}{
+		{
+			name:   "never suppresses the on switch",
+			mode:   EnableThinkingNever,
+			effort: "high",
+		},
+		{
+			name:   "never suppresses the off switch",
+			mode:   EnableThinkingNever,
+			effort: "",
+		},
+		{
+			name:        "when_requested sends the on switch",
+			mode:        EnableThinkingWhenRequested,
+			effort:      "high",
+			wantPresent: true,
+			wantType:    "enabled",
+		},
+		{
+			name:   "when_requested suppresses the off switch",
+			mode:   EnableThinkingWhenRequested,
+			effort: "",
+		},
+		{
+			name:        "always sends the on switch",
+			mode:        EnableThinkingAlways,
+			effort:      "high",
+			wantPresent: true,
+			wantType:    "enabled",
+		},
+		{
+			name:        "always sends the off switch",
+			mode:        EnableThinkingAlways,
+			effort:      "",
+			wantPresent: true,
+			wantType:    "disabled",
+		},
+		{
+			name:        "unset behaves as always",
+			mode:        "",
+			effort:      "",
+			wantPresent: true,
+			wantType:    "disabled",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := newParams()
+			ResolveCompat(&Compat{
+				ThinkingFormat: ThinkingFormatDeepSeek,
+				EnableThinking: tc.mode,
+			}, nil).ApplyRequest(cfg, 0, tc.effort)
+
+			body := requestBody(t, cfg)
+			got, present := body["thinking"]
+			if present != tc.wantPresent {
+				t.Fatalf("thinking present = %v, want %v (body %v)", present, tc.wantPresent, body)
+			}
+			if !tc.wantPresent {
+				return
+			}
+			if want := map[string]any{"type": tc.wantType}; !jsonEqual(got, want) {
+				t.Errorf("thinking = %#v, want %#v", got, want)
+			}
+		})
+	}
+}
+
 func TestApplyRequest_MaxTokensField(t *testing.T) {
 	t.Run("defaults to max_tokens", func(t *testing.T) {
 		cfg := newParams()

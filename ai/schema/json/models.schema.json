@@ -207,7 +207,7 @@
         },
         "enable_thinking": {
           "type": "string",
-          "description": "When the boolean thinking switch travels. Applied. 'always' sends it on every request, which is what the request used to do, because some endpoints reason by default and only an explicit false suppresses it. 'when_requested' sends it only when the turn asked for reasoning. 'never' leaves the endpoint's own default alone. Has no effect on the formats whose thinking switch is not a boolean.",
+          "description": "When the boolean thinking switch travels. Applied. 'always' sends it on every request, which is what the request used to do, because some endpoints reason by default and only an explicit false suppresses it. 'when_requested' sends it only when the turn asked for reasoning. 'never' leaves the endpoint's own default alone. Gates deepseek's thinking:{type:enabled|disabled} too, which is a boolean switch in a different shape. Has no effect on the formats whose thinking switch is not a boolean.",
           "enum": [
             "always",
             "when_requested",
