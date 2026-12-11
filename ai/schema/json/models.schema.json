@@ -184,7 +184,7 @@
         },
         "thinking_budget": {
           "type": "integer",
-          "description": "The cap on thinking tokens, in tokens. Applied. 0 means no cap and sends nothing; a positive value needs thinking_budget_field to say which key carries it.",
+          "description": "The cap on thinking tokens, in tokens. Applied. Unset keeps the provider value; at the model level 0 cancels a provider-level cap. 0 means no cap and sends nothing; a positive value needs thinking_budget_field to say which key carries it.",
           "minimum": 0
         },
         "chat_template_key": {

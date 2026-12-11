@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/openai/openai-go"
+	"gopkg.in/yaml.v3"
 )
 
 // requestBody renders the params the way the HTTP layer would, so the tests
@@ -272,7 +273,7 @@ func TestApplyRequest_ThinkingBudgetCarriesTheConfiguredCap(t *testing.T) {
 	compat := Compat{
 		ThinkingFormat:      ThinkingFormatQwen,
 		ThinkingBudgetField: "thinking_budget",
-		ThinkingBudget:      1024,
+		ThinkingBudget:      ip(1024),
 	}
 	resolved := ResolveCompat(&compat, nil)
 
@@ -325,7 +326,7 @@ func TestApplyRequest_ThinkingBudgetCarriesTheConfiguredCap(t *testing.T) {
 			cfg := newParams()
 			ResolveCompat(&Compat{
 				ThinkingBudgetField: field,
-				ThinkingBudget:      512,
+				ThinkingBudget:      ip(512),
 			}, nil).ApplyRequest(cfg, 0, "high")
 			body := requestBody(t, cfg)
 			if got := body[field]; got != float64(512) {
@@ -333,6 +334,87 @@ func TestApplyRequest_ThinkingBudgetCarriesTheConfiguredCap(t *testing.T) {
 			}
 		}
 	})
+
+	// The budget is tri-state: an int whose zero meant "unset" could not let a
+	// model take away a cap its provider set, because zero and unset would be
+	// the same value after the merge.
+	t.Run("model zero cancels the provider cap", func(t *testing.T) {
+		provider := &Compat{ThinkingBudgetField: "thinking_budget", ThinkingBudget: ip(1024)}
+		resolved := ResolveCompat(provider, &Compat{ThinkingBudget: ip(0)})
+		if resolved.ThinkingBudget != 0 {
+			t.Errorf("resolved ThinkingBudget = %d, want 0", resolved.ThinkingBudget)
+		}
+		cfg := newParams()
+		resolved.ApplyRequest(cfg, 0, "medium")
+		body := requestBody(t, cfg)
+		if got, present := body["thinking_budget"]; present {
+			t.Errorf("thinking_budget should be absent after the model cancelled the cap, got %#v", got)
+		}
+	})
+
+	t.Run("model unset preserves the provider cap", func(t *testing.T) {
+		provider := &Compat{ThinkingBudgetField: "thinking_budget", ThinkingBudget: ip(1024)}
+		resolved := ResolveCompat(provider, &Compat{})
+		if resolved.ThinkingBudget != 1024 {
+			t.Errorf("resolved ThinkingBudget = %d, want the provider's 1024", resolved.ThinkingBudget)
+		}
+		cfg := newParams()
+		resolved.ApplyRequest(cfg, 0, "medium")
+		body := requestBody(t, cfg)
+		if got := body["thinking_budget"]; got != float64(1024) {
+			t.Errorf("thinking_budget = %#v, want 1024", got)
+		}
+	})
+
+	t.Run("model overrides the provider cap", func(t *testing.T) {
+		provider := &Compat{ThinkingBudgetField: "thinking_budget", ThinkingBudget: ip(1024)}
+		resolved := ResolveCompat(provider, &Compat{ThinkingBudget: ip(2048)})
+		if resolved.ThinkingBudget != 2048 {
+			t.Errorf("resolved ThinkingBudget = %d, want the model's 2048", resolved.ThinkingBudget)
+		}
+		cfg := newParams()
+		resolved.ApplyRequest(cfg, 0, "medium")
+		body := requestBody(t, cfg)
+		if got := body["thinking_budget"]; got != float64(2048) {
+			t.Errorf("thinking_budget = %#v, want 2048", got)
+		}
+	})
+}
+
+// The tri-state only works if the config decoder tells an absent key apart
+// from an explicit zero. Both would decode to 0 if the field were an int.
+func TestCompat_ThinkingBudgetYAML(t *testing.T) {
+	tests := []struct {
+		name      string
+		doc       string
+		wantNil   bool
+		wantValue int
+	}{
+		{name: "absent is unset", doc: "thinking_budget_field: thinking_budget\n", wantNil: true},
+		{name: "explicit zero is set", doc: "thinking_budget: 0\n", wantValue: 0},
+		{name: "positive value is set", doc: "thinking_budget: 1024\n", wantValue: 1024},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var compat Compat
+			if err := yaml.Unmarshal([]byte(tc.doc), &compat); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if tc.wantNil {
+				if compat.ThinkingBudget != nil {
+					t.Fatalf("ThinkingBudget = %d, want nil", *compat.ThinkingBudget)
+				}
+				return
+			}
+			if compat.ThinkingBudget == nil {
+				t.Fatal("ThinkingBudget = nil, want a value")
+			}
+			if *compat.ThinkingBudget != tc.wantValue {
+				t.Errorf("ThinkingBudget = %d, want %d", *compat.ThinkingBudget, tc.wantValue)
+			}
+		})
+	}
 }
 
 func TestApplyRequest_NoThinkingKeysByDefault(t *testing.T) {
@@ -634,7 +716,7 @@ func TestValidate(t *testing.T) {
 			compat: Compat{
 				ThinkingFormat:      ThinkingFormatDeepSeek,
 				ThinkingBudgetField: "thinking_budget",
-				ThinkingBudget:      1024,
+				ThinkingBudget:      ip(1024),
 				MaxTokensField:      "max_tokens",
 			},
 		},
@@ -670,7 +752,7 @@ func TestValidate(t *testing.T) {
 		},
 		{
 			name:    "negative budget",
-			compat:  Compat{ThinkingBudgetField: "thinking_budget", ThinkingBudget: -1},
+			compat:  Compat{ThinkingBudgetField: "thinking_budget", ThinkingBudget: ip(-1)},
 			wantErr: "thinking_budget must not be negative",
 		},
 		{
@@ -732,7 +814,7 @@ func TestValidateResolved(t *testing.T) {
 			// The cap has to say which key carries it, or there is nothing to
 			// send it in.
 			name:     "budget without a field name",
-			provider: Compat{ThinkingBudget: 1024},
+			provider: Compat{ThinkingBudget: ip(1024)},
 			wantErr:  "needs thinking_budget_field",
 		},
 		{
@@ -854,6 +936,9 @@ func TestValidate_ReservedFields(t *testing.T) {
 
 // bp returns a pointer to v, for the tri-state compat fields.
 func bp(v bool) *bool { return &v }
+
+// ip returns a pointer to v, for the tri-state thinking budget.
+func ip(v int) *int { return &v }
 
 func jsonEqual(a, b any) bool {
 	left, errA := json.Marshal(a)

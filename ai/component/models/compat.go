@@ -126,8 +126,9 @@ var DefaultThinkingTags = [2]string{"<think>", "</think>"}
 //
 // Field naming follows capability semantics: a field states what the endpoint
 // supports, and its doc comment states what happens when it is disabled.
-// Tri-state booleans are *bool so that "unset" stays distinguishable from
-// "explicitly false" when provider-level and model-level configs merge.
+// Tri-state booleans are *bool, and the thinking budget is *int, so that
+// "unset" stays distinguishable from "explicitly false" or "explicitly zero"
+// when provider-level and model-level configs merge.
 //
 // Defaults are conservative rather than OpenAI-like: an unset field picks the
 // spelling the widest set of endpoints accepts. There is no base-URL
@@ -149,15 +150,20 @@ type Compat struct {
 	ThinkingBudgetField string `yaml:"thinking_budget_field,omitempty"`
 
 	// ThinkingBudget is the cap, in tokens, sent in the ThinkingBudgetField.
-	// Unset (zero) sends no cap at all.
+	// Unset (nil) sends no cap at all.
+	//
+	// A model block cancels a provider-level cap with an explicit 0, which is
+	// why this is a *int rather than an int: zero has to stay distinguishable
+	// from "unset" during the merge. An explicit 0 resolves to 0 and sends
+	// nothing.
 	//
 	// The cap has to be a real number to be worth sending: DashScope reads -1
 	// as "use the endpoint default", which is the same as sending nothing, and
 	// the other two spellings have no meaning for -1 at all and may reject it.
-	// A cap also competes with the answer for the same max_tokens pool, so
-	// leave it unset unless the endpoint reasons by default and the turn
-	// budget is tight. Applied.
-	ThinkingBudget int `yaml:"thinking_budget,omitempty"`
+	// Validate refuses a negative value. A cap also competes with the answer
+	// for the same max_tokens pool, so leave it unset unless the endpoint
+	// reasons by default and the turn budget is tight. Applied.
+	ThinkingBudget *int `yaml:"thinking_budget,omitempty"`
 
 	// ChatTemplateKey is the inner key of chat_template_kwargs that carries
 	// the thinking flag. Unset means "enable_thinking" for the
@@ -463,11 +469,11 @@ func (c *Compat) Validate(providerName string) error {
 			providerName, c.ThinkingBudgetField, ValidThinkingBudgetFields)
 	}
 
-	if c.ThinkingBudget < 0 {
+	if c.ThinkingBudget != nil && *c.ThinkingBudget < 0 {
 		return fmt.Errorf(
 			"provider %q: thinking_budget must not be negative, got %d; "+
 				"0 means no cap, a positive value is the cap in tokens",
-			providerName, c.ThinkingBudget)
+			providerName, *c.ThinkingBudget)
 	}
 
 	return c.validateReserved(providerName)
@@ -496,8 +502,9 @@ func (c *Compat) validateReserved(providerName string) error {
 }
 
 // Resolved fills in every default so consumers never re-derive the behaviour of
-// an unset field. Tri-state *bool fields collapse to plain bools here: unset
-// and explicit-false mean the same thing once merging is done.
+// an unset field. Tri-state fields collapse to plain values here: unset and
+// explicit-false mean the same thing once merging is done, and an unset
+// thinking budget becomes 0, which means "no cap".
 //
 // The reserved fields are resolved as well, even though nothing reads them yet.
 // Resolving them the same way keeps the merge rules one-to-one with the
@@ -508,7 +515,7 @@ func (c *Compat) Resolved() ResolvedCompat {
 		ThinkingFormat:                       c.effectiveThinkingFormat(),
 		MaxTokensField:                       c.effectiveMaxTokensField(),
 		ThinkingBudgetField:                  c.ThinkingBudgetField,
-		ThinkingBudget:                       c.ThinkingBudget,
+		ThinkingBudget:                       intValue(c.ThinkingBudget),
 		ChatTemplateKey:                      c.effectiveChatTemplateKey(),
 		PreserveThinking:                     boolValueOr(c.PreserveThinking, true),
 		EnableThinking:                       c.effectiveEnableThinking(),
@@ -537,7 +544,7 @@ type ResolvedCompat struct {
 	ThinkingFormat                       ThinkingFormat
 	MaxTokensField                       string
 	ThinkingBudgetField                  string
-	ThinkingBudget                       int
+	ThinkingBudget                       int // 0 = no cap: unset or explicitly cancelled
 	ChatTemplateKey                      string
 	PreserveThinking                     bool
 	EnableThinking                       EnableThinkingMode
@@ -668,8 +675,8 @@ func ResolveCompat(provider, model *Compat) ResolvedCompat {
 }
 
 // mergeCompat overwrites only the fields the override actually sets. A nil
-// *bool is "unset" and leaves the existing value alone; a non-nil one replaces
-// it, including when it points at false.
+// *bool or *int is "unset" and leaves the existing value alone; a non-nil one
+// replaces it, including when it points at false or zero.
 func mergeCompat(base, override *Compat) {
 	if override.ThinkingFormat != "" {
 		base.ThinkingFormat = override.ThinkingFormat
@@ -683,7 +690,7 @@ func mergeCompat(base, override *Compat) {
 	if override.ThinkingBudgetField != "" {
 		base.ThinkingBudgetField = override.ThinkingBudgetField
 	}
-	if override.ThinkingBudget != 0 {
+	if override.ThinkingBudget != nil {
 		base.ThinkingBudget = override.ThinkingBudget
 	}
 	if override.ChatTemplateKey != "" {
@@ -950,6 +957,15 @@ func boolValue(v *bool) bool {
 func boolValueOr(v *bool, fallback bool) bool {
 	if v == nil {
 		return fallback
+	}
+	return *v
+}
+
+// intValue collapses a tri-state *int to its resolved value: nil means the
+// field was unset, which resolves to 0 ("no cap").
+func intValue(v *int) int {
+	if v == nil {
+		return 0
 	}
 	return *v
 }

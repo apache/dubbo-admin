@@ -33,7 +33,8 @@ spec:
         #   thinking_budget_field: "thinking_budget"   # Qwen/DashScope/SGLang
         #   thinking_budget: 1024
         #
-        # Leave it unset to let the endpoint decide. The cap has to be a real
+        # Leave it unset to let the endpoint decide. A model-level
+        # thinking_budget: 0 cancels a cap set here. The cap has to be a real
         # number to be worth sending: this endpoint reads -1 as its own
         # default, which bounds nothing.
         # thinking_budget_field: "thinking_budget"

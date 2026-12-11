@@ -18,7 +18,7 @@ wire. It reads these fields:
 | Field | What it does |
 | --- | --- |
 | `thinking_format` | Picks the spelling of the thinking switch: `enable_thinking`, `thinking:{type}`, `reasoning_effort`, `reasoning:{effort}`, a top-level string, or `chat_template_kwargs`. |
-| `thinking_budget_field` + `thinking_budget` | Caps thinking tokens under a named key. The cap only travels when a positive number is configured. |
+| `thinking_budget_field` + `thinking_budget` | Caps thinking tokens under a named key. Unset keeps the provider value, an explicit `0` cancels a provider-level cap, and only a positive resolved value travels. |
 | `chat_template_key` | The inner key of `chat_template_kwargs` that carries the thinking flag. |
 | `max_tokens_field` | `max_tokens` or `max_completion_tokens`. |
 | `enable_thinking` | When the boolean thinking switch travels. Defaults to `always`, which is the behaviour before this key existed. |
@@ -116,11 +116,12 @@ false" during the merge. Without that, a model could not turn off a provider
 flag the provider had turned on: `override || base` would treat an explicit
 false as unset.
 
-The one field that cannot be overridden by a model is the thinking budget: a
-model block leaves it alone unless it sets a positive number, so
-`thinking_budget: 0` at the model level does not cancel a cap the provider
-set. Zero means "no cap" in a block of its own, and the cap is only sent when
-it is a positive number, but it cannot be taken away from below.
+`thinking_budget` is tri-state for the same reason, but as a `*int`: an unset
+model field keeps the provider value, an explicit `0` cancels a provider-level
+cap, and a positive value overrides it. Without the pointer, zero would mean
+both "unset" and "no cap" after the merge, and a model could never take away a
+cap its provider set. The cap is only sent when the resolved value is
+positive, so an explicit zero leaves no key on the wire.
 
 ## Thinking field probe order
 
