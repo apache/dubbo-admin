@@ -100,6 +100,31 @@ func TestSearchTracesToolReturnsSummaries(t *testing.T) {
 	}
 }
 
+// TestSearchTracesToolWorksWithTraceIDOnly protects the traceId-only lookup at the
+// tool boundary: the service anchor is optional when the identifier is given, and
+// the handler must reach the provider instead of rejecting the call.
+func TestSearchTracesToolWorksWithTraceIDOnly(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(traceToolTestPayload))
+	}))
+	defer server.Close()
+
+	result, err := SearchTraces(newTraceToolTestContext(server.URL), map[string]any{"traceId": testSearchTraceID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.IsError {
+		t.Fatalf("unexpected error result: %s", result.Content[0].Text)
+	}
+	var payload TraceSearchResult
+	if err := json.Unmarshal([]byte(result.Content[0].Text), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Returned != 1 || len(payload.Traces) != 1 || payload.Traces[0].TraceID != testSearchTraceID {
+		t.Fatalf("unexpected payload: %#v", payload)
+	}
+}
+
 func TestSearchTracesToolRejectsMissingService(t *testing.T) {
 	result, err := SearchTraces(newTraceToolTestContext("http://127.0.0.1:1"), map[string]any{})
 	if err != nil {

@@ -67,7 +67,10 @@ func TestRegisterObservabilityTools(t *testing.T) {
 		{name: "query_prometheus", required: []string{"query"}},
 		{name: "query_prometheus_range", required: []string{"query", "startTime", "endTime", "step"}},
 		{name: "get_trace_by_id", required: []string{"traceId"}},
-		{name: "search_traces", required: []string{"service"}},
+		// search_traces is anchored by service or traceId, and the schema cannot
+		// express that choice: declaring service as required rejected traceId-only
+		// searches that the handler accepts.
+		{name: "search_traces"},
 		{name: "analyze_trace", required: []string{"traceId"}},
 		{name: "get_observability_capabilities"},
 	}
@@ -92,5 +95,27 @@ func TestRegisterObservabilityTools(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestSearchTracesSchemaAllowsTraceIDOnlyLookup protects the traceId-only form of
+// search_traces: the handler accepts a trace identifier without a service anchor,
+// so the registered schema must not require service and reject the call before
+// the handler can validate the anchors.
+func TestSearchTracesSchemaAllowsTraceIDOnlyLookup(t *testing.T) {
+	server := NewServer("test", "dev")
+	RegisterTools(server)
+
+	tool, ok := server.tools["search_traces"]
+	if !ok {
+		t.Fatal("Tool 'search_traces' not registered")
+	}
+	if len(tool.InputSchema.Required) != 0 {
+		t.Fatalf("search_traces must not declare a required field, got %v", tool.InputSchema.Required)
+	}
+	for _, prop := range []string{"service", "traceId"} {
+		if _, ok := tool.InputSchema.Properties[prop]; !ok {
+			t.Fatalf("search_traces is missing schema property %q", prop)
+		}
 	}
 }

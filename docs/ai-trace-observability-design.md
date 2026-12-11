@@ -163,7 +163,7 @@ Agent 自身的 `ai/component/hooks/tracing.go` 通过 OTLP 导出到同一个 T
 
 | 工具 | 输入锚点 | 输出体量 | 用途 |
 | -- | -- | -- | -- |
-| `search_traces` | service（必需）+ 时间窗 + 过滤条件 | 每条 trace 一行摘要，列表有上限 | 缩小范围、发现异常、拿到 traceId |
+| `search_traces` | service 或 traceId（至少一个）+ 时间窗 + 过滤条件 | 每条 trace 一行摘要，列表有上限 | 缩小范围、发现异常、拿到 traceId |
 | `analyze_trace` | traceId（必需） | 单条 trace 的结构化诊断 | 定位原因、量化耗时、归因错误 |
 
 典型 Agent 调用序列：
@@ -377,9 +377,9 @@ wait(S)    = covered(S)
 | 类型 | 字段（JSON） | 说明 |
 | -- | -- | -- |
 | `TraceSearchQuery` | — | Provider 侧检索入参（进程内结构，不直接序列化） |
-| | `Service` | 必填。根服务名，Provider 无法脱离服务锚点检索 |
+| | `Service` | 检索的服务锚点；与 `TraceID` 至少提供一个 |
 | | `Operation` | 可选，限定根操作名 |
-| | `TraceID` | 可选，锚定单条 trace |
+| | `TraceID` | 可选，锚定单条 trace；与 `Service` 至少提供一个 |
 | | `Tags` | 可选，`map[string]string`，如 `rpc.system=apache_dubbo` |
 | | `StartTime` / `EndTime` | `time.Time`，零值表示不限 |
 | | `Limit` | 限制返回条数，非正值表示 Provider 默认 |
@@ -428,9 +428,9 @@ wait(S)    = covered(S)
 
 | 工具 | 参数 | 类型 | 必填 | 说明 |
 | -- | -- | -- | -- | -- |
-| `search_traces` | `service` | string | **是** | 检索的服务锚点 |
+| `search_traces` | `service` | string | 否 | 检索的服务锚点；与 `traceId` 至少提供一个，由 handler 校验 |
 | | `operation` | string | 否 | 根操作名 |
-| | `traceId` | string | 否 | 锚定单条 trace（16/32 位十六进制） |
+| | `traceId` | string | 否 | 锚定单条 trace（16/32 位十六进制）；与 `service` 至少提供一个 |
 | | `tags` | string | 否 | `k=v,k2=v2` 形式的标签过滤 |
 | | `startTime` | string | 否 | RFC3339 起始时间 |
 | | `endTime` | string | 否 | RFC3339 结束时间 |
@@ -446,7 +446,7 @@ wait(S)    = covered(S)
 
 | 工具 | 用途 | 必需参数 | 典型 Agent 流程 |
 | -- | -- | -- | -- |
-| `search_traces` | 按服务与时间窗发现候选 trace，返回逐条摘要 | `service` | 「最近一小时 X 服务有没有失败的请求」→ 先搜出候选，筛 `hasError=true` |
+| `search_traces` | 按服务与时间窗发现候选 trace，返回逐条摘要 | `service` 或 `traceId` | 「最近一小时 X 服务有没有失败的请求」→ 先搜出候选，筛 `hasError=true` |
 | `analyze_trace` | 对单条 trace 做结构化诊断：关键路径、耗时分解、错误归因、依赖边、GenAI 摘要 | `traceId` | 「这条 trace 为什么慢 / 为什么失败」→ 定位到具体 span 与根因 |
 | `get_trace_by_id` | 返回原始 trace 明细（服务、span 关系、耗时、错误状态） | `traceId` | 需要逐 span 细节时兜底，已有工具，不改动 |
 
@@ -515,7 +515,7 @@ wait(S)    = covered(S)
 ### 11.3 集成测试
 
 - 用 `httptest` 起一个假 Jaeger：校验 `search_traces` 实际发出的查询参数（`service`/`operation`/`tags`/`start`/`end`/`limit`），以及 `analyze_trace` 对完整 trace 的端到端诊断输出。
-- MCP Server 侧：`tools/list` 能看到 `search_traces` 与 `analyze_trace`；调用参数缺 `service` 时返回 `isError=true`。
+- MCP Server 侧：`tools/list` 能看到 `search_traces` 与 `analyze_trace`；`service` 与 `traceId` 都缺时返回 `isError=true`。
 
 ## 12. 分阶段实施
 
