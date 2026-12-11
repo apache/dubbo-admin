@@ -283,6 +283,37 @@ func TestJaegerProviderSearchTracesReportsEnvelopeErrors(t *testing.T) {
 	}
 }
 
+// TestJaegerProviderSearchTracesOversizeResponseIsActionable protects the graceful
+// degradation of an oversized search: the provider returns the full spans of every
+// trace, so when the encoded response does not fit into the budget the error has to
+// tell the caller how to narrow the query instead of failing with a bare byte count.
+func TestJaegerProviderSearchTracesOversizeResponseIsActionable(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(strings.Repeat("x", int(maxTraceResponseBytes)+1)))
+	}))
+	defer server.Close()
+
+	provider := newSearchProvider(t, server.URL)
+	_, err := provider.SearchTraces(context.Background(), TraceSearchQuery{Service: "shop-order"})
+	if err == nil {
+		t.Fatal("expected an oversized response error")
+	}
+	for _, want := range []string{"limit", "startTime", "endTime"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("expected the error to mention %q, got %v", want, err)
+		}
+	}
+}
+
+// TestSearchDefaultLimitKeepsResponseBounded protects the response budget: the
+// provider returns the full spans of every trace, so the default number of traces
+// has to stay small. Callers that need more ask for it explicitly.
+func TestSearchDefaultLimitKeepsResponseBounded(t *testing.T) {
+	if defaultSearchLimit > 10 {
+		t.Fatalf("default search limit = %d, want at most 10", defaultSearchLimit)
+	}
+}
+
 func TestBuildTraceSearchQuery(t *testing.T) {
 	query, err := buildTraceSearchQuery(map[string]any{
 		"service":       "shop-order",

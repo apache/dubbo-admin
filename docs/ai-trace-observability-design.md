@@ -435,7 +435,7 @@ wait(S)    = covered(S)
 | | `startTime` | string | 否 | RFC3339 起始时间 |
 | | `endTime` | string | 否 | RFC3339 结束时间 |
 | | `minDurationMs` | integer | 否 | 最小耗时（毫秒） |
-| | `limit` | integer | 否 | 返回条数上限，默认 20 |
+| | `limit` | integer | 否 | 返回条数上限，默认 10；每条 trace 携带完整 span，过大的值可能超出 Provider 响应体上限 |
 | | `provider` | string | 否 | Provider 名，默认 `defaultProvider` |
 | `analyze_trace` | `traceId` | string | **是** | 16/32 位十六进制 trace 标识 |
 | | `provider` | string | 否 | Provider 名，默认 `defaultProvider` |
@@ -465,7 +465,7 @@ wait(S)    = covered(S)
 | Trace 不存在 | Jaeger 返回 404 或 `data` 为空 | `isError=true`，「trace %s was not found」 |
 | TraceID 非法 | 不匹配 `^(?:[0-9a-fA-F]{16}\|[0-9a-fA-F]{32})$` | `isError=true`，「traceId must be a 16 or 32 character hexadecimal value」 |
 | 上游报错 | 非 2xx，或 `errors[]` 非空 | `isError=true`，包含状态码与截断后的错误体（≤ `maxTraceErrorBodyBytes`） |
-| 上游响应体过大 | 超过 `maxTraceResponseBytes` | `isError=true`，「jaeger response exceeds %d bytes」 |
+| 上游响应体过大 | 超过 `maxTraceResponseBytes` | `isError=true`，「jaeger response exceeds the response size limit (...)」；搜索场景附带提示：减小 `limit` 或收窄 `startTime`/`endTime` 窗口后重试 |
 | 响应不一致 | `data` 长度 ≠ 1 或 traceId 不匹配 | `isError=true`，「jaeger returned an inconsistent response for trace %s」 |
 | 搜索结果为空 | 正常返回 | **`isError=false`**，`traces: []`、`total: 0`；这是合法业务结果而非错误 |
 | 搜索被裁剪 | Provider 命中条数上限（按调用方条数再多取一条探测） | `isError=false`，`truncated: true` |

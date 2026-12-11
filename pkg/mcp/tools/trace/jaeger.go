@@ -199,6 +199,12 @@ func (p *jaegerProvider) fetchJaegerTrace(ctx context.Context, traceID string) (
 	body, err := readTraceBody(resp.Body)
 	if err != nil {
 		p.logFailure(traceID, startedAt, resp.StatusCode, "response_limit", err)
+		if errors.Is(err, errTraceResponseTooLarge) {
+			// A single trace lookup has no narrowing knob: the trace either fits
+			// into the budget or it does not. State that explicitly instead of
+			// returning the bare byte count.
+			return jaegerTrace{}, startedAt, fmt.Errorf("%w; the trace is too large to analyze", err)
+		}
 		return jaegerTrace{}, startedAt, err
 	}
 	var upstream jaegerResponse
@@ -299,6 +305,12 @@ func (p *jaegerProvider) SearchTraces(ctx context.Context, query TraceSearchQuer
 	body, err := readTraceBody(resp.Body)
 	if err != nil {
 		p.logSearchFailure(query, startedAt, resp.StatusCode, "response_limit", err)
+		if errors.Is(err, errTraceResponseTooLarge) {
+			// The whole response is parsed at once, so the search cannot degrade
+			// gracefully by keeping only the traces that fit. Tell the caller how
+			// to shrink the query instead: fewer traces and/or a narrower window.
+			return nil, fmt.Errorf("%w; reduce the search limit or narrow the startTime/endTime window and retry", err)
+		}
 		return nil, err
 	}
 	var upstream jaegerResponse
@@ -853,13 +865,19 @@ func jaegerMicrosTime(value int64) string {
 	return time.Unix(0, value*int64(time.Microsecond)).UTC().Format(time.RFC3339Nano)
 }
 
+// errTraceResponseTooLarge marks a provider response that did not fit into the
+// response budget. The callers wrap it with the remediation that applies to their
+// query, because a search can be narrowed with limit and a time window while a
+// single trace lookup cannot.
+var errTraceResponseTooLarge = errors.New("jaeger response exceeds the response size limit")
+
 func readTraceBody(reader io.Reader) ([]byte, error) {
 	body, err := io.ReadAll(io.LimitReader(reader, maxTraceResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read jaeger response: %w", err)
 	}
 	if int64(len(body)) > maxTraceResponseBytes {
-		return nil, fmt.Errorf("jaeger response exceeds %d bytes", maxTraceResponseBytes)
+		return nil, fmt.Errorf("%w (%d bytes)", errTraceResponseTooLarge, maxTraceResponseBytes)
 	}
 	return body, nil
 }

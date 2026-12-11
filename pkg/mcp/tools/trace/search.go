@@ -30,7 +30,12 @@ import (
 const (
 	// defaultSearchLimit is the number of traces requested from the provider when the
 	// caller does not ask for a specific amount.
-	defaultSearchLimit = 20
+	//
+	// The provider returns the full spans of every trace in the window, so the
+	// encoded response grows with the number of traces. The default stays small on
+	// purpose: it keeps a typical search under maxTraceResponseBytes, and a caller
+	// that still hits the response budget is told to reduce the limit.
+	defaultSearchLimit = 10
 	// maxSearchLimit bounds the limit that is forwarded to the provider.
 	maxSearchLimit = 100
 	// maxSearchTraceSummaries bounds how many per-trace summaries are kept locally.
@@ -70,7 +75,7 @@ func SearchProperties() map[string]common.PropertyDef {
 		"startTime":     {Type: "string", Description: "Optional RFC3339 lower bound of the search window"},
 		"endTime":       {Type: "string", Description: "Optional RFC3339 upper bound of the search window"},
 		"minDurationMs": {Type: "integer", Description: "Optional minimum trace duration in milliseconds"},
-		"limit":         {Type: "integer", Description: "Maximum number of traces to request", Default: defaultSearchLimit},
+		"limit":         {Type: "integer", Description: "Maximum number of traces to request; every trace is returned with its full spans, so a larger limit can exceed the provider response size limit", Default: defaultSearchLimit},
 		"provider":      {Type: "string", Description: "Optional trace provider name; defaults to defaultProvider"},
 	}
 }
