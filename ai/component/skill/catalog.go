@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -98,11 +99,14 @@ func (c *catalog) rebuild() error {
 			return fmt.Errorf("discover skills from %s: %w", source.Name(), err)
 		}
 		for _, skill := range found {
-			if _, exists := entries[skill.Name]; exists {
-				// The earlier source has the higher priority. The overridden
-				// asset is recorded in the catalog log rather than blocking
-				// the startup: a deployment that shadows a built-in skill is
-				// a supported configuration, not an error.
+			if kept, exists := entries[skill.Name]; exists {
+				// The earlier source has the higher priority. A deployment
+				// that shadows a built-in skill is a supported configuration,
+				// not an error, but the operator can see which asset lost.
+				slog.Default().Info("Skill asset overridden by a higher-priority source",
+					"skill", skill.Name,
+					"overridden_source", skill.Source,
+					"kept_source", kept.skill.Source)
 				continue
 			}
 			entries[skill.Name] = catalogEntry{skill: skill, source: source}

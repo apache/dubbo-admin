@@ -33,10 +33,10 @@ spec:
   # later ones.
   customer_paths:
     - /etc/dubbo-admin/ai/skills
-  # User-level skills. When this list is empty, DUBBO_ADMIN_SKILLS_DIRS wins if
-  # it is set; otherwise ~/.dubbo-admin/skills is scanned. The environment
-  # variable holds os.PathListSeparator separated paths. A directory that does
-  # not exist is an empty source, not an error.
+  # User-level skills. DUBBO_ADMIN_SKILLS_DIRS takes precedence over this list
+  # when it is set; it holds os.PathListSeparator separated paths. When neither
+  # is set, ~/.dubbo-admin/skills is scanned. A directory that does not exist is
+  # an empty source, not an error.
   # user_paths:
   #   - /home/ops/.dubbo-admin/skills
   # Private IPv4 ranges the skills may mention, for example the service CIDR

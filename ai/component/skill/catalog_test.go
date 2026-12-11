@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -67,6 +68,27 @@ func TestCatalogMergesSourcesByPriority(t *testing.T) {
 	}
 	if !strings.Contains(shared.Body, "enterprise body") {
 		t.Errorf("the enterprise body did not win: %q", shared.Body)
+	}
+}
+
+func TestCatalogLogsAnOverriddenSkill(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(previous)
+
+	enterprise := t.TempDir()
+	customer := t.TempDir()
+	writeSkillDir(t, enterprise, "shared-name", "Use when the enterprise manual applies.", "enterprise body")
+	writeSkillDir(t, customer, "shared-name", "Use when the customer environment applies.", "customer body")
+
+	NewCatalog(
+		NewDirSource(enterprise, SourceEnterprise, 0),
+		NewDirSource(customer, SourceCustomer, 1),
+	)
+	if got := logs.String(); !strings.Contains(got, "overridden") || !strings.Contains(got, "shared-name") ||
+		!strings.Contains(got, SourceCustomer) || !strings.Contains(got, SourceEnterprise) {
+		t.Fatalf("the override was not logged with both sources: %q", got)
 	}
 }
 
