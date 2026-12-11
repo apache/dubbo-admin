@@ -789,6 +789,7 @@ func TestOversizedToolResultDegradesInsteadOfAborting(t *testing.T) {
 	f := &providerFixture{first: `{"role":"assistant","tool_calls":[{"id":"huge-call","type":"function","function":{"name":"huge","arguments":"{}"}}]}`}
 	ra, s, spec, g, _ := compilerAgentFixture(t, f)
 	ra.Stop()
+	spec.Timeout = 30
 	huge := genkit.DefineTool(g, "huge", "Huge fixture", func(ctx *ai.ToolContext, input struct{}) (string, error) {
 		return strings.Repeat("ordinary tool log ", 128<<10), nil
 	})

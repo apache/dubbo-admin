@@ -306,6 +306,58 @@ func TestMigrateBackfillsSummaryUsageAfterV1(t *testing.T) {
 	assertUsageBackfillMarkerCount(t, db, 1)
 }
 
+func TestMigrateBackfillsDependenciesAfterV2(t *testing.T) {
+	db := openCleanupTestDB(t)
+	now := time.Now()
+	expiresAt := now.Add(time.Hour)
+	if err := db.Create(&SessionModel{
+		ID: "dependency-backfill", TenantID: "tenant", OwnerID: "owner", Version: 1,
+		CreatedAt: now, UpdatedAt: now, ExpiresAt: &expiresAt, Status: conversationstore.SessionStatusActive,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	completedDependencies := []byte(`[{"id":"completed"}]`)
+	activeDependencies := []byte(`[{"id":"active"}]`)
+	journalDependencies := []byte(`[{"id":"journal"}]`)
+	if err := db.Create(&TurnModel{ID: 1, SessionID: "dependency-backfill", Status: conversationstore.InteractionStatusCompleted, CreatedAt: now, CompletedAt: &now, Dependencies: completedDependencies}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&TurnModel{ID: 2, SessionID: "dependency-backfill", InteractionID: "active", Status: conversationstore.InteractionStatusRunning, CreatedAt: now, Dependencies: activeDependencies}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&HistoryEntryModel{SessionID: "dependency-backfill", TurnID: 1, Status: conversationstore.InteractionStatusCompleted, Dependencies: journalDependencies}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&SchemaMigrationModel{Name: "backfill_conversation_usage_v2", AppliedAt: now}).Error; err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewGormStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	wantBytes := int64(len(completedDependencies) + 2*len(activeDependencies) + len(journalDependencies))
+	var session SessionModel
+	if err := db.First(&session, "id = ?", "dependency-backfill").Error; err != nil {
+		t.Fatal(err)
+	}
+	if session.StoredBytes != wantBytes {
+		t.Fatalf("stored_bytes = %d, want %d", session.StoredBytes, wantBytes)
+	}
+	var usage TenantUsageModel
+	if err := db.First(&usage, "tenant_id = ?", "tenant").Error; err != nil {
+		t.Fatal(err)
+	}
+	if usage.SessionCount != 1 || usage.StoredBytes != wantBytes {
+		t.Fatalf("tenant usage = %+v, want one Session and %d bytes", usage, wantBytes)
+	}
+	assertUsageBackfillMarkerCount(t, db, 1)
+}
+
 func TestPruneReleasedToolBatchesReleasesInspectionBytes(t *testing.T) {
 	db := openCleanupTestDB(t)
 	count := conversationstore.MaxRecoveryToolBatches + 1
