@@ -72,7 +72,10 @@ describe('MessageList retry affordance', () => {
   })
 
   it('offers retry on the trailing error while retry state is available', () => {
-    const wrapper = mountList([user('1', 'question'), assistant('2', 'failure', 'error')], 'question')
+    const wrapper = mountList(
+      [user('1', 'question'), assistant('2', 'failure', 'error')],
+      'question'
+    )
 
     expect(wrapper.find('.retry-stub').exists()).toBe(true)
   })
