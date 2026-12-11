@@ -27,6 +27,8 @@ import (
 	"strings"
 	"sync"
 
+	"dubbo-admin-ai/component/hooks"
+
 	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/core/api"
 	"github.com/openai/openai-go/option"
@@ -203,6 +205,27 @@ type reasoningModel struct {
 	// carries them, because the capabilities the adapter declared for the
 	// model belong to the model that enters the registry.
 	opts ai.ModelOptions
+	// captureReasoning is the capture_reasoning policy resolved from the
+	// hooks component when the model is registered. The reasoning part is only
+	// added when the policy keeps it. With none - the default, and the value
+	// when tracing is disabled - the model response never carries the raw
+	// reasoning content, because the tracing exporter's scrubber only protects
+	// its own TracerProvider: other Genkit consumers (the development trace
+	// store, other SpanProcessors) would see it.
+	captureReasoning string
+}
+
+// keepsReasoning reports whether the resolved policy allows a reasoning part
+// in the model response. An unset or unknown policy keeps the part out: the
+// response must never carry reasoning content unless a tracing policy asked
+// for it.
+func (m reasoningModel) keepsReasoning() bool {
+	switch m.captureReasoning {
+	case hooks.CaptureTruncated, hooks.CaptureFull:
+		return true
+	default:
+		return false
+	}
 }
 
 // Name returns the registry name of the model.
@@ -266,7 +289,7 @@ func (m reasoningModel) generate(ctx context.Context, req *ai.ModelRequest, cb a
 		response.Custom = custom
 	}
 	reasoning := capture.content()
-	if reasoning == "" {
+	if reasoning == "" || !m.keepsReasoning() {
 		return response, nil
 	}
 	response.Message.Content = append(response.Message.Content, ai.NewReasoningPart(reasoning, nil))

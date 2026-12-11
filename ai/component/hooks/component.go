@@ -306,6 +306,28 @@ func stopTracerProvider(provider tracerProviderLifecycle, timeout time.Duration)
 
 func (c *Component) GetManager() *Manager { return c.manager }
 
+// ReasoningPolicy reports the widest reasoning capture policy the registered
+// hooks declare, or CaptureNone when no hook captures reasoning.
+//
+// The models component resolves this policy at initialization to decide
+// whether a reasoning part may enter a model response at all. With
+// CaptureNone - the default, and the value when tracing is disabled - the
+// reasoning content of a provider response never leaves the models component,
+// so consumers outside this component's scrubbing exporter (the development
+// trace store, other SpanProcessors) cannot see it. CaptureTruncated and
+// CaptureFull keep the part in the response; the capture policy then governs
+// what reaches a span.
+//
+// The hooks component initializes before the models component (see
+// registerFactorys in main.go), so the tracing registration is already in the
+// manager when the models component asks.
+func (c *Component) ReasoningPolicy() string {
+	if c == nil {
+		return CaptureNone
+	}
+	return c.manager.ReasoningPolicy()
+}
+
 // SetUsageAuditStore connects the privacy-safe recorder to a durable store.
 // It must be called before Init; the runtime owns component initialization.
 func (c *Component) SetUsageAuditStore(store conversationstore.UsageAuditStore) error {

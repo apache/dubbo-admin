@@ -24,6 +24,9 @@ import (
 	"strings"
 	"testing"
 
+	"dubbo-admin-ai/component/hooks"
+	"dubbo-admin-ai/runtime"
+
 	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/genkit"
 	"github.com/firebase/genkit/go/plugins/compat_oai"
@@ -76,7 +79,10 @@ func TestReasoningContentReachesTheMessage(t *testing.T) {
 		},
 	}
 	genkit.Init(context.Background(), genkit.WithPlugins(plugin))
-	model := reasoningModel{inner: plugin.DefineModel("review", "review-model", ai.ModelOptions{})}
+	model := reasoningModel{
+		inner:            plugin.DefineModel("review", "review-model", ai.ModelOptions{}),
+		captureReasoning: hooks.CaptureFull,
+	}
 
 	response, err := model.Generate(context.Background(), &ai.ModelRequest{
 		Messages: []*ai.Message{ai.NewMessage(ai.RoleUser, nil, ai.NewTextPart("hello"))},
@@ -134,9 +140,12 @@ func TestToolCallFinishReasonSurvivesTheAdapter(t *testing.T) {
 		},
 	}
 	genkit.Init(context.Background(), genkit.WithPlugins(plugin))
-	model := reasoningModel{inner: plugin.DefineModel("review", "review-model", ai.ModelOptions{
-		Supports: &ai.ModelSupports{Multiturn: true, Tools: true},
-	})}
+	model := reasoningModel{
+		inner: plugin.DefineModel("review", "review-model", ai.ModelOptions{
+			Supports: &ai.ModelSupports{Multiturn: true, Tools: true},
+		}),
+		captureReasoning: hooks.CaptureFull,
+	}
 
 	response, err := model.Generate(context.Background(), &ai.ModelRequest{
 		Messages: []*ai.Message{ai.NewMessage(ai.RoleUser, nil, ai.NewTextPart("hello"))},
@@ -175,7 +184,10 @@ func TestReasoningContentIsAbsentWithoutTheField(t *testing.T) {
 		},
 	}
 	genkit.Init(context.Background(), genkit.WithPlugins(plugin))
-	model := reasoningModel{inner: plugin.DefineModel("review", "review-model", ai.ModelOptions{})}
+	model := reasoningModel{
+		inner:            plugin.DefineModel("review", "review-model", ai.ModelOptions{}),
+		captureReasoning: hooks.CaptureFull,
+	}
 
 	response, err := model.Generate(context.Background(), &ai.ModelRequest{
 		Messages: []*ai.Message{ai.NewMessage(ai.RoleUser, nil, ai.NewTextPart("hello"))},
@@ -214,7 +226,10 @@ func TestReasoningCaptureKeepsConcurrentCallsApart(t *testing.T) {
 		},
 	}
 	genkit.Init(context.Background(), genkit.WithPlugins(plugin))
-	model := reasoningModel{inner: plugin.DefineModel("review", "review-model", ai.ModelOptions{})}
+	model := reasoningModel{
+		inner:            plugin.DefineModel("review", "review-model", ai.ModelOptions{}),
+		captureReasoning: hooks.CaptureFull,
+	}
 
 	reply = "FIRST"
 	first, err := model.Generate(context.Background(), &ai.ModelRequest{
@@ -276,8 +291,9 @@ func TestTheRegisteredModelCarriesTheReasoning(t *testing.T) {
 	supports := compat_oai.BasicText
 	opts := ai.ModelOptions{Label: "review-model", Supports: &supports}
 	genkit.RegisterAction(g, reasoningModel{
-		inner: plugin.DefineModel("review", "review-model", opts),
-		opts:  opts,
+		inner:            plugin.DefineModel("review", "review-model", opts),
+		opts:             opts,
+		captureReasoning: hooks.CaptureFull,
 	})
 
 	model := genkit.LookupModel(g, "review/review-model")
@@ -292,6 +308,217 @@ func TestTheRegisteredModelCarriesTheReasoning(t *testing.T) {
 	}
 	if got := reasoningOf(response); got != "REGISTERED_REASONING_SENTINEL" {
 		t.Fatalf("reasoning of the registered model = %q, want the reasoning content of the response", got)
+	}
+}
+
+// TestReasoningPartFollowsTheResolvedCapturePolicy pins the gate on the
+// reasoning part: only the policies that keep reasoning may put the provider's
+// reasoning_content into the model response. With none the content stops at
+// the adapter, so consumers other than the tracing exporter cannot see it.
+func TestReasoningPartFollowsTheResolvedCapturePolicy(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id": "1", "object": "chat.completion", "created": 1, "model": "review-model",
+			"choices": [{"index": 0, "finish_reason": "stop",
+				"message": {"role": "assistant", "content": "answer", "reasoning_content": "POLICY_REASONING_SENTINEL"}}],
+			"usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+		}`))
+	}))
+	defer server.Close()
+
+	plugin := &compat_oai.OpenAICompatible{
+		Provider: "review",
+		Opts: []option.RequestOption{
+			option.WithAPIKey("review-key"),
+			option.WithBaseURL(server.URL + "/v1"),
+			option.WithMiddleware(captureReasoningMiddleware),
+		},
+	}
+	genkit.Init(context.Background(), genkit.WithPlugins(plugin))
+
+	for _, tc := range []struct {
+		name   string
+		policy string
+		want   bool
+	}{
+		{name: "full keeps the part", policy: hooks.CaptureFull, want: true},
+		{name: "truncated keeps the part", policy: hooks.CaptureTruncated, want: true},
+		{name: "none drops the part", policy: hooks.CaptureNone, want: false},
+		{name: "unset drops the part", policy: "", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := reasoningModel{
+				inner:            plugin.DefineModel("review", "review-model", ai.ModelOptions{}),
+				captureReasoning: tc.policy,
+			}
+			response, err := model.Generate(context.Background(), &ai.ModelRequest{
+				Messages: []*ai.Message{ai.NewMessage(ai.RoleUser, nil, ai.NewTextPart("hello"))},
+			}, nil)
+			if err != nil {
+				t.Fatalf("generate: %v", err)
+			}
+			got := reasoningOf(response)
+			if tc.want && got != "POLICY_REASONING_SENTINEL" {
+				t.Fatalf("reasoning part = %q, want the reasoning content of the response", got)
+			}
+			if !tc.want && got != "" {
+				t.Fatalf("reasoning part = %q, want no reasoning part under %q", got, tc.policy)
+			}
+		})
+	}
+}
+
+// TestRegisterModelBindsTheResolvedPolicy pins the wiring from the component
+// to the registry: the policy handed to registerModel is the one the
+// registered model applies, including for the models looked up by the agent.
+func TestRegisterModelBindsTheResolvedPolicy(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id": "1", "object": "chat.completion", "created": 1, "model": "review-model",
+			"choices": [{"index": 0, "finish_reason": "stop",
+				"message": {"role": "assistant", "content": "answer", "reasoning_content": "WIRING_REASONING_SENTINEL"}}],
+			"usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+		}`))
+	}))
+	defer server.Close()
+
+	plugin := &compat_oai.OpenAICompatible{
+		Provider: "review",
+		Opts: []option.RequestOption{
+			option.WithAPIKey("review-key"),
+			option.WithBaseURL(server.URL + "/v1"),
+			option.WithMiddleware(captureReasoningMiddleware),
+		},
+	}
+	g := genkit.Init(context.Background(), genkit.WithPlugins(plugin))
+
+	for _, tc := range []struct {
+		key    string
+		policy string
+		want   bool
+	}{
+		{key: "none-model", policy: hooks.CaptureNone, want: false},
+		{key: "truncated-model", policy: hooks.CaptureTruncated, want: true},
+		{key: "full-model", policy: hooks.CaptureFull, want: true},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			registerModel(g, plugin, "review", ModelInfo{Name: tc.key, Key: tc.key, Type: "chat"}, tc.policy)
+			model := genkit.LookupModel(g, "review/"+tc.key)
+			if model == nil {
+				t.Fatalf("the model registered with policy %q is not found", tc.policy)
+			}
+			response, err := model.Generate(context.Background(), &ai.ModelRequest{
+				Messages: []*ai.Message{ai.NewMessage(ai.RoleUser, nil, ai.NewTextPart("hello"))},
+			}, nil)
+			if err != nil {
+				t.Fatalf("generate: %v", err)
+			}
+			got := reasoningOf(response)
+			if tc.want && got != "WIRING_REASONING_SENTINEL" {
+				t.Fatalf("reasoning part = %q, want the reasoning content of the response", got)
+			}
+			if !tc.want && got != "" {
+				t.Fatalf("reasoning part = %q, want no reasoning part under %q", got, tc.policy)
+			}
+		})
+	}
+}
+
+// TestReasoningPolicyIsResolvedFromTheHooksComponent pins the explicit wiring:
+// the models component asks the hooks component for its policy instead of
+// reading a package-level switch.
+func TestReasoningPolicyIsResolvedFromTheHooksComponent(t *testing.T) {
+	for _, policy := range []string{hooks.CaptureFull, hooks.CaptureTruncated, hooks.CaptureNone} {
+		t.Run(policy, func(t *testing.T) {
+			rt := runtime.NewRuntime()
+			component := hooks.NewComponent(hooks.Spec{Tracing: hooks.TracingSpec{
+				Enabled:          true,
+				Protocol:         hooks.ProtocolGRPC,
+				ServiceName:      "test",
+				SampleRatio:      0,
+				CaptureContent:   hooks.CaptureNone,
+				CaptureReasoning: policy,
+			}})
+			if err := component.Init(rt); err != nil {
+				t.Fatalf("init the hooks component: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := component.Stop(); err != nil {
+					t.Errorf("stop the hooks component: %v", err)
+				}
+			})
+			rt.RegisterComponent(component)
+
+			if got := resolveReasoningPolicy(rt); got != policy {
+				t.Fatalf("resolved policy = %q, want %q", got, policy)
+			}
+		})
+	}
+}
+
+// TestTracingDisabledKeepsReasoningOutOfTheResponse pins the tracing-disabled
+// case: even a configured capture_reasoning: full has no effect while the
+// tracing hook is disabled, because no hook promises to capture the content.
+func TestTracingDisabledKeepsReasoningOutOfTheResponse(t *testing.T) {
+	rt := runtime.NewRuntime()
+	component := hooks.NewComponent(hooks.Spec{Tracing: hooks.TracingSpec{
+		Enabled:          false,
+		Protocol:         hooks.ProtocolGRPC,
+		ServiceName:      "test",
+		SampleRatio:      0,
+		CaptureContent:   hooks.CaptureNone,
+		CaptureReasoning: hooks.CaptureFull,
+	}})
+	if err := component.Init(rt); err != nil {
+		t.Fatalf("init the hooks component: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := component.Stop(); err != nil {
+			t.Errorf("stop the hooks component: %v", err)
+		}
+	})
+	rt.RegisterComponent(component)
+
+	policy := resolveReasoningPolicy(rt)
+	if policy != hooks.CaptureNone {
+		t.Fatalf("resolved policy = %q, want %q when tracing is disabled", policy, hooks.CaptureNone)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id": "1", "object": "chat.completion", "created": 1, "model": "review-model",
+			"choices": [{"index": 0, "finish_reason": "stop",
+				"message": {"role": "assistant", "content": "answer", "reasoning_content": "DISABLED_REASONING_SENTINEL"}}],
+			"usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+		}`))
+	}))
+	defer server.Close()
+
+	plugin := &compat_oai.OpenAICompatible{
+		Provider: "review",
+		Opts: []option.RequestOption{
+			option.WithAPIKey("review-key"),
+			option.WithBaseURL(server.URL + "/v1"),
+			option.WithMiddleware(captureReasoningMiddleware),
+		},
+	}
+	genkit.Init(context.Background(), genkit.WithPlugins(plugin))
+	model := reasoningModel{
+		inner:            plugin.DefineModel("review", "review-model", ai.ModelOptions{}),
+		captureReasoning: policy,
+	}
+
+	response, err := model.Generate(context.Background(), &ai.ModelRequest{
+		Messages: []*ai.Message{ai.NewMessage(ai.RoleUser, nil, ai.NewTextPart("hello"))},
+	}, nil)
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	if got := reasoningOf(response); got != "" {
+		t.Fatalf("reasoning part = %q, want no reasoning part when tracing is disabled", got)
 	}
 }
 
