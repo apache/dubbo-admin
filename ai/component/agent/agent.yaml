@@ -4,7 +4,7 @@ spec:
   model: "dashscope/qwen3.5-plus"
   prompt_base_path: "./prompts"
   prompt_file: "agentReasonAct.txt"
-  max_iterations: 3  # bounded reason-act loop; the last iteration forces an answer (effective tool rounds = max_iterations - 1)
+  max_iterations: 5  # bounded reason-act loop; the last iteration forces an answer (effective tool rounds = max_iterations - 1)
   channel_buffer_size: 5
   context_window_turns: 10  # completed turns included before the current active turn
   context_compiler_mode: enabled  # minimal: bounded mandatory-only, tool-free rollback

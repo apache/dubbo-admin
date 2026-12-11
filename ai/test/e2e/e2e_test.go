@@ -40,6 +40,7 @@ import (
 	"dubbo-admin-ai/component/models"
 	compRag "dubbo-admin-ai/component/rag"
 	"dubbo-admin-ai/component/server"
+	"dubbo-admin-ai/component/skill"
 	"dubbo-admin-ai/component/tools"
 	appruntime "dubbo-admin-ai/runtime"
 	"github.com/joho/godotenv"
@@ -479,6 +480,7 @@ func registerFactories(rt *appruntime.Runtime) {
 	rt.RegisterFactory("hooks", hooks.HookFactory)
 	rt.RegisterFactory("models", models.ModelsFactory)
 	rt.RegisterFactory("rag", compRag.RAGFactory)
+	rt.RegisterFactory("skill", skill.SkillFactory)
 	rt.RegisterFactory("tools", tools.ToolsFactory)
 	rt.RegisterFactory("agent", react.AgentFactory)
 	rt.RegisterFactory("server", server.ServerFactory)

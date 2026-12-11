@@ -21,6 +21,7 @@ import (
 	"context"
 	"dubbo-admin-ai/component/memory"
 	compRag "dubbo-admin-ai/component/rag"
+	compSkill "dubbo-admin-ai/component/skill"
 	"dubbo-admin-ai/runtime"
 	conversationstore "dubbo-admin-ai/store"
 	"fmt"
@@ -155,7 +156,19 @@ func NewInternalToolManager(rt *runtime.Runtime) (*InternalToolManager, error) {
 		return nil, fmt.Errorf("rag system is not initialized")
 	}
 
+	// The skill component is optional: a deployment that does not configure it
+	// simply has no skill tools.
+	var skillComp *compSkill.Component
+	if raw, skillErr := rt.GetComponent("skill"); skillErr == nil {
+		component, ok := raw.(*compSkill.Component)
+		if !ok {
+			return nil, fmt.Errorf("invalid skill component type")
+		}
+		skillComp = component
+	}
+
 	tools := defineMemoryTools(rt, messageStore)
+	tools = append(tools, defineSkillTools(rt, skillComp)...)
 	return &InternalToolManager{
 		registry: g,
 		tools:    tools,
