@@ -198,9 +198,14 @@ func TestParentLinkKeepsTheReferenceType(t *testing.T) {
 // TestRecoveredFailureDoesNotExplainTheCaller protects the root cause
 // attribution: an operation that recovered from its own failure did not pass
 // that failure on.
+//
+// The implemented rule treats an explicitly successful span (status OK) as a
+// recovery boundary. An unmarked span (status UNSET) is a pass-through and the
+// search descends through it; see TestUnmarkedIntermediateDoesNotHideTheFailingDescendant.
 func TestRecoveredFailureDoesNotExplainTheCaller(t *testing.T) {
-	// The retry operation succeeded, so its failed first attempt does not explain
-	// the failure of the request, which failed for its own reason afterwards.
+	// The retry operation completed successfully, so its failed first attempt does
+	// not explain the failure of the request, which failed for its own reason
+	// afterwards.
 	trace := &Trace{
 		TraceID: testTraceID,
 		Spans: []Span{
@@ -213,15 +218,21 @@ func TestRecoveredFailureDoesNotExplainTheCaller(t *testing.T) {
 	trace.Spans[0].Error = true
 	trace.Spans[0].Status = "ERROR"
 	trace.Spans[0].Attributes = map[string]string{"error.type": "SerializationError"}
+	// The retry as a whole is explicitly successful: it recovered the first
+	// attempt, so it is a recovery boundary for the root cause search.
+	trace.Spans[1].Status = "OK"
 	trace.Spans[2].Error = true
 	trace.Spans[2].Status = "ERROR"
 	trace.Spans[2].Attributes = map[string]string{"error.type": "TransientTimeout"}
 
 	analysis := BuildTraceAnalysis(trace)
-	var requestSpan *ErrorSpan
+	var requestSpan, attemptSpan *ErrorSpan
 	for i := range analysis.ErrorSpans {
-		if analysis.ErrorSpans[i].SpanID == "01" {
+		switch analysis.ErrorSpans[i].SpanID {
+		case "01":
 			requestSpan = &analysis.ErrorSpans[i]
+		case "03":
+			attemptSpan = &analysis.ErrorSpans[i]
 		}
 	}
 	if requestSpan == nil {
@@ -230,11 +241,54 @@ func TestRecoveredFailureDoesNotExplainTheCaller(t *testing.T) {
 	if !requestSpan.RootCause {
 		t.Fatalf("expected the request to stay an independent failure candidate: %#v", analysis.ErrorSpans)
 	}
+	if attemptSpan == nil || !attemptSpan.RootCause {
+		t.Fatalf("expected the recovered attempt to stay an independent candidate: %#v", analysis.ErrorSpans)
+	}
 	if strings.Contains(analysis.Summary, "root cause: payment-service/first-attempt") {
-		t.Fatalf("expected the recovered attempt to not be asserted as the root cause: %q", analysis.Summary)
+		t.Fatalf("expected the recovered attempt to not be asserted as the sole root cause: %q", analysis.Summary)
 	}
 	if !strings.Contains(analysis.Summary, "frontend/request ERROR SerializationError") {
 		t.Fatalf("expected the summary to name the request: %q", analysis.Summary)
+	}
+}
+
+// TestUnmarkedIntermediateDoesNotHideTheFailingDescendant protects the recursive
+// root cause search: an intermediate span that carries no status is a
+// pass-through, so the failed leaf beneath it is still found. Without the
+// recursion the failed parent would be reported as a second candidate.
+func TestUnmarkedIntermediateDoesNotHideTheFailingDescendant(t *testing.T) {
+	trace := &Trace{
+		TraceID: testTraceID,
+		Spans: []Span{
+			spanAt(0, "01", "", "frontend", "request", 100000),
+			spanAt(10000, "02", "01", "order-service", "dispatch", 80000),
+			spanAt(20000, "03", "02", "payment-service", "charge", 50000),
+		},
+	}
+	trace.Spans[0].Error = true
+	trace.Spans[0].Status = "ERROR"
+	trace.Spans[0].Attributes = map[string]string{"error.type": "SerializationError"}
+	// The intermediate span is neither failed nor explicitly successful, so it
+	// must not stop the search.
+	trace.Spans[2].Error = true
+	trace.Spans[2].Status = "ERROR"
+	trace.Spans[2].Attributes = map[string]string{"error.type": "TransientTimeout"}
+
+	analysis := BuildTraceAnalysis(trace)
+	candidates := make([]ErrorSpan, 0, len(analysis.ErrorSpans))
+	for _, span := range analysis.ErrorSpans {
+		if span.RootCause {
+			candidates = append(candidates, span)
+		}
+	}
+	if len(candidates) != 1 {
+		t.Fatalf("expected a single root cause through the unmarked intermediate, got %#v", analysis.ErrorSpans)
+	}
+	if candidates[0].SpanID != "03" {
+		t.Fatalf("expected the failed leaf to be the root cause: %#v", candidates)
+	}
+	if !strings.Contains(analysis.Summary, "root cause: payment-service/charge ERROR TransientTimeout") {
+		t.Fatalf("unexpected summary: %q", analysis.Summary)
 	}
 }
 

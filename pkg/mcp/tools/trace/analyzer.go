@@ -778,27 +778,54 @@ func errorStatus(span *Span) string {
 	return span.Status
 }
 
+// spanSucceeded reports whether a span is explicitly marked as successful.
+//
+// Only an explicit OK status proves that the operation completed successfully and
+// therefore recovered the failures beneath it. An unmarked span (status UNSET) is
+// treated as a pass-through rather than as proof of recovery, so the root cause
+// search keeps looking through it for the failure that actually propagated.
+func spanSucceeded(span *Span) bool {
+	return !spanFailed(span) && strings.EqualFold(strings.TrimSpace(span.Status), "OK")
+}
+
 // hasFailedDescendant reports whether a failed span only propagates an error that
 // happened deeper in the trace.
 //
-// The search stops at a descendant that succeeded. An operation that recovered
-// from its own failure did not pass that failure on, so it cannot explain the
-// failure of its caller: a retried operation that ended successfully is not the
-// cause of a failure that happened after the retry. The failures of the caller
-// and of the recovered operation stay independent candidates.
+// The walk follows blocking child links and descends through intermediate spans
+// that are not explicitly successful, so an unmarked pass-through span cannot hide
+// the failure that actually propagated. An explicitly successful (status OK) span
+// is a recovery boundary: the operation completed successfully, so the failures it
+// contained were recovered and cannot explain the failure of its caller. The
+// failures of the caller and of the recovered operation stay independent root
+// cause candidates. Non-blocking (follows_from) links never propagate a failure,
+// because the parent did not wait for them. Cycles are tolerated by tracking the
+// visited spans.
 func hasFailedDescendant(node *analysisSpan) bool {
-	for _, child := range node.children {
-		if !isBlockingRelation(child.span.ParentRelation) {
+	visited := map[*analysisSpan]struct{}{node: {}}
+	stack := make([]*analysisSpan, 0, len(node.children))
+	stack = append(stack, node.children...)
+	for len(stack) > 0 {
+		current := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if _, seen := visited[current]; seen {
+			continue
+		}
+		visited[current] = struct{}{}
+		if !isBlockingRelation(current.span.ParentRelation) {
 			// A causal link that does not block the parent cannot propagate a
 			// failure into it.
 			continue
 		}
-		if !spanFailed(child.span) {
+		if spanFailed(current.span) {
+			return true
+		}
+		if spanSucceeded(current.span) {
 			// The operation succeeded, so the failures it contained were
 			// recovered and cannot explain the parent.
 			continue
 		}
-		return true
+		// The span is unmarked, not a proven recovery: keep looking through it.
+		stack = append(stack, current.children...)
 	}
 	return false
 }

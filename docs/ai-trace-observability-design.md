@@ -282,9 +282,9 @@ wait(S)    = covered(S)
 
 **token 口径**：`gen_ai.usage.total_tokens` **不是**规范属性，规范只定义了 `gen_ai.usage.input_tokens` 与 `gen_ai.usage.output_tokens`，「总量」是派生概念。因此 `GenAISummary.TotalTokens` **恒等于** `InputTokens + OutputTokens`；若某个非规范 provider 上报了 `gen_ai.usage.total_tokens`，它只作为单次调用明细 `GenAIModelCall.TotalTokens` 的参考值出现，**不参与汇总**（此时明细之和与汇总之和可能不等，属预期）。
 
-**根因检测**：在错误 span 构成的子树中，**没有任何后代 span 也失败**的 span 被标记 `RootCause = true`。反之，一个错误 span 如果其子树中还有失败 span，说明它只是**错误传播**的中间环节，不是根因。`ErrorSpans` 按「最深失败优先」排序，让 Agent 先看到最内层的失败。
+**根因检测**：从每个错误 span 出发，沿阻塞（`child_of`）子链接向下查找失败后代；未标记状态（UNSET）的中间 span 视为**透传**，继续向下查找，避免无标记的中间层遮蔽真正的失败叶子。若遇到显式标记成功（`status OK`）的 span，则视为**恢复边界**：该操作已成功完成，其内部的失败已被恢复，不再解释上层失败；此时上层失败与该恢复操作内部的失败各自保留为独立候选。子树中没有任何可传导失败后代的错误 span 被标记 `RootCause = true`；反之，一个错误 span 如果其子树中还有失败 span，说明它只是**错误传播**的中间环节，不是根因。`ErrorSpans` 按「最深失败优先」排序，让 Agent 先看到最内层的失败。
 
-这套规则能覆盖 Dubbo 场景中最常见的两种形态：下游超时导致上游 RPC 报错（根因 = 下游 span），以及序列化失败（根因 = 唯一失败的 span）。
+这套规则能覆盖 Dubbo 场景中最常见的两种形态：下游超时导致上游 RPC 报错（根因 = 下游 span），以及序列化失败（根因 = 唯一失败的 span）。重试场景下，成功的重试操作为恢复边界，其失败的首次尝试与之后独立失败的上层请求都保留为候选，不会被错误地归并为单一根因。
 
 ### 5.5 服务依赖边
 
@@ -411,7 +411,7 @@ wait(S)    = covered(S)
 | `ErrorSpan` | `spanId` / `serviceName` / `operationName` | 错误 span 标识 |
 | | `errorType` / `errorMessage` | 错误分类与描述 |
 | | `status` | 归一化 span 状态，如 `ERROR` |
-| | `rootCause` | 是否为根因（无失败后代） |
+| | `rootCause` | 是否为根因（无可传导失败的失败后代；显式成功 `OK` 的中间 span 为恢复边界） |
 | `DependencyEdge` | `callerService` / `calleeService` | 调用方与被调方 |
 | | `spanCount` / `totalMicros` / `errorCount` | 边的聚合统计 |
 | `GenAISummary` | `present` | 是否观察到 GenAI 属性 |
@@ -499,7 +499,7 @@ wait(S)    = covered(S)
 | 文件 | 覆盖点 |
 | -- | -- |
 | `pkg/mcp/tools/trace/search_test.go` | `tags` 字符串解析（`k=v,k2=v2`、空串、缺 `=`、重复键、含空格）；`startTime`/`endTime` 的 RFC3339 解析与非法值；`minDurationMs` → `MinDuration` 换算；`limit` 默认值与上限裁剪；`traceId` 格式校验；provider 未配置 / 指定 provider 不存在；空结果返回 `total=0` 且 `isError=false`；`traceKind` 判定（含含 `gen_ai.*` 与不含两种用例）；`truncated` 标记 |
-| `pkg/mcp/tools/trace/analyzer_test.go` | span 树构建（正常父子、孤儿 span、`ParentSpanID` 悬空）；**self time**：单子 span、两个**重叠**并发子 span（验证并集而非求和）、三层嵌套、子 span 越界、负值归零；**critical path**：多分支取 `end` 最大者、多根取 `end` 最大根、叶子终止；`serviceBreakdown` 的 `selfMicros`/`totalMicros`/`maxMicros`/`avgMicros`/`sharePercent`（嵌套 span 不重复计入 self time）；`slowSpans` 按 self time 排序与 `onCriticalPath` 标记；**错误归因**：`error.type` 优先、`exception.type` 次之、`error.message` 兜底、全缺失时为 `unknown`；**根因检测**：最深层失败 `rootCause=true`、传播型错误 `rootCause=false`；**依赖边**：去重、`spanCount`/`totalMicros`/`errorCount` 聚合、按 `totalMicros` 排序；`truncated` 传播；时间解析失败时降级不 panic |
+| `pkg/mcp/tools/trace/analyzer_test.go` | span 树构建（正常父子、孤儿 span、`ParentSpanID` 悬空）；**self time**：单子 span、两个**重叠**并发子 span（验证并集而非求和）、三层嵌套、子 span 越界、负值归零；**critical path**：多分支取 `end` 最大者、多根取 `end` 最大根、叶子终止；`serviceBreakdown` 的 `selfMicros`/`totalMicros`/`maxMicros`/`avgMicros`/`sharePercent`（嵌套 span 不重复计入 self time）；`slowSpans` 按 self time 排序与 `onCriticalPath` 标记；**错误归因**：`error.type` 优先、`exception.type` 次之、`error.message` 兜底、全缺失时为 `unknown`；**根因检测**：最深层失败 `rootCause=true`、传播型错误 `rootCause=false`、无标记中间层继续向下查找、显式 `OK` 中间层为恢复边界；**依赖边**：去重、`spanCount`/`totalMicros`/`errorCount` 聚合、按 `totalMicros` 排序；`truncated` 传播；时间解析失败时降级不 panic |
 | `pkg/mcp/tools/trace/genai_test.go` | `gen_ai.operation.name` 到模型调用/工具调用/Agent 的分类；`gen_ai.provider.name`/`gen_ai.request.model`/`gen_ai.response.model` 提取；`gen_ai.usage.input_tokens`/`output_tokens` 解析与求和；`gen_ai.conversation.id` 去重；`gen_ai.agent.name`/`gen_ai.agent.id` 提取；无 `gen_ai.*` 属性时 `GenAI` 为 `nil`；`error.type` 分类 |
 | `pkg/mcp/tools/trace/jaeger_test.go` | 保持现有 4 个用例不变（回归保护） |
 
