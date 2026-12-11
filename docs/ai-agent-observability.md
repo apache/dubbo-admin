@@ -103,7 +103,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
            {"type": "text", "content": "检索到 3 条含错误 span 的链路……"}]}
 ```
 
-`gen_ai.input.messages` 与 `gen_ai.output.messages` 的 schema 都定义了 `ReasoningPart`（`type: "reasoning"`）。此前 Agent 在把模型响应转换成消息时**只处理 text / tool_call / tool_call_response 三种 part，thinking 内容被直接丢弃**——这也是「看不到思考过程」的直接原因。本次补上了 reasoning part 的转换，并由 `capture_reasoning` 策略决定是否保留、是否截断。
+`gen_ai.input.messages` 与 `gen_ai.output.messages` 的 schema 都定义了 `ReasoningPart`（`type: "reasoning"`）。此前 Agent 在把模型响应转换成消息时**只处理 text / tool_call / tool_call_response 三种 part，thinking 内容被直接丢弃**——这也是「看不到思考过程」的直接原因。本次补上了 reasoning part 的转换，并由 `capture_reasoning` 策略决定是否注入模型响应、是否保留、是否截断：`none`（默认）或 tracing 关闭时 reasoning part 根本不会进入 `ModelResponse`。
 
 ---
 
@@ -124,9 +124,13 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
 | `gen_ai.input.messages` / `gen_ai.output.messages` | 消息内容 | Input / Output | 对话还原 |
 | `gen_ai.usage.input_tokens` / `.output_tokens` | token 用量 | Usage / 成本 | Token 统计 |
 | `error.type` | 低基数错误分类 | 错误标签 | 异常聚合 |
-| `gen_ai.client.operation.exception`（事件） | GenAI 异常事件 | 异常记录 | Exceptions 视图 |
+| `gen_ai.client.inference.exception`（事件） | 模型调用异常事件 | 异常记录 | Exceptions 视图 |
+| `gen_ai.execute_tool.exception`（事件） | 工具执行异常事件 | 异常记录 | Exceptions 视图 |
+| `gen_ai.invoke_agent.exception`（事件） | Agent 调用异常事件 | 异常记录 | Exceptions 视图 |
 
-> **异常事件名跟着规范版本走。** 本实现钉在 semconv-genai 的 `6fd0d76`（2026-10-09），该版本里 GenAI 异常只有 `gen_ai.client.operation.exception` 一个事件名，**推理异常用的也是它**。规范主干在 2026-11-05 之后把异常事件拆成了 `gen_ai.client.inference.exception` / `gen_ai.execute_tool.exception` 等，并把 `gen_ai.client.operation.exception` 收窄为「推理、嵌入、agent 调用、拉取响应之外」的场景。那次拆分**尚未发布**，推理侧还被标为 breaking，本实现暂不跟进（见第 8 节）；升级规范版本时需重跑对齐检查。该事件只记在**客户端操作**（模型调用）上：工具调用是 agent 的操作而不是客户端的操作，失败时只留标准异常事件与 span 状态，等规范给工具调用自己的事件名后再补。
+> **异常事件名跟着规范版本走。** span 名与属性对齐 semconv-genai 的 `6fd0d76`（2026-10-09），但异常事件采用的是该 commit 之后、2026-11-05 起规范主干上的**较新 draft 拆分**：推理、工具执行、Agent 调用各自有 `gen_ai.client.inference.exception` / `gen_ai.execute_tool.exception` / `gen_ai.invoke_agent.exception`，`gen_ai.client.operation.exception` 被收窄为「推理、嵌入、agent 调用、拉取响应之外」的场景，因此本实现**不再发**这个通用事件名。该拆分尚未随规范正式发布（推理侧仍标为 breaking），所以本实现的其余部分仍钉在 `6fd0d76`；升级规范版本时需重跑对齐检查（见第 8 节）。
+>
+> 拆分是**按操作记录**的：模型调用失败记 `gen_ai.client.inference.exception`，工具调用失败记 `gen_ai.execute_tool.exception`，交互（agent）失败记 `gen_ai.invoke_agent.exception`。操作专属事件**替代**通用 `exception` 事件，每个失败的 span 恰好一条异常事件；只有 iteration / stage 这类不是 GenAI 操作的 span 才用标准 `exception` 事件。
 >
 > 异常事件**不记 `exception.stacktrace`**：hook 只看得到错误消息，在 hook 边界采到的栈对每一次失败都一样，说不出失败发生在哪里。规范里该属性是 Recommended，缺失不违规；分类信息由 `exception.type` 与 span 状态承担。
 
@@ -168,7 +172,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
 | 工具的**入参与返回值** | `gen_ai.tool.call.arguments` / `gen_ai.tool.call.result`（需开 `capture_content`） |
 | **思考过程** | `gen_ai.output.messages` 里的 `type: "reasoning"` part（需开 `capture_reasoning`；但 `capture_content` 被锁成 `none` 期间不会有内容，见第 7 节「内容不采集」） |
 | **输入输出** | `gen_ai.input.messages` / `gen_ai.output.messages`（需开 `capture_content`） |
-| **哪里失败了、为什么** | span 状态 + `error.type` + `gen_ai.client.operation.exception` 事件的 `exception.type` / `exception.message` |
+| **哪里失败了、为什么** | span 状态 + `error.type` + 对应操作的异常事件（`gen_ai.client.inference.exception` / `gen_ai.execute_tool.exception` / `gen_ai.invoke_agent.exception`）的 `exception.type` / `exception.message` |
 | **模型与 token / 成本** | `gen_ai.request.model` + `gen_ai.usage.*`（成本由后端按价格表算） |
 | 有没有**走降级 / 兜底** | `agent.degraded` / `agent.fallback.used` / `agent.fallback.reason` |
 
@@ -182,7 +186,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
 
 - span 层级与父子关系完整；模型 span 的 SpanKind 为 `Client`（规范要求），失败的工具 span 状态为 `Error`；
 - `gen_ai.provider.name = gcp.gemini`（映射生效）、`gen_ai.agent.name = dubbo-admin-sre-agent`；
-- 每次失败的**模型调用**恰好一条 `gen_ai.client.operation.exception` 事件（异常事件按 span 去重）；工具调用失败不记这个事件。
+- 失败的**模型调用**恰好一条 `gen_ai.client.inference.exception` 事件，失败的**工具调用**恰好一条 `gen_ai.execute_tool.exception`，失败的**交互**恰好一条 `gen_ai.invoke_agent.exception`（异常事件按 span 去重）；同一 span 上不再出现通用 `exception` 事件，通用事件只留给 iteration / stage 这类非 GenAI 操作。
 - `gen_ai.output.messages` 中思考过程的形状为 `{"type":"reasoning"}`，符合规范；
 - **OpenLIT** 将 `invoke_agent dubbo-admin-sre-agent` 识别为一条 Coding Agent 链路并重建了完整 span 树，Chat 视图还原出「用户提问 → 两次工具调用（含错误）→ 助手回答」的完整对话；
 - **Langfuse** 把它识别为一条 trace，`sessionId` 直接来自 `gen_ai.conversation.id`，模型用量面板显示 `gemini-pro / 192 tokens`。
@@ -203,7 +207,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
 | **总量口径只有一种** | 规范只定义输入与输出两个 token 属性，总量是两者之和。provider 自报的非规范 `gen_ai.usage.total_tokens` 只保留在单次调用明细里，不参与汇总。 |
 | **成本不在 Admin 侧计算** | Admin 只给出「模型名 + token 数」，成本由企业自己的 API 网关或后端平台核算。 |
 | **内容不采集** | `capture_content` 被上游 #1594 的敏感数据边界**固定**为 `none`（schema 里是 `const`，配置成别的值启动即报错），`capture_reasoning` 默认也是 `none`。**看不到**提示词与思考过程是默认行为，不是故障。 |
-| **思考内容由适配层补齐** | genkit v1.2.0 的 `compat_oai` 插件不把 OpenAI 兼容响应的 `reasoning_content` 映射成 `ai.NewReasoningPart`，所以本实现在适配层补上：`ai/component/models/reasoning.go` 的 middleware 读出响应里的 `reasoning_content`，`reasoningModel` 把它作为 reasoning part 追加到消息上，采集策略才有内容可过滤。 |
+| **思考内容由适配层补齐，且只在策略允许时注入** | genkit v1.2.0 的 `compat_oai` 插件不把 OpenAI 兼容响应的 `reasoning_content` 映射成 `ai.NewReasoningPart`，所以本实现在适配层补上：`ai/component/models/reasoning.go` 的 middleware 读出响应里的 `reasoning_content`，`reasoningModel` 把它作为 reasoning part 追加到消息上，采集策略才有内容可过滤。追加受 hooks 组件的 `capture_reasoning` 策略约束：只有 `truncated` / `full` 才把 reasoning part 注入 `ModelResponse`，`none`（默认）或 tracing 关闭时**根本不注入**——`contentScrubbingExporter` 只保护它自己安装的 TracerProvider，不注入才能保证其他 Genkit 消费者（开发 trace store、其他 SpanProcessor）看不到原文。 |
 | **Genkit 自身的 span 由导出器兜底** | `otel.SetTracerProvider` 让 genkit 与本实现共用同一个导出 provider，而 genkit v1.2.0 的 `core/tracing` 会直接在 span 上写 `genkit:input` / `genkit:output`，不经过 Manager 的采集策略。`ai/component/hooks/exporter.go` 的 `contentScrubbingExporter` 在导出边界上处理这两个属性：内容采集关闭时整个丢弃，开启时按策略过滤 reasoning 部分并按预算截断。 |
 
 ---
@@ -213,8 +217,8 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
 - **把 Admin 自身的调用接回 Agent 链路**：MCP Server 侧接收 trace context 并创建 `mcp.server.tools/call` span，让 Agent 的链路覆盖到注册中心访问、配置中心读取等下游操作。
 - **工具返回的敏感内容过滤**：当前工具返回按设计保留上游原文（用户可以直接追问「上一次调用的模型与返回结果」），其中可能携带的业务敏感数据尚无过滤机制，需要按部署场景确定口径。
 - **采样信息透出**：让检索侧能感知当前采样率，避免把「没采到」误判成「没有」。
-- **异常事件名的版本跟进**：规范主干已把异常事件拆分，本实现仍用 `6fd0d76` 的那一个；等拆分发布后再升版并重跑对齐检查。
-- **规范版本跟进**：GenAI 规范全部文档处于 Development 状态，本实现钉在 `6fd0d76`；升级规范时需重跑对齐检查。
+- **异常事件名的版本跟进**：本实现已采用规范主干在 2026-11-05 之后 draft 中的操作专属异常事件拆分（`gen_ai.client.inference.exception` / `gen_ai.execute_tool.exception` / `gen_ai.invoke_agent.exception`）；该拆分尚未随规范正式发布（推理侧仍标为 breaking），等它发布后再升级钉住的版本并重跑对齐检查（见第 4 节）。
+- **规范版本跟进**：GenAI 规范全部文档处于 Development 状态，span 名与属性钉在 `6fd0d76`，异常事件名是唯一例外（见第 4 节）；升级规范时需重跑对齐检查。
 
 ---
 
@@ -231,4 +235,4 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
 | `ai/schema/json/hooks.schema.json` | 配置 schema |
 | `ai/component/hooks/README.md` | hooks 组件的配置说明 |
 
-规范来源：<https://github.com/open-telemetry/semantic-conventions-genai>（实现时钉在 commit `6fd0d76`）
+规范来源：<https://github.com/open-telemetry/semantic-conventions-genai>（span 名与属性钉在 commit `6fd0d76`；异常事件名采用其后 2026-11-05 draft 的操作专属拆分，见第 4 节）
