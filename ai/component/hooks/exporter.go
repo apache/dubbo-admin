@@ -96,11 +96,13 @@ func (e *contentScrubbingExporter) Shutdown(ctx context.Context) error {
 	return e.inner.Shutdown(ctx)
 }
 
-// scrubAttributes applies the capture policy to the Genkit content attributes
-// of a span and leaves every other attribute untouched.
 // truncate shortens a captured Genkit document when the policy asks for a
 // truncated payload. The document is the same one the hook path shortens, so
 // both paths keep the same budget.
+//
+// Reserved until capture_content is unlocked: capture_content is fixed to
+// none today, so this function keeps every document. It is kept and tested
+// for the controlled content channel that ADR 0002 defers.
 func (e *contentScrubbingExporter) truncate(document string, key string) string {
 	if e.captureContent != CaptureTruncated || len(document) <= truncatedContentLimit {
 		return document
@@ -108,6 +110,14 @@ func (e *contentScrubbingExporter) truncate(document string, key string) string 
 	return truncateSemanticJSON(document, key)
 }
 
+// scrubAttributes applies the capture policy to the Genkit content attributes
+// of a span and leaves every other attribute untouched.
+//
+// Reserved until capture_content is unlocked: TracingSpec.validate fixes
+// capture_content to none today, so the Genkit content attributes are always
+// dropped by the first branch and the reasoning scrubbing and truncation below
+// it are unreachable in a valid configuration. They stay implemented and
+// tested for the controlled content channel that ADR 0002 defers.
 func (e *contentScrubbingExporter) scrubAttributes(attrs []attribute.KeyValue) []attribute.KeyValue {
 	scrubbed := make([]attribute.KeyValue, 0, len(attrs))
 	for _, attr := range attrs {
@@ -142,6 +152,8 @@ func (e *contentScrubbingExporter) scrubAttributes(attrs []attribute.KeyValue) [
 // are found with Genkit's own types instead of a hand-written guess at its
 // JSON shape. A document that does not parse is returned unchanged: a parsing
 // failure must never drop captured content.
+//
+// Reserved until capture_content is unlocked; see scrubAttributes.
 func scrubGenkitRequest(document string, policy string) string {
 	if policy == CaptureFull {
 		return document
@@ -173,6 +185,8 @@ func scrubGenkitRequest(document string, policy string) string {
 
 // scrubGenkitResponse applies the reasoning policy to a serialized Genkit model
 // response.
+//
+// Reserved until capture_content is unlocked; see scrubAttributes.
 func scrubGenkitResponse(document string, policy string) string {
 	if policy == CaptureFull {
 		return document

@@ -56,6 +56,12 @@ const reasoningOmittedPartType = "text"
 // An unset or unknown policy is treated like CaptureNone so reasoning content
 // never reaches a trace by accident. A document that is not valid JSON is
 // returned unchanged: a parsing failure must never drop captured content.
+//
+// Reserved until capture_content is unlocked: the Manager applies this
+// function only to captured content, and TracingSpec.validate fixes
+// capture_content to none, so in a valid configuration no content reaches it.
+// It stays implemented and tested for the controlled content channel that
+// ADR 0002 defers.
 func ApplyReasoningPolicy(document string, policy string) string {
 	switch policy {
 	case CaptureFull:

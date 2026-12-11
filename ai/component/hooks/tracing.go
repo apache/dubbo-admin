@@ -487,6 +487,11 @@ func stateAttributes(state State) []attribute.KeyValue {
 }
 
 func contentAttributes(state State, policy string, input bool) []attribute.KeyValue {
+	// Reserved until capture_content is unlocked: TracingSpec.validate fixes
+	// capture_content to none today, so no registration asks for content and
+	// this function always returns here. The truncated and full paths below
+	// stay implemented and tested for the controlled content channel that
+	// ADR 0002 defers.
 	if policy == CaptureNone {
 		return nil
 	}
@@ -502,6 +507,13 @@ func contentAttributes(state State, policy string, input bool) []attribute.KeyVa
 	return []attribute.KeyValue{attribute.String(key, text)}
 }
 
+// truncateSemanticJSON shortens a captured content document to the content
+// budget.
+//
+// Reserved until capture_content is unlocked: with capture_content fixed to
+// none, contentAttributes returns before it calls this function and the
+// exporter's truncate keeps every document. It is kept and tested for the
+// controlled content channel that ADR 0002 defers.
 func truncateSemanticJSON(text, key string) string {
 	// The numbers keep their original notation. A 64 bit identifier - a
 	// snowflake, a trace ID - does not survive a round trip through float64:
@@ -510,7 +522,9 @@ func truncateSemanticJSON(text, key string) string {
 	decoder.UseNumber()
 	var value any
 	if err := decoder.Decode(&value); err != nil {
-		return strconv.Quote(truncateToBudget(text, truncatedContentLimit))
+		// The fallback keeps a bounded JSON string literal instead of
+		// returning the unparsable text as it is.
+		return quotedExcerpt(text)
 	}
 	value = truncateJSONStrings(value, truncatedStringLimit)
 	// The strings are shortened first, because a long prompt is usually one
@@ -518,20 +532,26 @@ func truncateSemanticJSON(text, key string) string {
 	// of the outermost array are dropped until it does. A long conversation
 	// keeps its first turns this way, instead of turning into an empty list
 	// that a backend reads as "there was no conversation".
-	for {
-		encoded, err := json.Marshal(value)
-		if err != nil || len(encoded) <= truncatedContentLimit {
-			break
-		}
-		items, ok := value.([]any)
-		if !ok || len(items) <= 1 {
-			break
-		}
-		value = items[:len(items)-1]
-	}
 	encoded, err := json.Marshal(value)
-	if err == nil && len(encoded) <= truncatedContentLimit {
+	if err != nil {
+		return quotedExcerpt(text)
+	}
+	if len(encoded) <= truncatedContentLimit {
 		return string(encoded)
+	}
+	if items, ok := value.([]any); ok && len(items) > 1 {
+		// The longest leading prefix that fits is found by binary search. A
+		// re-encoding per dropped element would make the trimming quadratic in
+		// the number of elements, which a long conversation can make expensive
+		// on the export path.
+		value = fitJSONArrayPrefix(items, truncatedContentLimit)
+		encoded, err = json.Marshal(value)
+		if err != nil {
+			return quotedExcerpt(text)
+		}
+		if len(encoded) <= truncatedContentLimit {
+			return string(encoded)
+		}
 	}
 	// The document still does not fit: the outermost value is not an array, or
 	// a single element is left, and the per string budget was not enough on
@@ -540,8 +560,14 @@ func truncateSemanticJSON(text, key string) string {
 	// reads as "there was nothing here".
 	for limit := truncatedStringLimit / 4; limit >= 32; limit /= 4 {
 		value = truncateJSONStrings(value, limit)
-		encoded, err := json.Marshal(value)
-		if err != nil || len(encoded) <= truncatedContentLimit {
+		encoded, err = json.Marshal(value)
+		if err != nil {
+			// A decoded JSON value should always re-encode. If it does not,
+			// return an excerpt rather than an empty string, which a backend
+			// reads as "there was nothing here".
+			return quotedExcerpt(text)
+		}
+		if len(encoded) <= truncatedContentLimit {
 			return string(encoded)
 		}
 	}
@@ -549,6 +575,54 @@ func truncateSemanticJSON(text, key string) string {
 		return "[]"
 	}
 	return "{}"
+}
+
+// fitJSONArrayPrefix returns the longest leading prefix of items whose JSON
+// encoding fits the budget. At least one element is kept, so the caller can
+// still shorten its strings: dropping every element would turn the document
+// into an empty list that a backend reads as "there was no conversation".
+func fitJSONArrayPrefix(items []any, limit int) []any {
+	low, high := 1, len(items)
+	best := 0
+	for low <= high {
+		middle := low + (high-low)/2
+		encoded, err := json.Marshal(items[:middle])
+		if err == nil && len(encoded) <= limit {
+			best = middle
+			low = middle + 1
+			continue
+		}
+		high = middle - 1
+	}
+	if best == 0 {
+		return items[:1]
+	}
+	return items[:best]
+}
+
+// quotedExcerpt returns a JSON string literal that carries an excerpt of text
+// and stays within the content budget.
+//
+// It is the fallback for a document that cannot be decoded, or that cannot be
+// re-encoded after decoding. Quoting the excerpt keeps the payload a valid
+// JSON value and gives the content a visible form instead of an empty document
+// that a backend reads as "there was nothing here".
+//
+// The raw budget is lowered until the escaped form fits, because quoting can
+// expand every byte (a control character becomes a six byte escape), so
+// truncating the text first would not bound the encoded size.
+func quotedExcerpt(text string) string {
+	limit := truncatedContentLimit
+	for {
+		quoted := strconv.Quote(truncateToBudget(text, limit))
+		if len(quoted) <= truncatedContentLimit || limit == 0 {
+			return quoted
+		}
+		limit -= len(quoted) - truncatedContentLimit
+		if limit < 0 {
+			limit = 0
+		}
+	}
 }
 
 // truncateToBudget cuts content to at most limit bytes and marks the cut with

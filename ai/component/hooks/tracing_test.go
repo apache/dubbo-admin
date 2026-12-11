@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -991,5 +992,54 @@ func TestTruncatedContentKeepsStringsThatFit(t *testing.T) {
 	out := truncateSemanticJSON(document, "gen_ai.tool.call.result")
 	if got := strings.Count(out, "z"); got < truncatedStringLimit/2 {
 		t.Fatalf("a document that fits was shortened to %d characters: %s", got, out)
+	}
+}
+
+// TestTruncatedContentKeepsTheLeadingElementsOfALongArray pins the array
+// trimming: the longest leading prefix that fits is kept, the output stays
+// valid JSON within the byte budget, and the trimming does not have to
+// re-encode the whole array once per dropped element.
+func TestTruncatedContentKeepsTheLeadingElementsOfALongArray(t *testing.T) {
+	items := make([]string, 5000)
+	for i := range items {
+		items[i] = fmt.Sprintf("message-%d", i)
+	}
+	document, err := json.Marshal(items)
+	if err != nil {
+		t.Fatalf("marshal() error = %v", err)
+	}
+
+	out := truncateSemanticJSON(string(document), "gen_ai.input.messages")
+	if len(out) > truncatedContentLimit {
+		t.Fatalf("truncated length = %d, want at most %d", len(out), truncatedContentLimit)
+	}
+	if !json.Valid([]byte(out)) {
+		t.Fatalf("truncated document is not valid JSON: %s", out)
+	}
+	var decoded []string
+	if err := json.Unmarshal([]byte(out), &decoded); err != nil {
+		t.Fatalf("unmarshal the truncated document: %v", err)
+	}
+	if len(decoded) == 0 || len(decoded) >= len(items) {
+		t.Fatalf("kept %d of %d elements, want a non-empty leading prefix", len(decoded), len(items))
+	}
+	if decoded[0] != items[0] {
+		t.Fatalf("the first element was dropped or rewritten: %q", decoded[0])
+	}
+}
+
+// TestUnparsableContentFallsBackToABoundedExcerpt pins the error fallback: a
+// document that cannot be decoded is still carried as a JSON string literal
+// within the budget. Quoting can expand every byte, so truncating the raw text
+// first is not enough.
+func TestUnparsableContentFallsBackToABoundedExcerpt(t *testing.T) {
+	document := strings.Repeat("\x01", truncatedContentLimit*2)
+
+	out := truncateSemanticJSON(document, "gen_ai.tool.call.result")
+	if len(out) > truncatedContentLimit {
+		t.Fatalf("fallback length = %d, want at most %d", len(out), truncatedContentLimit)
+	}
+	if !json.Valid([]byte(out)) {
+		t.Fatalf("fallback is not valid JSON: %s", out)
 	}
 }
