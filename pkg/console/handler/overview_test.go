@@ -79,6 +79,16 @@ func TestSanitizeMetadataURL(t *testing.T) {
 			expected: "",
 		},
 		{
+			name:     "strips hyphenated credential query params",
+			input:    "https://grafana.example/?api-key=topsecret&access-key-id=ak123&env=prod",
+			expected: "https://grafana.example/?env=prod",
+		},
+		{
+			name:     "rejects scheme-less opaque url containing credentials",
+			input:    "user:pass@host:2181",
+			expected: "",
+		},
+		{
 			name:     "drops malformed query string instead of preserving raw secrets",
 			input:    "nacos://127.0.0.1:8848?bad=%ZZ;nacos.password=topsecret",
 			expected: "nacos://127.0.0.1:8848",

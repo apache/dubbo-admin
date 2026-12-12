@@ -30,8 +30,7 @@ import (
 )
 
 // ListMeshes lists all registry meshes defined in config.
-// When no discovery is configured, it falls back to a non-mock engine so
-// runtime-only deployments remain selectable in the UI.
+// When the discovery list is empty, the handler falls back to a non-mock engine entry.
 func ListMeshes(ctx consolectx.Context) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		discoveries := ctx.Config().Discovery

@@ -22,14 +22,13 @@
         <span class="item-count">{{ options.list.length }}</span>
       </div>
 
-      <ul class="config-nav-list" role="tablist" aria-orientation="vertical">
+      <ul class="config-nav-list" :aria-label="$t('sceneConfig')">
         <li v-for="(item, i) in options.list" :key="String(item.key)">
           <button
             type="button"
-            role="tab"
             class="config-nav-item"
             :class="{ active: i === activeIndex }"
-            :aria-selected="i === activeIndex"
+            :aria-pressed="i === activeIndex"
             @click="selectOption(i)"
           >
             <span class="nav-indicator" aria-hidden="true" />

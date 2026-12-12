@@ -223,11 +223,17 @@ const updateParamRoute = async () => {
   const { pathId: serviceName, group, version } = route.params
   for (const item of options.list) {
     if (item.key === 'paramRoute') {
+      const routes = item.form.paramRoute || []
+      for (const routeItem of routes) {
+        if (!routeItem?.method || !String(routeItem.method).trim()) {
+          throw new Error(t('serviceDomain.methodRequired'))
+        }
+      }
       await updateParamRouteAPI({
         serviceName: serviceName,
         group: group || '',
         version: version || '',
-        routes: item.form.paramRoute
+        routes
       })
       await getParamRoute()
     }

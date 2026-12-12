@@ -264,6 +264,8 @@ const words: I18nType = {
     routeLabel: '路由',
     deleteRoute: '删除',
     selectMethod: '选择方法',
+    methodPlaceholder: '请选择或输入方法名',
+    methodRequired: '请填写参数路由的方法名',
     methodParams: '指定方法参数',
     addParam: '添加参数',
     routeDestination: '路由目的地',
