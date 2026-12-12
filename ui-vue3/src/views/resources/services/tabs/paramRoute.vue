@@ -30,7 +30,11 @@
       </template>
       <a-form :labelCol="{ style: { width: '104px' } }">
         <a-form-item :label="$t('serviceDomain.selectMethod')">
-          <a-select v-model:value="props.paramRouteForm.method" style="width: 240px">
+          <a-select
+            v-model:value="props.paramRouteForm.method"
+            show-search
+            style="width: 240px"
+          >
             <a-select-option v-for="(item, index) in selectArr" :value="item.value" :key="index">
               {{ item.label }}
             </a-select-option>
@@ -137,6 +141,7 @@
 </template>
 
 <script setup lang="ts">
+import { computed, type PropType } from 'vue'
 import { DeleteOutlined, MinusOutlined } from '@ant-design/icons-vue'
 
 const emit = defineEmits(['deleteParamRoute'])
@@ -147,23 +152,25 @@ const props = defineProps({
   },
   index: {
     type: Number
+  },
+  methodOptions: {
+    type: Array as PropType<Array<{ label: string; value: string }>>,
+    default: () => []
   }
 })
 
-const selectArr = [
-  {
-    label: 'getUserInfo',
-    value: 'getUserInfo'
-  },
-  {
-    label: 'register',
-    value: 'register'
-  },
-  {
-    label: 'login',
-    value: 'login'
+const selectArr = computed(() => {
+  const opts = [...props.methodOptions]
+  const currentMethod = props.paramRouteForm?.method
+  if (
+    typeof currentMethod === 'string' &&
+    currentMethod &&
+    !opts.some((item) => item.value === currentMethod)
+  ) {
+    opts.unshift({ label: currentMethod, value: currentMethod })
   }
-]
+  return opts
+})
 
 const functionParamsColumn = [
   {

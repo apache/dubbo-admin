@@ -56,6 +56,7 @@
                 :key="index"
                 :paramRouteForm="item"
                 :index="index"
+                :methodOptions="methodOptions"
                 @deleteParamRoute="deleteParamRoute"
               />
             </template>
@@ -74,6 +75,7 @@ import ConfigPage from '@/components/ConfigPage.vue'
 import {
   getParamRouteAPI,
   getServiceIntraRegionPriorityAPI,
+  getServiceMethodsAPI,
   getServiceRetryAPI,
   getServiceTimeoutAPI,
   updateParamRouteAPI,
@@ -165,28 +167,50 @@ const options: any = reactive({
   current: [0]
 })
 
+const methodOptions = ref<Array<{ label: string; value: string }>>([])
+
+const getServiceMethods = async () => {
+  const { pathId: serviceName, group, version } = route.params
+  const res = await getServiceMethodsAPI({
+    serviceName: String(serviceName || ''),
+    group: group ? String(group) : undefined,
+    version: version ? String(version) : undefined
+  })
+  const rawList = Array.isArray(res?.data) ? res.data : []
+  const seen = new Set<string>()
+  const opts: Array<{ label: string; value: string }> = []
+  for (const m of rawList) {
+    const name = m?.methodName
+    if (typeof name === 'string' && name && !seen.has(name)) {
+      seen.add(name)
+      opts.push({ label: name, value: name })
+    }
+  }
+  methodOptions.value = opts
+}
+
 const addParamRoute = () => {
   options.list.forEach((item: any) => {
     if (item.key === 'paramRoute') {
       const newData = {
-        method: 'string',
+        method: methodOptions.value[0]?.value || '',
         conditions: [
           {
-            index: 'string',
-            relation: 'string',
-            value: 'string'
+            index: '',
+            relation: '=',
+            value: ''
           }
         ],
         destinations: [
           {
             conditions: [
               {
-                tag: 'string',
-                relation: 'string',
-                value: 'string'
+                tag: '',
+                relation: '=',
+                value: ''
               }
             ],
-            weight: 0
+            weight: 100
           }
         ]
       }
@@ -333,7 +357,7 @@ const loadConfigData = async (key: string) => {
         await getServiceIntraRegionPriority()
         break
       case 'paramRoute':
-        await getParamRoute()
+        await Promise.all([getParamRoute(), getServiceMethods()])
         break
     }
   } catch (error) {
