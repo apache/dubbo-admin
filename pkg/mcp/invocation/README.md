@@ -3,10 +3,12 @@
 `Client.Call` uses a cached dubbo-go generic reference scoped to the mesh,
 registry, registration mode, service identity, and the binding's fixed `dubbo`
 or `tri` protocol. The SDK directory and router choose the Provider. Each
-call has a context deadline. Triple non-IDL generic calls use Hessian2, so
-the Provider must support that serialization.
-Dubbo's pinned SDK can return after the context deadline; the client enforces
-the same deadline on its result and treats a late reply as `unknown-outcome`.
+call has a context deadline that includes reference initialization and the
+first directory notification. A deadline reached before dispatch returns
+`not-executed`. Once the request is dispatched, a late reply is
+`unknown-outcome`. Classic Dubbo passes the remaining deadline to the transport
+and preserves a shorter method-level timeout. Triple non-IDL generic calls
+use Hessian2, so the Provider must support that serialization.
 
 | Outcome | `dubbo` | `tri` |
 | --- | --- | --- |

@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	hessian "github.com/apache/dubbo-go-hessian2"
@@ -50,6 +51,12 @@ const (
 
 var errNoProvider = errors.New("no provider available")
 
+var (
+	dubboInstanceMu     sync.Mutex
+	dubboInstance       *dubbo.Instance
+	referenceInitPermit = make(chan struct{}, 1)
+)
+
 type CallError struct {
 	Outcome  Outcome
 	Protocol string
@@ -65,7 +72,7 @@ func (e *CallError) Unwrap() error { return e.Cause }
 // Client caches one registry-backed reference for each mesh, registry,
 // registration mode, service identity and selected wire protocol.
 type Client struct {
-	mu   sync.Mutex
+	mu   sync.RWMutex
 	refs map[referenceKey]*reference
 }
 
@@ -86,6 +93,21 @@ type hessianService struct {
 
 func NewClient() *Client {
 	return &Client{refs: make(map[referenceKey]*reference)}
+}
+
+func getDubboInstance() (*dubbo.Instance, error) {
+	dubboInstanceMu.Lock()
+	defer dubboInstanceMu.Unlock()
+	if dubboInstance == nil {
+		// NewInstance initializes SDK-wide configuration and logging. Its
+		// clients clone that configuration before applying registry options.
+		instance, err := dubbo.NewInstance(dubbo.WithName("dubbo-admin-mcp"))
+		if err != nil {
+			return nil, err
+		}
+		dubboInstance = instance
+	}
+	return dubboInstance, nil
 }
 
 // Call performs exactly one SDK generic invocation. Mode selects the native
@@ -130,19 +152,27 @@ func (c *Client) Call(
 		mode: mode, service: operation.ServiceName, group: operation.Group,
 		version: operation.Version, protocol: protocol,
 	}
-	ref, err := c.getReference(key, config)
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	ref, err := c.getReference(callCtx, key, config)
 	if err != nil {
 		return reject(err)
 	}
-	if ref.options == nil || ref.options.GetInvoker() == nil {
+	if ref.options == nil {
 		return reject(errUnsafeGovernance)
 	}
 	if _, ok := ref.options.GetInvoker().(*safeInvoker); !ok {
 		return reject(errUnsafeGovernance)
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	var dispatch atomic.Uint32
+	callCtx = context.WithValue(callCtx, dispatchStateKey{}, &dispatch)
+	callTimedOut := func() (any, error) {
+		if dispatch.CompareAndSwap(awaitingDispatch, dispatchCanceled) {
+			return reject(callCtx.Err())
+		}
+		return nil, &CallError{Outcome: UnknownOutcome, Protocol: protocol, Cause: callCtx.Err()}
+	}
 	params := make([]hessian.Object, len(args))
 	for i, arg := range args {
 		params[i] = arg
@@ -160,16 +190,16 @@ func (c *Client) Call(
 	select {
 	case response = <-completed:
 	case <-callCtx.Done():
-		return nil, &CallError{Outcome: UnknownOutcome, Protocol: protocol, Cause: callCtx.Err()}
+		return callTimedOut()
 	}
 	value, err := response.value, response.err
 	if callCtx.Err() != nil {
-		return nil, &CallError{Outcome: UnknownOutcome, Protocol: protocol, Cause: callCtx.Err()}
+		return callTimedOut()
 	}
 	if err == nil {
 		return value, nil
 	}
-	if errors.Is(err, errUnsafeGovernance) || errors.Is(err, errNoProvider) {
+	if dispatch.Load() != dispatchStarted || errors.Is(err, errUnsafeGovernance) || errors.Is(err, errNoProvider) {
 		return reject(err)
 	}
 	var tripleError *tri.Error
@@ -195,15 +225,71 @@ func isDubboRemoteError(err error) bool {
 	return false
 }
 
-func (c *Client) getReference(key referenceKey, config *discovery.Config) (*reference, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.refs == nil {
-		c.refs = make(map[referenceKey]*reference)
+func (c *Client) cachedReference(key referenceKey) *reference {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.refs[key]
+}
+
+func (c *Client) getReference(ctx context.Context, key referenceKey, config *discovery.Config) (*reference, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	if ref := c.refs[key]; ref != nil {
+	if ref := c.cachedReference(key); ref != nil {
 		return ref, nil
 	}
+
+	// The SDK has process-wide configuration. Only the caller that holds the
+	// permit starts an initializer. Other cold callers can cancel their wait.
+	select {
+	case referenceInitPermit <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		<-referenceInitPermit
+		return nil, err
+	}
+	if ref := c.cachedReference(key); ref != nil {
+		<-referenceInitPermit
+		return ref, nil
+	}
+
+	type initialization struct {
+		ref *reference
+		err error
+	}
+	done := make(chan initialization, 1)
+	go func() {
+		defer func() { <-referenceInitPermit }()
+		// SDK startup is not context-aware. Let it finish and keep the
+		// resulting reference if the request expires in the meantime.
+		ref, err := newReference(key, config)
+		if err == nil {
+			c.mu.Lock()
+			if c.refs == nil {
+				c.refs = make(map[referenceKey]*reference)
+			}
+			c.refs[key] = ref
+			c.mu.Unlock()
+		}
+		done <- initialization{ref: ref, err: err}
+	}()
+	select {
+	case result := <-done:
+		return result.ref, result.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func newReference(key referenceKey, config *discovery.Config) (_ *reference, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			// The SDK reports some reference initialization failures by panic.
+			err = fmt.Errorf("initialize MCP registry reference: %v", recovered)
+		}
+	}()
 	registryURL, err := url.Parse(config.Address.Registry)
 	if err != nil || registryURL.Host == "" {
 		return nil, fmt.Errorf("invalid discovery registry address")
@@ -212,11 +298,11 @@ func (c *Client) getReference(key referenceKey, config *discovery.Config) (*refe
 		config.Type == discovery.Zookeeper && registryURL.Scheme != constant.ZookeeperKey {
 		return nil, fmt.Errorf("discovery registry scheme does not match %s", config.Type)
 	}
-	registryOpts, err := registryOptions(registryURL, key.mode)
+	registryOpts, err := registryOptions(registryURL, key)
 	if err != nil {
 		return nil, err
 	}
-	ins, err := dubbo.NewInstance(dubbo.WithName("dubbo-admin-mcp"))
+	ins, err := getDubboInstance()
 	if err != nil {
 		return nil, err
 	}
@@ -246,12 +332,10 @@ func (c *Client) getReference(key referenceKey, config *discovery.Config) (*refe
 	if err != nil {
 		return nil, err
 	}
-	ref := &reference{service: &hessianService{invoke: svc.Invoke}, options: options}
-	c.refs[key] = ref
-	return ref, nil
+	return &reference{service: &hessianService{invoke: svc.Invoke}, options: options}, nil
 }
 
-func registryOptions(registryURL *url.URL, mode string) ([]registry.Option, error) {
+func registryOptions(registryURL *url.URL, key referenceKey) ([]registry.Option, error) {
 	opts := []registry.Option{
 		registry.WithAddress(registryURL.Scheme + "://" + registryURL.Host + registryURL.Path),
 		// The MCP consumer does not publish metadata; the SDK otherwise
@@ -301,8 +385,15 @@ func registryOptions(registryURL *url.URL, mode string) ([]registry.Option, erro
 		opts = append(opts, registry.WithGroup(value))
 	}
 	removeParams("group", constant.RegistryGroupKey)
-	if value := queryValue("namespace", constant.RegistryNamespaceKey); value != "" {
-		opts = append(opts, registry.WithNamespace(value))
+	namespace := queryValue("namespace", constant.RegistryNamespaceKey)
+	if registryURL.Scheme == constant.ZookeeperKey && key.mode == constant.RegistryTypeInterface {
+		// ZooKeeper subscriptions share a listener by service key, which omits
+		// the wire protocol. The SDK uses this field in its registry cache key;
+		// ZooKeeper itself uses Group, leaving the node paths unchanged.
+		namespace += "/dubbo-admin-mcp/" + url.PathEscape(key.mesh) + "/" + key.protocol
+	}
+	if namespace != "" {
+		opts = append(opts, registry.WithNamespace(namespace))
 	}
 	removeParams("namespace", constant.RegistryNamespaceKey)
 
@@ -362,7 +453,7 @@ func registryOptions(registryURL *url.URL, mode string) ([]registry.Option, erro
 		params[constant.RegistrySecretKey] = value
 	}
 	removeParams("accesskey", "secretkey")
-	if mode == constant.RegistryTypeInterface {
+	if key.mode == constant.RegistryTypeInterface {
 		opts = append(opts, registry.WithRegisterInterface())
 	} else {
 		opts = append(opts, registry.WithRegisterService())

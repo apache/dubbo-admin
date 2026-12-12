@@ -132,3 +132,43 @@ func TestNormalizationFailureIsScopedAndNeedsSameResourceToRecover(t *testing.T)
 	require.NoError(t, s.ProcessEvent(events.NewResourceChangedEvent(cache.Deleted, first, nil)))
 	require.True(t, s.healthy("mesh-1"))
 }
+
+func TestDiscoveryRelistDeletesOnlyWithinMesh(t *testing.T) {
+	st := memory.NewMemoryResourceStore(meshresource.ZKMetadataKind)
+	require.NoError(t, st.Init(nil))
+	kept := meshresource.NewZKMetadataResourceWithAttributes("/dubbo/metadata/example/provider/kept", "mesh-a")
+	stale := meshresource.NewZKMetadataResourceWithAttributes("/dubbo/metadata/example/provider/stale", "mesh-a")
+	otherMesh := meshresource.NewZKMetadataResourceWithAttributes(stale.Name, "mesh-b")
+	for _, item := range []*meshresource.ZKMetadataResource{kept, stale, otherMesh} {
+		require.NoError(t, st.Add(item))
+	}
+
+	stream := watch.NewRaceFreeFake()
+	list := &cache.ListWatch{
+		ListFunc: func(metav1.ListOptions) (k8sruntime.Object, error) {
+			return meshresource.NewZKMetadataResourceListWithItems(kept), nil
+		},
+		WatchFunc: func(metav1.ListOptions) (watch.Interface, error) { return stream, nil },
+	}
+	emitted := make(chan events.Event, 3)
+	scoped := &meshScopedStore{ResourceStore: st, mesh: kept.Mesh}
+	informer := controller.NewInformerWithOptions(list, emitterFunc(func(e events.Event) { emitted <- e }),
+		scoped, keyFunc, controller.Options{})
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		informer.Run(stop)
+	}()
+	t.Cleanup(func() {
+		close(stop)
+		<-done
+	})
+
+	require.Eventually(t, informer.HasSynced, 3*time.Second, time.Millisecond)
+	require.ElementsMatch(t, []string{kept.ResourceKey(), otherMesh.ResourceKey()}, st.ListKeys())
+	require.Len(t, emitted, 2)
+	<-emitted // The first event updates the retained item.
+	deleted := <-emitted
+	require.Equal(t, cache.Deleted, deleted.Type())
+	require.Equal(t, stale.ResourceKey(), deleted.OldObj().ResourceKey())
+}

@@ -20,11 +20,16 @@ package invocation
 import (
 	"context"
 	"errors"
+	"math"
 	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"dubbo.apache.org/dubbo-go/v3/cluster/cluster"
 	clusterbase "dubbo.apache.org/dubbo-go/v3/cluster/cluster/base"
 	"dubbo.apache.org/dubbo-go/v3/cluster/directory"
+	"dubbo.apache.org/dubbo-go/v3/cluster/router"
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
@@ -34,21 +39,69 @@ import (
 
 const safeClusterName = "mcp-single-attempt"
 
+const referenceReadyAttribute = "mcp-invocation-reference-ready"
+
 var errUnsafeGovernance = errors.New("governance cannot guarantee a single RPC attempt")
 
 func init() {
 	extension.SetCluster(safeClusterName, func() cluster.Cluster { return safeCluster{} })
+	extension.SetRouterFactory(referenceReadyAttribute, func() router.PriorityRouterFactory { return referenceReadyFactory{} })
+}
+
+type referenceReadyFactory struct{}
+
+func (referenceReadyFactory) NewPriorityRouter(url *common.URL) (router.PriorityRouter, error) {
+	if url == nil || url.SubURL == nil || url.SubURL.GetParam(constant.ClusterKey, "") != safeClusterName {
+		return nil, nil
+	}
+	ready := &referenceReadyRouter{url: url, done: make(chan struct{})}
+	url.SetAttribute(referenceReadyAttribute, ready.done)
+	return ready, nil
+}
+
+// Registry subscriptions can publish the first candidates after Refer returns.
+// Observe the SDK's directory update without polling or routing a call twice.
+type referenceReadyRouter struct {
+	url  *common.URL
+	done chan struct{}
+	once sync.Once
+}
+
+func (r *referenceReadyRouter) URL() *common.URL { return r.url }
+func (*referenceReadyRouter) Priority() int64    { return math.MaxInt64 }
+func (*referenceReadyRouter) Route(invokers []base.Invoker, _ *common.URL, _ base.Invocation) []base.Invoker {
+	return invokers
+}
+
+func (r *referenceReadyRouter) Notify(invokers []base.Invoker) {
+	if len(invokers) > 0 {
+		r.once.Do(func() { close(r.done) })
+	}
 }
 
 type safeCluster struct{}
 
 func (safeCluster) Join(dir directory.Directory) base.Invoker {
-	return &safeInvoker{dir: dir}
+	var ready chan struct{}
+	if url := dir.GetURL(); url != nil {
+		value, _ := url.GetAttribute(referenceReadyAttribute)
+		ready, _ = value.(chan struct{})
+	}
+	return &safeInvoker{dir: dir, ready: ready}
 }
 
 type safeInvoker struct {
-	dir directory.Directory
+	dir   directory.Directory
+	ready <-chan struct{}
 }
+
+type dispatchStateKey struct{}
+
+const (
+	awaitingDispatch uint32 = iota
+	dispatchStarted
+	dispatchCanceled
+)
 
 func (s *safeInvoker) GetURL() *common.URL { return s.dir.GetURL() }
 func (s *safeInvoker) IsAvailable() bool   { return s.dir.IsAvailable() }
@@ -58,6 +111,13 @@ func (s *safeInvoker) Invoke(ctx context.Context, invocation base.Invocation) re
 	url := s.dir.GetURL()
 	if url == nil || url.SubURL == nil || !safeURL(url.SubURL, invocation.ActualMethodName()) {
 		return &result.RPCResult{Err: errUnsafeGovernance}
+	}
+	if s.ready != nil {
+		select {
+		case <-s.ready:
+		case <-ctx.Done():
+			return &result.RPCResult{Err: ctx.Err()}
+		}
 	}
 	// Directory.List uses the SDK router chain. Check every candidate, because
 	// its load balancer may choose any one of them after this preflight.
@@ -87,8 +147,45 @@ func (s *safeInvoker) Invoke(ctx context.Context, invocation base.Invocation) re
 	if !found || !safeURL(selected.GetURL(), invocation.ActualMethodName()) {
 		return &result.RPCResult{Err: errUnsafeGovernance}
 	}
+	if selected.GetURL().Protocol == constant.TriProtocol && invocation.MethodName() == constant.Generic && len(invocation.Arguments()) == 3 {
+		if _, ok := invocation.GetAttribute(constant.CallTypeKey); !ok {
+			// A Java Provider can advertise generic=false, causing the SDK's
+			// generic filter to skip preparing the Triple unary request.
+			invocation.SetAttribute(constant.CallTypeKey, constant.CallUnary)
+			invocation.SetAttachment(constant.GenericKey, constant.GenericSerializationDefault)
+			raw := append(append([]any(nil), invocation.Arguments()...), invocation.Reply())
+			invocation = genericTripleInvocation{Invocation: invocation, raw: raw}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return &result.RPCResult{Err: err}
+	}
+	// Classic Dubbo reads the invocation attachment, not the Go deadline.
+	if providerURL := selected.GetURL(); providerURL.Protocol == constant.DubboProtocol {
+		if deadline, ok := ctx.Deadline(); ok {
+			timeout := time.Until(deadline)
+			if timeout <= 0 {
+				return &result.RPCResult{Err: context.DeadlineExceeded}
+			}
+			methodTimeout := providerURL.GetMethodParam(invocation.ActualMethodName(), constant.TimeoutKey, "")
+			if limit, err := time.ParseDuration(invocation.GetAttachmentWithDefaultValue(constant.TimeoutKey, methodTimeout)); err == nil && limit > 0 {
+				timeout = min(timeout, limit)
+			}
+			invocation.SetAttachment(constant.TimeoutKey, timeout.String())
+		}
+	}
+	if dispatch, ok := ctx.Value(dispatchStateKey{}).(*atomic.Uint32); ok && !dispatch.CompareAndSwap(awaitingDispatch, dispatchStarted) {
+		return &result.RPCResult{Err: context.Canceled}
+	}
 	return selected.Invoke(ctx, invocation)
 }
+
+type genericTripleInvocation struct {
+	base.Invocation
+	raw []any
+}
+
+func (i genericTripleInvocation) ParameterRawValues() []any { return i.raw }
 
 func safeURL(url *common.URL, method string) bool {
 	if url == nil {

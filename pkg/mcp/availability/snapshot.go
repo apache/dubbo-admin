@@ -18,6 +18,8 @@
 package availability
 
 import (
+	"strings"
+
 	"github.com/apache/dubbo-admin/pkg/core/manager"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	"github.com/apache/dubbo-admin/pkg/core/store/index"
@@ -48,4 +50,22 @@ func ReadSnapshot(resources manager.ResourceManager, source SyncStateSource, mes
 		snapshot.Sync = SyncState{}
 	}
 	return snapshot, nil
+}
+
+// HasAvailableInterfaceRegistration reports whether the selected protocol and
+// service identity have a live interface-level registration in this snapshot.
+// Application revision metadata has no InstanceName and cannot establish this.
+func (s Snapshot) HasAvailableInterfaceRegistration(identity Identity, protocol string) bool {
+	for _, registration := range s.Metadata {
+		if registration == nil || registration.Mesh != identity.Mesh || registration.Spec == nil ||
+			registration.Spec.InstanceName == "" || !registration.Spec.GetAvailable() {
+			continue
+		}
+		for _, service := range registration.Spec.Services {
+			if matchesExport(identity, service) && strings.TrimSpace(service.Protocol) == protocol {
+				return true
+			}
+		}
+	}
+	return false
 }

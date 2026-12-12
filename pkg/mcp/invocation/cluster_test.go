@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"dubbo.apache.org/dubbo-go/v3/cluster/cluster"
 	"dubbo.apache.org/dubbo-go/v3/common"
@@ -33,13 +34,15 @@ import (
 type countingInvoker struct {
 	url      *common.URL
 	attempts int
+	timeout  string
 }
 
 func (c *countingInvoker) GetURL() *common.URL { return c.url }
 func (c *countingInvoker) IsAvailable() bool   { return true }
 func (c *countingInvoker) Destroy()            {}
-func (c *countingInvoker) Invoke(context.Context, base.Invocation) result.Result {
+func (c *countingInvoker) Invoke(_ context.Context, call base.Invocation) result.Result {
 	c.attempts++
+	c.timeout, _ = call.GetAttachment(constant.TimeoutKey)
 	return &result.RPCResult{Err: errors.New("provider failed")}
 }
 
@@ -66,6 +69,55 @@ type testClusterInterceptor struct{}
 
 func (testClusterInterceptor) Invoke(ctx context.Context, next base.Invoker, call base.Invocation) result.Result {
 	return next.Invoke(ctx, call)
+}
+
+func TestExpiredCallDoesNotDispatchOnLateDirectoryNotification(t *testing.T) {
+	refURL := common.NewURLWithOptions(
+		common.WithProtocol(constant.DubboProtocol),
+		common.WithParamsValue(constant.ClusterKey, safeClusterName),
+	)
+	regURL := common.NewURLWithOptions(common.WithProtocol(constant.RegistryProtocol))
+	regURL.SubURL = refURL
+	watch, err := (referenceReadyFactory{}).NewPriorityRouter(regURL)
+	if err != nil || watch == nil {
+		t.Fatalf("readiness watcher = %v, %v", watch, err)
+	}
+	watch.Notify(nil)
+	provider := &countingInvoker{url: refURL}
+	dir := &candidateDirectory{url: regURL, candidates: []base.Invoker{provider}}
+	invoker := safeCluster{}.Join(dir)
+	call := invocation.NewRPCInvocation(constant.Generic, []any{"update", []string{}, []any{}}, nil)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	if err := invoker.Invoke(ctx, call).Error(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired call: %v, want deadline exceeded", err)
+	}
+	watch.Notify(dir.candidates)
+	if provider.attempts != 0 || dir.lists != 0 {
+		t.Fatalf("expired call routed %d times and dispatched %d times", dir.lists, provider.attempts)
+	}
+	if err := invoker.Invoke(context.Background(), call).Error(); err == nil || provider.attempts != 1 || dir.lists != 1 {
+		t.Fatalf("fresh call error=%v routes=%d attempts=%d", err, dir.lists, provider.attempts)
+	}
+}
+
+func TestDubboDeadlineRetainsShorterMethodTimeout(t *testing.T) {
+	refURL := common.NewURLWithOptions(
+		common.WithProtocol(constant.DubboProtocol),
+		common.WithParamsValue(constant.ClusterKey, safeClusterName),
+		common.WithParamsValue("methods.update.timeout", "1s"),
+	)
+	regURL := common.NewURLWithOptions(common.WithProtocol(constant.RegistryProtocol))
+	regURL.SubURL = refURL
+	provider := &countingInvoker{url: refURL}
+	dir := &candidateDirectory{url: regURL, candidates: []base.Invoker{provider}}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	call := invocation.NewRPCInvocation(constant.Generic, []any{"update", []string{}, []any{}}, nil)
+	safeCluster{}.Join(dir).Invoke(ctx, call)
+	if provider.attempts != 1 || provider.timeout != "1s" {
+		t.Fatalf("dispatches=%d timeout=%q, want one dispatch with 1s timeout", provider.attempts, provider.timeout)
+	}
 }
 
 func TestGlobalClusterInterceptorDoesNotWrapMCPAttempt(t *testing.T) {

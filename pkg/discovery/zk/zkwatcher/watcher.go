@@ -30,6 +30,7 @@ import (
 type Connection interface {
 	GetW(string) ([]byte, *zk.Stat, *zk.Watcher, error)
 	ChildrenW(string) ([]string, *zk.Stat, *zk.Watcher, error)
+	ExistsW(string) (bool, *zk.Stat, *zk.Watcher, error)
 	RemoveWatcher(*zk.Watcher) bool
 	State() zk.State
 }
@@ -105,7 +106,7 @@ func (rw *RecursiveWatcher) StartAsync() error {
 	rw.mu.Unlock()
 	defer rw.workers.Done()
 
-	if err := rw.watchPathRecursively(rw.basePath); err != nil {
+	if err := rw.watchRoot(); err != nil {
 		rw.cancel(err)
 		return err
 	}
@@ -162,6 +163,30 @@ func (rw *RecursiveWatcher) ErrorChan() <-chan error {
 	return rw.errorChan
 }
 
+func (rw *RecursiveWatcher) watchRoot() error {
+	for {
+		err := rw.watchPathRecursively(rw.basePath)
+		if !errors.Is(err, zk.ErrNoNode) || len(rw.snapshot) != 0 {
+			return err
+		}
+
+		// An unused registry subtree may not exist yet. Keep an empty
+		// snapshot while ZooKeeper watches for creation of the root.
+		exists, _, watcher, err := rw.conn.ExistsW(rw.basePath)
+		if err != nil {
+			return fmt.Errorf("ExistsW %s: %w", rw.basePath, err)
+		}
+		if exists {
+			// The root appeared between GetW and ExistsW. Read it now.
+			rw.conn.RemoveWatcher(watcher)
+			continue
+		}
+		rw.workers.Add(1)
+		go rw.watchTopologyChanges(rw.basePath, watcher)
+		return nil
+	}
+}
+
 func (rw *RecursiveWatcher) watchPathRecursively(path string) error {
 	if err := rw.Err(); err != nil {
 		return err
@@ -187,7 +212,7 @@ func (rw *RecursiveWatcher) watchPathRecursively(path string) error {
 		return fmt.Errorf("ChildrenW %s: %w", path, err)
 	}
 	rw.workers.Add(1)
-	go rw.watchChildrenChanges(path, childWatch)
+	go rw.watchTopologyChanges(path, childWatch)
 	for _, child := range children {
 		if err := rw.watchPathRecursively(path + "/" + child); err != nil {
 			return err
@@ -226,15 +251,14 @@ func (rw *RecursiveWatcher) watchDataChanges(path string, watcher *zk.Watcher) {
 	}
 }
 
-func (rw *RecursiveWatcher) watchChildrenChanges(path string, watcher *zk.Watcher) {
+func (rw *RecursiveWatcher) watchTopologyChanges(path string, watcher *zk.Watcher) {
 	defer rw.workers.Done()
 	defer rw.conn.RemoveWatcher(watcher)
 	select {
 	case <-rw.stopChan:
 	case event, ok := <-watcher.EvtCh:
-		// Children watches are one-shot. Reconcile the whole tree instead of
-		// missing descendants removed or recreated while rearming the watch.
-		rw.cancel(fmt.Errorf("children watch invalidated at %s (open=%t): %v", path, ok, event))
+		// Reconcile the whole tree after a structural change or watch loss.
+		rw.cancel(fmt.Errorf("topology watch invalidated at %s (open=%t): %v", path, ok, event))
 	}
 }
 

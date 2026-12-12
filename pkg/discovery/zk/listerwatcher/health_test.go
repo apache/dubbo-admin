@@ -95,6 +95,16 @@ func (c *fakeConnection) ChildrenW(path string) ([]string, *zk.Stat, *zk.Watcher
 	return append([]string(nil), node.children...), &zk.Stat{}, c.addWatch(path, zk.WatchTypeChild), nil
 }
 
+func (c *fakeConnection) ExistsW(path string) (bool, *zk.Stat, *zk.Watcher, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, exists := c.nodes[path]
+	if exists {
+		return true, &zk.Stat{}, c.addWatch(path, zk.WatchTypeData), nil
+	}
+	return false, &zk.Stat{}, c.addWatch(path, zk.WatchTypeExist), nil
+}
+
 func (c *fakeConnection) addWatch(path string, typ zk.WatchType) *zk.Watcher {
 	w := &zk.Watcher{Wpt: zk.WatchPathType{Path: path, WType: typ}, EvtCh: make(chan zk.Event, 1)}
 	c.watches[w] = true
@@ -170,6 +180,40 @@ func snapshot(store cache.Store) map[string]string {
 		items[r.Name] = r.Annotations["data"]
 	}
 	return items
+}
+
+func TestReflectorWatchesForAbsentRootAndRelistsWhenCreated(t *testing.T) {
+	conn := newFakeConnection()
+	lw := newTestListerWatcher(conn)
+	lw.basePath = "/dubbo/config"
+	t.Cleanup(lw.Stop)
+	store := cache.NewStore(func(obj interface{}) (string, error) {
+		return obj.(coremodel.Resource).ResourceKey(), nil
+	})
+	synced := make(chan map[string]string, 2)
+	lw.SetWatchHealthHandler(func(err error) {
+		if err == nil {
+			synced <- snapshot(store)
+		}
+	})
+	reflector := cache.NewReflector(lw, &meshresource.ZKMetadataResource{}, store, 0)
+	stop := make(chan struct{})
+	defer close(stop)
+	first := make(chan error, 1)
+	go func() { first <- reflector.ListAndWatch(stop) }()
+	require.Empty(t, receive(t, synced))
+
+	conn.mu.Lock()
+	conn.nodes[lw.basePath] = fakeNode{data: "created"}
+	conn.mu.Unlock()
+	conn.fire(lw.basePath, zk.WatchTypeExist, &zk.Event{Type: zk.EventNodeCreated})
+	require.NoError(t, receive(t, first))
+
+	second := make(chan error, 1)
+	go func() { second <- reflector.ListAndWatch(stop) }()
+	require.Equal(t, map[string]string{lw.basePath: "created"}, receive(t, synced))
+	lw.Stop()
+	require.NoError(t, receive(t, second))
 }
 
 func TestReflectorRelistsAfterWatchLossBeforeReportingHealthy(t *testing.T) {

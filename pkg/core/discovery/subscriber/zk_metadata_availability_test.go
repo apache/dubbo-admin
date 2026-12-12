@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"k8s.io/client-go/tools/cache"
 
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
 	"github.com/apache/dubbo-admin/pkg/core/events"
@@ -31,43 +32,156 @@ import (
 	"github.com/apache/dubbo-admin/pkg/store/memory"
 )
 
-type availabilityStoreRouter struct {
-	store store.ResourceStore
+type zkMetadataStoreRouter map[coremodel.ResourceKind]store.ResourceStore
+
+func newZKMetadataStoreRouter(t *testing.T, kinds ...coremodel.ResourceKind) zkMetadataStoreRouter {
+	t.Helper()
+	router := make(zkMetadataStoreRouter, len(kinds))
+	for _, kind := range kinds {
+		st := memory.NewMemoryResourceStore(kind)
+		require.NoError(t, st.Init(nil))
+		router[kind] = st
+	}
+	return router
 }
 
-func (r availabilityStoreRouter) ResourceRoute(coremodel.Resource) (store.ResourceStore, error) {
-	return r.store, nil
+func (r zkMetadataStoreRouter) ResourceRoute(resource coremodel.Resource) (store.ResourceStore, error) {
+	return r.ResourceKindRoute(resource.ResourceKind())
 }
 
-func (r availabilityStoreRouter) ResourceKindRoute(kind coremodel.ResourceKind) (store.ResourceStore, error) {
-	if kind != meshresource.RPCInstanceMetadataKind {
+func (r zkMetadataStoreRouter) ResourceKindRoute(kind coremodel.ResourceKind) (store.ResourceStore, error) {
+	st, ok := r[kind]
+	if !ok {
 		return nil, fmt.Errorf("unexpected kind %s", kind)
 	}
-	return r.store, nil
+	return st, nil
 }
 
-type availabilityEmitter struct{}
+type zkMetadataEmitter struct {
+	events []events.Event
+}
 
-func (availabilityEmitter) Send(events.Event) {}
+func (e *zkMetadataEmitter) Send(event events.Event) {
+	e.events = append(e.events, event)
+}
+
+func zkMetadataEventResource(mesh, path, data string) *meshresource.ZKMetadataResource {
+	resource := meshresource.NewZKMetadataResourceWithAttributes(path, mesh)
+	resource.Spec = &meshproto.ZKMetadata{NodePath: path, NodeData: data}
+	return resource
+}
 
 func TestZKApplicationRevisionNormalizesAndRemovesMetadata(t *testing.T) {
-	st := memory.NewMemoryResourceStore(meshresource.RPCInstanceMetadataKind)
-	require.NoError(t, st.Init(nil))
-	subscriber := NewZKMetadataEventSubscriber(availabilityEmitter{}, availabilityStoreRouter{store: st})
-	resource := meshresource.NewZKMetadataResourceWithAttributes("/dubbo/metadata/orders/rev-2", "mesh-1")
-	resource.Spec = &meshproto.ZKMetadata{
-		NodePath: "/dubbo/metadata/orders/rev-2",
-		NodeData: `{"services":{"/com.example.OrderService::tri":{"port":50051}}}`,
-	}
-	require.NoError(t, subscriber.processUpsert(resource))
+	router := newZKMetadataStoreRouter(t, meshresource.RPCInstanceMetadataKind)
+	st := router[meshresource.RPCInstanceMetadataKind]
+	subscriber := NewZKMetadataEventSubscriber(&zkMetadataEmitter{}, router)
+	resource := zkMetadataEventResource("mesh-1", "/dubbo/metadata/orders/rev-2",
+		`{"services":{"/com.example.OrderService::tri":{"port":50051}}}`)
+	require.NoError(t, subscriber.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, resource)))
 	raw, exists, err := st.GetByKey(coremodel.BuildResourceKey("mesh-1", "orders@rev-2"))
 	require.NoError(t, err)
 	require.True(t, exists)
 	normalized := raw.(*meshresource.RPCInstanceMetadataResource)
 	require.Equal(t, "tri", normalized.Spec.Services["/com.example.OrderService::tri"].Protocol)
 
-	require.NoError(t, subscriber.processApplicationMetadataDelete(resource))
+	require.NoError(t, subscriber.ProcessEvent(events.NewResourceChangedEvent(cache.Deleted, resource, nil)))
 	_, exists, err = st.GetByKey(normalized.ResourceKey())
 	require.NoError(t, err)
 	require.False(t, exists)
+}
+
+func TestZKMetadataDirectoriesDoNotFailDiscovery(t *testing.T) {
+	emitter := &zkMetadataEmitter{}
+	subscriber := NewZKMetadataEventSubscriber(emitter, zkMetadataStoreRouter{})
+	for _, tt := range []struct {
+		path string
+		data string
+	}{
+		{"/dubbo/metadata/com.example.OrderService/provider", "127.0.0.1"},
+		{"/dubbo/metadata/com.example.OrderService/consumer", `{"app":"directory"}`},
+		{"/dubbo/metadata/com.example.OrderService/v2", "127.0.0.1"},
+		{"/dubbo/metadata/com.example.OrderService/payments", "127.0.0.1"},
+		{"/dubbo/metadata/com.example.OrderService/v2/payments/provider", ""},
+	} {
+		resource := zkMetadataEventResource("mesh-1", tt.path, tt.data)
+		require.NoError(t, subscriber.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, resource)), tt.path)
+	}
+	require.Empty(t, emitter.events)
+}
+
+func TestZKProviderDefinitionDeletionIsScopedToMesh(t *testing.T) {
+	router := newZKMetadataStoreRouter(t, meshresource.ServiceProviderMetadataKind, meshresource.LifecycleEventKind)
+	st := router[meshresource.ServiceProviderMetadataKind]
+	emitter := &zkMetadataEmitter{}
+	subscriber := NewZKMetadataEventSubscriber(emitter, router)
+	const path = "/dubbo/metadata/com.example.OrderService/payments/provider/orders"
+	const data = `{"canonicalName":"com.example.OrderService","parameters":{"application":"orders","group":"payments"}}`
+	mesh1 := zkMetadataEventResource("mesh-1", path, data)
+	mesh2 := zkMetadataEventResource("mesh-2", path, data)
+
+	require.NoError(t, subscriber.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, mesh1)))
+	require.NoError(t, subscriber.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, mesh2)))
+	require.Len(t, st.List(), 2)
+
+	require.NoError(t, subscriber.ProcessEvent(events.NewResourceChangedEvent(cache.Deleted, mesh1, nil)))
+	require.Len(t, st.List(), 1)
+	require.Equal(t, "mesh-2", st.List()[0].(coremodel.Resource).ResourceMesh())
+	require.Len(t, emitter.events, 3)
+	deleted := emitter.events[2]
+	require.Equal(t, cache.Deleted, deleted.Type())
+	require.Equal(t, "mesh-1", deleted.OldObj().ResourceMesh())
+	require.Equal(t, coremodel.BuildResourceKey("mesh-1", "com.example.OrderService::payments:orders"), deleted.OldObj().ResourceKey())
+	require.Nil(t, deleted.NewObj())
+
+	require.NoError(t, subscriber.ProcessEvent(events.NewResourceChangedEvent(cache.Deleted, mesh1, nil)))
+	require.Len(t, emitter.events, 3)
+
+	// A cleared definition also invalidates the old normalized resource.
+	empty := zkMetadataEventResource("mesh-2", path, "")
+	require.NoError(t, subscriber.ProcessEvent(events.NewResourceChangedEvent(cache.Updated, mesh2, empty)))
+	require.Empty(t, st.List())
+	require.Len(t, emitter.events, 4)
+	require.Equal(t, cache.Deleted, emitter.events[3].Type())
+}
+
+func TestZKMalformedProviderReplacementRetiresPreviousDefinition(t *testing.T) {
+	for _, invalidData := range []string{`{"canonicalName":`, `{}`} {
+		t.Run(invalidData, func(t *testing.T) {
+			router := newZKMetadataStoreRouter(t, meshresource.ServiceProviderMetadataKind, meshresource.LifecycleEventKind)
+			st := router[meshresource.ServiceProviderMetadataKind]
+			emitter := &zkMetadataEmitter{}
+			subscriber := NewZKMetadataEventSubscriber(emitter, router)
+			const path = "/dubbo/metadata/com.example.OrderService/provider/orders"
+			const data = `{"canonicalName":"com.example.OrderService","parameters":{"application":"orders"}}`
+			current := zkMetadataEventResource("mesh-1", path, data)
+			otherMesh := zkMetadataEventResource("mesh-2", path, data)
+			bad := zkMetadataEventResource(current.Mesh, path, invalidData)
+
+			require.NoError(t, subscriber.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, current)))
+			require.NoError(t, subscriber.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, otherMesh)))
+			require.Error(t, subscriber.ProcessEvent(events.NewResourceChangedEvent(cache.Updated, current, bad)))
+			require.NoError(t, subscriber.ProcessEvent(events.NewResourceChangedEvent(cache.Deleted, bad, nil)))
+
+			require.Len(t, st.List(), 1)
+			require.Equal(t, otherMesh.Mesh, st.List()[0].(coremodel.Resource).ResourceMesh())
+			require.Len(t, emitter.events, 3)
+			require.Equal(t, cache.Deleted, emitter.events[2].Type())
+			require.Equal(t, current.Mesh, emitter.events[2].OldObj().ResourceMesh())
+		})
+	}
+}
+
+func TestZKProviderReplacementReconcilesChangedNormalizedKey(t *testing.T) {
+	router := newZKMetadataStoreRouter(t, meshresource.ServiceProviderMetadataKind, meshresource.LifecycleEventKind)
+	st := router[meshresource.ServiceProviderMetadataKind]
+	subscriber := NewZKMetadataEventSubscriber(&zkMetadataEmitter{}, router)
+	const path = "/dubbo/metadata/com.example.OrderService/provider/orders"
+	current := zkMetadataEventResource("mesh-1", path,
+		`{"canonicalName":"com.example.OrderService","parameters":{"application":"orders"}}`)
+	updated := zkMetadataEventResource(current.Mesh, path,
+		`{"canonicalName":"com.example.OrderService","parameters":{"application":"orders","group":"payments"}}`)
+	require.NoError(t, subscriber.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, current)))
+	require.NoError(t, subscriber.ProcessEvent(events.NewResourceChangedEvent(cache.Updated, current, updated)))
+	require.Len(t, st.List(), 1)
+	require.Equal(t, "payments", st.List()[0].(*meshresource.ServiceProviderMetadataResource).Spec.Group)
 }

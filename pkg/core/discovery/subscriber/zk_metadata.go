@@ -18,6 +18,7 @@
 package subscriber
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"reflect"
@@ -77,14 +78,14 @@ func (z *ZKMetadataEventSubscriber) ProcessEvent(event events.Event) error {
 			logger.Errorf(errStr)
 			return bizerror.New(bizerror.EventError, errStr)
 		}
-		processErr = z.processUpsert(newObj)
+		processErr = z.processUpsert(newObj, oldObj)
 	case cache.Deleted:
 		if oldObj == nil {
 			errStr := "process zk metadata delete event, but old obj is nil, skipped processing"
 			logger.Errorf(errStr)
 			return bizerror.New(bizerror.EventError, errStr)
 		}
-		processErr = z.processApplicationMetadataDelete(oldObj)
+		processErr = z.processDelete(oldObj)
 	}
 	if processErr != nil {
 		logger.Errorf("process zk metadata event failed, cause: %s, event: %s", processErr.Error(), event.String())
@@ -94,7 +95,7 @@ func (z *ZKMetadataEventSubscriber) ProcessEvent(event events.Event) error {
 	return nil
 }
 
-func (z *ZKMetadataEventSubscriber) processUpsert(metadataRes *meshresource.ZKMetadataResource) error {
+func (z *ZKMetadataEventSubscriber) processUpsert(metadataRes, previous *meshresource.ZKMetadataResource) error {
 	paths := strings.Split(metadataRes.Spec.NodePath, constants.PathSeparator)
 	if len(paths) == 5 && paths[1] == "dubbo" && paths[3] == "providers" {
 		resource := zkInterfaceRegistration(metadataRes.Mesh, metadataRes.Spec.NodePath)
@@ -106,12 +107,20 @@ func (z *ZKMetadataEventSubscriber) processUpsert(metadataRes *meshresource.ZKMe
 	if len(paths) < 2 {
 		return bizerror.New(bizerror.ZKError, fmt.Sprintf("invalid zk metadata node path: %s", metadataRes.Spec.NodePath))
 	}
-	if paths[len(paths)-2] == constants.ProviderSide {
-		return processMetadataUpsert[*meshresource.ServiceProviderMetadataResource](
-			metadataRes, meshresource.ToServiceProviderMetadataRes, z.storeRouter, z.emitter)
-	} else if paths[len(paths)-2] == constants.ConsumerSide {
+	// Dubbo reports metadata as JSON objects. Intermediate znodes may have
+	// empty data or a plain host address, even at the depth of an app revision.
+	if !hasMetadataObject(metadataRes.Spec.NodeData) {
+		if previous != nil && previous.Spec != nil && hasMetadataObject(previous.Spec.NodeData) {
+			return z.processDelete(previous)
+		}
+		return nil
+	}
+	switch serviceMetadataSide(paths) {
+	case constants.ProviderSide:
+		return z.upsertProviderDefinition(metadataRes, previous)
+	case constants.ConsumerSide:
 		return processMetadataUpsert[*meshresource.ServiceConsumerMetadataResource](
-			metadataRes, meshresource.ToServiceConsumerMetadataByRawData, z.storeRouter, z.emitter)
+			meshresource.ToServiceConsumerMetadataByRawData(metadataRes.Mesh, metadataRes.Spec.NodeData), z.storeRouter, z.emitter)
 	}
 	if app, revision, ok := applicationMetadataPath(metadataRes.Spec.NodePath); ok {
 		resource, err := meshresource.ParseRPCInstanceMetadata(metadataRes.Mesh, app, revision, metadataRes.Spec.NodeData)
@@ -124,10 +133,51 @@ func (z *ZKMetadataEventSubscriber) processUpsert(metadataRes *meshresource.ZKMe
 	return nil
 }
 
+// Interface metadata ends with <side>/<application>, with up to two
+// optional version and group segments before <side>.
+func serviceMetadataSide(parts []string) string {
+	if len(parts) < 6 || len(parts) > 8 || parts[0] != "" || parts[1] != "dubbo" ||
+		parts[2] != "metadata" || parts[3] == "" || parts[len(parts)-1] == "" {
+		return ""
+	}
+	return parts[len(parts)-2]
+}
+
+func hasMetadataObject(data string) bool {
+	return strings.HasPrefix(strings.TrimSpace(data), "{")
+}
+
+func providerDefinition(resource *meshresource.ZKMetadataResource) *meshresource.ServiceProviderMetadataResource {
+	if resource == nil || resource.Spec == nil || !hasMetadataObject(resource.Spec.NodeData) {
+		return nil
+	}
+	definition, _ := meshresource.ToServiceProviderMetadataRes(resource.Mesh, resource.Spec.NodeData).(*meshresource.ServiceProviderMetadataResource)
+	if definition == nil || strings.TrimSpace(definition.Spec.ServiceName) == "" {
+		return nil
+	}
+	return definition
+}
+
+func (z *ZKMetadataEventSubscriber) upsertProviderDefinition(resource, previous *meshresource.ZKMetadataResource) error {
+	definition := providerDefinition(resource)
+	if definition == nil {
+		// The raw store already holds the new bytes, so a later delete may
+		// have only the malformed payload. Retire the previous contract now.
+		return errors.Join(bizerror.New(bizerror.ZKError, "cannot decode provider metadata"), z.processDelete(previous))
+	}
+	if err := processMetadataUpsert[*meshresource.ServiceProviderMetadataResource](definition, z.storeRouter, z.emitter); err != nil {
+		return err
+	}
+	if old := providerDefinition(previous); old != nil && old.ResourceKey() != definition.ResourceKey() {
+		return z.deleteMetadata(old)
+	}
+	return nil
+}
+
 func applicationMetadataPath(path string) (string, string, bool) {
 	parts := strings.Split(path, constants.PathSeparator)
-	if len(parts) != 5 || parts[1] != "dubbo" || parts[2] != "metadata" ||
-		parts[3] == "" || parts[4] == "" {
+	if len(parts) != 5 || parts[0] != "" || parts[1] != "dubbo" || parts[2] != "metadata" ||
+		parts[3] == "" || parts[4] == "" || parts[4] == constants.ProviderSide || parts[4] == constants.ConsumerSide {
 		return "", "", false
 	}
 	return parts[3], parts[4], true
@@ -156,42 +206,55 @@ func (z *ZKMetadataEventSubscriber) upsertApplicationMetadata(resource *meshreso
 	return nil
 }
 
-func (z *ZKMetadataEventSubscriber) processApplicationMetadataDelete(resource *meshresource.ZKMetadataResource) error {
-	if resource.Spec == nil {
+func (z *ZKMetadataEventSubscriber) processDelete(resource *meshresource.ZKMetadataResource) error {
+	if resource == nil || resource.Spec == nil {
 		return nil
 	}
-	key := zkInterfaceRegistration(resource.Mesh, resource.Spec.NodePath)
-	if key == nil {
-		app, revision, ok := applicationMetadataPath(resource.Spec.NodePath)
-		if !ok {
-			return nil
-		}
-		key = meshresource.NewRPCInstanceMetadataResourceWithAttributes(app+"@"+revision, resource.Mesh)
+	path := resource.Spec.NodePath
+	if registration := zkInterfaceRegistration(resource.Mesh, path); registration != nil {
+		return z.deleteMetadata(registration)
 	}
-	st, err := z.storeRouter.ResourceKindRoute(meshresource.RPCInstanceMetadataKind)
+	if serviceMetadataSide(strings.Split(path, constants.PathSeparator)) == constants.ProviderSide {
+		// The relist tombstone contains the previous definition. It supplies both
+		// version and group even when the znode path omits one of them.
+		if definition := providerDefinition(resource); definition != nil {
+			return z.deleteMetadata(definition)
+		}
+		return nil
+	}
+	if app, revision, ok := applicationMetadataPath(path); ok {
+		return z.deleteMetadata(meshresource.NewRPCInstanceMetadataResourceWithAttributes(app+"@"+revision, resource.Mesh))
+	}
+	return nil
+}
+
+func (z *ZKMetadataEventSubscriber) deleteMetadata(resource coremodel.Resource) error {
+	st, err := z.storeRouter.ResourceKindRoute(resource.ResourceKind())
 	if err != nil {
 		return err
 	}
-	old, exists, err := st.GetByKey(key.ResourceKey())
+	old, exists, err := st.GetByKey(resource.ResourceKey())
 	if err != nil || !exists {
 		return err
 	}
-	if err := st.Delete(old); err != nil {
+	previous, ok := old.(coremodel.Resource)
+	if !ok {
+		return bizerror.NewAssertionError(reflect.TypeOf(previous), old)
+	}
+	if err := st.Delete(previous); err != nil {
 		return err
 	}
-	z.emitter.Send(events.NewResourceChangedEvent(cache.Deleted, old.(coremodel.Resource), nil))
+	recordMetadataPlatformEvent(z.storeRouter, previous, "deleted")
+	z.emitter.Send(events.NewResourceChangedEvent(cache.Deleted, previous, nil))
 	return nil
 }
 
 // processMetadataUpsert handle service provider/consumer metadata upsert
 func processMetadataUpsert[T coremodel.Resource](
-	zkMetadataRes *meshresource.ZKMetadataResource,
-	toMetadataRes meshresource.ToMetadataResFunc,
+	newMetadataRes coremodel.Resource,
 	router store.Router,
 	emitter events.Emitter) error {
-	newMetadataRes := toMetadataRes(zkMetadataRes.Mesh, zkMetadataRes.Spec.NodeData)
 	if newMetadataRes == nil {
-		logger.Errorf("cannot unmarshal metadata in zk %s, raw content: %s", zkMetadataRes.Mesh, zkMetadataRes.Spec.NodeData)
 		return bizerror.New(bizerror.ZKError, "cannot unmarshal metadata")
 	}
 	st, err := router.ResourceKindRoute(newMetadataRes.ResourceKind())

@@ -270,3 +270,19 @@ func TestFilterToolsRetainsSchemaAndUsesContinuousConfirmedDowntime(t *testing.T
 		})
 	}
 }
+
+func TestFilterToolsPreservesOtherMeshDowntime(t *testing.T) {
+	const grace = time.Minute
+	idx := NewLiveServiceIndex(grace)
+	tools := []*meshproto.MCPToolBinding{{
+		ToolId:    "orders",
+		Operation: &meshproto.MCPOperation{ServiceName: "orders", Protocol: "dubbo"},
+	}}
+	now := time.Unix(100, 0)
+	healthy := SyncState{InitialSyncComplete: true, Healthy: true}
+	require.Len(t, idx.FilterTools("mesh-1", tools, Snapshot{Now: now, Sync: healthy}), 1)
+
+	// An incomplete snapshot for another mesh must not reset the downtime.
+	idx.FilterTools("mesh-2", tools, Snapshot{Now: now.Add(30 * time.Second)})
+	require.Empty(t, idx.FilterTools("mesh-1", tools, Snapshot{Now: now.Add(grace + time.Second), Sync: healthy}))
+}

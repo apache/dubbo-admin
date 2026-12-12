@@ -44,7 +44,7 @@ func TestRegistryReferenceUsesSafeCluster(t *testing.T) {
 						Registry: "zookeeper://127.0.0.1:2181",
 					},
 				}
-				consumer := NewClient()
+				consumer := &Client{}
 				operation := &meshproto.MCPOperation{
 					ServiceName: "org.apache.dubbo.mcp.TestService" + mode + wire,
 					MethodName:  "update",
@@ -56,6 +56,8 @@ func TestRegistryReferenceUsesSafeCluster(t *testing.T) {
 				if !errors.As(err, &callErr) || callErr.Outcome != NotExecuted {
 					t.Fatalf("no-provider call returned %v, want not-executed", err)
 				}
+				consumer.mu.Lock()
+				defer consumer.mu.Unlock()
 				if len(consumer.refs) != 1 {
 					t.Fatalf("created %d references, want one", len(consumer.refs))
 				}
@@ -69,6 +71,42 @@ func TestRegistryReferenceUsesSafeCluster(t *testing.T) {
 	}
 }
 
+func TestCachedReferenceAndCanceledWaiterBypassBlockedInitialization(t *testing.T) {
+	// Model an SDK initializer that already holds the process-wide permit.
+	referenceInitPermit <- struct{}{}
+	defer func() { <-referenceInitPermit }()
+
+	hot := referenceKey{mesh: "warm", service: "example.HotService"}
+	cached := &reference{}
+	consumer := &Client{refs: map[referenceKey]*reference{hot: cached}}
+	hotCtx, cancelHot := context.WithTimeout(context.Background(), time.Second)
+	defer cancelHot()
+	ref, err := consumer.getReference(hotCtx, hot, nil)
+	if err != nil || ref != cached {
+		t.Fatalf("cached reference = %p, %v; want %p while initialization is blocked", ref, err, cached)
+	}
+
+	cold := referenceKey{mesh: "cold", service: "example.ColdService"}
+	coldCtx, cancelCold := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancelCold()
+	done := make(chan error, 1)
+	go func() {
+		_, err := consumer.getReference(coldCtx, cold, nil)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("blocked reference wait returned %v, want deadline exceeded", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("blocked reference waiter ignored its deadline")
+	}
+	if ref := consumer.cachedReference(cold); ref != nil {
+		t.Fatalf("canceled waiter created a reference: %p", ref)
+	}
+}
+
 func TestRegistryOptionsPreserveAddressConfiguration(t *testing.T) {
 	registryURL, err := url.Parse("nacos://admin:secret@127.0.0.1:8848?" +
 		"namespace=public&group=APP&timeout=7s&ttl=2m&simplified=true&" +
@@ -77,7 +115,7 @@ func TestRegistryOptionsPreserveAddressConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts, err := registryOptions(registryURL, constant.RegistryTypeService)
+	opts, err := registryOptions(registryURL, referenceKey{mode: constant.RegistryTypeService})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,6 +131,26 @@ func TestRegistryOptionsPreserveAddressConfiguration(t *testing.T) {
 		config.Params[constant.RegistrySecretKey] != "sk" ||
 		config.Params["custom"] != "value" {
 		t.Fatalf("registry configuration lost: %+v", config)
+	}
+}
+
+func TestZooKeeperInterfaceCacheSeparatesWireProtocols(t *testing.T) {
+	registryURL, err := url.Parse("zookeeper://admin:secret@127.0.0.1:2181?group=services&namespace=existing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, protocol := range []string{constant.DubboProtocol, constant.TriProtocol} {
+		key := referenceKey{mesh: "mesh-a", mode: constant.RegistryTypeInterface, protocol: protocol}
+		opts, err := registryOptions(registryURL, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		config := registry.NewOptions(opts...).Registry
+		if config.Address != "zookeeper://127.0.0.1:2181" || config.Group != "services" ||
+			config.Username != "admin" || config.Password != "secret" ||
+			config.Namespace != "existing/dubbo-admin-mcp/mesh-a/"+protocol {
+			t.Fatalf("unexpected %s registry options: %+v", protocol, config)
+		}
 	}
 }
 

@@ -37,6 +37,7 @@ import (
 	josejwt "github.com/go-jose/go-jose/v4/jwt"
 	"github.com/stretchr/testify/require"
 
+	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
 	"github.com/apache/dubbo-admin/pkg/config/app"
 	configdiscovery "github.com/apache/dubbo-admin/pkg/config/discovery"
@@ -71,6 +72,7 @@ func (r runtimeTestRouter) ResourceKindRoute(kind coremodel.ResourceKind) (store
 
 type runtimeTestContext struct {
 	resourceManager manager.ResourceManager
+	metadataStore   store.ResourceStore
 	config          app.AdminConfig
 	syncState       corediscovery.SyncState
 }
@@ -106,16 +108,17 @@ func (c *runtimeTestContext) DiscoverySyncState(string) corediscovery.SyncState 
 }
 
 type captureInvoker struct {
-	mu    sync.Mutex
-	calls int
-	args  []any
+	mu           sync.Mutex
+	calls        int
+	args         []any
+	registryMode string
 }
 
 func (i *captureInvoker) Call(
 	_ context.Context,
 	_ string,
 	_ *configdiscovery.Config,
-	_ string,
+	registryMode string,
 	_ *meshproto.MCPOperation,
 	args []any,
 	_ time.Duration,
@@ -124,6 +127,7 @@ func (i *captureInvoker) Call(
 	defer i.mu.Unlock()
 	i.calls++
 	i.args = append([]any(nil), args...)
+	i.registryMode = registryMode
 	return map[string]any{"ok": true}, nil
 }
 
@@ -227,6 +231,7 @@ func newRuntimeFixture(t *testing.T, syncState corediscovery.SyncState, withMeta
 
 	return &runtimeTestContext{
 		resourceManager: resources,
+		metadataStore:   stores[meshresource.RPCInstanceMetadataKind],
 		config: app.AdminConfig{
 			MCP: &app.MCPConfig{Enabled: true},
 			Discovery: []*configdiscovery.Config{{
@@ -363,6 +368,50 @@ func TestToolCallUsesPublishedBinding(t *testing.T) {
 	require.Equal(t, `{"ok":true}`, result["content"].([]any)[0].(map[string]any)["text"])
 	require.Equal(t, 1, invoker.count())
 	require.Equal(t, []any{"value"}, invoker.args)
+}
+
+func TestToolCallUsesCurrentRegistrationMode(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, token, _ := newRuntimeFixture(t, corediscovery.SyncState{
+		InitialSyncComplete: true,
+		Healthy:             true,
+	}, true)
+	invoker := &captureInvoker{}
+	engine := gin.New()
+	RegisterRoutes(engine, NewHandler(ctx, ctx.config.MCP, Options{Invoker: invoker}))
+
+	addRegistration := func(mesh, protocol string) *meshresource.RPCInstanceMetadataResource {
+		registration := meshresource.NewRPCInstanceMetadataResourceWithAttributes("interface:orders:"+protocol, mesh)
+		available := true
+		registration.Spec = &meshproto.RPCInstanceMetadata{
+			InstanceName: "orders-provider",
+			Available:    &available,
+			Services: map[string]*meshproto.ServiceInfo{
+				"orders": {Name: "com.example.OrderService", Protocol: protocol},
+			},
+		}
+		require.NoError(t, ctx.metadataStore.Add(registration))
+		return registration
+	}
+	call := func(expectedMode string) {
+		t.Helper()
+		response := postMCP(t, engine, token,
+			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"arg0":"value"}}}`)
+		require.Equal(t, http.StatusOK, response.Code)
+		result := decodeJSON(t, response)["result"].(map[string]any)
+		require.NotEqual(t, true, result["isError"])
+		invoker.mu.Lock()
+		defer invoker.mu.Unlock()
+		require.Equal(t, expectedMode, invoker.registryMode)
+	}
+
+	addRegistration("mesh-2", "dubbo")
+	addRegistration("mesh-1", "tri")
+	call(constant.RegistryTypeService)
+	registration := addRegistration("mesh-1", "dubbo")
+	call(constant.RegistryTypeInterface)
+	require.NoError(t, ctx.metadataStore.Delete(registration))
+	call(constant.RegistryTypeService)
 }
 
 func TestOAuthScopesAndProtectedResourceMetadata(t *testing.T) {

@@ -84,6 +84,10 @@ func NewLiveServiceIndex(grace time.Duration) *LiveServiceIndex {
 }
 
 func (i *LiveServiceIndex) Refresh(snapshot Snapshot) []Result {
+	return i.refresh("", snapshot)
+}
+
+func (i *LiveServiceIndex) refresh(mesh string, snapshot Snapshot) []Result {
 	now := snapshot.Now
 	if now.IsZero() {
 		now = time.Now()
@@ -112,10 +116,15 @@ func (i *LiveServiceIndex) Refresh(snapshot Snapshot) []Result {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	for _, previous := range i.items {
-		identities[previous.Identity] = struct{}{}
+		if mesh == "" || previous.Identity.Mesh == mesh {
+			identities[previous.Identity] = struct{}{}
+		}
 	}
 	next := make(map[string]Result)
 	for identity := range identities {
+		if mesh != "" && identity.Mesh != mesh {
+			continue
+		}
 		for _, protocol := range []string{"dubbo", "tri"} {
 			result := evaluate(identity, protocol, snapshot)
 			key := resultKey(identity, protocol)
@@ -130,7 +139,13 @@ func (i *LiveServiceIndex) Refresh(snapshot Snapshot) []Result {
 		}
 	}
 
-	i.items = next
+	if mesh == "" {
+		i.items = next
+	} else {
+		for key, result := range next {
+			i.items[key] = result
+		}
+	}
 
 	results := make([]Result, 0, len(next))
 	for _, result := range next {
@@ -155,7 +170,7 @@ func (i *LiveServiceIndex) FilterTools(mesh string, tools []*meshproto.MCPToolBi
 		}
 	}
 	results := make(map[string]Result)
-	for _, result := range i.Refresh(snapshot) {
+	for _, result := range i.refresh(mesh, snapshot) {
 		results[resultKey(result.Identity, result.Protocol)] = result
 	}
 	visible := make([]*meshproto.MCPToolBinding, 0, len(tools))
@@ -248,8 +263,7 @@ func protocolEvidence(identity Identity, snapshot Snapshot) Evidence {
 			continue
 		}
 		for _, export := range exports {
-			if export == nil || export.Name != identity.ServiceName ||
-				export.Group != identity.Group || export.Version != identity.Version {
+			if !matchesExport(identity, export) {
 				continue
 			}
 			result.Available = true
@@ -273,8 +287,7 @@ func protocolEvidence(identity Identity, snapshot Snapshot) Evidence {
 			continue
 		}
 		for _, export := range registration.Spec.Services {
-			if export == nil || export.Name != identity.ServiceName ||
-				export.Group != identity.Group || export.Version != identity.Version {
+			if !matchesExport(identity, export) {
 				continue
 			}
 			result.Available = true
@@ -291,6 +304,11 @@ func protocolEvidence(identity Identity, snapshot Snapshot) Evidence {
 	}
 	sort.Strings(result.Protocols)
 	return result
+}
+
+func matchesExport(identity Identity, service *meshproto.ServiceInfo) bool {
+	return service != nil && service.Name == identity.ServiceName &&
+		service.Group == identity.Group && service.Version == identity.Version
 }
 
 func exportsForInstance(
