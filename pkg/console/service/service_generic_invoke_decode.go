@@ -124,7 +124,9 @@ func decodeGenericInvokeArrayArg(elementType string, raw json.RawMessage) (any, 
 	case "double", "java.lang.Double":
 		return decodeRawArray(raw, decodeFloat64Raw)
 	case "char", "java.lang.Character":
-		return decodeRawArray(raw, decodeCharRaw)
+		return decodeRawArray(raw, func(item json.RawMessage) (any, error) {
+			return decodeCharRaw(item)
+		})
 	default:
 		return decodeRawArray(raw, func(item json.RawMessage) (any, error) {
 			return decodeGenericInvokeArg(elementType, item)
@@ -203,25 +205,28 @@ func decodeFloat64Raw(raw json.RawMessage) (float64, error) {
 	return parseFloat64Raw(raw)
 }
 
-func decodeCharRaw(raw json.RawMessage) (uint16, error) {
+func decodeCharRaw(raw json.RawMessage) (string, error) {
 	if text, ok, err := parseJSONStringRaw(raw); err != nil {
-		return 0, err
+		return "", err
 	} else if ok {
 		runes := []rune(text)
 		if len(runes) != 1 {
-			return 0, fmt.Errorf("expected single character")
+			return "", fmt.Errorf("expected single character")
 		}
-		if runes[0] < 0 || runes[0] > math.MaxUint16 {
-			return 0, fmt.Errorf("character %q out of range", text)
+		if runes[0] < 0 || runes[0] > math.MaxUint16 || (runes[0] >= 0xD800 && runes[0] <= 0xDFFF) {
+			return "", fmt.Errorf("character %q out of range", text)
 		}
-		return uint16(runes[0]), nil
+		return text, nil
 	}
 
 	value, err := parseBoundedInt64Raw(raw, 0, math.MaxUint16)
 	if err != nil {
-		return 0, err
+		return "", err
 	}
-	return uint16(value), nil
+	if value >= 0xD800 && value <= 0xDFFF {
+		return "", fmt.Errorf("character value %d is a surrogate", value)
+	}
+	return string(rune(value)), nil
 }
 
 func parseBoundedInt64Raw(raw json.RawMessage, minValue, maxValue int64) (int64, error) {
