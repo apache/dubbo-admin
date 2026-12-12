@@ -205,8 +205,8 @@ func decodeScalar(typ string, target reflect.Type, value any) (any, error) {
 		if math.IsInf(n, 0) || math.IsNaN(n) {
 			return nil, fmt.Errorf("expected finite number")
 		}
-		// Reject a whole-number result if rounding would change the user's integer or erase a fraction.
-		if math.Trunc(n) == n {
+		// Only integer literals require an exact round trip.
+		if !strings.ContainsAny(text, ".eE") {
 			exact, ok := new(big.Rat).SetString(text)
 			if !ok || exact.Cmp(new(big.Rat).SetFloat64(n)) != 0 {
 				return nil, fmt.Errorf("value loses precision as %s", typ)
@@ -234,9 +234,11 @@ func containerTypes(typ string, items []string) (key, elem string) {
 		return items[0], items[1]
 	case len(items) == 1:
 		return "", items[0]
-	case typ == "java.util.Map" || typ == "java.util.HashMap":
+	}
+	switch typ {
+	case "java.util.Map", "java.util.HashMap", "java.util.LinkedHashMap", "java.util.TreeMap":
 		return "string", "any"
-	case typ == "java.util.List" || typ == "java.util.Collection":
+	case "java.util.List", "java.util.Collection", "java.util.ArrayList", "java.util.Set", "java.util.HashSet":
 		return "", "any"
 	}
 	return "", ""
@@ -323,6 +325,16 @@ func (d argumentDecoder) decode(path, typ string, value any) (any, error) {
 		return d.decodeArray(path, typ, elem, value)
 	}
 	if !declared && elem == "" {
+		if typ == "java.math.BigDecimal" {
+			switch value.(type) {
+			case string, json.Number:
+				return fmt.Sprint(value), nil
+			}
+			return nil, argumentError(path, typ, value, "expected decimal number")
+		}
+		if typ == "java.util.Date" || strings.HasPrefix(typ, "java.time.") {
+			return d.decode(path, "any", value)
+		}
 		// Legacy providers may publish method signatures without a type catalog.
 		if fields, ok := value.(map[string]any); ok && len(d.types) == 0 {
 			return d.decodeMap(path, "string", "any", fields)
@@ -337,7 +349,11 @@ func (d argumentDecoder) decode(path, typ string, value any) (any, error) {
 		return d.decodeMap(path, keyType, elem, fields)
 	}
 	for name, fieldType := range def.Properties {
-		if _, found := fields[name]; !found {
+		if _, found := fields[name]; found {
+			continue
+		}
+		switch fieldType {
+		case "boolean", "byte", "char", "short", "int", "long", "float", "double":
 			return nil, fmt.Errorf("%s.%s: expected %s, got missing (required field)", path, name, fieldType)
 		}
 	}
@@ -345,6 +361,9 @@ func (d argumentDecoder) decode(path, typ string, value any) (any, error) {
 		fieldPath := path + "." + name
 		fieldType, known := def.Properties[name]
 		if !known {
+			if name == "class" && v == typ {
+				continue
+			}
 			return nil, argumentError(fieldPath, "declared field", v, "unknown field")
 		}
 		item, err := d.decode(fieldPath, fieldType, v)

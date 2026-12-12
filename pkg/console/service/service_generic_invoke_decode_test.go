@@ -56,6 +56,15 @@ func TestGenericInvokeScalars(t *testing.T) {
 		{[]string{"uint"}, "42", uint(42)},
 		{[]string{"float", "java.lang.Float", "float32"}, "1.5", float32(1.5)},
 		{[]string{"double", "java.lang.Double", "float64"}, "1.5", float64(1.5)},
+		{[]string{"double"}, "1e23", 1e23},
+		{[]string{"double"}, "1e300", 1e300},
+		{[]string{"double"}, "1.7976931348623157e308", math.MaxFloat64},
+		{[]string{"float"}, "3.4028235e38", float32(math.MaxFloat32)},
+		{[]string{"java.math.BigDecimal"}, "12345678901234567890.1200", "12345678901234567890.1200"},
+		{[]string{"java.util.Date"}, "1700000000000", int64(1700000000000)},
+		{[]string{"java.time.LocalDate"}, `"2026-01-01"`, "2026-01-01"},
+		{[]string{"java.util.Set", "java.util.HashSet", "java.util.ArrayList"}, `[1]`, []any{int64(1)}},
+		{[]string{"java.util.LinkedHashMap", "java.util.TreeMap"}, `{"id":1}`, map[string]any{"id": int64(1)}},
 		{[]string{"boolean", "java.lang.Boolean", "bool"}, "false", false},
 		{[]string{"char", "java.lang.Character"}, `"文"`, "文"},
 		{[]string{"string", "java.lang.String"}, `"3"`, "3"},
@@ -171,6 +180,8 @@ func TestGenericInvokeProviderOverloads(t *testing.T) {
 		require.ErrorContains(t, invoke(tc.sig, tc.raw), tc.message)
 	}
 	require.Len(t, calls, 2)
+	require.NoError(t, invoke("User->void", `[{"class":"User"}]`))
+	require.Equal(t, map[string]any{"class": "User"}, calls[2].Args[0])
 }
 
 func decodeGenericInvokeArgs(types []string, args []json.RawMessage) ([]any, error) {
