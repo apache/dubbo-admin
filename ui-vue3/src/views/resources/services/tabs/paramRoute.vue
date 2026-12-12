@@ -30,11 +30,7 @@
       </template>
       <a-form :labelCol="{ style: { width: '104px' } }">
         <a-form-item :label="$t('serviceDomain.selectMethod')">
-          <a-select
-            v-model:value="props.paramRouteForm.method"
-            show-search
-            style="width: 240px"
-          >
+          <a-select v-model:value="props.paramRouteForm.method" show-search style="width: 240px">
             <a-select-option v-for="(item, index) in selectArr" :value="item.value" :key="index">
               {{ item.label }}
             </a-select-option>
