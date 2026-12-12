@@ -192,15 +192,15 @@ func GetServiceMethodDetail(ctx consolectx.Context, req model.ServiceMethodDetai
 	if err != nil {
 		return nil, err
 	}
-	detail, _ := findMethodDetail(metadataList, req.ProviderAppName, req.MethodName, req.Signature)
-	if detail == nil {
+	method, provider := findProviderMethod(metadataList, req.ProviderAppName, req.MethodName, req.Signature)
+	if method == nil {
 		return nil, bizerror.New(
 			bizerror.NotFoundError,
 			fmt.Sprintf("method %s not found for service %s", req.MethodName, req.ServiceName),
 		)
 	}
 
-	return detail, nil
+	return providerMethodDetail(method, provider), nil
 }
 
 // providerIndexes defines the canonical indexes for provider metadata
@@ -267,14 +267,6 @@ func collectMethods(metadataList []*meshresource.ServiceProviderMetadataResource
 }
 
 // Resolve the signature and its related types from the same provider declaration.
-func findMethodDetail(metadataList []*meshresource.ServiceProviderMetadataResource, app, methodName, signature string) (*model.ServiceMethodDetailResp, *meshproto.ServiceProviderMetadata) {
-	method, provider := findProviderMethod(metadataList, app, methodName, signature)
-	if method == nil {
-		return nil, nil
-	}
-	return providerMethodDetail(method, provider), provider
-}
-
 func providerMethodDetail(method *meshproto.Method, provider *meshproto.ServiceProviderMetadata) *model.ServiceMethodDetailResp {
 	detail := toMethodDetail(method)
 	detail.Types = buildRelatedTypes(provider.Types, method)
@@ -310,9 +302,6 @@ func toMethodDetail(method *meshproto.Method) *model.ServiceMethodDetailResp {
 		Types:          []model.ServiceMethodTypeResp{},
 	}
 	for _, parameter := range method.GetParameters() {
-		if parameter == nil {
-			continue
-		}
 		resp.Parameters = append(resp.Parameters, model.ServiceMethodParameter{
 			Name: parameter.GetName(),
 			Type: parameter.GetType(),
@@ -358,15 +347,17 @@ func collectRelatedTypes(typesByName map[string]*meshproto.Type, typeName string
 	if strutil.IsBlank(typeName) {
 		return
 	}
-	typeSpec, ok := typesByName[typeName]
-	if !ok {
-		return
-	}
 	if _, exists := visited[typeName]; exists {
 		return
 	}
 	visited[typeName] = struct{}{}
-
+	typeSpec := typesByName[typeName]
+	key, elem := containerTypes(typeName, nil)
+	collectRelatedTypes(typesByName, key, visited)
+	collectRelatedTypes(typesByName, elem, visited)
+	if inner, ok := strings.CutPrefix(typeName, "*"); ok {
+		collectRelatedTypes(typesByName, inner, visited)
+	}
 	for _, itemType := range typeSpec.GetItems() {
 		collectRelatedTypes(typesByName, itemType, visited)
 	}

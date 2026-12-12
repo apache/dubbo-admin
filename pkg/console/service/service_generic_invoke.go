@@ -289,21 +289,23 @@ func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvoke
 		return nil, err
 	}
 	selectedMetadata := make([]*meshresource.ServiceProviderMetadataResource, 0, len(metadataList))
-	hessianMetadata := make([]*meshresource.ServiceProviderMetadataResource, 0, len(metadataList))
-	unboundIDLMetadata := make([]*meshresource.ServiceProviderMetadataResource, 0)
+	var legacyHessian, unboundIDLMetadata []*meshresource.ServiceProviderMetadataResource
+	app := instanceRes.Spec.AppName
 	for _, metadata := range metadataList {
 		if metadata == nil || metadata.Spec == nil {
 			continue
 		}
-		bound := instanceRes.Spec.AppName != "" && metadata.Spec.ProviderAppName != "" && metadata.Spec.ProviderAppName == instanceRes.Spec.AppName
-		if bound {
+		if app != "" && metadata.Spec.ProviderAppName == app {
 			selectedMetadata = append(selectedMetadata, metadata)
+			continue
 		}
 		mode := strings.TrimSpace(metadata.Spec.Parameters[dubboconstant.IDLMode])
 		switch {
 		case mode == "" || strings.EqualFold(mode, dubboconstant.NONIDL):
-			hessianMetadata = append(hessianMetadata, metadata)
-		case !bound && strings.EqualFold(mode, dubboconstant.IDL):
+			if app == "" || metadata.Spec.ProviderAppName == "" {
+				legacyHessian = append(legacyHessian, metadata)
+			}
+		case strings.EqualFold(mode, dubboconstant.IDL):
 			unboundIDLMetadata = append(unboundIDLMetadata, metadata)
 		}
 	}
@@ -311,11 +313,11 @@ func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvoke
 	if err != nil {
 		return nil, err
 	}
-	methodMetadata := hessianMetadata
-	if idl {
-		methodMetadata = selectedMetadata
+	methodMetadata := selectedMetadata
+	if len(methodMetadata) == 0 {
+		methodMetadata = legacyHessian
 	}
-	resolvedMethod, _ := findProviderMethod(methodMetadata, instanceRes.Spec.AppName, req.MethodName, req.Signature)
+	resolvedMethod, provider := findProviderMethod(methodMetadata, "", req.MethodName, req.Signature)
 	if resolvedMethod == nil {
 		if unbound, _ := findProviderMethod(unboundIDLMetadata, "", req.MethodName, req.Signature); !idl && unbound != nil {
 			return nil, bizerror.New(bizerror.InvalidArgument, "IDL provider metadata is not bound to the selected instance")
@@ -380,7 +382,11 @@ func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvoke
 	}
 	var decodedArgs []any
 	if !idl {
-		decodedArgs, err = decodeGenericInvokeArgs(parameterTypes, req.Args)
+		language := strings.ToLower(provider.Parameters["language"])
+		release := strings.ToLower(provider.Parameters["release"])
+		goProvider := language == "go" || language == "golang" ||
+			(language == "" && (strings.HasPrefix(release, "dubbo-golang-") || strings.HasPrefix(release, "dubbo-go-")))
+		decodedArgs, err = decodeProviderArgs(providerMethodDetail(resolvedMethod, provider), req.Args, goProvider)
 		if err != nil {
 			return nil, fmt.Errorf(
 				"%w: %w", bizerror.New(bizerror.InvalidArgument, "invalid generic invoke arguments"), err,
