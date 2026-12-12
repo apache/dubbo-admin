@@ -39,7 +39,9 @@
 | validation_error | 既有请求、参数类型、数量和签名校验；包含无效 JSON |
 | rpc_error | 没有可靠结构化类别的其他 RPC 错误 |
 
-保持原始错误链与底层日志；Cause 不输出到 HTTP。旧 SDK 的不透明 transport 错误只在实际调用上下文已超时/取消时补充对应上下文标记，不按错误文本猜测类别。IDL 的 reflection/unary RPC 错误也追加相同的 errorType，保留原业务错误码及错误链；IDL 本地校验仍沿用既有处理。业务异常的 envelope message 固定为通用提示，详情仅放在 exceptionClass/exceptionMessage；空 exceptionMessage 保留为空字符串，页面显示“（无异常消息）”。
+保持原始错误链与底层日志；Cause 不输出到 HTTP。旧 SDK 的不透明 transport 错误只在实际调用上下文已超时/取消时补充对应上下文标记，不按错误文本猜测类别。IDL 的 reflection/unary RPC 错误也追加相同的 errorType，非业务异常优先保留既有 bizerror 的 code/message（包括失败阶段）；IDL 本地校验仍沿用既有处理。业务异常的 envelope message 固定为通用提示，详情仅放在 exceptionClass/exceptionMessage；空 exceptionMessage 保留为空字符串，页面显示“（无异常消息）”。
+
+请求 JSON 解析或字段绑定失败时，保留原 `InvalidArgument`、实际绑定错误 message 和 `data: null`，仅追加 `errorType: validation_error`；不添加推测的 field/expected/actual。
 
 ## 依赖兼容
 
@@ -64,6 +66,6 @@ go test -race -p 2 ./pkg/console/model ./pkg/console/service ./pkg/console/handl
 
 本次 `make fmt`、全仓 `make test`、相关后端 race 检查、前端全部 66 项测试及生产构建均通过。
 
-新增回归覆盖日期/大数标量分类、空异常消息与 envelope 脱敏、IDL RPC 错误分类。既有测试覆盖结果分类与单次 RPC、异常 class/中文 message、当前 SDK 的 Hessian 编解码往返、错误链、超时/序列化错误分类、HTTP envelope、页面展示与下一次请求清理旧异常。
+新增回归覆盖日期/大数标量分类、空异常消息与 envelope 脱敏、IDL RPC 错误分类及 HTTP 失败阶段消息、JSON 语法/字段类型绑定错误的原有 envelope。既有测试覆盖结果分类与单次 RPC、异常 class/中文 message、当前 SDK 的 Hessian 编解码往返、错误链、超时/序列化错误分类、HTTP envelope、页面展示与下一次请求清理旧异常。
 
 真实 Java/Go provider 到浏览器的端到端验收未执行；现有 opt-in Java E2E 测试需要外部 provider。不能将进程内 codec 往返视为完整跨语言矩阵。

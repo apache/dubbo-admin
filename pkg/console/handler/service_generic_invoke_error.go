@@ -31,10 +31,15 @@ import (
 func writeGenericInvokeError(c *gin.Context, err error) {
 	var rpcErr *service.GenericInvokeRPCError
 	if errors.As(err, &rpcErr) {
+		baseErr := bizerror.New(bizerror.InternalError, rpcErr.Error())
+		var existing bizerror.Error
+		if rpcErr.ErrorType != "business_exception" && errors.As(err, &existing) {
+			baseErr = existing
+		}
 		c.JSON(http.StatusOK, struct {
 			*model.CommonResp
 			*service.GenericInvokeRPCError
-		}{model.NewBizErrorResp(bizerror.New(bizerror.InternalError, rpcErr.Error())), rpcErr})
+		}{model.NewBizErrorResp(baseErr), rpcErr})
 		return
 	}
 

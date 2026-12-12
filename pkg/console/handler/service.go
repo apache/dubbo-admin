@@ -128,7 +128,10 @@ func ServiceGenericInvoke(ctx consolectx.Context) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		req := model.ServiceGenericInvokeReq{}
 		if err := c.ShouldBindJSON(&req); err != nil {
-			writeGenericInvokeFieldResponse(c, model.NewBizErrorResp(bizerror.New(bizerror.InvalidArgument, err.Error())), "request", "valid JSON request", "invalid JSON")
+			c.JSON(http.StatusOK, struct {
+				*model.CommonResp
+				ErrorType string `json:"errorType"`
+			}{model.NewBizErrorResp(bizerror.New(bizerror.InvalidArgument, err.Error())), "validation_error"})
 			return
 		}
 

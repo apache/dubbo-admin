@@ -27,6 +27,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 
+	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 	"github.com/apache/dubbo-admin/pkg/console/service"
 )
 
@@ -39,7 +40,11 @@ func TestGenericInvokeRPCErrorHTTPEnvelope(t *testing.T) {
 			rpcErr.ExceptionClass = "com.example.UserNotFoundException"
 			rpcErr.ExceptionMessage = "用户不存在"
 		}
-		writeGenericInvokeError(ctx, fmt.Errorf("wrapped: %w", rpcErr))
+		wrapped := fmt.Errorf("wrapped: %w", rpcErr)
+		if kind == "business_exception" {
+			wrapped = fmt.Errorf("%w: %w", bizerror.New(bizerror.InternalError, rpcErr.ExceptionMessage), rpcErr)
+		}
+		writeGenericInvokeError(ctx, wrapped)
 		require.Equal(t, http.StatusOK, recorder.Code)
 		var response map[string]any
 		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
@@ -67,18 +72,26 @@ func TestGenericInvokeValidationErrorType(t *testing.T) {
 	require.Equal(t, "args[0]", response["field"])
 }
 
-func TestGenericInvokeMalformedJSONHasErrorType(t *testing.T) {
-	router := gin.New()
-	router.POST("/invoke", ServiceGenericInvoke(nil))
-	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodPost, "/invoke", strings.NewReader(`{"args":`))
-	request.Header.Set("Content-Type", "application/json")
-	router.ServeHTTP(recorder, request)
-	var response map[string]any
-	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
-	require.Equal(t, "InvalidArgument", response["code"])
-	require.Equal(t, "validation_error", response["errorType"])
-	require.Equal(t, "request", response["field"])
+func TestGenericInvokeBindErrorPreservesEnvelope(t *testing.T) {
+	for _, tc := range []struct{ name, body, message string }{
+		{"syntax", `{"args":`, "unexpected EOF"},
+		{"field type", `{"timeoutMs":"slow"}`, "json: cannot unmarshal string into Go struct field ServiceGenericInvokeReq.timeoutMs of type int64"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router := gin.New()
+			router.POST("/invoke", ServiceGenericInvoke(nil))
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodPost, "/invoke", strings.NewReader(tc.body))
+			request.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(recorder, request)
+			require.Equal(t, http.StatusOK, recorder.Code)
+			var response map[string]any
+			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+			require.Equal(t, map[string]any{
+				"code": "InvalidArgument", "message": tc.message, "data": nil, "errorType": "validation_error",
+			}, response)
+		})
+	}
 }
 
 func TestGenericInvokeEmptyBusinessMessage(t *testing.T) {
@@ -91,5 +104,31 @@ func TestGenericInvokeEmptyBusinessMessage(t *testing.T) {
 		require.Equal(t, "generic invoke failed, please check server logs", response["message"])
 		require.Equal(t, "", response["exceptionMessage"])
 		require.Equal(t, "business_exception", response["errorType"])
+	}
+}
+
+func TestGenericInvokeIDLMessagePreserved(t *testing.T) {
+	for _, tc := range []struct{ message, kind string }{
+		{"reflection connection failed: unavailable endpoint", "rpc_error"},
+		{"IDL reflection failed: reflection unsupported", "rpc_error"},
+		{"IDL unary invocation failed: permission denied", "rpc_error"},
+		{"IDL invocation succeeded but its response cannot be encoded: invalid value", "serialization_error"},
+		{"IDL unary invocation failed: context deadline exceeded", "timeout"},
+		{"IDL reflection failed: context canceled", "canceled"},
+	} {
+		t.Run(tc.message, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			err := fmt.Errorf("%w: %w", bizerror.New(bizerror.InternalError, tc.message), &service.GenericInvokeRPCError{ErrorType: tc.kind, Cause: fmt.Errorf("private transport context")})
+			writeGenericInvokeError(ctx, err)
+			require.Equal(t, http.StatusOK, recorder.Code)
+			var response map[string]any
+			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+			require.Equal(t, "InternalError", response["code"])
+			require.Equal(t, tc.message, response["message"])
+			require.Equal(t, tc.kind, response["errorType"])
+			require.Nil(t, response["data"])
+			require.NotContains(t, recorder.Body.String(), "private transport context")
+		})
 	}
 }
