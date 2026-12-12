@@ -240,6 +240,7 @@ describe('AiChatDrawer', () => {
 
     await input.find('.send-message').trigger('click')
     await flushPromises()
+    expect(wrapper.emitted('request-accepted')).toBeUndefined()
     const originalUserMessage = wrapper.findComponent(MessageListStub).props('messages')[0]
     firstContext.page = 'services'
     firstContext.selection.version = 2
@@ -255,6 +256,9 @@ describe('AiChatDrawer', () => {
     expect(retryCall[2]).toEqual({ page: 'instances', selection: { version: 1 } })
     expect(retryCall[3]).toBe(firstCall[3])
     expect(collectContext).toHaveBeenCalledOnce()
+    expect(wrapper.emitted('request-accepted')).toEqual([
+      [{ page: 'instances', selection: { version: 1 } }]
+    ])
     const renderedMessages = wrapper.findComponent(MessageListStub).props('messages') as Array<{
       role: string
     }>

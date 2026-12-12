@@ -19,10 +19,11 @@
   <AiChatDrawer
     v-model:open="localOpen"
     :service="aiService"
-    :collect-context="consumeMatchContext"
+    :collect-context="collectMatchContext"
     :format-error="formatError"
     :labels="labels"
     :suggestions="suggestions"
+    @request-accepted="consumeAcceptedMatchContext"
     @session-changed="matchContext = {}"
   >
     <template #context>
@@ -128,10 +129,18 @@ const suggestions: ChatSuggestion[] = [
   }
 ]
 
-const consumeMatchContext = (): AIChatRequestContext => {
-  const selected = { ...matchContext.value }
-  matchContext.value = {}
-  return { matchContext: selected }
+const collectMatchContext = (): AIChatRequestContext => ({
+  matchContext: { ...matchContext.value }
+})
+const consumeAcceptedMatchContext = (context: unknown) => {
+  const accepted = (context as AIChatRequestContext | undefined)?.matchContext
+  if (!accepted) return
+  if (
+    accepted.projectRef === matchContext.value.projectRef &&
+    accepted.taskType === matchContext.value.taskType
+  ) {
+    matchContext.value = {}
+  }
 }
 
 watch(

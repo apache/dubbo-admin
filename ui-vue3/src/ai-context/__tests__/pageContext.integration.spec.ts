@@ -484,6 +484,44 @@ describe('AI explicit matching request integration', () => {
     wrapper.unmount()
   })
 
+  it('keeps a rejected one-shot selection until another request is accepted', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    mocks.sendChatMessage.mockRejectedValueOnce(new Error('network failed'))
+    const wrapper = mount(AgentDrawer, {
+      props: { agentDrawerOpen: true },
+      global: {
+        plugins: [createI18n({ legacy: false, locale: 'en', messages: { en: {} } })],
+        stubs: {
+          'a-drawer': { template: '<div><slot /></div>' }
+        }
+      }
+    })
+    await flushPromises()
+
+    const selected = { projectRef: 'project-a', taskType: 'diagnosis' }
+    const preview = wrapper.findComponent({ name: 'MemoryMatchSelector' })
+    const input = wrapper.findComponent({ name: 'ChatInput' })
+    const exposedInput = input.vm.$.exposed as {
+      inputMessage: { value: string }
+    }
+    await preview.vm.$emit('update:modelValue', selected)
+    exposedInput.inputMessage.value = 'review this rule'
+    await input.vm.$emit('sendMessage')
+    await flushPromises()
+
+    expect(preview.props('modelValue')).toEqual(selected)
+    expect(exposedInput.inputMessage.value).toBe('review this rule')
+
+    await input.vm.$emit('sendMessage')
+    await flushPromises()
+
+    expect(mocks.sendChatMessage.mock.calls[0][2]).toEqual({ matchContext: selected })
+    expect(mocks.sendChatMessage.mock.calls[1][2]).toEqual({ matchContext: selected })
+    expect(preview.props('modelValue')).toEqual({})
+    wrapper.unmount()
+    consoleError.mockRestore()
+  })
+
   it('parses the same SSE response with or without explicit matching', async () => {
     const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined)
     mocks.sendChatMessage.mockImplementation(async () => createMessageStream('streamed answer'))

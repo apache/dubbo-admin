@@ -26,7 +26,7 @@
   >
     <a-alert v-if="error" type="error" :message="error" show-icon class="mb-3" />
     <a-alert v-if="conflict" type="warning" :message="conflictMessage" class="mb-3">
-      <template v-if="conflictCode === 'MEMORY_VERSION_CONFLICT'" #action>
+      <template #action>
         <a-space>
           <a-button
             v-if="refreshState === 'failed'"
@@ -188,7 +188,9 @@ const conflictMessage = computed(() => {
 })
 const retryAllowed = computed(
   () =>
-    conflictCode.value === 'MEMORY_VERSION_CONFLICT' &&
+    ['MEMORY_VERSION_CONFLICT', 'MEMORY_DISABLED', 'MEMORY_NOT_FOUND'].includes(
+      conflictCode.value
+    ) &&
     props.settings.enabled &&
     props.refreshState === 'ready' &&
     props.record?.status !== 'source_unavailable'

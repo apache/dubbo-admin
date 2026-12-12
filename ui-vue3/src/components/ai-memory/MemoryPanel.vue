@@ -298,7 +298,7 @@ function edit(record?: ExplicitMemory) {
   editorRefreshState.value = 'idle'
   editorOpen.value = true
   mutationError.value = ''
-  if (editorDraft.value?.conflictCode === 'MEMORY_VERSION_CONFLICT') void refreshEditor()
+  if (editorDraft.value?.conflictCode) void refreshEditor()
 }
 function closeEditor(draft: MemoryEditorDraft) {
   const missing = editorRefreshState.value === 'missing'

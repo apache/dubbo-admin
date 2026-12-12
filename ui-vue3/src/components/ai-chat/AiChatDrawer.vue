@@ -183,6 +183,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   (event: 'update:open', value: boolean): void
   (event: 'session-changed'): void
+  (event: 'request-accepted', context: unknown): void
 }>()
 
 const resolvedLabels = computed<AIChatLabels>(() => ({
@@ -455,6 +456,7 @@ async function sendMessage(options: SendOptions = {}) {
       context,
       idempotencyKey
     )
+    emit('request-accepted', context)
     // Clear only after the request is accepted; rejected sends keep the draft.
     if (!isRetry && chatInputRef.value) {
       chatInputRef.value.inputMessage = ''
