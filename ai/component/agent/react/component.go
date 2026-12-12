@@ -19,12 +19,16 @@ package react
 
 import (
 	"fmt"
+	"strings"
 
 	"dubbo-admin-ai/component/hooks"
 	"dubbo-admin-ai/component/memory"
+	"dubbo-admin-ai/component/skill"
 	"dubbo-admin-ai/component/tools"
 	"dubbo-admin-ai/runtime"
 	conversationstore "dubbo-admin-ai/store"
+
+	"github.com/firebase/genkit/go/ai"
 )
 
 // AgentComponent is the runtime.Component wrapper around a ReActAgent: it holds
@@ -102,7 +106,28 @@ func (a *AgentComponent) Init(rt *runtime.Runtime) error {
 		// become visible to the already initialized Agent.
 		hookManager = component.GetManager()
 	}
-	reactAgent, err := NewReActAgentWithStore(rt.GetGenkitRegistry(), messageStore, &a.spec, toolTimeouts, hookManager, toolRefs)
+	// The skill component is optional. When it is present, its rules explain
+	// the mechanism to the agent; when it is absent, the agent simply has no
+	// skill tools. The rules name the skill tools, so they may only reach the
+	// act prompt when those tools are actually registered: otherwise the model
+	// calls nonexistent tools and burns iterations.
+	var skillRules string
+	if skillComp, skillErr := rt.GetComponent("skill"); skillErr == nil {
+		component, ok := skillComp.(*skill.Component)
+		if !ok {
+			return fmt.Errorf("invalid skill component type")
+		}
+		if rules := component.GetSkillRules(); rules != "" {
+			if missing := missingSkillTools(toolRefs); len(missing) > 0 {
+				rt.GetLogger().Warn("Skill component is enabled but its tools are not registered; omitting the skill rules from the act prompt",
+					"missing_tools", strings.Join(missing, ", "),
+					"hint", "the skill tools are internal tools; enable tools.spec.enable_internal_tools")
+			} else {
+				skillRules = rules
+			}
+		}
+	}
+	reactAgent, err := NewReActAgentWithStore(rt.GetGenkitRegistry(), messageStore, &a.spec, toolTimeouts, hookManager, toolRefs, skillRules)
 	if err != nil {
 		return fmt.Errorf("failed to create ReAct agent: %w", err)
 	}
@@ -115,6 +140,25 @@ func (a *AgentComponent) Init(rt *runtime.Runtime) error {
 		"max_iterations", a.spec.MaxIterations)
 
 	return nil
+}
+
+// missingSkillTools returns the skill-mechanism tools that are absent from
+// toolRefs. The static skill rules name all three, so they are only injected
+// when all three can be called.
+func missingSkillTools(toolRefs []ai.ToolRef) []string {
+	available := make(map[string]struct{}, len(toolRefs))
+	for _, ref := range toolRefs {
+		if ref != nil {
+			available[ref.Name()] = struct{}{}
+		}
+	}
+	var missing []string
+	for _, name := range skill.ToolNames() {
+		if _, ok := available[name]; !ok {
+			missing = append(missing, name)
+		}
+	}
+	return missing
 }
 
 // Start is a no-op: the agent has no background work to launch.

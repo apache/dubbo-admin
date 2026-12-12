@@ -267,6 +267,8 @@ func schemaFileForComponent(componentType string) (string, error) {
 		return "agent.schema.json", nil
 	case "hooks":
 		return "hooks.schema.json", nil
+	case "skill":
+		return "skill.schema.json", nil
 	default:
 		return "", fmt.Errorf("structural error: unsupported component type: %s", componentType)
 	}

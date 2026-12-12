@@ -8,4 +8,5 @@ components:
   tools: component/tools/tools.yaml
   hooks: component/hooks/hooks.yaml
   rag: component/rag/rag.yaml
+  skill: component/skill/skill.yaml
   agent: component/agent/agent.yaml

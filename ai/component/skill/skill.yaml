@@ -1,0 +1,67 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+
+# The skill component serves the reusable workflow knowledge of the deployment.
+# The catalog is assembled from the enterprise architecture manual, the skills
+# the deployment accumulated, the user-level skills, and the skills carried by
+# the binary, in that order of decreasing priority. A skill with the same name
+# in a higher-priority directory overrides the lower-priority one.
+type: skill
+spec:
+  enabled: true
+  builtin: true
+  # The customer's architecture manual, produced offline and mounted into the
+  # deployment. Earlier paths win over later ones.
+  enterprise_paths:
+    - /opt/dubbo-admin/ai/enterprise-skills
+  # Where the deployment accumulates its own skills. Earlier paths win over
+  # later ones.
+  customer_paths:
+    - /etc/dubbo-admin/ai/skills
+  # User-level skills. DUBBO_ADMIN_SKILLS_DIRS takes precedence over this list
+  # when it is set; it holds os.PathListSeparator separated paths. When neither
+  # is set, ~/.dubbo-admin/skills is scanned. A directory that does not exist is
+  # an empty source, not an error.
+  # user_paths:
+  #   - /home/ops/.dubbo-admin/skills
+  # Private IPv4 ranges the skills may mention, for example the service CIDR
+  # of the Kubernetes cluster. An address inside one of these ranges is not a
+  # sensitive-content finding. The allowlist applies to every source.
+  # allowed_private_cidrs:
+  #   - 10.96.0.0/12
+  # Skill names whose sensitive-content findings are accepted by the operator.
+  # A named skill is loaded and its findings are logged as warnings; parsing,
+  # the name/directory check and every reference check still apply, and the
+  # allowlist applies to every source. Runtime reads of an allowlisted skill's
+  # reference files are also served with a warning instead of being refused.
+  # validation_allowlist:
+  #   - legacy-architecture-manual
+  # A skill whose content fails validation is fatal for the built-in,
+  # enterprise and customer sources; a user-level skill that fails validation
+  # is logged at ERROR and skipped. A skill named in validation_allowlist is
+  # loaded with warnings instead.
+  #
+  # The skill tools are internal tools: the tools component must have
+  # enable_internal_tools: true for search_skills, load_skill and
+  # read_skill_file to be registered. Without them the agent omits the skill
+  # rules from the act prompt and logs a warning at startup.
+  # auto keeps the catalog in the prompt while it is small and switches to the
+  # retrieval tool once it grows.
+  catalog_mode: auto
+  inline_threshold: 20
+  search_top_k: 5

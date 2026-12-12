@@ -156,3 +156,69 @@ func onlySystemMessage(t *testing.T, messages []*ai.Message) string {
 	}
 	return messages[0].Text()
 }
+
+func TestBuildPromptsCarriesTheSkillRulesInTheActPhaseOnly(t *testing.T) {
+	const (
+		promptFile = "shared-policy.txt"
+		skillRules = "# Skill Mechanism\n\nCall `search_skills` before investigating."
+	)
+
+	promptDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(promptDir, promptFile), []byte("# Shared Policy"), 0o600); err != nil {
+		t.Fatalf("write shared policy: %v", err)
+	}
+
+	g := genkit.Init(context.Background())
+	spec := &AgentSpec{
+		PromptBasePath: promptDir,
+		PromptFile:     promptFile,
+		Temperature:    0,
+		MaxTokens:      512,
+	}
+	act, answer, err := (&ReActAgent{skillRules: skillRules}).buildPrompts(g, spec, "test/model", nil)
+	if err != nil {
+		t.Fatalf("buildPrompts() error: %v", err)
+	}
+
+	actOpts, err := act.Render(context.Background(), map[string]any{})
+	if err != nil {
+		t.Fatalf("render act prompt: %v", err)
+	}
+	answerOpts, err := answer.Render(context.Background(), map[string]any{})
+	if err != nil {
+		t.Fatalf("render answer prompt: %v", err)
+	}
+
+	actSystem := onlySystemMessage(t, actOpts.Messages)
+	answerSystem := onlySystemMessage(t, answerOpts.Messages)
+
+	if !strings.Contains(actSystem, skillRules) {
+		t.Errorf("the act system prompt does not carry the skill rules: %q", actSystem)
+	}
+	if strings.Contains(answerSystem, skillRules) {
+		t.Errorf("the answer system prompt carries the skill rules: %q", answerSystem)
+	}
+	if strings.Contains(answerSystem, "search_skills") {
+		t.Errorf("the answer system prompt mentions the retrieval tool: %q", answerSystem)
+	}
+}
+
+func TestBuildPromptsWithoutSkillRules(t *testing.T) {
+	promptDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(promptDir, "policy.txt"), []byte("# Shared Policy"), 0o600); err != nil {
+		t.Fatalf("write shared policy: %v", err)
+	}
+	g := genkit.Init(context.Background())
+	spec := &AgentSpec{PromptBasePath: promptDir, PromptFile: "policy.txt", Temperature: 0, MaxTokens: 512}
+	act, _, err := (&ReActAgent{}).buildPrompts(g, spec, "test/model", nil)
+	if err != nil {
+		t.Fatalf("buildPrompts() error: %v", err)
+	}
+	actOpts, err := act.Render(context.Background(), map[string]any{})
+	if err != nil {
+		t.Fatalf("render act prompt: %v", err)
+	}
+	if system := onlySystemMessage(t, actOpts.Messages); strings.Contains(system, "Skill Mechanism") {
+		t.Errorf("the act system prompt carries skill rules although none were configured: %q", system)
+	}
+}

@@ -124,7 +124,7 @@ This document defines required-field policy for configuration schemas.
 | `spec.prompt_base_path` | yes | Non-empty string. |
 | `spec.stages` | yes | Array with at least one stage. |
 | `spec.agent_type` | no | Default: `react` (current supported value). |
-| `spec.max_iterations` | no | Default: `10`, integer `>= 1`. |
+| `spec.max_iterations` | no | Default: `5`, integer `>= 1`. |
 | `spec.stage_channel_buffer_size` | no | Default: `5`, integer `>= 1`. |
 | `spec.mcp_host_name` | no | Default: `mcp_host`. |
 | `spec.stages[].name` | yes | Non-empty string. |
@@ -135,3 +135,20 @@ This document defines required-field policy for configuration schemas.
 | `spec.stages[].max_tokens` | no | Default: `4096`, integer `>= 1`. |
 | `spec.stages[].timeout` | no | Default: `30`, integer `>= 1`. |
 | `spec.stages[].enable_tools` | no | Default: `false`. |
+
+## Skill Component (`component/skill/skill.yaml`)
+
+| Field | Required | Notes |
+|---|---|---|
+| `type` | yes | Must be `skill`. |
+| `spec` | yes | Object. |
+| `spec.enabled` | no | Default: `true`; turns the whole skill mechanism off when `false`. |
+| `spec.builtin` | no | Default: `true`; serves the skills carried by the binary. |
+| `spec.enterprise_paths` | no | Default: `[]`; absolute paths of the customer architecture manual, earlier paths win over later ones. |
+| `spec.customer_paths` | no | Default: `[]`; absolute paths of the skills the deployment accumulated, earlier paths win over later ones. |
+| `spec.user_paths` | no | Default: `[]`; absolute paths of user-level skills, earlier paths win over later ones. `DUBBO_ADMIN_SKILLS_DIRS` (OS path-list separated) overrides this; when neither is set, `~/.dubbo-admin/skills` is scanned. Missing directories are empty sources. A user-level skill that fails validation is logged at ERROR and skipped. |
+| `spec.allowed_private_cidrs` | no | Default: `[]`; private IPv4 ranges (CIDR notation) that skills may mention without a sensitive-content finding, for example `10.96.0.0/12`. Applies to every source. |
+| `spec.validation_allowlist` | no | Default: `[]`; skill names whose sensitive-content findings are logged as warnings and loaded instead of failing initialization. Parsing, name/directory agreement and reference checks still apply; applies to every source. Runtime reads of the named skill's reference files are re-checked and served with a warning. |
+| `spec.catalog_mode` | no | Default: `auto`; supported values: `auto`, `inline`, `search`. |
+| `spec.inline_threshold` | no | Default: `20`, integer `>= 0`; the catalog size at which `auto` stops inlining. |
+| `spec.search_top_k` | no | Default: `5`, integer `>= 0`; the number of candidates the retrieval returns. |
