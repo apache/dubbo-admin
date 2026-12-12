@@ -1,12 +1,18 @@
-/* Licensed to the Apache Software Foundation (ASF) under one or more
- * contributor license agreements. See the NOTICE file distributed with this
- * work for additional information regarding copyright ownership.
- * The ASF licenses this file under the Apache License, Version 2.0
- * (the "License"); you may not use this file except in compliance with it.
- * You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
- * Unless required by law or agreed in writing, software is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.
- */
+// Licensed to the Apache Software Foundation (ASF) under one or more
+// contributor license agreements.  See the NOTICE file distributed with
+// this work for additional information regarding copyright ownership.
+// The ASF licenses this file to You under the Apache License, Version 2.0
+// (the "License"); you may not use this file except in compliance with
+// the License.  You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package engine
 
 import (
@@ -15,6 +21,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"time"
 
@@ -36,6 +43,62 @@ type MemoryProject struct {
 // ProjectCatalog is a server-owned MVP catalog. Membership is not resource or
 // tool authorization. An empty catalog rejects every nonempty project reference.
 type ProjectCatalog []MemoryProject
+
+type MemoryOptions struct {
+	Projects  []MemoryProjectOption `json:"projects"`
+	TaskTypes []string              `json:"task_types"`
+}
+
+type MemoryProjectOption struct {
+	ID string `json:"id"`
+}
+
+// MemoryOptionsProvider must apply the same ownership policy as validation.
+// Custom directory adapters opt in explicitly; validator internals are never exposed.
+type MemoryOptionsProvider interface {
+	MemoryOptions(context.Context, security.AccessContext) (MemoryOptions, error)
+}
+
+func (catalog ProjectCatalog) MemoryOptions(ctx context.Context, a security.AccessContext) (MemoryOptions, error) {
+	options := MemoryOptions{Projects: []MemoryProjectOption{}, TaskTypes: []string{"diagnosis", "configuration", "inspection"}}
+	if _, err := catalog.ValidateMatchContext(ctx, a, store.MatchContext{}); err != nil {
+		return options, err
+	}
+	seen := map[string]bool{}
+	for _, p := range catalog {
+		if p.ID == "" || seen[p.ID] {
+			continue
+		}
+		if _, err := catalog.ValidateMatchContext(ctx, a, store.MatchContext{ProjectRef: p.ID}); err == nil {
+			seen[p.ID] = true
+			options.Projects = append(options.Projects, MemoryProjectOption{ID: p.ID})
+		}
+	}
+	sort.Slice(options.Projects, func(i, j int) bool { return options.Projects[i].ID < options.Projects[j].ID })
+	return options, nil
+}
+
+func (h *AgentHandler) GetMemoryOptions(c *gin.Context) {
+	a, ok := h.memoryAccess(c)
+	if !ok {
+		return
+	}
+	v := h.matchValidator
+	if v == nil {
+		v = ProjectCatalog{}
+	}
+	provider, ok := v.(MemoryOptionsProvider)
+	if !ok {
+		c.JSON(http.StatusServiceUnavailable, NewAPIErrorResponse("MEMORY_OPTIONS_UNAVAILABLE", "Memory options unavailable"))
+		return
+	}
+	options, err := provider.MemoryOptions(c.Request.Context(), a)
+	if err != nil {
+		memoryError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, NewSuccessResponse(options))
+}
 
 func (catalog ProjectCatalog) ValidateMatchContext(ctx context.Context, a security.AccessContext, m store.MatchContext) (store.MatchContext, error) {
 	if err := ctx.Err(); err != nil {
@@ -77,7 +140,11 @@ func (h *AgentHandler) auditMemory(c *gin.Context, a security.AccessContext, eve
 }
 
 func strictJSON(c *gin.Context, value any) error {
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 32<<10)
+	return strictJSONWithLimit(c, value, 32<<10)
+}
+
+func strictJSONWithLimit(c *gin.Context, value any, limit int64) error {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 	d := json.NewDecoder(c.Request.Body)
 	d.DisallowUnknownFields()
 	if err := d.Decode(value); err != nil {

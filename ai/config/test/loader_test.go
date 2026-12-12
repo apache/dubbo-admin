@@ -114,6 +114,24 @@ func TestLoader_Component_Parse(t *testing.T) {
 	}
 }
 
+func TestLoader_RepositoryServerConfig(t *testing.T) {
+	root := repoRoot(t)
+	t.Setenv("SCHEMA_DIR", repoSchemaDir(t))
+	loader := config.NewLoader(filepath.Join(root, "config.yaml"))
+
+	cfg, err := loader.LoadComponent("component/server/server.yaml")
+	if err != nil {
+		t.Fatalf("load repository server config: %v", err)
+	}
+	component, err := server.ServerFactory(&cfg.Spec)
+	if err != nil {
+		t.Fatalf("create server from repository config: %v", err)
+	}
+	if err := component.Validate(); err != nil {
+		t.Fatalf("validate repository server config: %v", err)
+	}
+}
+
 func TestLoader_ConversationSummary(t *testing.T) {
 	for _, tc := range []struct {
 		name, settings string
@@ -147,24 +165,6 @@ func TestLoader_ConversationSummary(t *testing.T) {
 				t.Fatalf("summary config/defaults lost: %+v", spec.ConversationSummary)
 			}
 		})
-	}
-}
-
-func TestLoader_RepositoryServerConfig(t *testing.T) {
-	root := repoRoot(t)
-	t.Setenv("SCHEMA_DIR", repoSchemaDir(t))
-	loader := config.NewLoader(filepath.Join(root, "config.yaml"))
-
-	cfg, err := loader.LoadComponent("component/server/server.yaml")
-	if err != nil {
-		t.Fatalf("load repository server config: %v", err)
-	}
-	component, err := server.ServerFactory(&cfg.Spec)
-	if err != nil {
-		t.Fatalf("create server from repository config: %v", err)
-	}
-	if err := component.Validate(); err != nil {
-		t.Fatalf("validate repository server config: %v", err)
 	}
 }
 

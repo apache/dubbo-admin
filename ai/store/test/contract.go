@@ -495,6 +495,45 @@ func RunStoreContractTests(t *testing.T, newStore func() conversationstore.Backe
 		}
 	})
 
+	t.Run("final answer repair is idempotent", func(t *testing.T) {
+		ctx := context.Background()
+		s := withAccess(newStore())
+		session := &conversationstore.Session{ID: "answer-repair-session", CreatedAt: time.Now(), UpdatedAt: time.Now(), Status: conversationstore.SessionStatusActive}
+		if err := s.Create(ctx, session); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			key         string
+			answer      string
+			writeAnswer bool
+		}{
+			{key: "missing", answer: "repaired answer"},
+			{key: "present", answer: "existing answer", writeAnswer: true},
+		} {
+			prepared, err := s.BackendStore.PrepareInteraction(ctx, s.access, session.ID, tc.key, tc.key, time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			messages := []*ai.Message{ai.NewUserTextMessage("question")}
+			if tc.writeAnswer {
+				messages = append(messages, ai.NewModelTextMessage(tc.answer))
+			}
+			if err := s.BackendStore.AddHistoryToTurn(ctx, s.access, session.ID, prepared.TurnID, messages...); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.BackendStore.CompleteInteraction(conversationstore.WithFinalAnswerRepair(ctx), s.access, session.ID, prepared.InteractionID, prepared.TurnID, tc.answer); err != nil {
+				t.Fatal(err)
+			}
+		}
+		messages, err := s.AllMemory(ctx, session.ID)
+		if err != nil || len(messages) != 4 {
+			t.Fatalf("repaired history = %#v, %v", messages, err)
+		}
+		if messages[1].Text() != "repaired answer" || messages[3].Text() != "existing answer" {
+			t.Fatalf("repaired answers = %#v", messages)
+		}
+	})
+
 	for _, expired := range []bool{false, true} {
 		t.Run(fmt.Sprintf("interaction retry respects session lease expired=%t", expired), func(t *testing.T) {
 			ctx := context.Background()

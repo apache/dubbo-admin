@@ -45,7 +45,7 @@ func TestCleanupSessionDataReleasesTenantUsageOnce(t *testing.T) {
 	}
 	sqlDB.SetMaxOpenConns(1)
 	if err := db.AutoMigrate(
-		&ToolBatchModel{},
+		&ToolBatchModel{}, &HistoryEntryModel{}, &SummaryModel{},
 		&SessionModel{}, &TurnModel{}, &MessageModel{}, &InteractionModel{},
 		&DerivedArtifactModel{}, &CleanupJobModel{}, &OutboxEventModel{}, &TenantUsageModel{},
 		&HistoryEntryModel{}, &SummaryModel{},
@@ -107,7 +107,7 @@ func openCleanupTestDB(t *testing.T) *gorm.DB {
 	}
 	sqlDB.SetMaxOpenConns(1)
 	if err := db.AutoMigrate(
-		&ToolBatchModel{},
+		&ToolBatchModel{}, &HistoryEntryModel{}, &SummaryModel{},
 		&SessionModel{}, &TurnModel{}, &MessageModel{}, &InteractionModel{},
 		&DerivedArtifactModel{}, &CleanupJobModel{}, &OutboxEventModel{}, &TenantUsageModel{},
 		&SchemaMigrationModel{}, &HistoryEntryModel{}, &SummaryModel{},

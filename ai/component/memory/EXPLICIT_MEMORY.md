@@ -2,7 +2,8 @@
 
 Memory is a current-user fact store, distinct from the in-process conversation
 backend. There is no automatic extraction, shared/resource scope, semantic search,
-or UI in this PR. The memory panel and chat selectors belong to PR 4.
+or UI in PR 3. PR 4 adds the memory panel and chat selectors; see
+[user controls and acceptance](../../../docs/ai-issue-1539-pr4-user-controls.md).
 
 ## Configuration
 
@@ -66,6 +67,7 @@ and enabled true.
 | `DELETE /memories/:id` | Requires generation, state_version and record version |
 | `POST /memories/clear` | Requires generation and state_version; increments generation |
 | `GET /memory-settings` | Current generation, state_version and enabled |
+| `GET /memory-options` | Current-user project IDs and task types (PR 4) |
 | `PUT /memory-settings` | Requires generation, state_version and enabled |
 
 Example creation:
@@ -86,7 +88,7 @@ The server supplies tenant, owner, scope ID, canonical key, confirmation status
 and provenance. Unknown JSON fields and extra JSON documents are rejected by
 Memory mutation endpoints and within Chat's `matchContext`; unknown top-level Chat
 fields remain compatible with legacy clients. Memory mutation request bodies are
-capped at 32 KiB. Secret findings, obvious
+capped at 32 KiB, while Chat requests have a separate 8 MiB limit. Secret findings, obvious
 policy override syntax, invalid types/scopes/keys and overlong values are rejected.
 This lexical validation is not a general prompt-injection detector: content stays
 untrusted data, never system policy or tool authorization.
@@ -181,7 +183,8 @@ Provider dispatch. Active-turn tool batches also carry their own dependencies;
 invalid batches are removed from temporary history views without rewriting the
 canonical ledger, while independent batches remain eligible for selection. The
 compiler merges selected batch dependencies into the final provenance check and
-revalidates just before dispatch, with one bounded reselection when state changes. Repeated invalidation fails explicitly. No database
+revalidates just before dispatch, with one bounded reselection when state changes.
+Repeated invalidation fails explicitly. No database
 transaction is held across Provider IO; already sent input cannot be recalled.
 Answers finishing after a mutation keep their original dependencies.
 

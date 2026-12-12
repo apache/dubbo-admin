@@ -897,12 +897,29 @@ func (m *MemoryStore) CompleteInteraction(ctx context.Context, access security.A
 	if !ok {
 		return conversationstore.ErrTurnNotFound
 	}
+	messages := active.messages()
+	repair := conversationstore.FinalAnswerRepairRequested(ctx) && result != "" &&
+		(len(messages) == 0 || messages[len(messages)-1].Role != ai.RoleModel || messages[len(messages)-1].Text() != result)
+	var repairEvents int
+	var repairBytes int64
+	if repair {
+		var err error
+		repairEvents, repairBytes, err = messageBatchUsage([]*ai.Message{ai.NewModelTextMessage(result)})
+		if err != nil {
+			return err
+		}
+	}
 	resultBytes := int64(len([]byte(result)))
-	if m.entityCountLocked()+1 > m.quota.MaxInMemoryEntities {
+	if m.entityCountLocked()+1+repairEvents > m.quota.MaxInMemoryEntities {
 		return conversationstore.ErrResourceExhausted
 	}
-	if m.sessionBytesLocked(sessionID)+resultBytes > m.quota.MaxSessionBytes || m.tenantBytesLocked(access.Subject.TenantID)+resultBytes > m.quota.MaxTenantBytes {
+	if m.sessionBytesLocked(sessionID)+resultBytes+repairBytes > m.quota.MaxSessionBytes || m.tenantBytesLocked(access.Subject.TenantID)+resultBytes+repairBytes > m.quota.MaxTenantBytes {
 		return conversationstore.ErrResourceExhausted
+	}
+	if repair {
+		if err := appendMessages(active, ai.NewModelTextMessage(result)); err != nil {
+			return err
+		}
 	}
 	now := time.Now()
 	active.status = conversationstore.InteractionStatusCompleted

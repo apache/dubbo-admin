@@ -18,7 +18,10 @@
 import { defineComponent, h, reactive, ref } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { message } from 'ant-design-vue'
 import AiChatDrawer from '../AiChatDrawer.vue'
+import { AIAPIError } from '@/api/service/aiMemory'
+import { chatErrorKey } from '../errors'
 import type { ChatService, ChatSuggestion } from '../types'
 
 const DrawerStub = defineComponent({
@@ -77,8 +80,9 @@ const createEmptyStream = () =>
     }
   })
 
-const createMessageStream = (content: string) => {
+const createMessageStream = (content: string, final?: Record<string, unknown>) => {
   const encoder = new TextEncoder()
+  const finalEvent = final ? `event: message_delta\ndata: ${JSON.stringify({ final })}\n\n` : ''
   return new ReadableStream<Uint8Array>({
     start(controller) {
       controller.enqueue(
@@ -86,7 +90,7 @@ const createMessageStream = (content: string) => {
           `event: message_start\ndata: {}\n\nevent: content_block_delta\ndata: ${JSON.stringify({
             index: 0,
             delta: { type: 'text_delta', text: content }
-          })}\n\nevent: message_stop\ndata: {}\n\n`
+          })}\n\n${finalEvent}event: message_stop\ndata: {}\n\n`
         )
       )
       controller.close()
@@ -132,6 +136,21 @@ describe('AiChatDrawer', () => {
   afterEach(() => {
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
+  })
+
+  it('maps chat transport errors independently from memory errors', () => {
+    expect(chatErrorKey(new AIAPIError('SESSION_BUSY', 409))).toBe('aiChat.errors.SESSION_BUSY')
+    expect(chatErrorKey(new AIAPIError('INTERACTION_IN_PROGRESS', 409))).toBe(
+      'aiChat.errors.INTERACTION_IN_PROGRESS'
+    )
+    expect(chatErrorKey(new AIAPIError('IDEMPOTENCY_CONFLICT', 409))).toBe(
+      'aiChat.errors.IDEMPOTENCY_CONFLICT'
+    )
+    expect(chatErrorKey(new AIAPIError('RESOURCE_EXHAUSTED', 429))).toBe(
+      'aiChat.errors.RESOURCE_EXHAUSTED'
+    )
+    expect(chatErrorKey(new AIAPIError('UNKNOWN', 500))).toBe('aiChat.errors.SERVER_ERROR')
+    expect(chatErrorKey(new Error('offline'))).toBeUndefined()
   })
 
   it('sends messages through the injected service with collected context', async () => {
@@ -221,6 +240,7 @@ describe('AiChatDrawer', () => {
 
     await input.find('.send-message').trigger('click')
     await flushPromises()
+    expect(wrapper.emitted('request-accepted')).toBeUndefined()
     const originalUserMessage = wrapper.findComponent(MessageListStub).props('messages')[0]
     firstContext.page = 'services'
     firstContext.selection.version = 2
@@ -236,7 +256,12 @@ describe('AiChatDrawer', () => {
     expect(retryCall[2]).toEqual({ page: 'instances', selection: { version: 1 } })
     expect(retryCall[3]).toBe(firstCall[3])
     expect(collectContext).toHaveBeenCalledOnce()
-    const renderedMessages = wrapper.findComponent(MessageListStub).props('messages') as Array<{ role: string }>
+    expect(wrapper.emitted('request-accepted')).toEqual([
+      [{ page: 'instances', selection: { version: 1 } }]
+    ])
+    const renderedMessages = wrapper.findComponent(MessageListStub).props('messages') as Array<{
+      role: string
+    }>
     expect(renderedMessages).toHaveLength(2)
     expect(renderedMessages[0]).toBe(originalUserMessage)
     expect(renderedMessages.map((item) => item.role)).toEqual(['user', 'assistant'])
@@ -350,6 +375,24 @@ describe('AiChatDrawer', () => {
     expect(vi.mocked(service.sendChatMessage).mock.calls[1][0]).toBe('first message')
   })
 
+  it('keeps the composer draft when the server rejects an oversized request', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const service: ChatService<unknown> = {
+      createSession: vi.fn().mockResolvedValue('session-1'),
+      sendChatMessage: vi.fn().mockRejectedValue(new AIAPIError('MESSAGE_TOO_LARGE', 413))
+    }
+    const wrapper = mountDrawer(service)
+    const input = wrapper.findComponent(ChatInputStub)
+    const exposed = input.vm.$.exposed as { inputMessage: { value: string } }
+
+    exposed.inputMessage.value = 'near-limit message'
+    await input.find('.send-message').trigger('click')
+    await flushPromises()
+
+    expect(exposed.inputMessage.value).toBe('near-limit message')
+    expect(service.sendChatMessage).toHaveBeenCalledOnce()
+  })
+
   it('drops the trailing error bubble when retrying a failed session creation', async () => {
     const service: ChatService<unknown> = {
       createSession: vi
@@ -366,17 +409,19 @@ describe('AiChatDrawer', () => {
     await input.find('.send-message').trigger('click')
     await flushPromises()
 
-    const afterFailure = wrapper
-      .findComponent(MessageListStub)
-      .props('messages') as Array<{ role: string; type?: string }>
+    const afterFailure = wrapper.findComponent(MessageListStub).props('messages') as Array<{
+      role: string
+      type?: string
+    }>
     expect(afterFailure.map((item) => item.type)).toEqual(['error'])
 
     await wrapper.find('.retry-message').trigger('click')
     await flushPromises()
 
-    const afterRetry = wrapper
-      .findComponent(MessageListStub)
-      .props('messages') as Array<{ role: string; type?: string }>
+    const afterRetry = wrapper.findComponent(MessageListStub).props('messages') as Array<{
+      role: string
+      type?: string
+    }>
     expect(afterRetry.map((item) => item.role)).toEqual(['user', 'assistant'])
     expect(afterRetry.some((item) => item.type === 'error')).toBe(false)
   })
@@ -435,6 +480,48 @@ describe('AiChatDrawer', () => {
     await flushPromises()
 
     // The stale key/message must not be replayed into the new Session.
+    expect(service.sendChatMessage).toHaveBeenCalledTimes(1)
+  })
+
+  it('allows another new chat after session creation fails', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const service: ChatService<unknown> = {
+      createSession: vi
+        .fn()
+        .mockRejectedValueOnce(new Error('session failed'))
+        .mockResolvedValue('session-2'),
+      sendChatMessage: vi.fn().mockResolvedValue(createEmptyStream())
+    }
+    const wrapper = mountDrawer(service)
+    const input = wrapper.findComponent(ChatInputStub)
+
+    await input.find('.new-chat').trigger('click')
+    await flushPromises()
+    await input.find('.new-chat').trigger('click')
+    await flushPromises()
+
+    expect(service.createSession).toHaveBeenCalledTimes(2)
+  })
+
+  it('shows a persistence warning without hiding the generated answer', async () => {
+    const warning = vi.spyOn(message, 'warning').mockImplementation(() => undefined as never)
+    const service: ChatService<unknown> = {
+      createSession: vi.fn().mockResolvedValue('session-1'),
+      sendChatMessage: vi.fn().mockResolvedValue(
+        createMessageStream('answer remains visible', {
+          degraded: true,
+          degradation_reason: 'PERSISTENCE_UNAVAILABLE'
+        })
+      )
+    }
+    const wrapper = mountDrawer(service)
+    const input = wrapper.findComponent(ChatInputStub)
+    const exposed = input.vm.$.exposed as { inputMessage: { value: string } }
+    exposed.inputMessage.value = 'question'
+    await input.find('.send-message').trigger('click')
+    await flushPromises()
+
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining('storage error'))
     expect(service.sendChatMessage).toHaveBeenCalledTimes(1)
   })
 })
