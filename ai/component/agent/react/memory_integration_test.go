@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"dubbo-admin-ai/component/models"
 	toolengine "dubbo-admin-ai/component/tools/engine"
 	"dubbo-admin-ai/schema"
 	"dubbo-admin-ai/security"
@@ -63,7 +64,7 @@ func TestMemoryProviderRequestsAndTransitiveHistoryInvalidation(t *testing.T) {
 				t.Fatal(err)
 			}
 			spec.ExplicitMemory.Enabled = true
-			ra, err := NewReActAgentWithStore(g, backend, spec, newToolTimeoutResolver(5, nil), nil, nil)
+			ra, err := NewReActAgentWithStore(g, backend, spec, newToolTimeoutResolver(5, nil), nil, nil, models.ResolvedCompat{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -340,7 +341,7 @@ func TestLegacyHistoryToolAvailabilityFollowsMemoryMode(t *testing.T) {
 				spec.ContextCompilerMode = "minimal"
 			}
 			legacy := genkit.DefineTool(g, toolengine.GetAllMemoryTool, "Legacy history", func(ctx *ai.ToolContext, input struct{}) (string, error) { return "[]", nil })
-			ra, err := NewReActAgentWithStore(g, backend, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{legacy})
+			ra, err := NewReActAgentWithStore(g, backend, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{legacy}, models.ResolvedCompat{})
 			if err != nil {
 				t.Fatal(err)
 			}

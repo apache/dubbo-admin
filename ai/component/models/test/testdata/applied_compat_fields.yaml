@@ -1,0 +1,23 @@
+# Valid on purpose: "preserve_thinking" and "enable_thinking" are compat keys
+# that the request path now honours. The schema rejects a key that is not
+# declared, so this file guards the schema and the Go struct staying in step.
+type: models
+spec:
+  default_model: "test/model"
+  default_embedding: "test/embedding"
+  providers:
+    test:
+      base_url: "https://example.invalid/v1"
+      compat:
+        thinking_format: "qwen-chat-template"
+        preserve_thinking: false
+        enable_thinking: "when_requested"
+      models:
+        - name: "model"
+          key: "model"
+          type: "chat"
+      embedders:
+        - name: "embedding"
+          key: "embedding"
+          type: "text"
+          dimensions: 1024

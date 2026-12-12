@@ -24,8 +24,11 @@ import (
 	"strings"
 	"testing"
 
+	"dubbo-admin-ai/component/models"
+
 	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/genkit"
+	"github.com/openai/openai-go"
 )
 
 func TestBuildPromptsSeparatesPhasePolicies(t *testing.T) {
@@ -155,4 +158,64 @@ func onlySystemMessage(t *testing.T, messages []*ai.Message) string {
 		t.Fatalf("rendered message role = %q, want %q", messages[0].Role, ai.RoleSystem)
 	}
 	return messages[0].Text()
+}
+
+// The sampling parameters are dropped only for the formats that reject them
+// next to a reasoning effort.
+//
+// The Qwen family accepts both — Qwen3 even recommends values for them — so
+// dropping them there would silently discard a setting the operator chose.
+func TestBuildPromptKeepsSamplingParamsForFormatsThatAcceptThem(t *testing.T) {
+	const (
+		promptFile   = "shared-policy.txt"
+		sharedPolicy = "# Shared Policy\n"
+	)
+
+	promptDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(promptDir, promptFile), []byte(sharedPolicy), 0o600); err != nil {
+		t.Fatalf("write shared policy: %v", err)
+	}
+
+	g := genkit.Init(context.Background())
+	spec := &AgentSpec{
+		PromptBasePath:  promptDir,
+		PromptFile:      promptFile,
+		Temperature:     0.7,
+		TopP:            0.9,
+		ReasoningEffort: "high",
+		MaxTokens:       512,
+	}
+
+	tests := []struct {
+		name        string
+		format      models.ThinkingFormat
+		wantDropped bool
+	}{
+		{name: "the openai format drops them", format: models.ThinkingFormatOpenAI, wantDropped: true},
+		{name: "the openrouter format drops them", format: models.ThinkingFormatOpenRouter, wantDropped: true},
+		{name: "the qwen format keeps them", format: models.ThinkingFormatQwen, wantDropped: false},
+		{name: "the chat template format keeps them", format: models.ThinkingFormatChatTemplate, wantDropped: false},
+		{name: "the deepseek format keeps them", format: models.ThinkingFormatDeepSeek, wantDropped: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			compat := models.ResolveCompat(&models.Compat{ThinkingFormat: tc.format}, nil)
+			prompt := buildPrompt(g, "react_act_"+string(tc.format), "system", spec, "test/model", nil, compat)
+
+			opts, err := prompt.Render(context.Background(), map[string]any{})
+			if err != nil {
+				t.Fatalf("render prompt: %v", err)
+			}
+			cfg, ok := opts.Config.(*openai.ChatCompletionNewParams)
+			if !ok {
+				t.Fatalf("prompt config = %T, want *openai.ChatCompletionNewParams", opts.Config)
+			}
+			dropped := !cfg.Temperature.Valid() || !cfg.TopP.Valid()
+			if dropped != tc.wantDropped {
+				t.Errorf("sampling parameters dropped = %v, want %v (temperature valid=%v, top_p valid=%v)",
+					dropped, tc.wantDropped, cfg.Temperature.Valid(), cfg.TopP.Valid())
+			}
+		})
+	}
 }

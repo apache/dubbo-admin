@@ -98,7 +98,7 @@ func (ra *ReActAgent) generateSummary(ctx context.Context, r summary.GenerateReq
 	// adapter's representation of an omitted usage object) is not persisted as
 	// provider-reported zero usage.
 	ctx = providerusage.WithObservation(ctx)
-	response, err := (compiledPrompt{registry: ra.registry, request: compiled}).Execute(ctx)
+	response, err := (compiledPrompt{registry: ra.registry, request: compiled, compat: ra.compat, reasoningEffort: ra.reasoningEffort}).Execute(ctx)
 	if err != nil {
 		return "", err
 	}
