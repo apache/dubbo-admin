@@ -22,10 +22,16 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	dubbocommon "dubbo.apache.org/dubbo-go/v3/common"
 	dubboconstant "dubbo.apache.org/dubbo-go/v3/common/constant"
+	"dubbo.apache.org/dubbo-go/v3/common/extension"
+	protocolbase "dubbo.apache.org/dubbo-go/v3/protocol/base"
+	protocolresult "dubbo.apache.org/dubbo-go/v3/protocol/result"
 
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
@@ -36,6 +42,416 @@ import (
 	"github.com/apache/dubbo-admin/pkg/core/store"
 	memoryst "github.com/apache/dubbo-admin/pkg/store/memory"
 )
+
+func TestResolveGenericInvokeTimeout(t *testing.T) {
+	invocation := genericInvocation{Timeout: 5 * time.Second}
+
+	t.Run("uses remaining deadline", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		deadline, _ := ctx.Deadline()
+		before := ceilTimeoutToMillisecond(time.Until(deadline))
+		got, err := resolveGenericInvokeTimeout(ctx, invocation)
+		if err != nil || got <= 0 || got < time.Until(deadline) || got > before || got%time.Millisecond != 0 {
+			t.Fatalf("expected remaining millisecond-aligned context timeout, got %v, %v", got, err)
+		}
+	})
+
+	t.Run("rejects expired deadline", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		_, err := resolveGenericInvokeTimeout(ctx, invocation)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected deadline exceeded, got %v", err)
+		}
+	})
+
+	t.Run("rejects canceled context before deadline", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cancel()
+		_, err := resolveGenericInvokeTimeout(ctx, invocation)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context canceled, got %v", err)
+		}
+	})
+
+	t.Run("uses shorter invocation timeout than context deadline", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		got, err := resolveGenericInvokeTimeout(ctx, genericInvocation{Timeout: 2 * time.Second})
+		if err != nil || got != 2*time.Second {
+			t.Fatalf("expected shorter invocation timeout 2s, got %v, %v", got, err)
+		}
+	})
+
+	t.Run("rounds sub-millisecond timeout up to 1ms", func(t *testing.T) {
+		got, err := resolveGenericInvokeTimeout(context.Background(), genericInvocation{Timeout: 500 * time.Microsecond})
+		if err != nil || got != time.Millisecond {
+			t.Fatalf("expected 1ms, got %v, %v", got, err)
+		}
+	})
+
+	t.Run("handles nil context", func(t *testing.T) {
+		got, err := resolveGenericInvokeTimeout(nil, invocation)
+		if err != nil || got != invocation.Timeout {
+			t.Fatalf("expected invocation timeout %v, got %v, %v", invocation.Timeout, got, err)
+		}
+	})
+
+	t.Run("uses request timeout without deadline", func(t *testing.T) {
+		got, err := resolveGenericInvokeTimeout(context.Background(), invocation)
+		if err != nil || got != invocation.Timeout {
+			t.Fatalf("expected request timeout %v, got %v, %v", invocation.Timeout, got, err)
+		}
+	})
+}
+
+type genericInvokeRecordingInvoker struct {
+	protocolbase.BaseInvoker
+	recorder *genericInvokeReferenceRecorder
+}
+
+func (inv *genericInvokeRecordingInvoker) Invoke(_ context.Context, ivc protocolbase.Invocation) protocolresult.Result {
+	inv.recorder.invoked.Add(1)
+	copied := make(map[string]any, len(ivc.Attachments()))
+	for k, v := range ivc.Attachments() {
+		copied[k] = v
+	}
+	inv.recorder.mu.Lock()
+	inv.recorder.invAttachments = copied
+	inv.recorder.mu.Unlock()
+	return &protocolresult.RPCResult{}
+}
+
+func (inv *genericInvokeRecordingInvoker) Destroy() {
+	inv.BaseInvoker.Destroy()
+	inv.recorder.destroyed.Add(1)
+	inv.recorder.mu.Lock()
+	ch := inv.recorder.destroyCh
+	inv.recorder.destroyCh = nil
+	inv.recorder.mu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
+}
+
+type genericInvokeReferenceRecorder struct {
+	protocolbase.BaseProtocol
+	mu             sync.Mutex
+	url            *dubbocommon.URL
+	invAttachments map[string]any
+	referHook      func(*dubbocommon.URL)
+	destroyCh      chan struct{}
+	invoked        atomic.Int32
+	destroyed      atomic.Int32
+}
+
+func (p *genericInvokeReferenceRecorder) Refer(url *dubbocommon.URL) protocolbase.Invoker {
+	p.mu.Lock()
+	p.url = url
+	hook := p.referHook
+	p.mu.Unlock()
+	if hook != nil {
+		hook(url)
+	}
+	return &genericInvokeRecordingInvoker{
+		BaseInvoker: *protocolbase.NewBaseInvoker(url),
+		recorder:    p,
+	}
+}
+
+func (p *genericInvokeReferenceRecorder) recordedURL() *dubbocommon.URL {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.url
+}
+
+func (p *genericInvokeReferenceRecorder) recordedAttachments() map[string]any {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.invAttachments
+}
+
+func TestInvokeGenericServiceRPCReferenceTimeout(t *testing.T) {
+	originalDubbo := extension.GetProtocol(dubboconstant.DubboProtocol)
+	originalTriple := extension.GetProtocol(dubboconstant.TriProtocol)
+	t.Cleanup(func() {
+		extension.SetProtocol(dubboconstant.DubboProtocol, func() protocolbase.Protocol { return originalDubbo })
+		extension.SetProtocol(dubboconstant.TriProtocol, func() protocolbase.Protocol { return originalTriple })
+	})
+
+	for _, timeout := range []time.Duration{100 * time.Millisecond, 5 * time.Second} {
+		t.Run("dubbo/"+timeout.String(), func(t *testing.T) {
+			recorder := &genericInvokeReferenceRecorder{}
+			extension.SetProtocol(dubboconstant.DubboProtocol, func() protocolbase.Protocol { return recorder })
+
+			_, err := invokeGenericServiceRPC(context.Background(), genericInvocation{
+				URL:           "dubbo://127.0.0.1:20880",
+				Protocol:      dubboconstant.DubboProtocol,
+				Serialization: dubboconstant.Hessian2Serialization,
+				ServiceName:   "example.Calculator",
+				MethodName:    "delay",
+				Timeout:       timeout,
+			})
+			if err != nil {
+				t.Fatalf("invoke generic service: %v", err)
+			}
+			url := recorder.recordedURL()
+			if url == nil {
+				t.Fatal("expected a Dubbo reference URL")
+			}
+			if got := url.GetParam(dubboconstant.TimeoutKey, ""); got != timeout.String() {
+				t.Fatalf("expected reference timeout %v, got %q", timeout, got)
+			}
+			if got := url.GetParam(dubboconstant.ClusterKey, ""); got != dubboconstant.ClusterKeyFailfast {
+				t.Fatalf("expected failfast cluster, got %q", got)
+			}
+		})
+	}
+
+	t.Run("dubbo/context-deadline", func(t *testing.T) {
+		recorder := &genericInvokeReferenceRecorder{}
+		extension.SetProtocol(dubboconstant.DubboProtocol, func() protocolbase.Protocol { return recorder })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		_, err := invokeGenericServiceRPC(ctx, genericInvocation{
+			URL:           "dubbo://127.0.0.1:20880",
+			Protocol:      dubboconstant.DubboProtocol,
+			Serialization: dubboconstant.Hessian2Serialization,
+			ServiceName:   "example.Calculator",
+			MethodName:    "delay",
+			Timeout:       5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("invoke generic service: %v", err)
+		}
+		url := recorder.recordedURL()
+		if url == nil {
+			t.Fatal("expected a Dubbo reference URL")
+		}
+		rawTimeout := url.GetParam(dubboconstant.TimeoutKey, "")
+		parsed, err := time.ParseDuration(rawTimeout)
+		if err != nil || parsed <= 0 || parsed > 200*time.Millisecond || parsed%time.Millisecond != 0 {
+			t.Fatalf("expected millisecond-aligned timeout in (0, 200ms], got %q (%v)", rawTimeout, err)
+		}
+	})
+
+	t.Run("dubbo/expired-context-skips-refer", func(t *testing.T) {
+		recorder := &genericInvokeReferenceRecorder{}
+		extension.SetProtocol(dubboconstant.DubboProtocol, func() protocolbase.Protocol { return recorder })
+
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		_, err := invokeGenericServiceRPC(ctx, genericInvocation{
+			URL:           "dubbo://127.0.0.1:20880",
+			Protocol:      dubboconstant.DubboProtocol,
+			Serialization: dubboconstant.Hessian2Serialization,
+			ServiceName:   "example.Calculator",
+			MethodName:    "delay",
+			Timeout:       5 * time.Second,
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected deadline exceeded, got %v", err)
+		}
+		if recorder.recordedURL() != nil {
+			t.Fatalf("expected Refer not to be called for expired context, got %v", recorder.recordedURL())
+		}
+	})
+
+	t.Run("dubbo/slow-refer-aborts-at-deadline", func(t *testing.T) {
+		releaseCh := make(chan struct{})
+		doneCh := make(chan struct{})
+		destroyCh := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() {
+			releaseOnce.Do(func() { close(releaseCh) })
+		}
+		recorder := &genericInvokeReferenceRecorder{
+			destroyCh: destroyCh,
+			referHook: func(*dubbocommon.URL) {
+				defer close(doneCh)
+				<-releaseCh
+			},
+		}
+		t.Cleanup(func() {
+			release()
+			<-doneCh
+		})
+		extension.SetProtocol(dubboconstant.DubboProtocol, func() protocolbase.Protocol { return recorder })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancel()
+		startedAt := time.Now()
+		_, err := invokeGenericServiceRPC(ctx, genericInvocation{
+			URL:           "dubbo://127.0.0.1:20880",
+			Protocol:      dubboconstant.DubboProtocol,
+			Serialization: dubboconstant.Hessian2Serialization,
+			ServiceName:   "example.Calculator",
+			MethodName:    "delay",
+			Timeout:       5 * time.Second,
+		})
+		elapsed := time.Since(startedAt)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected deadline exceeded during slow Refer, got %v", err)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("expected slow Refer to abort near 80ms deadline, took %v", elapsed)
+		}
+		if recorder.invoked.Load() != 0 {
+			t.Fatalf("expected Invoke not to run after Refer deadline, got %d calls", recorder.invoked.Load())
+		}
+
+		// Unblock the background Refer and confirm the abandoned invoker is destroyed.
+		release()
+		select {
+		case <-destroyCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected abandoned generic service invoker to be destroyed after timeout")
+		}
+		if got := recorder.destroyed.Load(); got != 1 {
+			t.Fatalf("expected abandoned invoker Destroy count 1, got %d", got)
+		}
+	})
+
+	t.Run("dubbo/recomputes-remaining-budget-after-refer", func(t *testing.T) {
+		recorder := &genericInvokeReferenceRecorder{
+			referHook: func(*dubbocommon.URL) {
+				time.Sleep(160 * time.Millisecond)
+			},
+		}
+		extension.SetProtocol(dubboconstant.DubboProtocol, func() protocolbase.Protocol { return recorder })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+		defer cancel()
+		_, err := invokeGenericServiceRPC(ctx, genericInvocation{
+			URL:           "dubbo://127.0.0.1:20880",
+			Protocol:      dubboconstant.DubboProtocol,
+			Serialization: dubboconstant.Hessian2Serialization,
+			ServiceName:   "example.Calculator",
+			MethodName:    "delay",
+			Timeout:       5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("invoke generic service: %v", err)
+		}
+		if recorder.invoked.Load() != 1 {
+			t.Fatalf("expected 1 Invoke call, got %d", recorder.invoked.Load())
+		}
+		attachments := recorder.recordedAttachments()
+		rawTimeout, ok := attachments[dubboconstant.TimeoutKey].(string)
+		if !ok {
+			t.Fatalf("expected string timeout attachment, got %#v", attachments[dubboconstant.TimeoutKey])
+		}
+		parsed, err := time.ParseDuration(rawTimeout)
+		if err != nil || parsed <= 0 || parsed > 230*time.Millisecond {
+			t.Fatalf("expected remaining timeout <= 230ms after 160ms Refer, got %q (%v)", rawTimeout, err)
+		}
+	})
+
+	t.Run("dubbo/rejects-canceled-after-refer", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		destroyCh := make(chan struct{})
+		recorder := &genericInvokeReferenceRecorder{
+			destroyCh: destroyCh,
+			referHook: func(*dubbocommon.URL) {
+				cancel()
+			},
+		}
+		extension.SetProtocol(dubboconstant.DubboProtocol, func() protocolbase.Protocol { return recorder })
+
+		_, err := invokeGenericServiceRPC(ctx, genericInvocation{
+			URL:           "dubbo://127.0.0.1:20880",
+			Protocol:      dubboconstant.DubboProtocol,
+			Serialization: dubboconstant.Hessian2Serialization,
+			ServiceName:   "example.Calculator",
+			MethodName:    "delay",
+			Timeout:       5 * time.Second,
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context canceled after Refer, got %v", err)
+		}
+		if recorder.invoked.Load() != 0 {
+			t.Fatalf("expected Invoke not to run after cancellation, got %d calls", recorder.invoked.Load())
+		}
+		select {
+		case <-destroyCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected canceled generic service invoker to be destroyed")
+		}
+		if got := recorder.destroyed.Load(); got != 1 {
+			t.Fatalf("expected canceled invoker Destroy count 1, got %d", got)
+		}
+	})
+
+	t.Run("dubbo/overrides-user-timeout-attachment", func(t *testing.T) {
+		recorder := &genericInvokeReferenceRecorder{}
+		extension.SetProtocol(dubboconstant.DubboProtocol, func() protocolbase.Protocol { return recorder })
+
+		originalAttachments := map[string]any{
+			"timeout": "5s",
+			"Timeout": "6s",
+			"traceId": "keep-me",
+		}
+		ctx := context.WithValue(context.Background(), dubboconstant.AttachmentKey, originalAttachments)
+		_, err := invokeGenericServiceRPC(ctx, genericInvocation{
+			URL:           "dubbo://127.0.0.1:20880",
+			Protocol:      dubboconstant.DubboProtocol,
+			Serialization: dubboconstant.Hessian2Serialization,
+			ServiceName:   "example.Calculator",
+			MethodName:    "delay",
+			Timeout:       120 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("invoke generic service: %v", err)
+		}
+		attachments := recorder.recordedAttachments()
+		rawTimeout, ok := attachments[dubboconstant.TimeoutKey].(string)
+		if !ok {
+			t.Fatalf("expected string timeout attachment, got %#v", attachments[dubboconstant.TimeoutKey])
+		}
+		parsed, err := time.ParseDuration(rawTimeout)
+		if err != nil || parsed <= 0 || parsed > 120*time.Millisecond {
+			t.Fatalf("expected overridden timeout in (0, 120ms], got %q (%v)", rawTimeout, err)
+		}
+		if _, exists := attachments["Timeout"]; exists {
+			t.Fatalf("expected case-variant Timeout attachment to be stripped, got %#v", attachments)
+		}
+		if got := attachments["traceId"]; got != "keep-me" {
+			t.Fatalf("expected non-timeout attachment traceId=keep-me, got %#v", got)
+		}
+		if got := originalAttachments["timeout"]; got != "5s" {
+			t.Fatalf("expected caller attachments map not to be mutated, got %#v", got)
+		}
+	})
+
+	t.Run("triple/150ms", func(t *testing.T) {
+		recorder := &genericInvokeReferenceRecorder{}
+		extension.SetProtocol(dubboconstant.TriProtocol, func() protocolbase.Protocol { return recorder })
+
+		_, err := invokeGenericServiceRPC(context.Background(), genericInvocation{
+			URL:           "tri://127.0.0.1:50051",
+			Protocol:      dubboconstant.TriProtocol,
+			Serialization: dubboconstant.Hessian2Serialization,
+			ServiceName:   "example.Calculator",
+			MethodName:    "delay",
+			Timeout:       150 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("invoke generic service: %v", err)
+		}
+		url := recorder.recordedURL()
+		if url == nil {
+			t.Fatal("expected a Triple reference URL")
+		}
+		if got := url.GetParam(dubboconstant.TimeoutKey, ""); got != (150 * time.Millisecond).String() {
+			t.Fatalf("expected reference timeout 150ms, got %q", got)
+		}
+		if got := url.GetParam(dubboconstant.ClusterKey, ""); got != dubboconstant.ClusterKeyFailfast {
+			t.Fatalf("expected failfast cluster, got %q", got)
+		}
+	})
+}
 
 func TestInvokeServiceGenericInvalidArgsNoRPC(t *testing.T) {
 	stores := make(map[coremodel.ResourceKind]store.ResourceStore)
@@ -123,6 +539,7 @@ func TestInvokeServiceGenericInvalidArgsNoRPC(t *testing.T) {
 	var hasDeadline bool
 	var remaining time.Duration
 	var receivedTraceID any
+	var receivedAttachments map[string]any
 	var capturedInvocation genericInvocation
 
 	invokeGenericServiceRPC = func(
@@ -143,6 +560,7 @@ func TestInvokeServiceGenericInvalidArgsNoRPC(t *testing.T) {
 
 		if ok {
 			receivedTraceID = attachments["traceId"]
+			receivedAttachments = attachments
 		}
 		return int32(30), nil
 	}
@@ -210,6 +628,8 @@ func TestInvokeServiceGenericInvalidArgsNoRPC(t *testing.T) {
 	req.TimeoutMs = 0
 	req.Attachments = map[string]string{
 		"traceId": "abc",
+		"timeout": "5s",
+		"Timeout": "6s",
 	}
 	if err := req.Validate(); err != nil {
 		t.Fatal(err)
@@ -246,11 +666,20 @@ func TestInvokeServiceGenericInvalidArgsNoRPC(t *testing.T) {
 			remaining,
 		)
 	}
+	if capturedInvocation.Timeout != expectedTimeout {
+		t.Fatalf("expected invocation timeout %v, got %v", expectedTimeout, capturedInvocation.Timeout)
+	}
 	if receivedTraceID != "abc" {
 		t.Fatalf(
 			"expected traceId abc, got %v",
 			receivedTraceID,
 		)
+	}
+	if _, exists := receivedAttachments[dubboconstant.TimeoutKey]; exists {
+		t.Fatalf("expected timeout attachment to be stripped, got %#v", receivedAttachments)
+	}
+	if _, exists := receivedAttachments["Timeout"]; exists {
+		t.Fatalf("expected Timeout attachment to be stripped, got %#v", receivedAttachments)
 	}
 	if capturedInvocation.MethodName != "add" {
 		t.Fatalf(
