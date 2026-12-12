@@ -22,6 +22,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
 	"github.com/apache/dubbo-admin/pkg/console/model"
 	"github.com/apache/dubbo-admin/pkg/console/service"
@@ -127,7 +128,10 @@ func ServiceGenericInvoke(ctx consolectx.Context) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		req := model.ServiceGenericInvokeReq{}
 		if err := c.ShouldBindJSON(&req); err != nil {
-			util.HandleArgumentError(c, err)
+			c.JSON(http.StatusOK, struct {
+				*model.CommonResp
+				ErrorType string `json:"errorType"`
+			}{model.NewBizErrorResp(bizerror.New(bizerror.InvalidArgument, err.Error())), "validation_error"})
 			return
 		}
 

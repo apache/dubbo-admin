@@ -95,6 +95,34 @@
                         耗时: {{ elapsedMs }}ms
                       </a-tag>
                     </div>
+                    <a-space v-if="invokeOutcome?.status === 'success'" wrap>
+                      <a-tag color="success">成功</a-tag>
+                      <a-tag>{{
+                        invokeOutcome.resultKind === 'typed' ? 'Typed result' : '泛化结果'
+                      }}</a-tag>
+                      <a-typography-text v-if="invokeOutcome.targetType">
+                        返回类型: {{ invokeOutcome.targetType }}
+                      </a-typography-text>
+                    </a-space>
+                    <a-alert
+                      v-if="invokeOutcome?.status === 'error'"
+                      type="error"
+                      :message="invokeOutcome.errorType"
+                    >
+                      <template #description>
+                        <div v-if="invokeOutcome.exceptionClass">
+                          异常类: {{ invokeOutcome.exceptionClass }}
+                        </div>
+                        <div>
+                          异常信息:
+                          {{
+                            invokeOutcome.errorType === 'business_exception'
+                              ? invokeOutcome.exceptionMessage || '（无异常消息）'
+                              : invokeOutcome.message
+                          }}
+                        </div>
+                      </template>
+                    </a-alert>
                     <div class="editor-wrapper">
                       <monaco-editor
                         v-model="responseValue"
@@ -279,6 +307,15 @@ const loadingInvoke = ref(false)
 const requestValue = ref('[]')
 const responseValue = ref('')
 const elapsedMs = ref(0)
+const invokeOutcome = ref<{
+  status: 'success' | 'error'
+  resultKind?: string
+  targetType?: string
+  errorType?: string
+  exceptionClass?: string
+  exceptionMessage?: string
+  message?: string
+} | null>(null)
 
 const timeout = ref(3000)
 
@@ -503,6 +540,7 @@ async function loadMethods() {
 async function loadMethodDetail(method: MethodSummary) {
   loadingDetail.value = true
   responseValue.value = ''
+  invokeOutcome.value = null
   elapsedMs.value = 0
   try {
     const res = await getServiceMethodDetailAPI({
@@ -528,6 +566,7 @@ async function onTabChange(key: string) {
 }
 
 async function handleInvoke() {
+  invokeOutcome.value = null
   if (!currentMethodDetail.value) return
   if (!meshStore.mesh) {
     message.warning('请先选择 mesh')
@@ -596,12 +635,24 @@ async function handleInvoke() {
     // 提取 elapsedMs 和 rawResult
     if (res.data && typeof res.data === 'object') {
       elapsedMs.value = res.data.elapsedMs || 0
+      invokeOutcome.value = {
+        status: 'success',
+        resultKind: res.data.resultKind,
+        targetType: res.data.targetType
+      }
       const rawResult = res.data.rawResult
       responseValue.value = JSON.stringify(rawResult, null, 2)
     } else {
       responseValue.value = JSON.stringify(res.data, null, 2)
     }
   } catch (e: any) {
+    invokeOutcome.value = {
+      status: 'error',
+      errorType: e?.errorType || 'request_error',
+      exceptionClass: e?.exceptionClass,
+      exceptionMessage: e?.exceptionMessage,
+      message: e?.message || '请求失败'
+    }
     responseValue.value = JSON.stringify(e || { error: '请求失败' }, null, 2)
   } finally {
     loadingInvoke.value = false
@@ -618,6 +669,7 @@ function removeAttachment(idx: number) {
 
 async function loadPageData() {
   responseValue.value = ''
+  invokeOutcome.value = null
   if (!isMeshSelected.value) {
     return
   }
