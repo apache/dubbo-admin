@@ -1,0 +1,20 @@
+[
+  {
+    "name": "userinfo",
+    "kind": "url",
+    "input": "https://user:corpus-secret-url-1@example.test/path",
+    "secrets": ["corpus-secret-url-1"]
+  },
+  {
+    "name": "query-token",
+    "kind": "url",
+    "input": "https://example.test/path?token=corpus-secret-url-2",
+    "secrets": ["corpus-secret-url-2"]
+  },
+  {
+    "name": "query-api-key",
+    "kind": "url",
+    "input": "https://example.test/path?api_key=corpus-secret-url-3&safe=1",
+    "secrets": ["corpus-secret-url-3"]
+  }
+]

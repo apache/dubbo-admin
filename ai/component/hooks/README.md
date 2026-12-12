@@ -20,7 +20,7 @@ spec:
         protocol: grpc # grpc | http/protobuf
         service_name: dubbo-admin-ai
         sample_ratio: 1.0
-        capture_content: none # none | truncated | full; opt-in tracing payloads
+        capture_content: none # payload capture is disabled by the baseline policy
 ```
 
 ## Configuration-based registration
@@ -99,36 +99,32 @@ export OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer%20token
 
 The default ports are conventionally 4317 for gRPC and 4318 for HTTP/protobuf.
 
-`capture_content` defaults to `none` deliberately: model messages and tool
-payloads may contain credentials or user data. Payload content is exported only when a matching hook explicitly opts in;
-the tracing hook defers content serialization until the created span reports
-`IsRecording()`. Recording model spans can also measure message size locally
-without exporting the messages, as described below. `truncated`
-limits each exported JSON attribute to 4096 bytes; `full` should only be used
-in a controlled environment.
+`capture_content` is fixed to `none`: normal telemetry must not contain model
+messages, model output, tool arguments, or tool results. A content-level
+diagnostic facility requires separate authorization, redaction, retention, and
+auditing and is not provided by this component. Configuring the previous
+`truncated` or `full` values now fails validation at startup; `hooks.schema.json`
+also constrains the field to `none`.
 
 ## Context size observations
 
-Each recording model-call span includes numeric metadata for the selected
-conversation messages, even with `capture_content: none`:
+Recording ReAct model-call spans include three numeric attributes for the
+selected context:
 
-- `agent.context.message_count`: number of selected messages.
-- `agent.context.json_bytes`: UTF-8 byte length of their Genkit JSON encoding.
-- `agent.context.estimated_tokens`: JSON byte length divided by four, rounded up.
+- `agent.context.message_count` counts the selected messages.
+- `agent.context.json_bytes` measures their UTF-8 Genkit JSON encoding.
+- `agent.context.estimated_tokens` divides that byte count by four and rounds up.
 
-These values include tool payloads and message metadata, but exclude the prompt
-template, tool definitions, and provider-specific framing. The token estimate is
-a rough observation, not a model tokenizer, a quota limit, or billable usage;
-non-English text can have a different ratio. Actual provider usage remains under
-`gen_ai.usage.*`. If JSON encoding fails, only the message count is available.
+The measurement includes selected tool results and any summaries or recalled
+memory selected by the compiler. It excludes the system template, tool
+definitions, and provider framing. The compiler's input estimate is available
+under `ai.context.estimated_input_tokens`, and reported provider usage is
+available under `gen_ai.usage.*`.
 
-Measurements use the interaction's existing snapshot and its appended tool
-outputs. They do not reload history or change the selected context. Computation
-is lazy and shared by observers of the same event: an unsampled trace does not
-serialize messages for size measurement. Custom hooks can call
-`state.ContextSize()` to read the numeric metadata without enabling payload
-capture. Each model call emits its own measurement, so growth from tool outputs
-is visible on the next model span.
+Tracing measures the messages already selected for the call and exports only
+the numbers. A non-recording span skips the measurement. Custom hooks can read
+it through `state.ContextSize()`, and observers of the same event share the
+calculation. A JSON encoding failure leaves only the message count available.
 
 ## Available events
 

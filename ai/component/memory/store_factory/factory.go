@@ -32,16 +32,18 @@ type DatabaseConfig struct {
 }
 
 type Config struct {
-	Backend  string
-	MaxTurns int
-	Database *DatabaseConfig
+	Backend    string
+	Database   *DatabaseConfig
+	Quota      conversationstore.QuotaPolicy
+	Lifecycle  conversationstore.LifecyclePolicy
+	UsageAudit conversationstore.UsageAuditPolicy
 }
 
-type opener func(Config) (conversationstore.Store, io.Closer, error)
+type opener func(Config) (conversationstore.BackendStore, io.Closer, error)
 
 // Open selects a storage implementation while the component keeps only the
 // shared Store contract and an optional closer.
-func Open(config Config) (conversationstore.Store, io.Closer, error) {
+func Open(config Config) (conversationstore.BackendStore, io.Closer, error) {
 	if config.Backend == "" {
 		config.Backend = "memory"
 	}

@@ -20,12 +20,16 @@ package server
 import (
 	"context"
 	"dubbo-admin-ai/component/agent/react"
+	"dubbo-admin-ai/component/hooks"
 	"dubbo-admin-ai/component/memory"
 	"dubbo-admin-ai/component/server/engine"
+	"dubbo-admin-ai/config"
 	"dubbo-admin-ai/runtime"
-	conversationstore "dubbo-admin-ai/store"
+	"dubbo-admin-ai/security"
 	"fmt"
+	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -33,42 +37,57 @@ import (
 
 // ServerComponent Server component implementation
 type ServerComponent struct {
-	rt           *runtime.Runtime
-	srv          *http.Server
-	router       *engine.Router
-	instanceName string
+	memoryProjects []engine.MemoryProject
+	rt             *runtime.Runtime
+	srv            *http.Server
+	router         *engine.Router
+	instanceName   string
 
-	port         int
-	host         string
-	debug        bool
-	corsOrigins  []string
-	readTimeout  int
-	writeTimeout int
+	port           int
+	host           string
+	debug          bool
+	corsOrigins    []string
+	readTimeout    int
+	writeTimeout   int
+	authentication AuthenticationSpec
+	auth           AuthSpec
+	jwtVerifier    *engine.JWTVerifier
+	features       config.FeatureFlags
 }
 
-func NewServerComponent(
+func NewServerComponent(spec ServerSpec) (runtime.Component, error) {
+	spec.Auth.applyDefaults()
+	spec.Authentication.applyDefaults()
+	return &ServerComponent{
+		port:           spec.Port,
+		host:           normalizeHost(spec.Host),
+		debug:          spec.Debug,
+		corsOrigins:    spec.CORSOrigins,
+		readTimeout:    spec.ReadTimeout,
+		writeTimeout:   spec.WriteTimeout,
+		auth:           spec.Auth,
+		authentication: spec.Authentication,
+		features:       spec.Features,
+		memoryProjects: spec.MemoryProjects,
+	}, nil
+}
+
+// NewServerComponentWithAuthentication creates a server with an explicit
+// trusted identity configuration.
+func NewServerComponentWithAuthentication(
 	port int,
 	host string,
 	debug bool,
 	corsOrigins []string,
-	timeouts ...int,
+	readTimeout int,
+	writeTimeout int,
+	authentication AuthenticationSpec,
 ) (runtime.Component, error) {
-	readTimeout := 30
-	writeTimeout := 30
-	if len(timeouts) > 0 {
-		readTimeout = timeouts[0]
-	}
-	if len(timeouts) > 1 {
-		writeTimeout = timeouts[1]
-	}
-	return &ServerComponent{
-		port:         port,
-		host:         host,
-		debug:        debug,
-		corsOrigins:  corsOrigins,
-		readTimeout:  readTimeout,
-		writeTimeout: writeTimeout,
-	}, nil
+	return NewServerComponent(ServerSpec{
+		Port: port, Host: host, Debug: debug, CORSOrigins: corsOrigins,
+		ReadTimeout: readTimeout, WriteTimeout: writeTimeout,
+		Authentication: authentication,
+	})
 }
 
 // Name returns the component name
@@ -96,11 +115,48 @@ func (s *ServerComponent) Validate() error {
 	if s.writeTimeout <= 0 {
 		return fmt.Errorf("write_timeout must be greater than 0")
 	}
+	if err := s.auth.Validate(); err != nil {
+		return err
+	}
+	if s.auth.Enabled {
+		return nil
+	}
+	if s.authentication.Mode != "static" {
+		return fmt.Errorf("unsupported authentication mode %q", s.authentication.Mode)
+	}
+	if s.authentication.TenantID == "" || s.authentication.UserID == "" {
+		return fmt.Errorf("authentication tenant_id and user_id are required")
+	}
+	if !s.authentication.AllowInsecureStaticAuth && !isLoopbackHost(s.host) {
+		return fmt.Errorf("static authentication may only bind to a loopback host unless allow_insecure_static_auth is true")
+	}
 	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	host = normalizeHost(host)
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+func normalizeHost(host string) string {
+	host = strings.TrimSpace(host)
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		return strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	}
+	return host
 }
 
 func (s *ServerComponent) Init(rt *runtime.Runtime) error {
 	s.rt = rt
+	if s.auth.Enabled {
+		s.jwtVerifier = engine.NewJWTVerifier(engine.JWTAuthConfig{
+			JWKSURL: s.auth.JWKSURL, Issuer: s.auth.Issuer, Audience: s.auth.Audience, TenantID: s.auth.TenantID,
+		}, nil)
+	}
 	rt.GetLogger().Info("Server component initialized",
 		"port", s.port,
 		"host", s.host)
@@ -113,6 +169,17 @@ func (s *ServerComponent) Start() error {
 	if s.srv != nil {
 		s.rt.GetLogger().Info("Server already running", "addr", fmt.Sprintf("%s:%d", s.host, s.port))
 		return nil
+	}
+	if s.auth.Enabled {
+		if s.jwtVerifier == nil {
+			return fmt.Errorf("JWT verifier is not initialized")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := s.jwtVerifier.Preload(ctx)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("preload Admin JWKS: %w", err)
+		}
 	}
 
 	// Retrieve Agent component from Runtime
@@ -136,13 +203,18 @@ func (s *ServerComponent) Start() error {
 	if !ok {
 		return fmt.Errorf("memory component is not a MemoryComponent")
 	}
+	if hooksComp, hookErr := s.rt.GetComponent("hooks"); hookErr == nil {
+		if configurable, ok := hooksComp.(*hooks.Component); ok {
+			configurable.SetUsageAuditFeatures(s.features.UsagePersistence, s.features.AuditEvents)
+		}
+	}
 	conversationStore, err := memoryComponent.GetStore()
 	if err != nil {
 		return fmt.Errorf("failed to get conversation store: %w", err)
 	}
-	sessionStore, ok := conversationStore.(conversationstore.SessionStore)
-	if !ok {
-		return fmt.Errorf("conversation store does not implement SessionStore")
+	maintenanceStore, err := memoryComponent.GetMaintenanceStore()
+	if err != nil {
+		return fmt.Errorf("failed to get conversation maintenance store: %w", err)
 	}
 
 	// Configure Gin mode
@@ -152,9 +224,36 @@ func (s *ServerComponent) Start() error {
 		gin.SetMode(gin.DebugMode)
 	}
 
-	// Create router with AI interface
-	router := engine.NewRouter(agentComponent.Agent, sessionStore)
+	var authenticator security.Authenticator
+	var authMiddleware []gin.HandlerFunc
+	if s.auth.Enabled {
+		authenticator = engine.JWTRequestAuthenticator{}
+		authMiddleware = append(authMiddleware, s.jwtVerifier.Middleware())
+	} else {
+		subject := security.Subject{
+			TenantID:   s.authentication.TenantID,
+			UserID:     s.authentication.UserID,
+			Roles:      append([]string(nil), s.authentication.Roles...),
+			Scopes:     append([]string(nil), s.authentication.Scopes...),
+			AuthMethod: security.AuthMethodStatic,
+		}
+		authenticator, err = security.NewStaticAuthenticator(subject)
+		if err != nil {
+			return fmt.Errorf("failed to configure authenticator: %w", err)
+		}
+
+		// Create router with AI interface
+		if err := adoptLegacySessions(context.Background(), maintenanceStore, s.authentication.AdoptLegacySessions, subject); err != nil {
+			return fmt.Errorf("failed to adopt legacy sessions: %w", err)
+		}
+	}
+	router, err := engine.NewRouterWithLifecycle(agentComponent.Agent, conversationStore, maintenanceStore, authenticator, s.corsOrigins, memoryComponent.GetLifecyclePolicy(), authMiddleware...)
+	if err != nil {
+		return fmt.Errorf("failed to create AI router: %w", err)
+	}
 	s.router = router
+	router.SetMatchContextValidator(engine.ProjectCatalog(s.memoryProjects))
+	router.SetMemoryAuditEnabled(s.features.AuditEvents)
 
 	// Add health check endpoint
 	router.GetEngine().GET("/health", func(c *gin.Context) {
@@ -165,7 +264,7 @@ func (s *ServerComponent) Start() error {
 
 	// Create HTTP server
 	s.srv = &http.Server{
-		Addr:    fmt.Sprintf("%s:%d", s.host, s.port),
+		Addr:    net.JoinHostPort(s.host, fmt.Sprintf("%d", s.port)),
 		Handler: router.GetEngine(),
 	}
 
@@ -180,6 +279,20 @@ func (s *ServerComponent) Start() error {
 		}
 	}()
 
+	return nil
+}
+
+type legacySessionAdopter interface {
+	AdoptLegacySessions(context.Context, security.AccessContext, string, string) (int, error)
+}
+
+func adoptLegacySessions(ctx context.Context, maintenance legacySessionAdopter, enabled bool, subject security.Subject) error {
+	if !enabled {
+		return nil
+	}
+	if _, err := maintenance.AdoptLegacySessions(ctx, security.SystemAccessContext(), subject.TenantID, subject.UserID); err != nil {
+		return err
+	}
 	return nil
 }
 

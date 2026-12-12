@@ -1,0 +1,26 @@
+[
+  {
+    "name": "json-log",
+    "input": "{\"level\":\"info\",\"msg\":\"request completed\",\"status\":200}"
+  },
+  {
+    "name": "pass-prose",
+    "input": "Pass: all tests passed"
+  },
+  {
+    "name": "kubeconfig-prose",
+    "input": "Kubeconfig: path to cluster config"
+  },
+  {
+    "name": "metrics",
+    "input": "CPU 80%, memory 40%"
+  },
+  {
+    "name": "logfmt",
+    "input": "2026-11-30T00:00:00Z INFO handler request_id=abc status=200"
+  },
+  {
+    "name": "password-prose",
+    "input": "password policy updated for user"
+  }
+]

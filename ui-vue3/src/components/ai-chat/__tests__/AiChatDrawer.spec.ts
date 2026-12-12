@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-import { defineComponent, h, ref } from 'vue'
+import { defineComponent, h, reactive, ref } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import AiChatDrawer from '../AiChatDrawer.vue'
@@ -40,20 +40,25 @@ const DrawerStub = defineComponent({
 const MessageListStub = defineComponent({
   name: 'MessageList',
   props: ['messages', 'labels', 'suggestions'],
-  setup(_, { expose }) {
+  emits: ['retryLastMessage'],
+  setup(_, { emit, expose }) {
     expose({ scrollToBottom: vi.fn() })
-    return () => h('div')
+    return () => h('button', { class: 'retry-message', onClick: () => emit('retryLastMessage') })
   }
 })
 
 const ChatInputStub = defineComponent({
   name: 'ChatInput',
   props: ['labels', 'showHistory'],
-  emits: ['sendMessage'],
+  emits: ['sendMessage', 'handleNewChat'],
   setup(_, { emit, expose }) {
     const inputMessage = ref('')
     expose({ inputMessage, focus: vi.fn() })
-    return () => h('button', { class: 'send-message', onClick: () => emit('sendMessage') })
+    return () =>
+      h('div', [
+        h('button', { class: 'send-message', onClick: () => emit('sendMessage') }),
+        h('button', { class: 'new-chat', onClick: () => emit('handleNewChat') })
+      ])
   }
 })
 
@@ -126,6 +131,7 @@ const mountDrawerWithMessages = (service: ChatService<unknown>) => {
 describe('AiChatDrawer', () => {
   afterEach(() => {
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
   })
 
   it('sends messages through the injected service with collected context', async () => {
@@ -148,8 +154,92 @@ describe('AiChatDrawer', () => {
     expect(service.sendChatMessage).toHaveBeenCalledWith(
       'inspect this resource',
       'session-1',
-      context
+      context,
+      expect.stringMatching(/^[0-9a-f-]{36}$/)
     )
+  })
+
+  it('sends when crypto.randomUUID is unavailable', async () => {
+    // Non-secure contexts (plain HTTP on a non-localhost address) expose
+    // neither randomUUID nor getRandomValues.
+    vi.stubGlobal('crypto', {})
+    const service: ChatService<unknown> = {
+      createSession: vi.fn().mockResolvedValue('session-1'),
+      sendChatMessage: vi.fn().mockResolvedValue(createEmptyStream())
+    }
+    const wrapper = mountDrawer(service, { collectContext: () => ({ page: 'instances' }) })
+    const input = wrapper.findComponent(ChatInputStub)
+    const exposed = input.vm.$.exposed as { inputMessage: { value: string } }
+
+    exposed.inputMessage.value = 'inspect this resource'
+    await input.find('.send-message').trigger('click')
+    await flushPromises()
+
+    expect(service.sendChatMessage).toHaveBeenCalledOnce()
+    const key = vi.mocked(service.sendChatMessage).mock.calls[0][3]
+    expect(typeof key).toBe('string')
+    expect(key.length).toBeGreaterThan(0)
+  })
+
+  it('builds a UUID from getRandomValues when randomUUID is absent', async () => {
+    const getRandomValues = vi.fn((bytes: Uint8Array) => {
+      bytes.fill(7)
+      return bytes
+    })
+    vi.stubGlobal('crypto', { getRandomValues })
+    const service: ChatService<unknown> = {
+      createSession: vi.fn().mockResolvedValue('session-1'),
+      sendChatMessage: vi.fn().mockResolvedValue(createEmptyStream())
+    }
+    const wrapper = mountDrawer(service, { collectContext: () => ({ page: 'instances' }) })
+    const input = wrapper.findComponent(ChatInputStub)
+    const exposed = input.vm.$.exposed as { inputMessage: { value: string } }
+
+    exposed.inputMessage.value = 'inspect this resource'
+    await input.find('.send-message').trigger('click')
+    await flushPromises()
+
+    expect(getRandomValues).toHaveBeenCalledOnce()
+    const key = vi.mocked(service.sendChatMessage).mock.calls[0][3]
+    expect(key).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  })
+
+  it('reuses the logical request key and context snapshot when retrying', async () => {
+    const firstContext = reactive({ page: 'instances', selection: { version: 1 } })
+    const collectContext = vi.fn(() => firstContext)
+    const service: ChatService<unknown> = {
+      createSession: vi.fn().mockResolvedValue('session-1'),
+      sendChatMessage: vi
+        .fn()
+        .mockRejectedValueOnce(new Error('network failed'))
+        .mockResolvedValueOnce(createEmptyStream())
+    }
+    const wrapper = mountDrawer(service, { collectContext })
+    const input = wrapper.findComponent(ChatInputStub)
+    const exposed = input.vm.$.exposed as { inputMessage: { value: string } }
+    exposed.inputMessage.value = 'inspect this resource'
+
+    await input.find('.send-message').trigger('click')
+    await flushPromises()
+    const originalUserMessage = wrapper.findComponent(MessageListStub).props('messages')[0]
+    firstContext.page = 'services'
+    firstContext.selection.version = 2
+    await wrapper.find('.retry-message').trigger('click')
+    await flushPromises()
+
+    expect(service.sendChatMessage).toHaveBeenCalledTimes(2)
+    const firstCall = vi.mocked(service.sendChatMessage).mock.calls[0]
+    const retryCall = vi.mocked(service.sendChatMessage).mock.calls[1]
+    expect(retryCall[0]).toBe(firstCall[0])
+    expect(retryCall[1]).toBe(firstCall[1])
+    expect(firstCall[2]).toEqual({ page: 'instances', selection: { version: 1 } })
+    expect(retryCall[2]).toEqual({ page: 'instances', selection: { version: 1 } })
+    expect(retryCall[3]).toBe(firstCall[3])
+    expect(collectContext).toHaveBeenCalledOnce()
+    const renderedMessages = wrapper.findComponent(MessageListStub).props('messages') as Array<{ role: string }>
+    expect(renderedMessages).toHaveLength(2)
+    expect(renderedMessages[0]).toBe(originalUserMessage)
+    expect(renderedMessages.map((item) => item.role)).toEqual(['user', 'assistant'])
   })
 
   it('works without session history and forwards labels and suggestions', () => {
@@ -233,5 +323,118 @@ describe('AiChatDrawer', () => {
 
     expect(wrapper.find('img[onerror]').exists()).toBe(false)
     expect(wrapper.text()).toContain(rawHTML)
+  })
+
+  it('keeps the composer draft when retrying', async () => {
+    const service: ChatService<unknown> = {
+      createSession: vi.fn().mockResolvedValue('session-1'),
+      sendChatMessage: vi
+        .fn()
+        .mockRejectedValueOnce(new Error('network failed'))
+        .mockResolvedValueOnce(createEmptyStream())
+    }
+    const wrapper = mountDrawer(service)
+    const input = wrapper.findComponent(ChatInputStub)
+    const exposed = input.vm.$.exposed as { inputMessage: { value: string } }
+
+    exposed.inputMessage.value = 'first message'
+    await input.find('.send-message').trigger('click')
+    await flushPromises()
+
+    exposed.inputMessage.value = 'draft in progress'
+    await wrapper.find('.retry-message').trigger('click')
+    await flushPromises()
+
+    expect(exposed.inputMessage.value).toBe('draft in progress')
+    expect(service.sendChatMessage).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(service.sendChatMessage).mock.calls[1][0]).toBe('first message')
+  })
+
+  it('drops the trailing error bubble when retrying a failed session creation', async () => {
+    const service: ChatService<unknown> = {
+      createSession: vi
+        .fn()
+        .mockRejectedValueOnce(new Error('session failed'))
+        .mockResolvedValue('session-1'),
+      sendChatMessage: vi.fn().mockResolvedValue(createEmptyStream())
+    }
+    const wrapper = mountDrawer(service)
+    const input = wrapper.findComponent(ChatInputStub)
+    const exposed = input.vm.$.exposed as { inputMessage: { value: string } }
+
+    exposed.inputMessage.value = 'hello'
+    await input.find('.send-message').trigger('click')
+    await flushPromises()
+
+    const afterFailure = wrapper
+      .findComponent(MessageListStub)
+      .props('messages') as Array<{ role: string; type?: string }>
+    expect(afterFailure.map((item) => item.type)).toEqual(['error'])
+
+    await wrapper.find('.retry-message').trigger('click')
+    await flushPromises()
+
+    const afterRetry = wrapper
+      .findComponent(MessageListStub)
+      .props('messages') as Array<{ role: string; type?: string }>
+    expect(afterRetry.map((item) => item.role)).toEqual(['user', 'assistant'])
+    expect(afterRetry.some((item) => item.type === 'error')).toBe(false)
+  })
+
+  it('does not retry the previous request after a context snapshot failure', async () => {
+    let collectCalls = 0
+    const collectContext = vi.fn(() => {
+      collectCalls += 1
+      if (collectCalls === 2) throw new Error('cannot snapshot')
+      return { page: 'instances' }
+    })
+    const service: ChatService<unknown> = {
+      createSession: vi.fn().mockResolvedValue('session-1'),
+      sendChatMessage: vi.fn().mockResolvedValue(createEmptyStream())
+    }
+    const wrapper = mountDrawer(service, { collectContext })
+    const input = wrapper.findComponent(ChatInputStub)
+    const exposed = input.vm.$.exposed as { inputMessage: { value: string } }
+
+    exposed.inputMessage.value = 'first message'
+    await input.find('.send-message').trigger('click')
+    await flushPromises()
+    expect(service.sendChatMessage).toHaveBeenCalledTimes(1)
+
+    exposed.inputMessage.value = 'second message'
+    await input.find('.send-message').trigger('click')
+    await flushPromises()
+
+    await wrapper.find('.retry-message').trigger('click')
+    await flushPromises()
+
+    // Retrying must not replay the first message's key into this failure.
+    expect(service.sendChatMessage).toHaveBeenCalledTimes(1)
+  })
+
+  it('clears retry state when starting a new chat', async () => {
+    const service: ChatService<unknown> = {
+      createSession: vi.fn().mockResolvedValue('session-1'),
+      sendChatMessage: vi
+        .fn()
+        .mockRejectedValueOnce(new Error('network failed'))
+        .mockResolvedValue(createEmptyStream())
+    }
+    const wrapper = mountDrawer(service)
+    const input = wrapper.findComponent(ChatInputStub)
+    const exposed = input.vm.$.exposed as { inputMessage: { value: string } }
+
+    exposed.inputMessage.value = 'old conversation message'
+    await input.find('.send-message').trigger('click')
+    await flushPromises()
+    expect(service.sendChatMessage).toHaveBeenCalledTimes(1)
+
+    await wrapper.find('.new-chat').trigger('click')
+    await flushPromises()
+    await wrapper.find('.retry-message').trigger('click')
+    await flushPromises()
+
+    // The stale key/message must not be replayed into the new Session.
+    expect(service.sendChatMessage).toHaveBeenCalledTimes(1)
   })
 })

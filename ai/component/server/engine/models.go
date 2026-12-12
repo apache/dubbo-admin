@@ -1,6 +1,9 @@
 package engine
 
 import (
+	"bytes"
+	"dubbo-admin-ai/store"
+	"encoding/json"
 	"time"
 
 	"github.com/google/uuid"
@@ -10,6 +13,7 @@ import (
 type Response struct {
 	Message   string `json:"message"`        // Response message
 	Data      any    `json:"data,omitempty"` // Response data
+	Code      string `json:"code,omitempty"` // Stable machine-readable error code
 	RequestID string `json:"request_id"`     // Request ID for tracking
 	Timestamp int64  `json:"timestamp"`      // Response timestamp
 }
@@ -34,10 +38,42 @@ func NewErrorResponse(message string) *Response {
 	return NewResponse(message, nil)
 }
 
-// ChatRequest defines streaming chat request
+func NewAPIErrorResponse(code, message string) *Response {
+	response := NewErrorResponse(message)
+	response.Code = code
+	return response
+}
+
+// ChatRequest defines the streaming chat request. When adding fields that affect
+// execution, update hashChatRequest's versioned projection and its tests so
+// different requests cannot replay the same interaction result.
 type ChatRequest struct {
-	Message   string `json:"message" binding:"required"`   // User message
-	SessionID string `json:"sessionID" binding:"required"` // Session ID
+	MatchContext store.MatchContext `json:"matchContext,omitempty"`
+	Message      string             `json:"message" binding:"required"`   // User message
+	SessionID    string             `json:"sessionID" binding:"required"` // Session ID
+}
+
+func (r *ChatRequest) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		MatchContext json.RawMessage `json:"matchContext"`
+		Message      string          `json:"message"`
+		SessionID    string          `json:"sessionID"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	r.Message = raw.Message
+	r.SessionID = raw.SessionID
+	r.MatchContext = store.MatchContext{}
+	if len(raw.MatchContext) == 0 {
+		return nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw.MatchContext))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&r.MatchContext); err != nil {
+		return store.ErrMemoryInvalid
+	}
+	return nil
 }
 
 // generateRequestID generates a request ID

@@ -29,6 +29,7 @@ import (
 	conversationstore "dubbo-admin-ai/store"
 	gormstore "dubbo-admin-ai/store/gorm"
 	memorystore "dubbo-admin-ai/store/memory"
+	"dubbo-admin-ai/testutils"
 
 	"github.com/firebase/genkit/go/ai"
 )
@@ -111,6 +112,9 @@ func TestMemoryComponent_GormBackendLifecycle(t *testing.T) {
 	if store, err := component.(*MemoryComponent).GetStore(); store != nil || err == nil {
 		t.Fatalf("GetStore() after Stop() = %v, %v, want no store and an error", store, err)
 	}
+	if store, err := component.(*MemoryComponent).GetMaintenanceStore(); store != nil || err == nil {
+		t.Fatalf("GetMaintenanceStore() after Stop() = %v, %v, want no store and an error", store, err)
+	}
 	if err := component.Stop(); err != nil {
 		t.Fatalf("second Stop() error = %v", err)
 	}
@@ -169,24 +173,34 @@ func TestMemoryComponentLazilyInitializesLegacyHistory(t *testing.T) {
 func assertConfiguredTurnLimit(t *testing.T, store conversationstore.Store, limit int) {
 	t.Helper()
 	ctx := context.Background()
+	access := testutils.TestAccess()
 	now := time.Now()
-	session := &conversationstore.Session{ID: "configured-limit", CreatedAt: now, UpdatedAt: now, Status: "active"}
-	if err := store.Create(ctx, session); err != nil {
+	session := testutils.TestSession("configured-limit", now)
+	if err := store.Create(ctx, access, session); err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
 	for i := 0; i < limit; i++ {
-		turnID, err := store.BeginTurn(ctx, session.ID)
+		turnID, err := store.BeginTurn(ctx, access, session.ID)
 		if err != nil {
 			t.Fatalf("BeginTurn(%d) error = %v", i, err)
 		}
-		if err := store.AddHistoryToTurn(ctx, session.ID, turnID, ai.NewUserTextMessage("turn")); err != nil {
+		if err := store.AddHistoryToTurn(ctx, access, session.ID, turnID, ai.NewUserTextMessage("turn")); err != nil {
 			t.Fatalf("AddHistory(%d) error = %v", i, err)
 		}
-		if err := store.NextTurnForTurn(ctx, session.ID, turnID); err != nil {
+		if err := store.NextTurnForTurn(ctx, access, session.ID, turnID); err != nil {
 			t.Fatalf("NextTurn(%d) error = %v", i, err)
 		}
 	}
-	if _, err := store.BeginTurn(ctx, session.ID); !errors.Is(err, conversationstore.ErrTurnLimitReached) {
+	if _, err := store.BeginTurn(ctx, access, session.ID); !errors.Is(err, conversationstore.ErrTurnLimitReached) {
 		t.Fatalf("overflow BeginTurn() error = %v, want ErrTurnLimitReached", err)
+	}
+}
+
+func TestGetLifecyclePolicyFillsZeroDefaults(t *testing.T) {
+	component := &MemoryComponent{spec: MemorySpec{}}
+	policy := component.GetLifecyclePolicy()
+	// runCleanup passes CleanupInterval to time.NewTicker, which panics on zero.
+	if policy.Retention <= 0 || policy.CleanupInterval <= 0 || policy.CleanupBatchSize <= 0 || policy.InteractionLease <= 0 {
+		t.Fatalf("GetLifecyclePolicy() = %+v, want all zero fields defaulted", policy)
 	}
 }

@@ -1,0 +1,32 @@
+[
+  {
+    "name": "cookie-list",
+    "kind": "header",
+    "input": "Cookie: theme=dark; JSESSIONID=corpus-secret-cookie-1",
+    "secrets": ["corpus-secret-cookie-1"]
+  },
+  {
+    "name": "set-cookie",
+    "kind": "header",
+    "input": "Set-Cookie: session=corpus-secret-cookie-2; HttpOnly",
+    "secrets": ["corpus-secret-cookie-2"]
+  },
+  {
+    "name": "authorization",
+    "kind": "header",
+    "input": "Authorization: Bearer corpus-secret-bearer-3",
+    "secrets": ["corpus-secret-bearer-3"]
+  },
+  {
+    "name": "proxy-authorization",
+    "kind": "header",
+    "input": "Proxy-Authorization: Basic corpus-secret-basic-4",
+    "secrets": ["corpus-secret-basic-4"]
+  },
+  {
+    "name": "quoted-cookie",
+    "kind": "header",
+    "input": "Cookie: \"theme=dark\"; JSESSIONID=corpus-secret-cookie-5",
+    "secrets": ["corpus-secret-cookie-5"]
+  }
+]

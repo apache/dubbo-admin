@@ -24,6 +24,8 @@ import (
 	memorystore "dubbo-admin-ai/store/memory"
 )
 
-func openMemory(config Config) (conversationstore.Store, io.Closer, error) {
-	return memorystore.NewMemoryStore(config.MaxTurns), nil, nil
+func openMemory(config Config) (conversationstore.BackendStore, io.Closer, error) {
+	store := memorystore.NewMemoryStoreWithPolicies(config.Quota, config.Lifecycle)
+	store.SetUsageAuditPolicy(config.UsageAudit)
+	return store, nil, nil
 }

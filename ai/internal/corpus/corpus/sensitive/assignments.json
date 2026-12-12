@@ -1,0 +1,57 @@
+[
+  {
+    "name": "plain-password",
+    "input": "password=corpus-secret-assign-1",
+    "secrets": ["corpus-secret-assign-1"]
+  },
+  {
+    "name": "prefixed-password",
+    "input": "DB_PASSWORD=corpus-secret-assign-2",
+    "secrets": ["corpus-secret-assign-2"]
+  },
+  {
+    "name": "token",
+    "input": "token=corpus-secret-assign-3",
+    "secrets": ["corpus-secret-assign-3"]
+  },
+  {
+    "name": "api-key-pattern",
+    "input": "api_key=sk-corpussecretassign4",
+    "secrets": ["sk-corpussecretassign4"]
+  },
+  {
+    "name": "bracketed-value",
+    "input": "password=[corpus-secret-bracket-1]",
+    "secrets": ["corpus-secret-bracket-1"]
+  },
+  {
+    "name": "braced-value",
+    "input": "password={corpus-secret-brace-2}",
+    "secrets": ["corpus-secret-brace-2"]
+  },
+  {
+    "name": "bracket-inside-value",
+    "input": "password=abc[corpus-secret-tail-3]",
+    "secrets": ["corpus-secret-tail-3"]
+  },
+  {
+    "name": "yaml-flow-sequence",
+    "input": "password: [corpus-secret-flow-4,other]",
+    "secrets": ["corpus-secret-flow-4"]
+  },
+  {
+    "name": "logfmt",
+    "input": "password=corpus-secret-logfmt-5 host=10.0.0.1",
+    "secrets": ["corpus-secret-logfmt-5"]
+  },
+  {
+    "name": "quoted-token",
+    "input": "TOKEN=\"v1 sig=corpus-secret-quoted-6\"",
+    "secrets": ["corpus-secret-quoted-6"]
+  },
+  {
+    "name": "quoted-dsn",
+    "input": "CONNECTION_SECRET='host=10.0.0.1 pass_phrase=corpus-secret-dsn-7'",
+    "secrets": ["corpus-secret-dsn-7"]
+  }
+]

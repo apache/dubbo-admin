@@ -1,0 +1,32 @@
+[
+  {
+    "name": "literal-block",
+    "input": "password: |\n  corpus-secret-yaml-1\nuser: bob",
+    "secrets": ["corpus-secret-yaml-1"]
+  },
+  {
+    "name": "folded-block",
+    "input": "password: >\n  corpus-secret-yaml-2\nuser: bob",
+    "secrets": ["corpus-secret-yaml-2"]
+  },
+  {
+    "name": "quoted-key-block",
+    "input": "'password': |\n  corpus-secret-yaml-3\n",
+    "secrets": ["corpus-secret-yaml-3"]
+  },
+  {
+    "name": "sequence-block",
+    "input": "credentials:\n  - password: |\n      corpus-secret-yaml-4\n  - user: bob",
+    "secrets": ["corpus-secret-yaml-4"]
+  },
+  {
+    "name": "plain-scalar",
+    "input": "password: corpus-secret-yaml-5",
+    "secrets": ["corpus-secret-yaml-5"]
+  },
+  {
+    "name": "chomping-block",
+    "input": "DB_PASSWORD: >-\n  corpus-secret-yaml-6\n",
+    "secrets": ["corpus-secret-yaml-6"]
+  }
+]

@@ -28,7 +28,7 @@ import (
 	"gorm.io/gorm"
 )
 
-func openGorm(config Config) (conversationstore.Store, io.Closer, error) {
+func openGorm(config Config) (conversationstore.BackendStore, io.Closer, error) {
 	if config.Database == nil {
 		return nil, nil, fmt.Errorf("database is required for gorm backend")
 	}
@@ -48,7 +48,7 @@ func openGorm(config Config) (conversationstore.Store, io.Closer, error) {
 	}
 	sqlDB.SetMaxOpenConns(config.Database.MaxOpenConns)
 	sqlDB.SetMaxIdleConns(config.Database.MaxIdleConns)
-	store, err := gormstore.NewGormStore(db, config.MaxTurns)
+	store, err := gormstore.NewGormStoreWithPolicies(db, config.Quota, config.Lifecycle)
 	if err != nil {
 		_ = sqlDB.Close()
 		return nil, nil, fmt.Errorf("failed to create gorm conversation store: %w", err)
@@ -57,6 +57,7 @@ func openGorm(config Config) (conversationstore.Store, io.Closer, error) {
 		_ = sqlDB.Close()
 		return nil, nil, fmt.Errorf("failed to migrate conversation database: %w", err)
 	}
+	store.SetUsageAuditPolicy(config.UsageAudit)
 	return store, sqlDB, nil
 }
 

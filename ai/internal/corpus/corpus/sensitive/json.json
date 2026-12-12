@@ -1,0 +1,49 @@
+[
+  {
+    "name": "plain",
+    "kind": "json",
+    "input": "{\"password\":\"corpus-secret-json-1\",\"enabled\":true}",
+    "secrets": ["corpus-secret-json-1"]
+  },
+  {
+    "name": "nested-object",
+    "kind": "json",
+    "input": "{\"user\":{\"password\":\"corpus-secret-json-2\"}}",
+    "secrets": ["corpus-secret-json-2"]
+  },
+  {
+    "name": "array-value",
+    "kind": "json",
+    "input": "{\"password\":[\"corpus-secret-json-3\",\"second\"]}",
+    "secrets": ["corpus-secret-json-3"]
+  },
+  {
+    "name": "kubeconfig",
+    "kind": "json",
+    "input": "{\"kubeconfig\":{\"clusters\":[{\"server\":\"https://10.0.0.1\"}],\"users\":[{\"token\":\"corpus-secret-json-4\"}]}}",
+    "secrets": ["corpus-secret-json-4"]
+  },
+  {
+    "name": "percent-encoded-key",
+    "kind": "json",
+    "input": "{\"%70assword\":\"corpus-secret-json-5\"}",
+    "secrets": ["corpus-secret-json-5"]
+  },
+  {
+    "name": "nested-escaped",
+    "kind": "json",
+    "input": "{\"payload\":\"{\\\"password\\\":\\\"corpus-secret-json-6\\\"}\"}",
+    "secrets": ["corpus-secret-json-6"]
+  },
+  {
+    "name": "tool-envelope",
+    "kind": "json",
+    "input": "{\"tool_name\":\"mcp_get_config\",\"result\":[{\"type\":\"text\",\"text\":\"{\\\"password\\\":\\\"corpus-secret-json-7\\\"}\"}]}",
+    "secrets": ["corpus-secret-json-7"]
+  },
+  {
+    "name": "mixed-text",
+    "input": "Error: cannot load config\n{\"password\":{\"nested\":\"corpus-secret-json-8\"}}",
+    "secrets": ["corpus-secret-json-8"]
+  }
+]

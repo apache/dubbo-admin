@@ -17,7 +17,7 @@
 
         <template v-else>
             <MessageItem v-for="msg in messages" :key="msg.id" :message="msg" :is-ai-thinking="isAiThinking"
-                :is-loading="isLoading" :messages="messages" :labels="labels"
+                :is-loading="isLoading" :messages="messages" :labels="labels" :can-retry="canRetry(msg)"
                 @retry-last-message="retryLastMessage" :md="md" />
         </template>
     </div>
@@ -45,6 +45,13 @@ const emit = defineEmits<{
     (e: 'retryLastMessage'): void
     (e: 'suggestionClick', suggestion: string): void
 }>()
+
+// Only the trailing error can be retried. Requiring retry state as well keeps
+// historical error bubbles inert after a Session switch clears that state.
+const canRetry = (message: ChatMessage) =>
+    message === props.messages[props.messages.length - 1] &&
+    message.type === 'error' &&
+    Boolean(props.lastUserMessage)
 
 // 消息滚动容器的引用
 const messagesScrollContainer = ref<HTMLElement | null>(null)
