@@ -71,8 +71,9 @@ func AdminMetadata(ctx consolectx.Context) gin.HandlerFunc {
 
 func isSensitiveQueryKey(key string) bool {
 	lower := strings.ToLower(strings.TrimSpace(key))
-	for _, token := range []string{"password", "passwd", "pwd", "secret", "token", "apikey", "api_key", "accesskey", "access_key", "secretkey", "secret_key", "auth"} {
-		if lower == token || strings.Contains(lower, token) {
+	normalized := strings.NewReplacer("-", "", "_", "", ".", "").Replace(lower)
+	for _, token := range []string{"password", "passwd", "pwd", "secret", "token", "apikey", "accesskey", "secretkey", "auth"} {
+		if normalized == token || strings.Contains(normalized, token) {
 			return true
 		}
 	}
@@ -92,6 +93,9 @@ func sanitizeMetadataURL(raw string) string {
 	}
 	parsed, err := url.Parse(trimmed)
 	if err != nil {
+		return ""
+	}
+	if parsed.Opaque != "" && strings.Contains(parsed.Opaque, "@") {
 		return ""
 	}
 	if parsed.User != nil {

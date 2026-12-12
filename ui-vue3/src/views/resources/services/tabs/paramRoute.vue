@@ -30,11 +30,13 @@
       </template>
       <a-form :labelCol="{ style: { width: '104px' } }">
         <a-form-item :label="$t('serviceDomain.selectMethod')">
-          <a-select v-model:value="props.paramRouteForm.method" show-search style="width: 240px">
-            <a-select-option v-for="(item, index) in selectArr" :value="item.value" :key="index">
-              {{ item.label }}
-            </a-select-option>
-          </a-select>
+          <a-auto-complete
+            v-model:value="props.paramRouteForm.method"
+            :options="selectArr"
+            :placeholder="$t('serviceDomain.methodPlaceholder')"
+            allow-clear
+            style="width: 240px"
+          />
         </a-form-item>
         <a-form-item :label="$t('serviceDomain.methodParams')">
           <div class="sub-section">

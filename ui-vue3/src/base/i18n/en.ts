@@ -229,6 +229,8 @@ const words: I18nType = {
     routeLabel: 'Route',
     deleteRoute: 'Delete',
     selectMethod: 'Method',
+    methodPlaceholder: 'Select or enter method name',
+    methodRequired: 'Method name is required for each parameter route',
     methodParams: 'Parameters',
     addParam: 'Add Parameter',
     routeDestination: 'Destination',

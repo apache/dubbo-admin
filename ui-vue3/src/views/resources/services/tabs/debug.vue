@@ -123,13 +123,12 @@
               <!-- Request Pane -->
               <div class="io-pane">
                 <div class="pane-header">
-                  <div class="pane-tabs" role="tablist">
+                  <div class="pane-tabs" role="group" :aria-label="$t('debugDomain.requestBody')">
                     <button
                       type="button"
-                      role="tab"
                       class="pane-tab"
                       :class="{ active: requestPaneTab === 'body' }"
-                      :aria-selected="requestPaneTab === 'body'"
+                      :aria-pressed="requestPaneTab === 'body'"
                       @click="requestPaneTab = 'body'"
                     >
                       {{ $t('debugDomain.requestBody') }}
@@ -137,10 +136,9 @@
                     </button>
                     <button
                       type="button"
-                      role="tab"
                       class="pane-tab"
                       :class="{ active: requestPaneTab === 'schema' }"
-                      :aria-selected="requestPaneTab === 'schema'"
+                      :aria-pressed="requestPaneTab === 'schema'"
                       @click="requestPaneTab = 'schema'"
                     >
                       {{ $t('debugDomain.inputSchema') }}
@@ -186,23 +184,25 @@
               <!-- Response Pane -->
               <div class="io-pane">
                 <div class="pane-header">
-                  <div class="pane-tabs" role="tablist">
+                  <div
+                    class="pane-tabs"
+                    role="group"
+                    :aria-label="$t('debugDomain.responseResult')"
+                  >
                     <button
                       type="button"
-                      role="tab"
                       class="pane-tab"
                       :class="{ active: responsePaneTab === 'body' }"
-                      :aria-selected="responsePaneTab === 'body'"
+                      :aria-pressed="responsePaneTab === 'body'"
                       @click="responsePaneTab = 'body'"
                     >
                       {{ $t('debugDomain.responseResult') }}
                     </button>
                     <button
                       type="button"
-                      role="tab"
                       class="pane-tab"
                       :class="{ active: responsePaneTab === 'schema' }"
-                      :aria-selected="responsePaneTab === 'schema'"
+                      :aria-pressed="responsePaneTab === 'schema'"
                       @click="responsePaneTab = 'schema'"
                     >
                       {{ $t('debugDomain.outputSchema') }}
@@ -681,6 +681,8 @@ async function onTabChange(key: string) {
 async function handleInvoke() {
   if (!currentMethodDetail.value) return
   responsePaneTab.value = 'body'
+  invokeStatus.value = 'idle'
+  elapsedMs.value = 0
   if (!meshStore.mesh) {
     message.warning(t('debugDomain.selectMeshFirst'))
     invokeStatus.value = 'error'
@@ -1032,9 +1034,11 @@ watch(
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
-  padding: 0 12px;
-  height: 40px;
+  row-gap: 6px;
+  padding: 6px 12px;
+  min-height: 40px;
   background: #fafbfc;
   border-bottom: 1px solid #eef0f4;
 }
