@@ -406,6 +406,13 @@ function generateDefaultValue(
     )
   )
     return 0
+  const fixedArray = type.match(/^\[(\d+)\](.+)$/)
+  if (fixedArray) {
+    const [, length, element] = fixedArray
+    return Array.from({ length: Number(length) }, () =>
+      generateDefaultValue(element, typeMap, parents)
+    )
+  }
   const def = typeMap[type]
   if (def?.enums?.length) return def.enums[0]
   if (

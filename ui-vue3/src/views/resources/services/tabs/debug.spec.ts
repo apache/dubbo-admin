@@ -143,6 +143,10 @@ describe('ServiceDebugTab request templates', () => {
     expect(await requestTemplate(['int'])).toEqual([0])
   })
 
+  it('fills fixed Go arrays and keeps slices empty', async () => {
+    expect(await requestTemplate(['[3]int32', '[]int32'])).toEqual([[0, 0, 0], []])
+  })
+
   it.each(['char[]', 'java.lang.String[]'])(
     'keeps an empty array for %s metadata',
     async (type) => {
