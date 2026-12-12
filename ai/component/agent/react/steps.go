@@ -162,6 +162,8 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 	} else {
 		messages = history.WindowMemory(s.Session)
 	}
+	// The model call receives an ephemeral sanitized view of the messages.
+	// The canonical messages are never changed by it.
 	modelMessages, err := modelInputView(messages)
 	if err != nil {
 		return false, err
@@ -212,12 +214,18 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 	} else {
 		executeOptions = []ai.PromptExecuteOption{ai.WithMessages(modelMessages...)}
 	}
+	// The agent span reports the input the model actually saw, so the trace
+	// root carries the same sanitized view as the model-call span instead of
+	// the canonical conversation. Keep this after the compiler branch: it
+	// replaces modelMessages with the rendered view, and recording the
+	// canonical messages here would leak the values the view redacts.
+	s.Conversation = modelMessages
 	// Model and tool deadlines are independent; cancellation still propagates.
 	resp, err := func() (*ai.ModelResponse, error) {
 		lctx, cancel := withTimeout(ctx, ra.callTimeout)
 		defer cancel()
 		return executeModelCall(lctx, s, prompt, modelMessages, func(resp *ai.ModelResponse, err error) {
-			if err == nil && forceAnswer && resp.Text() == "" {
+			if err == nil && forceAnswer && answerText(resp) == "" {
 				s.FallbackUsed = true
 				s.FallbackReason = hooks.FallbackReasonEmptyResponse
 			}
@@ -248,7 +256,7 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 			return false, nil
 		}
 	}
-	answer := resp.Text()
+	answer := answerText(resp)
 	if answer == "" {
 		if !forceAnswer {
 			runtime.GetLogger().Warn("react: empty model response, retrying", "iteration", s.Iteration)
@@ -261,6 +269,12 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 	if err := ra.finish(ctx, chans, history, s.Session, turnID, answer); err != nil {
 		return false, err
 	}
+	// The answer is recorded only once it has been delivered. finish persists
+	// it and streams it to the user; when the persistence fails the
+	// interaction ends in an error and the user never receives the answer, so
+	// recording it as the interaction output would put a delivered answer in
+	// the trace that the user never saw.
+	s.Answer = answer
 	return true, nil
 }
 

@@ -29,6 +29,8 @@ import (
 	"fmt"
 	"github.com/firebase/genkit/go/ai"
 	"github.com/google/uuid"
+	"github.com/openai/openai-go"
+	"strconv"
 	"time"
 )
 
@@ -47,7 +49,21 @@ type interactionTrace struct {
 	FallbackUsed   bool
 	FallbackReason string
 	Degraded       bool
-	FinalAnswer    string
+	// Conversation is the sanitized model-input view the last model call saw,
+	// and Answer is the final answer streamed to the user. Both are only
+	// attached to the agent span when a content-capturing hook asks for them.
+	Conversation []*ai.Message
+	Answer       string
+	// FinalAnswer is the answer recorded for the interaction itself. It is
+	// set before the delivery, so it also covers an answer whose persistence
+	// failed and which therefore never reached the user.
+	FinalAnswer string
+	// Request parameters the agent configures for every model call, and the
+	// tool descriptions by tool name.
+	Temperature      float64
+	TopP             float64
+	MaxTokens        int
+	ToolDescriptions map[string]string
 }
 
 func emitStageEnd(s *interactionTrace, ctx context.Context, startedAt time.Time, err error) {
@@ -63,6 +79,7 @@ func emitStageEnd(s *interactionTrace, ctx context.Context, startedAt time.Time,
 			Model:          s.Model,
 			Error:          hooks.ErrorMessage(err),
 			ErrorType:      hooks.ErrorType(err),
+			ErrorCode:      errorCode(err),
 			FallbackUsed:   s.FallbackUsed,
 			FallbackReason: s.FallbackReason,
 			StartedAt:      startedAt,
@@ -78,6 +95,7 @@ func emitStageEnd(s *interactionTrace, ctx context.Context, startedAt time.Time,
 		Model:          s.Model,
 		Error:          hooks.ErrorMessage(err),
 		ErrorType:      hooks.ErrorType(err),
+		ErrorCode:      errorCode(err),
 		FallbackUsed:   s.FallbackUsed,
 		FallbackReason: s.FallbackReason,
 		StartedAt:      startedAt,
@@ -107,6 +125,10 @@ func executeModelCall(
 		Model:         s.Model,
 		CallID:        callID,
 		StartedAt:     startedAt,
+	}
+	startState.Temperature, startState.TopP, startState.MaxTokens = s.Temperature, s.TopP, s.MaxTokens
+	if s.Compilation != nil {
+		startState.TemplateRef = s.Compilation.TemplateRef
 	}
 	startState = withHookInput(s.hookManager, hooks.EventModelCallStart, "", startState, func() any {
 		return genAIInputMessages(input)
@@ -146,6 +168,7 @@ func emitModelCallEnd(ctx context.Context, s *interactionTrace, callID string, s
 			CallID:         callID,
 			Error:          hooks.ErrorMessage(err),
 			ErrorType:      hooks.ErrorType(err),
+			ErrorCode:      errorCode(err),
 			FallbackUsed:   s.FallbackUsed,
 			FallbackReason: s.FallbackReason,
 			StartedAt:      startedAt,
@@ -164,10 +187,16 @@ func emitModelCallEnd(ctx context.Context, s *interactionTrace, callID string, s
 		CallID:         callID,
 		Error:          hooks.ErrorMessage(err),
 		ErrorType:      hooks.ErrorType(err),
+		ErrorCode:      errorCode(err),
 		FallbackUsed:   s.FallbackUsed,
 		FallbackReason: s.FallbackReason,
 		StartedAt:      startedAt,
 		EndedAt:        now,
+	}
+	endState.Temperature, endState.TopP, endState.MaxTokens = s.Temperature, s.TopP, s.MaxTokens
+	if response, ok := output.(*ai.ModelResponse); ok && response != nil {
+		endState.FinishReasons = finishReasons(response)
+		endState.ResponseID, endState.ResponseModel = responseIdentity(response)
 	}
 	if s.Compilation != nil {
 		endState.EstimatedInputTokens = s.Compilation.InputTokens
@@ -194,18 +223,77 @@ func emitModelCallEnd(ctx context.Context, s *interactionTrace, callID string, s
 	emitHook(s.hookManager, ctx, endState)
 }
 
+// finishReasons returns the reason each generation stopped, in the shape the
+// semantic conventions ask for: one entry per generation received, in the
+// order of the choices. The reasons the endpoint reported win over the single
+// value the adapter maps them onto, which reports "stop" for a response that
+// carries tool calls.
+func finishReasons(response *ai.ModelResponse) []string {
+	if custom, ok := response.Custom.(map[string]any); ok {
+		if raw, _ := custom["finish_reasons"].([]string); len(raw) > 0 {
+			return raw
+		}
+	}
+	if response.FinishReason == "" {
+		return nil
+	}
+	return []string{string(response.FinishReason)}
+}
+
+// responseIdentity returns the completion id and the model name the endpoint
+// reported. The OpenAI-compatible adapter does not map them onto the response,
+// so the reasoning middleware reads them from the raw body and parks them on
+// Custom.
+func responseIdentity(response *ai.ModelResponse) (string, string) {
+	custom, ok := response.Custom.(map[string]any)
+	if !ok {
+		return "", ""
+	}
+	id, _ := custom["id"].(string)
+	model, _ := custom["model"].(string)
+	return id, model
+}
+
+// errorCode returns the low-cardinality error identifier the semantic
+// conventions ask for in error.type: the error code the provider returned for
+// a failed model call, or the well-known value of a deadline or a
+// cancellation. An empty result leaves the classification to the error type.
+func errorCode(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	}
+	var apiErr *openai.Error
+	if !errors.As(err, &apiErr) {
+		return ""
+	}
+	if apiErr.Code != "" {
+		return apiErr.Code
+	}
+	if apiErr.StatusCode != 0 {
+		return strconv.Itoa(apiErr.StatusCode)
+	}
+	return ""
+}
+
 func (ra *ReActAgent) executeToolCall(ctx context.Context, s *interactionTrace, req *ai.ToolRequest) (output toolEngine.ToolOutput, callErr error) {
 	startedAt := time.Now()
 	startState := hooks.State{
-		Event:         hooks.EventToolCallStart,
-		InteractionID: s.InteractionID,
-		SessionID:     s.Session,
-		Iteration:     s.Iteration,
-		Stage:         s.Stage,
-		Model:         s.Model,
-		ToolName:      req.Name,
-		ToolCallID:    req.Ref,
-		StartedAt:     startedAt,
+		Event:           hooks.EventToolCallStart,
+		InteractionID:   s.InteractionID,
+		SessionID:       s.Session,
+		Iteration:       s.Iteration,
+		Stage:           s.Stage,
+		Model:           s.Model,
+		ToolName:        req.Name,
+		ToolCallID:      req.Ref,
+		ToolDescription: s.ToolDescriptions[req.Name],
+		ToolType:        "function",
+		StartedAt:       startedAt,
 	}
 	startState = withHookInput(s.hookManager, hooks.EventToolCallStart, req.Name, startState, func() any {
 		return req.Input
@@ -240,37 +328,43 @@ func emitToolCallEnd(ctx context.Context, s *interactionTrace, req *ai.ToolReque
 	// Emit error event if the call failed (degraded)
 	if err != nil {
 		errorState := hooks.State{
-			Event:         hooks.EventToolCallError,
-			InteractionID: s.InteractionID,
-			SessionID:     s.Session,
-			Iteration:     s.Iteration,
-			Stage:         s.Stage,
-			Model:         s.Model,
-			ToolName:      req.Name,
-			ToolCallID:    req.Ref,
-			Error:         hooks.ErrorMessage(err),
-			ErrorType:     hooks.ErrorType(err),
-			Degraded:      true,
-			StartedAt:     startedAt,
-			EndedAt:       now,
+			Event:           hooks.EventToolCallError,
+			InteractionID:   s.InteractionID,
+			SessionID:       s.Session,
+			Iteration:       s.Iteration,
+			Stage:           s.Stage,
+			Model:           s.Model,
+			ToolName:        req.Name,
+			ToolCallID:      req.Ref,
+			ToolDescription: s.ToolDescriptions[req.Name],
+			ToolType:        "function",
+			Error:           hooks.ErrorMessage(err),
+			ErrorType:       hooks.ErrorType(err),
+			ErrorCode:       errorCode(err),
+			Degraded:        true,
+			StartedAt:       startedAt,
+			EndedAt:         now,
 		}
 		emitHook(s.hookManager, ctx, errorState)
 	}
 
 	endState := hooks.State{
-		Event:         hooks.EventToolCallEnd,
-		InteractionID: s.InteractionID,
-		SessionID:     s.Session,
-		Iteration:     s.Iteration,
-		Stage:         s.Stage,
-		Model:         s.Model,
-		ToolName:      req.Name,
-		ToolCallID:    req.Ref,
-		Error:         hooks.ErrorMessage(err),
-		ErrorType:     hooks.ErrorType(err),
-		Degraded:      err != nil,
-		StartedAt:     startedAt,
-		EndedAt:       now,
+		Event:           hooks.EventToolCallEnd,
+		InteractionID:   s.InteractionID,
+		SessionID:       s.Session,
+		Iteration:       s.Iteration,
+		Stage:           s.Stage,
+		Model:           s.Model,
+		ToolName:        req.Name,
+		ToolCallID:      req.Ref,
+		ToolDescription: s.ToolDescriptions[req.Name],
+		ToolType:        "function",
+		Error:           hooks.ErrorMessage(err),
+		ErrorType:       hooks.ErrorType(err),
+		ErrorCode:       errorCode(err),
+		Degraded:        err != nil,
+		StartedAt:       startedAt,
+		EndedAt:         now,
 	}
 	if err == nil {
 		endState = withHookOutput(s.hookManager, hooks.EventToolCallEnd, req.Name, endState, func() any {
@@ -288,6 +382,7 @@ func emitIterationEnd(s *interactionTrace, ctx context.Context, startedAt time.T
 		Iteration:     s.Iteration,
 		Error:         hooks.ErrorMessage(err),
 		ErrorType:     hooks.ErrorType(err),
+		ErrorCode:     errorCode(err),
 		StartedAt:     startedAt,
 		EndedAt:       time.Now(),
 	})

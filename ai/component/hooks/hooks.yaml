@@ -35,4 +35,11 @@ spec:
         protocol: grpc
         service_name: dubbo-admin-ai
         sample_ratio: 1.0
+        # Content capture is fixed to none until the controlled diagnostic
+        # channel of ADR 0002 opens; any other value fails validation.
         capture_content: none
+        # Reasoning (thinking) policy, independent of capture_content:
+        # none | truncated | full.
+        capture_reasoning: none
+        # Genkit's own action spans: keep | drop.
+        genkit_spans: keep

@@ -65,7 +65,7 @@ func TestHooksLoaderLegacyDefaults(t *testing.T) {
 	}
 	want := map[string]any{
 		"logging": map[string]any{"enabled": true},
-		"tracing": map[string]any{"enabled": false, "protocol": "grpc", "service_name": "dubbo-admin-ai", "sample_ratio": 1, "capture_content": "none"},
+		"tracing": map[string]any{"enabled": false, "protocol": "grpc", "service_name": "dubbo-admin-ai", "sample_ratio": 1, "capture_content": "none", "capture_reasoning": "none", "genkit_spans": "keep"},
 	}
 	if got := hookSpecMap(t, cfg); !reflect.DeepEqual(got, want) {
 		t.Fatalf("legacy defaults = %#v, want %#v", got, want)
@@ -100,7 +100,7 @@ func TestHooksLoaderRegistrationDefaults(t *testing.T) {
 			}
 			want := map[string]any{"level": "info"}
 			if kind == "tracing" {
-				want = map[string]any{"protocol": "grpc", "service_name": "dubbo-admin-ai", "sample_ratio": 1, "capture_content": "none"}
+				want = map[string]any{"protocol": "grpc", "service_name": "dubbo-admin-ai", "sample_ratio": 1, "capture_content": "none", "capture_reasoning": "none", "genkit_spans": "keep"}
 			}
 			if !reflect.DeepEqual(entry["config"], want) {
 				t.Fatalf("config = %#v, want %#v", entry["config"], want)
@@ -154,7 +154,7 @@ func TestHooksLoaderExplicitRegistrationValues(t *testing.T) {
 	if logging["enabled"] != false || !reflect.DeepEqual(logging["events"], []any{"tool_call.start", "tool_call.error"}) || !reflect.DeepEqual(logging["tools"], []any{"search", "lookup"}) || logging["config"].(map[string]any)["level"] != "warn" {
 		t.Fatalf("explicit logging values lost: %#v", logging)
 	}
-	wantTracing := map[string]any{"protocol": "http/protobuf", "service_name": "custom-service", "sample_ratio": 0, "capture_content": "none"}
+	wantTracing := map[string]any{"protocol": "http/protobuf", "service_name": "custom-service", "sample_ratio": 0, "capture_content": "none", "capture_reasoning": "none", "genkit_spans": "keep"}
 	if got := entries[1].(map[string]any)["config"]; !reflect.DeepEqual(got, wantTracing) {
 		t.Fatalf("tracing config = %#v, want %#v", got, wantTracing)
 	}
