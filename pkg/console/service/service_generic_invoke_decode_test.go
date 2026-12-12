@@ -505,6 +505,7 @@ func TestDecodeGenericInvokeArgsAcceptsValidBoundaries(t *testing.T) {
 	}{
 		{"string", "java.lang.String", `"hello"`, "hello"},
 		{"boolean", "boolean", `true`, true},
+		{"empty type with null", "", `null`, nil},
 		{"nullable wrapper", "java.lang.Integer", `null`, nil},
 		{"max int64", "long", `9223372036854775807`, int64(9223372036854775807)},
 		{"min int64", "long", `-9223372036854775808`, int64(-9223372036854775808)},

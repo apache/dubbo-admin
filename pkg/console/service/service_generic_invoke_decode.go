@@ -261,7 +261,7 @@ func (d argumentDecoder) decode(path, typ string, value any) (any, error) {
 		return nil, argumentError(path, typ, value, "expected one UTF-16 character")
 	}
 	if target := d.scalarType(typ); target != nil {
-		if value == nil && (strings.HasPrefix(typ, "java.lang.") || typ[0] >= 'A' && typ[0] <= 'Z') {
+		if value == nil && typ != "" && (strings.HasPrefix(typ, "java.lang.") || typ[0] >= 'A' && typ[0] <= 'Z') {
 			return nil, nil
 		}
 		v, err := decodeScalar(typ, target, value)
