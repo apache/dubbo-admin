@@ -42,6 +42,7 @@ type MemoryComponent struct {
 	legacyErr    error
 	memoryCtx    context.Context
 	memory       *HistoryMemory
+	storeMu      sync.RWMutex
 	store        conversationstore.Store
 	storeCloser  io.Closer
 }
@@ -110,11 +111,13 @@ func (m *MemoryComponent) Init(rt *runtime.Runtime) error {
 			MaxIdleConns: m.spec.Database.MaxIdleConns,
 		}
 	}
-	var err error
-	m.store, m.storeCloser, err = storefactory.Open(config)
+	store, closer, err := storefactory.Open(config)
 	if err != nil {
 		return err
 	}
+	m.storeMu.Lock()
+	m.store, m.storeCloser = store, closer
+	m.storeMu.Unlock()
 	rt.GetLogger().Info("Memory component initialized",
 		"history_key", m.historyKey)
 
@@ -126,10 +129,12 @@ func (m *MemoryComponent) Start() error {
 }
 
 func (m *MemoryComponent) Stop() error {
-	if m.storeCloser != nil {
-		err := m.storeCloser.Close()
-		m.storeCloser = nil
-		return err
+	m.storeMu.Lock()
+	closer := m.storeCloser
+	m.store, m.storeCloser = nil, nil
+	m.storeMu.Unlock()
+	if closer != nil {
+		return closer.Close()
 	}
 	return nil
 }
@@ -151,6 +156,8 @@ func (m *MemoryComponent) GetContext() context.Context {
 
 // GetStore returns the single conversation Store shared by runtime consumers.
 func (m *MemoryComponent) GetStore() (conversationstore.Store, error) {
+	m.storeMu.RLock()
+	defer m.storeMu.RUnlock()
 	if m.store == nil {
 		return nil, fmt.Errorf("store not initialized")
 	}

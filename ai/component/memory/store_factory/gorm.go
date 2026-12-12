@@ -19,6 +19,7 @@ package storefactory
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"io"
 
@@ -33,10 +34,16 @@ func openGorm(config Config) (conversationstore.Store, io.Closer, error) {
 	}
 	db, err := gormstore.Open(config.Database.Driver, config.Database.DSN, &gorm.Config{})
 	if err != nil {
+		closeGormPool(db)
 		return nil, nil, fmt.Errorf("failed to open conversation database: %w", err)
 	}
 	sqlDB, err := db.DB()
 	if err != nil {
+		if sqlDB != nil {
+			_ = sqlDB.Close()
+		} else {
+			closeGormPool(db)
+		}
 		return nil, nil, fmt.Errorf("failed to access conversation database: %w", err)
 	}
 	sqlDB.SetMaxOpenConns(config.Database.MaxOpenConns)
@@ -47,8 +54,23 @@ func openGorm(config Config) (conversationstore.Store, io.Closer, error) {
 		return nil, nil, fmt.Errorf("failed to create gorm conversation store: %w", err)
 	}
 	if err := store.Migrate(context.Background()); err != nil {
-		_ = store.Close()
+		_ = sqlDB.Close()
 		return nil, nil, fmt.Errorf("failed to migrate conversation database: %w", err)
 	}
-	return store, store, nil
+	return store, sqlDB, nil
+}
+
+// GORM can return a partially initialized handle after a failed open.
+func closeGormPool(db *gorm.DB) {
+	if db == nil {
+		return
+	}
+	switch pool := db.ConnPool.(type) {
+	case *sql.DB:
+		if pool != nil {
+			_ = pool.Close()
+		}
+	case io.Closer:
+		_ = pool.Close()
+	}
 }

@@ -108,6 +108,12 @@ func TestMemoryComponent_GormBackendLifecycle(t *testing.T) {
 	if err := sqlDB.PingContext(context.Background()); err == nil {
 		t.Fatal("PingContext() after Stop() succeeded, want closed database")
 	}
+	if store, err := component.(*MemoryComponent).GetStore(); store != nil || err == nil {
+		t.Fatalf("GetStore() after Stop() = %v, %v, want no store and an error", store, err)
+	}
+	if err := component.Stop(); err != nil {
+		t.Fatalf("second Stop() error = %v", err)
+	}
 }
 
 func TestMemoryComponent_PassesMaxTurnsToMemoryStore(t *testing.T) {
