@@ -23,263 +23,105 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+
+	javabig "github.com/dubbogo/gost/math/big"
+
+	"github.com/apache/dubbo-admin/pkg/console/model"
 )
 
-func decodeGenericInvokeArgs(parameterTypes []string, args []json.RawMessage) ([]any, error) {
-	if len(parameterTypes) != len(args) {
-		return nil, fmt.Errorf("parameter types count %d does not match args count %d", len(parameterTypes), len(args))
+type argumentDecoder struct {
+	types      map[string]model.ServiceMethodTypeResp
+	goProvider bool
+}
+
+func decodeProviderArgs(detail *model.ServiceMethodDetailResp, args []json.RawMessage, goProvider bool) ([]any, error) {
+	if len(detail.ParameterTypes) != len(args) {
+		return nil, fmt.Errorf("parameter types count %d does not match args count %d", len(detail.ParameterTypes), len(args))
 	}
-
-	decodedArgs := make([]any, len(args))
-	for index, arg := range args {
-		decodedArg, err := decodeGenericInvokeArg(parameterTypes[index], arg)
+	d := argumentDecoder{types: make(map[string]model.ServiceMethodTypeResp, len(detail.Types)), goProvider: goProvider}
+	for _, def := range detail.Types {
+		d.types[def.Type] = def
+	}
+	result := make([]any, len(args))
+	for i, raw := range args {
+		path := fmt.Sprintf("arg%d", i)
+		if i < len(detail.Parameters) && detail.Parameters[i].Name != "" {
+			path = detail.Parameters[i].Name
+		}
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		var value any
+		err := dec.Decode(&value)
+		if err == nil && len(bytes.TrimSpace(raw[dec.InputOffset():])) != 0 {
+			err = fmt.Errorf("invalid JSON")
+		}
+		actual := "invalid JSON"
+		if err == nil {
+			actual = genericJSONType(value)
+			result[i], err = d.decode(path, detail.ParameterTypes[i], value)
+		}
 		if err != nil {
-			expected := strings.TrimSpace(parameterTypes[index])
-
+			expected := strings.TrimSpace(detail.ParameterTypes[i])
 			fieldErr := &GenericInvokeArgumentError{
-				Field:    fmt.Sprintf("args[%d]", index),
-				Expected: expected,
-				Actual:   genericJSONType(arg),
-				Cause:    err,
-				Kind:     ArgumentErrorType,
+				Field: fmt.Sprintf("args[%d]", i), Expected: expected, Actual: actual,
+				Cause: err, Kind: ArgumentErrorType,
 			}
-
-			return nil, fmt.Errorf(
-				"invalid argument at index %d for type %s: %w",
-				index,
-				expected,
-				fieldErr,
-			)
+			return nil, fmt.Errorf("invalid argument at index %d for type %s: %w", i, expected, fieldErr)
 		}
-		decodedArgs[index] = decodedArg
-	}
-	return decodedArgs, nil
-}
-
-func decodeGenericInvokeArg(parameterType string, raw json.RawMessage) (any, error) {
-	parameterType = strings.TrimSpace(parameterType)
-	if isNullRawMessage(raw) {
-		switch parameterType {
-		case "byte", "short", "int", "long", "float", "double", "boolean", "char":
-			return nil, fmt.Errorf("null is not allowed for primitive type %s", parameterType)
-		default:
-			return nil, nil
-		}
-	}
-	if parameterType == "" {
-		return decodeJSONValue(raw)
-	}
-
-	if elementType, isArray := splitGenericArrayType(parameterType); isArray {
-		return decodeGenericInvokeArrayArg(elementType, raw)
-	}
-
-	switch parameterType {
-	case "java.lang.String", "String":
-		var value string
-		if err := json.Unmarshal(raw, &value); err != nil {
-			return nil, fmt.Errorf("expected JSON string: %w", err)
-		}
-		return value, nil
-	case "boolean", "java.lang.Boolean":
-		var value bool
-		if err := json.Unmarshal(raw, &value); err != nil {
-			return nil, fmt.Errorf("expected JSON boolean: %w", err)
-		}
-		return value, nil
-	case "byte", "java.lang.Byte":
-		return decodeInt8Raw(raw)
-	case "short", "java.lang.Short":
-		return decodeInt16Raw(raw)
-	case "int", "java.lang.Integer":
-		return decodeInt32Raw(raw)
-	case "long", "java.lang.Long":
-		return decodeInt64Raw(raw)
-	case "float", "java.lang.Float":
-		return decodeFloat32Raw(raw)
-	case "double", "java.lang.Double":
-		return decodeFloat64Raw(raw)
-	case "char", "java.lang.Character":
-		return decodeCharRaw(raw)
-	default:
-		return decodeJSONValue(raw)
-	}
-}
-
-func decodeGenericInvokeArrayArg(elementType string, raw json.RawMessage) (any, error) {
-	switch strings.TrimSpace(elementType) {
-	case "byte", "java.lang.Byte":
-		return decodeRawArray(raw, decodeInt8Raw)
-	case "short", "java.lang.Short":
-		return decodeRawArray(raw, decodeInt16Raw)
-	case "int", "java.lang.Integer":
-		return decodeRawArray(raw, decodeInt32Raw)
-	case "long", "java.lang.Long":
-		return decodeRawArray(raw, decodeInt64Raw)
-	case "float", "java.lang.Float":
-		return decodeRawArray(raw, decodeFloat32Raw)
-	case "double", "java.lang.Double":
-		return decodeRawArray(raw, decodeFloat64Raw)
-	case "char", "java.lang.Character":
-		return decodeRawArray(raw, func(item json.RawMessage) (any, error) {
-			return decodeCharRaw(item)
-		})
-	default:
-		return decodeRawArray(raw, func(item json.RawMessage) (any, error) {
-			return decodeGenericInvokeArg(elementType, item)
-		})
-	}
-}
-
-func splitGenericArrayType(parameterType string) (string, bool) {
-	if strings.HasSuffix(parameterType, "[]") {
-		return strings.TrimSuffix(parameterType, "[]"), true
-	}
-	return "", false
-}
-
-func decodeRawArray[T any](raw json.RawMessage, decode func(json.RawMessage) (T, error)) ([]T, error) {
-	if isNullRawMessage(raw) {
-		return nil, nil
-	}
-
-	var elements []json.RawMessage
-	if err := json.Unmarshal(raw, &elements); err != nil {
-		return nil, fmt.Errorf("expected JSON array: %w", err)
-	}
-
-	result := make([]T, len(elements))
-	for index, element := range elements {
-		decoded, err := decode(element)
-		if err != nil {
-			return nil, fmt.Errorf("invalid array element at index %d: %w", index, err)
-		}
-		result[index] = decoded
 	}
 	return result, nil
 }
 
-func decodeInt8Raw(raw json.RawMessage) (int8, error) {
-	value, err := parseBoundedInt64Raw(raw, math.MinInt8, math.MaxInt8)
-	if err != nil {
-		return 0, err
+func argumentError(path, typ string, value any, reason string) error {
+	return fmt.Errorf("%s: expected %s, got %s (%s)", path, typ, genericJSONType(value), reason)
+}
+
+func genericJSONType(value any) string {
+	switch value.(type) {
+	case json.Number:
+		return "number"
+	case string:
+		return "string"
+	case bool:
+		return "boolean"
+	case []any:
+		return "array"
+	case map[string]any:
+		return "object"
 	}
-	return int8(value), nil
+	return "null"
 }
 
-func decodeInt16Raw(raw json.RawMessage) (int16, error) {
-	value, err := parseBoundedInt64Raw(raw, math.MinInt16, math.MaxInt16)
-	if err != nil {
-		return 0, err
-	}
-	return int16(value), nil
+// The sample values carry both the scalar width and the slice element type used by Hessian.
+var scalarSamples = map[string]any{
+	"byte": int8(0), "Byte": int8(0), "int8": int8(0),
+	"short": int16(0), "Short": int16(0), "int16": int16(0),
+	"int": int32(0), "Integer": int32(0), "int32": int32(0), "rune": int32(0),
+	"long": int64(0), "Long": int64(0), "int64": int64(0),
+	"uint": uint(0), "uint8": uint8(0), "uint16": uint16(0), "uint32": uint32(0), "uint64": uint64(0),
+	"float": float32(0), "Float": float32(0), "float32": float32(0),
+	"double": float64(0), "Double": float64(0), "float64": float64(0),
+
+	"bool": false, "boolean": false, "Boolean": false, "string": "", "String": "",
 }
 
-func decodeInt32Raw(raw json.RawMessage) (int32, error) {
-	value, err := parseBoundedInt64Raw(raw, math.MinInt32, math.MaxInt32)
-	if err != nil {
-		return 0, err
-	}
-	return int32(value), nil
-}
-
-func decodeInt64Raw(raw json.RawMessage) (int64, error) {
-	return parseBoundedInt64Raw(raw, math.MinInt64, math.MaxInt64)
-}
-
-func decodeFloat32Raw(raw json.RawMessage) (float32, error) {
-	value, err := parseFloat64Raw(raw)
-	if err != nil {
-		return 0, err
-	}
-	if math.Abs(value) > math.MaxFloat32 {
-		return 0, fmt.Errorf("value %v out of float32 range", value)
-	}
-	return float32(value), nil
-}
-
-func decodeFloat64Raw(raw json.RawMessage) (float64, error) {
-	return parseFloat64Raw(raw)
-}
-
-func decodeCharRaw(raw json.RawMessage) (string, error) {
-	if text, ok, err := parseJSONStringRaw(raw); err != nil {
-		return "", err
-	} else if ok {
-		runes := []rune(text)
-		if len(runes) != 1 {
-			return "", fmt.Errorf("expected single character")
+func (d argumentDecoder) scalarType(typ string) reflect.Type {
+	if d.goProvider {
+		switch typ {
+		case "int":
+			return reflect.TypeFor[int]()
+		case "byte":
+			return reflect.TypeFor[byte]()
 		}
-		if runes[0] < 0 || runes[0] > math.MaxUint16 || (runes[0] >= 0xD800 && runes[0] <= 0xDFFF) {
-			return "", fmt.Errorf("character %q out of range", text)
-		}
-		return text, nil
 	}
-
-	value, err := parseBoundedInt64Raw(raw, 0, math.MaxUint16)
-	if err != nil {
-		return "", err
-	}
-	if value >= 0xD800 && value <= 0xDFFF {
-		return "", fmt.Errorf("character value %d is a surrogate", value)
-	}
-	return string(rune(value)), nil
+	return reflect.TypeOf(scalarSamples[strings.TrimPrefix(typ, "java.lang.")])
 }
 
-func parseBoundedInt64Raw(raw json.RawMessage, minValue, maxValue int64) (int64, error) {
-	value, err := parseInt64Raw(raw)
-	if err != nil {
-		return 0, err
-	}
-	if value < minValue || value > maxValue {
-		return 0, fmt.Errorf("value %d out of range", value)
-	}
-	return value, nil
-}
-
-func decodeJSONValue(raw json.RawMessage) (any, error) {
-	var value any
-	if err := json.Unmarshal(raw, &value); err != nil {
-		return nil, err
-	}
-	return value, nil
-}
-
-func parseInt64Raw(raw json.RawMessage) (int64, error) {
-	if text, ok, err := parseJSONStringRaw(raw); err != nil {
-		return 0, err
-	} else if ok {
-		return parseInt64Text(text)
-	}
-	return parseInt64Text(strings.TrimSpace(string(raw)))
-}
-
-func parseFloat64Raw(raw json.RawMessage) (float64, error) {
-	if text, ok, err := parseJSONStringRaw(raw); err != nil {
-		return 0, err
-	} else if ok {
-		return parseFloat64Text(text)
-	}
-	return parseFloat64Text(strings.TrimSpace(string(raw)))
-}
-
-func parseJSONStringRaw(raw json.RawMessage) (string, bool, error) {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed[0] != '"' {
-		return "", false, nil
-	}
-
-	var value string
-	if err := json.Unmarshal(raw, &value); err != nil {
-		return "", true, err
-	}
-	return value, true, nil
-}
-
-// Accept decimal text (including scientific notation), excluding Go literal syntax.
 var genericInvokeDecimalPattern = regexp.MustCompile(`^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$`)
 
 func parseInt64Text(text string) (int64, error) {
@@ -325,44 +167,285 @@ func parseInt64Text(text string) (int64, error) {
 	return value.Num().Int64(), nil
 }
 
-func parseFloat64Text(text string) (float64, error) {
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return 0, fmt.Errorf("empty value")
+func decodeScalar(typ string, target reflect.Type, value any) (any, error) {
+	if reflect.TypeOf(value) == target {
+		return value, nil
 	}
-	value, err := strconv.ParseFloat(text, 64)
-	if err != nil {
-		return 0, err
-	}
-	if math.IsNaN(value) || math.IsInf(value, 0) {
-		return 0, fmt.Errorf("invalid numeric value")
-	}
-	return value, nil
-}
-
-func isNullRawMessage(raw json.RawMessage) bool {
-	return strings.TrimSpace(string(raw)) == "null"
-}
-
-func genericJSONType(raw json.RawMessage) string {
-	raw = bytes.TrimSpace(raw)
-
-	if !json.Valid(raw) {
-		return "invalid JSON"
-	}
-
-	switch raw[0] {
-	case '"':
-		return "string"
-	case '{':
-		return "object"
-	case '[':
-		return "array"
-	case 't', 'f':
-		return "boolean"
-	case 'n':
-		return "null"
+	var text string
+	switch v := value.(type) {
+	case json.Number:
+		text = v.String()
+	case string:
+		text = strings.TrimSpace(v)
 	default:
-		return "number"
+		return nil, fmt.Errorf("incorrect scalar type")
 	}
+	out := reflect.New(target).Elem()
+	switch target.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		n, err := parseInt64Text(text)
+		if err != nil {
+			return nil, err
+		}
+		if out.OverflowInt(n) {
+			return nil, fmt.Errorf("value out of range for %s", typ)
+		}
+		out.SetInt(n)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		n, err := parseInt64Text(text)
+		if err != nil || n < 0 || out.OverflowUint(uint64(n)) {
+			return nil, fmt.Errorf("outside %s wire range", typ)
+		}
+		out.SetUint(uint64(n))
+	case reflect.Float32, reflect.Float64:
+		n, err := strconv.ParseFloat(text, target.Bits())
+		if err != nil {
+			return nil, err
+		}
+		if math.IsInf(n, 0) || math.IsNaN(n) {
+			return nil, fmt.Errorf("expected finite number")
+		}
+		// Only integer literals require an exact round trip.
+		if !strings.ContainsAny(text, ".eE") {
+			exact, ok := new(big.Rat).SetString(text)
+			if !ok || exact.Cmp(new(big.Rat).SetFloat64(n)) != 0 {
+				return nil, fmt.Errorf("value loses precision as %s", typ)
+			}
+		}
+		out.SetFloat(n)
+	default:
+		return nil, fmt.Errorf("incorrect scalar type")
+	}
+	return out.Interface(), nil
+}
+
+// Container item types normally come from metadata. Go also embeds them in the type name.
+func containerTypes(typ string, items []string) (key, elem string) {
+	switch {
+	case strings.HasPrefix(typ, "["):
+		_, elem, _ = strings.Cut(typ, "]")
+		return "", elem
+	case strings.HasSuffix(typ, "[]"):
+		return "", typ[:len(typ)-2]
+	case strings.HasPrefix(typ, "map["):
+		key, elem, _ = strings.Cut(typ[4:], "]")
+		return key, elem
+	case len(items) == 2:
+		return items[0], items[1]
+	case len(items) == 1:
+		return "", items[0]
+	}
+	switch typ {
+	case "java.util.Map", "java.util.HashMap", "java.util.LinkedHashMap", "java.util.TreeMap":
+		return "string", "any"
+	case "java.util.List", "java.util.Collection", "java.util.ArrayList", "java.util.Set", "java.util.HashSet":
+		return "", "any"
+	}
+	return "", ""
+}
+
+func (d argumentDecoder) decode(path, typ string, value any) (any, error) {
+	typ = strings.TrimSpace(typ)
+	if isJavaChar(typ) {
+		if value == nil && typ != "char" {
+			return nil, nil
+		}
+		switch v := value.(type) {
+		case string:
+			if r := []rune(v); len(r) == 1 && r[0] <= math.MaxUint16 {
+				return v, nil
+			}
+		case json.Number:
+			if n, err := parseInt64Text(v.String()); err == nil && n >= 0 && n <= math.MaxUint16 && (n < 0xd800 || n > 0xdfff) {
+				return string(rune(n)), nil
+			}
+		}
+		return nil, argumentError(path, typ, value, "expected one UTF-16 character")
+	}
+	if target := d.scalarType(typ); target != nil {
+		if value == nil && typ != "" && (strings.HasPrefix(typ, "java.lang.") || typ[0] >= 'A' && typ[0] <= 'Z') {
+			return nil, nil
+		}
+		v, err := decodeScalar(typ, target, value)
+		if err != nil {
+			return nil, argumentError(path, typ, value, err.Error())
+		}
+		return v, nil
+	}
+	if value == nil {
+		return nil, nil
+	}
+	def, declared := d.types[typ]
+	if inner, ok := strings.CutPrefix(typ, "*"); ok && len(def.Properties)+len(def.Items)+len(def.Enums) == 0 {
+		return d.decode(path, inner, value)
+	}
+	if typ == "java.math.BigInteger" {
+		switch value.(type) {
+		case string, json.Number:
+		default:
+			return nil, argumentError(path, typ, value, "expected decimal integer")
+		}
+		v := new(javabig.Integer)
+		if err := v.FromString(fmt.Sprint(value)); err != nil {
+			return nil, argumentError(path, typ, value, err.Error())
+		}
+		return v, nil
+	}
+	if len(def.Enums) > 0 {
+		if s, ok := value.(string); ok && slices.Contains(def.Enums, s) {
+			return s, nil
+		}
+		return nil, argumentError(path, typ, value, "allowed values: "+strings.Join(def.Enums, ", "))
+	}
+	keyType, elem := containerTypes(typ, def.Items)
+	switch typ {
+	case "any", "interface{}", "interface {}", "java.lang.Object", "Object":
+		switch v := value.(type) {
+		case map[string]any:
+			keyType, elem = "string", "any"
+		case []any:
+			elem = "any"
+		case json.Number:
+			// Dynamic maps may carry a number only when its wire value is exact.
+			if n, err := parseInt64Text(v.String()); err == nil {
+				return n, nil
+			}
+			if n, err := v.Float64(); err == nil && math.Trunc(n) != n {
+				exact, ok := new(big.Rat).SetString(v.String())
+				if ok && exact.Cmp(new(big.Rat).SetFloat64(n)) == 0 {
+					return n, nil
+				}
+			}
+			return nil, argumentError(path, typ, value, "numeric type metadata required")
+		default:
+			return v, nil
+		}
+	}
+	if elem != "" && keyType == "" {
+		return d.decodeArray(path, typ, elem, value)
+	}
+	if !declared && elem == "" {
+		if typ == "java.math.BigDecimal" {
+			switch value.(type) {
+			case string, json.Number:
+				return fmt.Sprint(value), nil
+			}
+			return nil, argumentError(path, typ, value, "expected decimal number")
+		}
+		if typ == "java.util.Date" || strings.HasPrefix(typ, "java.time.") {
+			return d.decode(path, "any", value)
+		}
+		// Legacy providers may publish method signatures without a type catalog.
+		if fields, ok := value.(map[string]any); ok && len(d.types) == 0 {
+			return d.decodeMap(path, "string", "any", fields)
+		}
+		return nil, argumentError(path, typ, value, "type metadata unavailable")
+	}
+	fields, ok := value.(map[string]any)
+	if !ok {
+		return nil, argumentError(path, typ, value, "object required")
+	}
+	if elem != "" {
+		return d.decodeMap(path, keyType, elem, fields)
+	}
+	for name, fieldType := range def.Properties {
+		if _, found := fields[name]; found {
+			continue
+		}
+		switch fieldType {
+		case "boolean", "byte", "char", "short", "int", "long", "float", "double":
+			return nil, fmt.Errorf("%s.%s: expected %s, got missing (required field)", path, name, fieldType)
+		}
+	}
+	for name, v := range fields {
+		fieldPath := path + "." + name
+		fieldType, known := def.Properties[name]
+		if !known {
+			if name == "class" && v == typ {
+				continue
+			}
+			return nil, argumentError(fieldPath, "declared field", v, "unknown field")
+		}
+		item, err := d.decode(fieldPath, fieldType, v)
+		if err != nil {
+			return nil, err
+		}
+		fields[name] = item
+	}
+	return fields, nil
+}
+
+func (d argumentDecoder) decodeArray(path, typ, elem string, value any) (any, error) {
+	values, ok := value.([]any)
+	if !ok {
+		return nil, argumentError(path, typ, value, "array required")
+	}
+	if strings.HasPrefix(typ, "[") && !strings.HasPrefix(typ, "[]") {
+		length, _, _ := strings.Cut(typ[1:], "]")
+		n, err := strconv.Atoi(length)
+		if err != nil || n != len(values) {
+			return nil, argumentError(path, typ, value, fmt.Sprintf("got %d elements", len(values)))
+		}
+	}
+	for i, v := range values {
+		item, err := d.decode(fmt.Sprintf("%s[%d]", path, i), elem, v)
+		if isJavaChar(elem) && item == nil && err == nil {
+			err = fmt.Errorf("null character")
+		}
+		if err != nil {
+			return nil, fmt.Errorf("invalid array element at index %d: %w", i, err)
+		}
+		values[i] = item
+	}
+	// Keep primitive arrays typed on the wire. Boxed arrays may contain nulls.
+	if t := d.scalarType(elem); t != nil && !slices.ContainsFunc(values, func(v any) bool { return v == nil }) {
+		array := reflect.MakeSlice(reflect.SliceOf(t), len(values), len(values))
+		for i, item := range values {
+			array.Index(i).Set(reflect.ValueOf(item))
+		}
+		return array.Interface(), nil
+	}
+	return values, nil
+}
+
+func (d argumentDecoder) decodeMap(path, keyType, elem string, fields map[string]any) (any, error) {
+	keysAreStrings := d.scalarType(keyType) == reflect.TypeFor[string]()
+	var typed map[any]any
+	if !keysAreStrings {
+		typed = make(map[any]any, len(fields))
+	}
+	for key, v := range fields {
+		fieldPath := fmt.Sprintf("%s[%q]", path, key)
+		item, err := d.decode(fieldPath, elem, v)
+		if err != nil {
+			return nil, err
+		}
+		if keysAreStrings {
+			fields[key] = item
+			continue
+		}
+		var rawKey any = key
+		if d.scalarType(keyType) == reflect.TypeFor[bool]() && (key == "true" || key == "false") {
+			rawKey = key == "true"
+		}
+		k, err := d.decode(fieldPath, keyType, rawKey)
+		if err != nil {
+			return nil, err
+		}
+		if k == nil || !reflect.TypeOf(k).Comparable() {
+			return nil, argumentError(fieldPath, keyType, key, "invalid map key")
+		}
+		if _, exists := typed[k]; exists {
+			return nil, argumentError(fieldPath, keyType, key, "duplicate converted map key")
+		}
+		typed[k] = item
+	}
+	if keysAreStrings {
+		return fields, nil
+	}
+	return typed, nil
+}
+
+func isJavaChar(typ string) bool {
+	return typ == "char" || typ == "Character" || typ == "java.lang.Character"
 }
