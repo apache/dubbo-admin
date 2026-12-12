@@ -39065,7 +39065,7 @@ items:
           "editable": false,
           "panels": [{
             "datasource": {"type": "loki", "uid": "${datasource}"},
-            "fieldConfig": {"defaults": {}, "overrides": [{"matcher": {"id": "byName", "options": "Trace ID"}, "properties": [{"id": "noValue", "value": "—"}]}]},
+            "fieldConfig": {"defaults": {}, "overrides": [{"matcher": {"id": "byName", "options": "Trace ID"}, "properties": [{"id": "noValue", "value": "—"}]}, {"matcher": {"id": "byName", "options": "Message"}, "properties": [{"id": "custom.inspect", "value": true}, {"id": "custom.cellOptions", "value": {"type": "auto", "wrapText": true}}]}]},
             "gridPos": {"h": 18, "w": 24, "x": 0, "y": 0},
             "id": 1,
             "options": {"cellHeight": "sm", "footer": {"countRows": false, "fields": "", "reducer": ["count"], "show": false}, "showHeader": true},
@@ -39100,7 +39100,7 @@ items:
           "editable": false,
           "panels": [{
             "datasource": {"type": "loki", "uid": "${datasource}"},
-            "fieldConfig": {"defaults": {}, "overrides": [{"matcher": {"id": "byName", "options": "Trace ID"}, "properties": [{"id": "noValue", "value": "—"}]}]},
+            "fieldConfig": {"defaults": {}, "overrides": [{"matcher": {"id": "byName", "options": "Trace ID"}, "properties": [{"id": "noValue", "value": "—"}]}, {"matcher": {"id": "byName", "options": "Message"}, "properties": [{"id": "custom.inspect", "value": true}, {"id": "custom.cellOptions", "value": {"type": "auto", "wrapText": true}}]}]},
             "gridPos": {"h": 18, "w": 24, "x": 0, "y": 0},
             "id": 1,
             "options": {"cellHeight": "sm", "footer": {"countRows": false, "fields": "", "reducer": ["count"], "show": false}, "showHeader": true},
@@ -39135,7 +39135,7 @@ items:
           "editable": false,
           "panels": [{
             "datasource": {"type": "elasticsearch", "uid": "${datasource}"},
-            "fieldConfig": {"defaults": {}, "overrides": [{"matcher": {"id": "byName", "options": "Level"}, "properties": [{"id": "noValue", "value": "UNKNOWN"}, {"id": "mappings", "value": [{"type": "value", "options": {"null": {"text": "UNKNOWN"}}}]}]}, {"matcher": {"id": "byName", "options": "Trace ID"}, "properties": [{"id": "noValue", "value": "—"}, {"id": "mappings", "value": [{"type": "value", "options": {"null": {"text": "—"}}}]}]}]},
+            "fieldConfig": {"defaults": {}, "overrides": [{"matcher": {"id": "byName", "options": "Level"}, "properties": [{"id": "noValue", "value": "UNKNOWN"}, {"id": "mappings", "value": [{"type": "value", "options": {"null": {"text": "UNKNOWN"}}}]}]}, {"matcher": {"id": "byName", "options": "Trace ID"}, "properties": [{"id": "noValue", "value": "—"}, {"id": "mappings", "value": [{"type": "value", "options": {"null": {"text": "—"}}}]}]}, {"matcher": {"id": "byName", "options": "Message"}, "properties": [{"id": "custom.inspect", "value": true}, {"id": "custom.cellOptions", "value": {"type": "auto", "wrapText": true}}]}]},
             "gridPos": {"h": 18, "w": 24, "x": 0, "y": 0},
             "id": 1,
             "options": {"cellHeight": "sm", "footer": {"countRows": false, "fields": "", "reducer": ["count"], "show": false}, "showHeader": true},
@@ -39177,7 +39177,7 @@ items:
           "editable": false,
           "panels": [{
             "datasource": {"type": "elasticsearch", "uid": "${datasource}"},
-            "fieldConfig": {"defaults": {}, "overrides": [{"matcher": {"id": "byName", "options": "Level"}, "properties": [{"id": "noValue", "value": "UNKNOWN"}, {"id": "mappings", "value": [{"type": "value", "options": {"null": {"text": "UNKNOWN"}}}]}]}, {"matcher": {"id": "byName", "options": "Trace ID"}, "properties": [{"id": "noValue", "value": "—"}, {"id": "mappings", "value": [{"type": "value", "options": {"null": {"text": "—"}}}]}]}]},
+            "fieldConfig": {"defaults": {}, "overrides": [{"matcher": {"id": "byName", "options": "Level"}, "properties": [{"id": "noValue", "value": "UNKNOWN"}, {"id": "mappings", "value": [{"type": "value", "options": {"null": {"text": "UNKNOWN"}}}]}]}, {"matcher": {"id": "byName", "options": "Trace ID"}, "properties": [{"id": "noValue", "value": "—"}, {"id": "mappings", "value": [{"type": "value", "options": {"null": {"text": "—"}}}]}]}, {"matcher": {"id": "byName", "options": "Message"}, "properties": [{"id": "custom.inspect", "value": true}, {"id": "custom.cellOptions", "value": {"type": "auto", "wrapText": true}}]}]},
             "gridPos": {"h": 18, "w": 24, "x": 0, "y": 0},
             "id": 1,
             "options": {"cellHeight": "sm", "footer": {"countRows": false, "fields": "", "reducer": ["count"], "show": false}, "showHeader": true},
