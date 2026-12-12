@@ -70,6 +70,8 @@ func (c *Config) PreProcess() error {
 	}
 	if c.Properties.ServiceWatchPeriod <= 0 {
 		c.Properties.ServiceWatchPeriod = defaultServiceWatchPeriod
+	}
+	if c.Properties.ConfigWatchPeriod <= 0 {
 		c.Properties.ConfigWatchPeriod = defaultConfigWatchPeriod
 	}
 	return nil
