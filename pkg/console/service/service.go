@@ -730,29 +730,54 @@ func UpInsertServiceArgumentRouteConfig(ctx consolectx.Context, req model.BaseSe
 		logger.Errorf("get service condition rule %s failed, cause: %v", serviceConditionRuleName, err)
 		return err
 	}
-	if conditionRouteRes == nil {
-		conditionRouteRes = meshresource.NewConditionRouteResourceWithAttributes(serviceConditionRuleName, req.Mesh)
-		conditionRouteRes.Spec.Conditions = make([]string, 0)
-	}
-	conditions := slice.Filter(conditionRouteRes.Spec.Conditions, func(index int, condition string) bool {
-		return !isArgumentRoute(condition)
+	newConditions := slice.Map(route.Routes, func(index int, item model.ServiceArgument) string {
+		return item.ToExpression()
 	})
-	conditions = slice.Concat(conditions,
-		slice.Map(route.Routes, func(index int, item model.ServiceArgument) string {
-			return item.ToExpression()
-		}))
-	conditionRouteRes.Spec = &meshproto.ConditionRoute{
-		ConfigVersion: "v3.0",
-		Priority:      0,
-		Enabled:       true,
-		Force:         false,
-		Runtime:       true,
-		Key:           req.ServiceName,
-		Scope:         constants.ScopeService,
-		Conditions:    conditions,
+	// if condition rule doesn't exist, create a new one
+	if conditionRouteRes == nil {
+		res := meshresource.NewConditionRouteResourceWithAttributes(serviceConditionRuleName, req.Mesh)
+		res.Spec = &meshproto.ConditionRoute{
+			ConfigVersion: "v3.0",
+			Priority:      0,
+			Enabled:       true,
+			Force:         false,
+			Runtime:       true,
+			Key:           req.ServiceName,
+			Scope:         constants.ScopeService,
+			Conditions:    newConditions,
+		}
+		if err = CreateConditionRule(ctx, res); err != nil {
+			logger.Errorf("create service condition rule %s failed, cause: %v", serviceConditionRuleName, err)
+			return err
+		}
+		return nil
+	}
+	if conditionRouteRes.Spec == nil {
+		conditionRouteRes.Spec = &meshproto.ConditionRoute{
+			ConfigVersion: "v3.0",
+			Priority:      0,
+			Enabled:       true,
+			Force:         false,
+			Runtime:       true,
+			Key:           req.ServiceName,
+			Scope:         constants.ScopeService,
+			Conditions:    newConditions,
+		}
+	} else {
+		if conditionRouteRes.Spec.ConfigVersion != "" && conditionRouteRes.Spec.ConfigVersion != "v3.0" {
+			return bizerror.New(bizerror.InvalidArgument, fmt.Sprintf("argument route only supports condition rule configVersion v3.0, got %s", conditionRouteRes.Spec.ConfigVersion))
+		}
+		if conditionRouteRes.Spec.ConfigVersion == "" {
+			conditionRouteRes.Spec.ConfigVersion = "v3.0"
+		}
+		// if condition rule exists, replace argument route conditions and preserve other conditions/spec fields
+		conditions := slice.Filter(conditionRouteRes.Spec.Conditions, func(index int, condition string) bool {
+			return !isArgumentRoute(condition)
+		})
+		conditionRouteRes.Spec.Conditions = slice.Concat(conditions, newConditions)
 	}
 	if err = UpdateConditionRule(ctx, conditionRouteRes); err != nil {
-		logger.Errorf("create service condition rule %s failed, cause: %v", serviceConditionRuleName, err)
+		logger.Errorf("update service condition rule %s failed, cause: %v", serviceConditionRuleName, err)
 		return err
 	}
 	return nil

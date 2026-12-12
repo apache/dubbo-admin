@@ -145,8 +145,7 @@ const deleteTagRule = async (ruleName: string) => {
 onMounted(() => {
   searchDomain.onSearch()
   searchDomain.tableStyle = {
-    scrollX: '100',
-    scrollY: '367px'
+    scrollX: '100'
   }
 })
 

@@ -16,7 +16,7 @@
 -->
 <template>
   <div class="__container_router_tab_index">
-    <div :key="key">
+    <div :key="key" class="tab-layout-shell">
       <div v-if="tabRoute.meta.tab" class="header">
         <a-row>
           <a-col :span="1">
@@ -41,15 +41,7 @@
       </div>
 
       <a-spin class="tab-spin" :spinning="transitionFlag">
-        <div
-          id="layout-tab-body"
-          style="
-            transition: scroll-top 0.5s ease;
-            overflow: auto;
-            height: calc(100vh - 300px);
-            padding-bottom: 20px;
-          "
-        >
+        <div id="layout-tab-body" class="tab-body">
           <router-view :key="routerKey" v-if="!transitionFlag" />
         </div>
       </a-spin>
@@ -103,6 +95,40 @@ router.beforeEach((to, from, next) => {
 </script>
 <style lang="less" scoped>
 .__container_router_tab_index {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+
+  .tab-layout-shell {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  :deep(.ant-spin-nested-loading) {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  :deep(.ant-spin-container) {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .tab-body {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    padding-bottom: 20px;
+    transition: scroll-top 0.5s ease;
+  }
+
   :deep(.tab-spin) {
     margin-top: 20vh;
   }
@@ -112,6 +138,7 @@ router.beforeEach((to, from, next) => {
   }
 
   .header {
+    flex-shrink: 0;
     background: #fafafa;
     padding: 20px 20px 0 20px;
     border-radius: 10px;
