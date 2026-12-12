@@ -34,6 +34,7 @@ import (
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 	"github.com/apache/dubbo-admin/pkg/common/constants"
 	"github.com/apache/dubbo-admin/pkg/console/model"
+	"github.com/apache/dubbo-admin/pkg/core/logger"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -112,16 +113,17 @@ func idlSecurityMarkers(values map[string]string) bool {
 }
 
 func idlCallError(ctx context.Context, operation string, err error) error {
+	logger.Errorf("%s: %v", operation, err)
 	if ctx.Err() != nil {
-		return bizerror.New(bizerror.InternalError, operation+": "+ctx.Err().Error())
+		return fmt.Errorf("%w: %w", bizerror.New(bizerror.InternalError, operation+": "+ctx.Err().Error()), classifyGenericInvokeError(fmt.Errorf("%w: %w", err, ctx.Err())))
 	}
 	switch status.Code(err) {
 	case codes.DeadlineExceeded:
-		return bizerror.New(bizerror.InternalError, operation+": "+context.DeadlineExceeded.Error())
+		return fmt.Errorf("%w: %w", bizerror.New(bizerror.InternalError, operation+": "+context.DeadlineExceeded.Error()), classifyGenericInvokeError(err))
 	case codes.Canceled:
-		return bizerror.New(bizerror.InternalError, operation+": "+context.Canceled.Error())
+		return fmt.Errorf("%w: %w", bizerror.New(bizerror.InternalError, operation+": "+context.Canceled.Error()), classifyGenericInvokeError(err))
 	}
-	return bizerror.New(bizerror.InternalError, fmt.Sprintf("%s: %v", operation, err))
+	return fmt.Errorf("%w: %w", bizerror.New(bizerror.InternalError, fmt.Sprintf("%s: %v", operation, err)), classifyGenericInvokeError(err))
 }
 
 func idlFullName(name string) protoreflect.FullName {
