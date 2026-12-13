@@ -51,9 +51,11 @@
                 :aria-current="activeKey === entry.key ? 'true' : undefined"
                 @click="activeKey = entry.key"
               >
-                <span class="method-name">{{ entry.method.methodName }}({{
-                  (entry.method.parameterTypes || []).join(', ')
-                }})</span>
+                <span class="method-name"
+                  >{{ entry.method.methodName }}({{
+                    (entry.method.parameterTypes || []).join(', ')
+                  }})</span
+                >
                 <span class="method-args-badge">
                   {{ entry.method.parameterTypes?.length || 0 }} {{ $t('debugDomain.paramsUnit') }}
                 </span>
@@ -365,7 +367,6 @@ const route = useRoute()
 const { t } = useI18n()
 const meshStore = useMeshStore()
 const primaryColor = PRIMARY_COLOR
-
 
 const serviceName = computed(() => route.params.pathId as string)
 const group = computed(() => (route.params.group as string) || '')

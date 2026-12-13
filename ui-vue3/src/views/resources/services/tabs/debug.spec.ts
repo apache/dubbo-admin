@@ -214,6 +214,19 @@ describe('ServiceDebugTab request templates', () => {
     }
   )
 
+  it('preserves uint64 digits when formatting and submitting the request', async () => {
+    const mounted = await mountDetail(['uint64'])
+    const editor = mounted.get<HTMLTextAreaElement>('[data-editor="requestEditor-0"]')
+    await editor.setValue('[18446744073709551615]')
+    await mounted.get('.pane-actions .text-action').trigger('click')
+    expect(editor.element.value).toBe('[\n  18446744073709551615\n]')
+    api.serviceGenericInvokeAPI.mockResolvedValue({ data: { rawResult: null } })
+    await mounted.get('.invoke-btn').trigger('click')
+    expect(api.serviceGenericInvokeAPI).toHaveBeenCalledWith(
+      expect.objectContaining({ args: editor.element.value })
+    )
+  })
+
   it('passes the selected signature and generated args to invoke and displays rawResult', async () => {
     const mounted = await mountDetail(['java.lang.String'])
     const result = { id: '1001', name: 'Alice', age: 18 }

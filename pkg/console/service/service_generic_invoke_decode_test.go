@@ -53,6 +53,9 @@ func TestGenericInvokeScalars(t *testing.T) {
 		{[]string{"uint16"}, "65535", uint16(65535)},
 		{[]string{"uint32"}, "4294967295", uint32(math.MaxUint32)},
 		{[]string{"uint64"}, "42", uint64(42)},
+		{[]string{"uint64"}, "18446744073709551615", uint64(math.MaxUint64)},
+		{[]string{"uint64"}, `"18446744073709551615"`, uint64(math.MaxUint64)},
+		{[]string{"uint64"}, "1.8446744073709551615e19", uint64(math.MaxUint64)},
 		{[]string{"uint"}, "42", uint(42)},
 		{[]string{"float", "java.lang.Float", "float32"}, "1.5", float32(1.5)},
 		{[]string{"double", "java.lang.Double", "float64"}, "1.5", float64(1.5)},
@@ -97,7 +100,10 @@ func TestGenericInvokeRejectsUnsafeValues(t *testing.T) {
 	for _, tc := range []struct{ typ, raw, message string }{
 		{"long", "9223372036854775808", "out of range"},
 		{"int64", "9223372036854775806.9", "not an integer"},
-		{"uint64", `"18446744073709551615"`, "wire range"},
+		{"uint64", `"18446744073709551616"`, "wire range"},
+		{"uint64", "-1", "wire range"},
+		{"uint64", "1.5", "wire range"},
+		{"uint64", "1e65", "wire range"},
 		{"float32", "1e39", "out of range"},
 		{"float32", "16777217", "loses precision"},
 		{"double", "9223372036854775807", "loses precision"},
@@ -114,6 +120,32 @@ func TestGenericInvokeRejectsUnsafeValues(t *testing.T) {
 			_, err := decodeProviderArgs(&model.ServiceMethodDetailResp{ParameterTypes: []string{tc.typ}}, []json.RawMessage{json.RawMessage(tc.raw)}, false)
 			require.ErrorContains(t, err, tc.message)
 		})
+	}
+}
+
+func TestMissingRequiredFieldOrder(t *testing.T) {
+	d := argumentDecoder{types: map[string]model.ServiceMethodTypeResp{
+		"User": {Properties: map[string]string{"z": "long", "a": "int"}},
+	}}
+	_, err := d.decode("user", "User", map[string]any{})
+	require.EqualError(t, err, "user.a: expected int, got missing (required field)")
+}
+
+func TestProviderMethodWithoutApp(t *testing.T) {
+	makeProvider := func(app, idType string) *meshresource.ServiceProviderMetadataResource {
+		meta := meshresource.NewServiceProviderMetadataResourceWithAttributes(app, "mesh")
+		meta.Spec.ProviderAppName = app
+		meta.Spec.Methods = []*meshproto.Method{{Name: "echo", ParameterTypes: []string{"User"}, ReturnType: "void"}}
+		meta.Spec.Types = []*meshproto.Type{{Type: "User", Properties: map[string]string{"id": idType}}}
+		return meta
+	}
+	a, b := makeProvider("a", "long"), makeProvider("b", "string")
+	for _, list := range [][]*meshresource.ServiceProviderMetadataResource{{a, b}, {b, a}} {
+		method, provider := findProviderMethod(list, "", "echo", "User->void")
+		require.Same(t, a.Spec.Methods[0], method)
+		require.Same(t, a.Spec, provider)
+		_, provider = findProviderMethod(list, "b", "echo", "User->void")
+		require.Same(t, b.Spec, provider)
 	}
 }
 

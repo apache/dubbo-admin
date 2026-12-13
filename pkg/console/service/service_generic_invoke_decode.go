@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"math/big"
 	"reflect"
@@ -124,10 +125,10 @@ func (d argumentDecoder) scalarType(typ string) reflect.Type {
 
 var genericInvokeDecimalPattern = regexp.MustCompile(`^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$`)
 
-func parseInt64Text(text string) (int64, error) {
+func parseIntegerText(text string) (*big.Int, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
-		return 0, fmt.Errorf("empty value")
+		return nil, fmt.Errorf("empty value")
 	}
 
 	// Bound numeric input before arbitrary-precision parsing.
@@ -136,35 +137,44 @@ func parseInt64Text(text string) (int64, error) {
 		maxExponent       = 64
 	)
 	if len(text) > maxNumericTextLen {
-		return 0, fmt.Errorf("integer value is too long")
+		return nil, fmt.Errorf("integer value is too long")
 	}
 	if !genericInvokeDecimalPattern.MatchString(text) {
-		return 0, fmt.Errorf("invalid integer value %q", text)
+		return nil, fmt.Errorf("invalid integer value %q", text)
 	}
 	if !strings.ContainsAny(text, ".eE") {
-		return strconv.ParseInt(text, 10, 64)
+		n, _ := new(big.Int).SetString(text, 10) // Decimal digits validated above.
+		return n, nil
 	}
 
 	// Reject excessive exponents before allocating big integers.
 	if index := strings.IndexAny(text, "eE"); index >= 0 {
 		exp, err := strconv.ParseInt(text[index+1:], 10, 64)
 		if err != nil || exp < -maxExponent || exp > maxExponent {
-			return 0, fmt.Errorf("invalid integer exponent in %q", text)
+			return nil, fmt.Errorf("invalid integer exponent in %q", text)
 		}
 	}
 
 	// Parse exactly without float64 precision loss.
 	value, ok := new(big.Rat).SetString(text)
 	if !ok {
-		return 0, fmt.Errorf("invalid integer value %q", text)
+		return nil, fmt.Errorf("invalid integer value %q", text)
 	}
 	if !value.IsInt() {
-		return 0, fmt.Errorf("value %q is not an integer", text)
+		return nil, fmt.Errorf("value %q is not an integer", text)
 	}
-	if !value.Num().IsInt64() {
-		return 0, fmt.Errorf("value %q out of int64 range", text)
+	return value.Num(), nil
+}
+
+func parseInt64Text(text string) (int64, error) {
+	n, err := parseIntegerText(text)
+	if err != nil {
+		return 0, err
 	}
-	return value.Num().Int64(), nil
+	if !n.IsInt64() {
+		return 0, fmt.Errorf("value %q out of range for int64", text)
+	}
+	return n.Int64(), nil
 }
 
 func decodeScalar(typ string, target reflect.Type, value any) (any, error) {
@@ -192,11 +202,11 @@ func decodeScalar(typ string, target reflect.Type, value any) (any, error) {
 		}
 		out.SetInt(n)
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		n, err := parseInt64Text(text)
-		if err != nil || n < 0 || out.OverflowUint(uint64(n)) {
+		n, err := parseIntegerText(text)
+		if err != nil || !n.IsUint64() || out.OverflowUint(n.Uint64()) {
 			return nil, fmt.Errorf("outside %s wire range", typ)
 		}
-		out.SetUint(uint64(n))
+		out.SetUint(n.Uint64())
 	case reflect.Float32, reflect.Float64:
 		n, err := strconv.ParseFloat(text, target.Bits())
 		if err != nil {
@@ -348,7 +358,8 @@ func (d argumentDecoder) decode(path, typ string, value any) (any, error) {
 	if elem != "" {
 		return d.decodeMap(path, keyType, elem, fields)
 	}
-	for name, fieldType := range def.Properties {
+	for _, name := range slices.Sorted(maps.Keys(def.Properties)) {
+		fieldType := def.Properties[name]
 		if _, found := fields[name]; found {
 			continue
 		}

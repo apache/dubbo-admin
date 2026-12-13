@@ -274,17 +274,24 @@ func providerMethodDetail(method *meshproto.Method, provider *meshproto.ServiceP
 }
 
 func findProviderMethod(metadataList []*meshresource.ServiceProviderMetadataResource, app, methodName, signature string) (*meshproto.Method, *meshproto.ServiceProviderMetadata) {
+	var selected *meshproto.Method
+	var provider *meshproto.ServiceProviderMetadata
 	for _, metadata := range metadataList {
 		if metadata == nil || metadata.Spec == nil || (app != "" && metadata.Spec.ProviderAppName != app) {
 			continue
 		}
+		// Legacy callers may omit the app. Prefer the first matching app in lexical order.
+		if provider != nil && metadata.Spec.ProviderAppName >= provider.ProviderAppName {
+			continue
+		}
 		for _, method := range metadata.Spec.Methods {
 			if method != nil && method.GetName() == methodName && methodSig(method) == signature {
-				return method, metadata.Spec
+				selected, provider = method, metadata.Spec
+				break
 			}
 		}
 	}
-	return nil, nil
+	return selected, provider
 }
 
 func methodKey(methodName, signature string) string {
