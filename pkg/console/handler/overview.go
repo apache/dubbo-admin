@@ -19,6 +19,8 @@ package handler
 
 import (
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -55,15 +57,34 @@ func AdminMetadata(ctx consolectx.Context) gin.HandlerFunc {
 			grafanaURL = cfg.Observability.GrafanaBaseURL.String()
 		}
 		metadata := model.AdminMetadata{
-			Registry:   registryAddr,
-			Metadata:   metadataAddr,
-			Config:     configAddr,
-			Prometheus: prometheusURL,
-			Grafana:    grafanaURL,
+			Registry:   sanitizeMetadataURL(registryAddr),
+			Metadata:   sanitizeMetadataURL(metadataAddr),
+			Config:     sanitizeMetadataURL(configAddr),
+			Prometheus: sanitizeMetadataURL(prometheusURL),
+			Grafana:    sanitizeMetadataURL(grafanaURL),
 			Tracing:    "",
 		}
 		c.JSON(http.StatusOK, model.NewSuccessResp(metadata))
 	}
+}
+
+// sanitizeMetadataURL keeps only scheme://host[:port]/path for metadata display,
+// stripping any userinfo, query parameters, and fragments so credentials cannot leak.
+func sanitizeMetadataURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.Opaque != "" {
+		return ""
+	}
+	clean := &url.URL{
+		Scheme: parsed.Scheme,
+		Host:   parsed.Host,
+		Path:   parsed.Path,
+	}
+	return clean.String()
 }
 
 // ClusterOverview get cluster overview

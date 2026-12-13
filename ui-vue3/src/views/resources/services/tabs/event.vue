@@ -53,7 +53,7 @@ const loadEvents = async (reset = false) => {
   }
   try {
     const serviceName = (route.params.pathId as string) || ''
-    const mesh = meshStore.mesh || 'default'
+    const mesh = meshStore.mesh
     const currentOffset = reset ? 0 : pageOffset.value
     const res = await listServiceEvent({
       serviceName,

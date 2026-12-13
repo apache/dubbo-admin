@@ -123,8 +123,7 @@ const searchDomain = reactive(
 
 searchDomain.onSearch()
 searchDomain.tableStyle = {
-  scrollX: '100',
-  scrollY: '367px'
+  scrollX: '100'
 }
 
 provide(PROVIDE_INJECT_KEY.SEARCH_DOMAIN, searchDomain)
