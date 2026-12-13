@@ -49,19 +49,19 @@ func TestSanitizeMetadataURL(t *testing.T) {
 			expected: "http://127.0.0.1:9090",
 		},
 		{
-			name:     "strips userinfo password",
+			name:     "strips userinfo password and preserves path",
 			input:    "https://admin:s3cr3t@grafana.internal:3000/grafana",
 			expected: "https://grafana.internal:3000/grafana",
 		},
 		{
-			name:     "strips nacos.password and keeps non-sensitive params",
+			name:     "strips all query params from nacos address",
 			input:    "nacos://127.0.0.1:8848?nacos.username=nacos&nacos.password=nacos123&namespace=public",
-			expected: "nacos://127.0.0.1:8848?nacos.username=nacos&namespace=public",
+			expected: "nacos://127.0.0.1:8848",
 		},
 		{
-			name:     "strips token and secret query params",
-			input:    "http://prom.internal:9090/api?token=abc&api_key=xyz&secret=123&env=prod",
-			expected: "http://prom.internal:9090/api?env=prod",
+			name:     "strips query and fragment while preserving domain and path",
+			input:    "https://prom.internal:9090/api/v1?token=abc&api-key=xyz&env=prod#section",
+			expected: "https://prom.internal:9090/api/v1",
 		},
 		{
 			name:     "strips token-only userinfo",
@@ -69,24 +69,14 @@ func TestSanitizeMetadataURL(t *testing.T) {
 			expected: "https://grafana.internal:3000/grafana",
 		},
 		{
-			name:     "preserves clean scheme-less host:port",
-			input:    "127.0.0.1:2181",
-			expected: "127.0.0.1:2181",
+			name:     "preserves zookeeper url with path",
+			input:    "zookeeper://zk.internal:2181/dubbo?auth=secret",
+			expected: "zookeeper://zk.internal:2181/dubbo",
 		},
 		{
-			name:     "preserves comma-separated zk cluster addresses",
-			input:    "127.0.0.1:2181,127.0.0.2:2181",
-			expected: "127.0.0.1:2181,127.0.0.2:2181",
-		},
-		{
-			name:     "preserves non-sensitive query params like authorId",
-			input:    "http://grafana:3000/?orgId=1&authorId=7",
-			expected: "http://grafana:3000/?authorId=7&orgId=1",
-		},
-		{
-			name:     "strips exact auth query param",
-			input:    "http://grafana:3000/?orgId=1&auth=secret&auth_token=tok",
-			expected: "http://grafana:3000/?orgId=1",
+			name:     "rejects scheme-less host:port or opaque credentials",
+			input:    "user:pass@host:2181",
+			expected: "",
 		},
 		{
 			name:     "discards malformed url with credentials",
@@ -94,17 +84,7 @@ func TestSanitizeMetadataURL(t *testing.T) {
 			expected: "",
 		},
 		{
-			name:     "strips hyphenated credential query params",
-			input:    "https://grafana.example/?api-key=topsecret&access-key-id=ak123&env=prod",
-			expected: "https://grafana.example/?env=prod",
-		},
-		{
-			name:     "rejects scheme-less opaque url containing credentials",
-			input:    "user:pass@host:2181",
-			expected: "",
-		},
-		{
-			name:     "drops malformed query string instead of preserving raw secrets",
+			name:     "strips malformed query string completely",
 			input:    "nacos://127.0.0.1:8848?bad=%ZZ;nacos.password=topsecret",
 			expected: "nacos://127.0.0.1:8848",
 		},
@@ -156,9 +136,9 @@ func TestAdminMetadataSanitizesCredentials(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &resp))
 	require.Equal(t, "Success", resp.Code)
-	require.Equal(t, "nacos://127.0.0.1:8848?nacos.username=nacos", resp.Data.Registry)
+	require.Equal(t, "nacos://127.0.0.1:8848", resp.Data.Registry)
 	require.Equal(t, "nacos://127.0.0.1:8848", resp.Data.Metadata)
-	require.Equal(t, "nacos://127.0.0.1:8848?group=DEFAULT_GROUP", resp.Data.Config)
+	require.Equal(t, "nacos://127.0.0.1:8848", resp.Data.Config)
 	require.Equal(t, "http://127.0.0.1:9090", resp.Data.Prometheus)
 	require.Equal(t, "http://127.0.0.1:3000/grafana", resp.Data.Grafana)
 }

@@ -211,30 +211,17 @@ const chartConfigs = computed(() => [
   }
 ])
 
-const SENSITIVE_QUERY_KEYS =
-  /password|passwd|pwd|secret|token|apikey|api_key|accesskey|access_key|secretkey|secret_key|auth/i
-
 function sanitizeMetadataUrl(raw: string): string {
-  if (!raw) return ''
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
   try {
-    const parsed = new URL(raw)
-    if (parsed.password) {
-      parsed.username = ''
-      parsed.password = ''
-    }
-    for (const key of Array.from(parsed.searchParams.keys())) {
-      if (SENSITIVE_QUERY_KEYS.test(key)) {
-        parsed.searchParams.delete(key)
-      }
-    }
-    return parsed.toString()
+    const parsed = new URL(trimmed)
+    if (!parsed.protocol || !parsed.host) return ''
+    const withoutQueryOrHash = trimmed.replace(/[?#].*$/, '')
+    const path = parsed.pathname === '/' && !withoutQueryOrHash.endsWith('/') ? '' : parsed.pathname
+    return `${parsed.protocol}//${parsed.host}${path}`
   } catch {
-    return raw
-      .replace(/(\/\/)[^/@\s]+:[^/@\s]+@/g, '$1')
-      .replace(
-        /([?&](?:[^=&]*(?:password|passwd|pwd|secret|token|api_?key|access_?key|secret_?key|auth)[^=&]*)=)[^&]*/gi,
-        '$1******'
-      )
+    return ''
   }
 }
 

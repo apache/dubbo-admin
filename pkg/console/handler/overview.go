@@ -18,7 +18,6 @@
 package handler
 
 import (
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -69,75 +68,23 @@ func AdminMetadata(ctx consolectx.Context) gin.HandlerFunc {
 	}
 }
 
-func isSensitiveQueryKey(key string) bool {
-	lower := strings.ToLower(strings.TrimSpace(key))
-	normalized := strings.NewReplacer("-", "", "_", "", ".", "").Replace(lower)
-	switch normalized {
-	case "auth", "authorization", "basicauth", "authtoken", "pwd":
-		return true
-	}
-	for _, token := range []string{"password", "passwd", "secret", "token", "apikey", "accesskey", "secretkey"} {
-		if normalized == token || strings.Contains(normalized, token) {
-			return true
-		}
-	}
-	return false
-}
-
-func isCleanHostPortList(raw string) bool {
-	parts := strings.Split(raw, ",")
-	if len(parts) == 0 {
-		return false
-	}
-	for _, part := range parts {
-		trimmedPart := strings.TrimSpace(part)
-		host, port, err := net.SplitHostPort(trimmedPart)
-		if err != nil || host == "" || port == "" {
-			return false
-		}
-	}
-	return true
-}
-
+// sanitizeMetadataURL keeps only scheme://host[:port]/path for metadata display,
+// stripping any userinfo, query parameters, and fragments so credentials cannot leak.
 func sanitizeMetadataURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
 	}
-	// Preserve clean scheme-less host:port or comma-separated cluster addresses (e.g. "127.0.0.1:2181,127.0.0.2:2181") that contain no credentials or query.
-	if !strings.Contains(trimmed, "://") && !strings.ContainsAny(trimmed, "@?#/\t\r\n ") {
-		if isCleanHostPortList(trimmed) {
-			return trimmed
-		}
-	}
 	parsed, err := url.Parse(trimmed)
-	if err != nil {
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.Opaque != "" {
 		return ""
 	}
-	if parsed.Opaque != "" && strings.Contains(parsed.Opaque, "@") {
-		return ""
+	clean := &url.URL{
+		Scheme: parsed.Scheme,
+		Host:   parsed.Host,
+		Path:   parsed.Path,
 	}
-	if parsed.User != nil {
-		parsed.User = nil
-	}
-	if parsed.RawQuery != "" {
-		query, queryErr := url.ParseQuery(parsed.RawQuery)
-		if queryErr != nil {
-			// Discard malformed query strings entirely so unparseable pairs cannot bypass redaction.
-			parsed.RawQuery = ""
-		} else {
-			for key := range query {
-				if isSensitiveQueryKey(key) {
-					query.Del(key)
-				}
-			}
-			parsed.RawQuery = query.Encode()
-		}
-	}
-	if parsed.Fragment != "" && isSensitiveQueryKey(parsed.Fragment) {
-		parsed.Fragment = ""
-	}
-	return parsed.String()
+	return clean.String()
 }
 
 // ClusterOverview get cluster overview
