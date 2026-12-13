@@ -124,11 +124,19 @@
             </div>
             <div v-if="selectedProvider" class="provider-info">
               <span>generic: {{ selectedProvider.generic || t('debugDomain.undeclared') }}</span>
-              <span>serialization: {{ selectedProvider.serialization || t('debugDomain.undeclared') }}</span>
-              <span>preferSerialization: {{ selectedProvider.preferSerialization || t('debugDomain.undeclared') }}</span>
+              <span
+                >serialization:
+                {{ selectedProvider.serialization || t('debugDomain.undeclared') }}</span
+              >
+              <span
+                >preferSerialization:
+                {{ selectedProvider.preferSerialization || t('debugDomain.undeclared') }}</span
+              >
               <span v-if="providerHint">{{ providerHint }}</span>
             </div>
-            <span v-if="generic === 'false'" class="toolbar-label">{{ t('debugDomain.directLimit') }}</span>
+            <span v-if="generic === 'false'" class="toolbar-label">{{
+              t('debugDomain.directLimit')
+            }}</span>
           </header>
 
           <!-- Request / Response Split Panes -->
@@ -248,7 +256,9 @@
                 <div v-if="invocationInfo" class="invocation-info">
                   <span>{{ t('debugDomain.mode') }} · generic={{ invocationInfo.generic }}</span>
                   <span v-if="invocationInfo.protocol">protocol={{ invocationInfo.protocol }}</span>
-                  <span v-if="invocationInfo.serialization">serialization={{ invocationInfo.serialization }}</span>
+                  <span v-if="invocationInfo.serialization"
+                    >serialization={{ invocationInfo.serialization }}</span
+                  >
                 </div>
                 <div v-show="responsePaneTab === 'body'" class="editor-body">
                   <a-spin :spinning="loadingInvoke">
