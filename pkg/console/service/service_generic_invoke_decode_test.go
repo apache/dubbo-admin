@@ -22,6 +22,7 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -94,6 +95,21 @@ func TestGenericInvokeScalars(t *testing.T) {
 	decoded, err := hessian.NewDecoder(encoder.Buffer()).Decode()
 	require.NoError(t, err)
 	require.Equal(t, "123456789012345678901234567890", decoded.(*javabig.Integer).String())
+}
+
+func TestGenericInvokeGoUintBounds(t *testing.T) {
+	detail := &model.ServiceMethodDetailResp{ParameterTypes: []string{"uint"}}
+	maxValue := strconv.FormatUint(uint64(math.MaxUint), 10)
+	args, err := decodeProviderArgs(detail, []json.RawMessage{json.RawMessage(maxValue)}, true)
+	require.NoError(t, err)
+	require.Equal(t, uint(math.MaxUint), args[0])
+
+	overflow := "18446744073709551616"
+	if strconv.IntSize == 32 {
+		overflow = "4294967296"
+	}
+	_, err = decodeProviderArgs(detail, []json.RawMessage{json.RawMessage(overflow)}, true)
+	require.ErrorContains(t, err, "outside uint wire range")
 }
 
 func TestGenericInvokeRejectsUnsafeValues(t *testing.T) {
