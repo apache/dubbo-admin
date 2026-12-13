@@ -92,8 +92,14 @@ func TestResolveOperationFingerprintsIgnoreProviderAndPropertyOrder(t *testing.T
 	require.Equal(t, before.OutputFingerprint, after.OutputFingerprint)
 
 	second.Spec.Types[2].Properties["status"] = "java.lang.String"
-	_, err = ResolveOperation("mesh-1", operation, nil, []*meshresource.ServiceProviderMetadataResource{first, second})
-	require.ErrorContains(t, err, "provider definitions disagree")
+	mixed, err := ResolveOperation("mesh-1", operation, nil, []*meshresource.ServiceProviderMetadataResource{first, second})
+	require.NoError(t, err)
+	reordered, err := ResolveOperation("mesh-1", operation, nil, []*meshresource.ServiceProviderMetadataResource{second, first, second})
+	require.NoError(t, err)
+	require.Equal(t, mixed, reordered)
+	require.True(t, mixed.MixedOutput)
+	require.Equal(t, before.InputFingerprint, mixed.InputFingerprint)
+	require.NotEqual(t, before.OutputFingerprint, mixed.OutputFingerprint)
 	changed, err := ResolveOperation("mesh-1", operation, nil, []*meshresource.ServiceProviderMetadataResource{second})
 	require.NoError(t, err)
 	require.Equal(t, before.InputFingerprint, changed.InputFingerprint)

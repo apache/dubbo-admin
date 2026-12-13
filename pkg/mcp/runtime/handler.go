@@ -453,9 +453,9 @@ func (h *Handler) compileTool(mesh, serverID string, revision int64, published *
 	if contract.InputFingerprint != published.InputFingerprint {
 		return nil, fmt.Errorf("published input contract drifted")
 	}
-	if contract.OutputFingerprint != published.OutputFingerprint {
-		logger.Sugar().Warnw("MCP tool output contract changed without republish",
-			"mesh", mesh, "server_id", serverID, "tool_id", published.ToolId)
+	if contract.MixedOutput || contract.OutputFingerprint != published.OutputFingerprint {
+		logger.Sugar().Warnw("MCP tool output contract varies",
+			"mesh", mesh, "server_id", serverID, "tool_id", published.ToolId, "mixed_provider_outputs", contract.MixedOutput)
 	}
 	contract.Operation = proto.Clone(published.Operation).(*meshproto.MCPOperation)
 	contract.Parameters = make([]*meshproto.MCPParameterBinding, len(published.Parameters))

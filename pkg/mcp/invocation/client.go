@@ -19,6 +19,7 @@ package invocation
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/url"
@@ -110,8 +111,8 @@ func getDubboInstance() (*dubbo.Instance, error) {
 	return dubboInstance, nil
 }
 
-// Call performs exactly one SDK generic invocation. Mode selects the native
-// service or interface registry directory; it never selects a provider URL.
+// Call performs exactly one SDK generic invocation. Mode selects how providers
+// are discovered for the SDK directory and router.
 func (c *Client) Call(
 	ctx context.Context,
 	mesh string,
@@ -336,8 +337,12 @@ func newReference(key referenceKey, config *discovery.Config) (_ *reference, err
 }
 
 func registryOptions(registryURL *url.URL, key referenceKey) ([]registry.Option, error) {
+	scheme := registryURL.Scheme
+	if key.mode == constant.RegistryTypeService {
+		scheme = applicationRegistryProtocol
+	}
 	opts := []registry.Option{
-		registry.WithAddress(registryURL.Scheme + "://" + registryURL.Host + registryURL.Path),
+		registry.WithAddress(scheme + "://" + registryURL.Host + registryURL.Path),
 		// The MCP consumer does not publish metadata; the SDK otherwise
 		// starts a separate metadata-report connection for every reference.
 		registry.WithoutUseAsMetaReport(),
@@ -386,6 +391,13 @@ func registryOptions(registryURL *url.URL, key referenceKey) ([]registry.Option,
 	}
 	removeParams("group", constant.RegistryGroupKey)
 	namespace := queryValue("namespace", constant.RegistryNamespaceKey)
+	if key.mode == constant.RegistryTypeService {
+		params[applicationNativeProtocol] = registryURL.Scheme
+		params[applicationNativeNamespace] = namespace
+		// The SDK caches Registry instances by address and namespace. Give each
+		// application reference its own subscription and metadata scope.
+		namespace = fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%q", key))))
+	}
 	if registryURL.Scheme == constant.ZookeeperKey && key.mode == constant.RegistryTypeInterface {
 		// ZooKeeper subscriptions share a listener by service key, which omits
 		// the wire protocol. The SDK uses this field in its registry cache key;
@@ -453,11 +465,7 @@ func registryOptions(registryURL *url.URL, key referenceKey) ([]registry.Option,
 		params[constant.RegistrySecretKey] = value
 	}
 	removeParams("accesskey", "secretkey")
-	if key.mode == constant.RegistryTypeInterface {
-		opts = append(opts, registry.WithRegisterInterface())
-	} else {
-		opts = append(opts, registry.WithRegisterService())
-	}
+	opts = append(opts, registry.WithRegisterInterface())
 	if len(params) > 0 {
 		opts = append(opts, registry.WithParams(params))
 	}

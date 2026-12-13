@@ -71,10 +71,11 @@ func (r runtimeTestRouter) ResourceKindRoute(kind coremodel.ResourceKind) (store
 }
 
 type runtimeTestContext struct {
-	resourceManager manager.ResourceManager
-	metadataStore   store.ResourceStore
-	config          app.AdminConfig
-	syncState       corediscovery.SyncState
+	resourceManager       manager.ResourceManager
+	metadataStore         store.ResourceStore
+	providerMetadataStore store.ResourceStore
+	config                app.AdminConfig
+	syncState             corediscovery.SyncState
 }
 
 var _ consolectx.Context = (*runtimeTestContext)(nil)
@@ -230,8 +231,9 @@ func newRuntimeFixture(t *testing.T, syncState corediscovery.SyncState, withMeta
 	}
 
 	return &runtimeTestContext{
-		resourceManager: resources,
-		metadataStore:   stores[meshresource.RPCInstanceMetadataKind],
+		resourceManager:       resources,
+		metadataStore:         stores[meshresource.RPCInstanceMetadataKind],
+		providerMetadataStore: stores[meshresource.ServiceProviderMetadataKind],
 		config: app.AdminConfig{
 			MCP: &app.MCPConfig{Enabled: true},
 			Discovery: []*configdiscovery.Config{{
@@ -325,6 +327,39 @@ func TestBusinessEndpointNeverFallsBackBetweenTokenVerifiers(t *testing.T) {
 	require.Equal(t, 1, oauthCalls)
 
 	require.Equal(t, http.StatusOK, postMCP(t, engine, token, initializeMessage()).Code)
+}
+
+func TestBusinessEndpointKeepsToolDuringReturnTypeRollout(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, token, _ := newRuntimeFixture(t, corediscovery.SyncState{
+		InitialSyncComplete: true,
+		Healthy:             true,
+	}, true)
+	provider := meshresource.NewServiceProviderMetadataResourceWithAttributes("provider-new", "mesh-1")
+	provider.Spec = &meshproto.ServiceProviderMetadata{
+		ServiceName: "com.example.OrderService",
+		Methods: []*meshproto.Method{{
+			Name:           "echo",
+			ParameterTypes: []string{"java.lang.String"},
+			ReturnType:     "java.lang.String",
+		}},
+	}
+	require.NoError(t, ctx.providerMetadataStore.Add(provider))
+	invoker := &captureInvoker{}
+	engine := gin.New()
+	RegisterRoutes(engine, NewHandler(ctx, ctx.config.MCP, Options{Invoker: invoker}))
+
+	list := postMCP(t, engine, token, listToolsMessage())
+	require.Equal(t, http.StatusOK, list.Code)
+	tools := decodeJSON(t, list)["result"].(map[string]any)["tools"].([]any)
+	require.Len(t, tools, 1)
+	require.Equal(t, "echo", tools[0].(map[string]any)["name"])
+
+	call := postMCP(t, engine, token,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"arg0":"value"}}}`)
+	require.Equal(t, http.StatusOK, call.Code)
+	require.NotEqual(t, true, decodeJSON(t, call)["result"].(map[string]any)["isError"])
+	require.Equal(t, 1, invoker.count())
 }
 
 func TestUnknownAvailabilityKeepsToolListedButDoesNotExecute(t *testing.T) {

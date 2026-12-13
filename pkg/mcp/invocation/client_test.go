@@ -115,22 +115,33 @@ func TestRegistryOptionsPreserveAddressConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts, err := registryOptions(registryURL, referenceKey{mode: constant.RegistryTypeService})
+	key := referenceKey{mesh: "mesh-a", mode: constant.RegistryTypeService, protocol: constant.TriProtocol}
+	opts, err := registryOptions(registryURL, key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	config := registry.NewOptions(opts...).Registry
-	if config.Address != "nacos://127.0.0.1:8848" ||
+	if config.Address != applicationRegistryProtocol+"://127.0.0.1:8848" ||
 		config.Username != "admin" || config.Password != "secret" ||
-		config.Namespace != "public" || config.Group != "APP" ||
+		config.Namespace == "" || config.Namespace == "public" || config.Group != "APP" ||
 		config.Timeout != "7s" || config.TTL != "2m0s" ||
 		!config.Simplified || !config.Preferred ||
 		config.Zone != "zone-a" || config.Weight != 11 ||
-		config.RegistryType != constant.RegistryTypeService ||
+		config.RegistryType != constant.RegistryTypeInterface ||
+		config.Params[applicationNativeProtocol] != constant.NacosKey ||
+		config.Params[applicationNativeNamespace] != "public" ||
 		config.Params[constant.RegistryAccessKey] != "ak" ||
 		config.Params[constant.RegistrySecretKey] != "sk" ||
 		config.Params["custom"] != "value" {
 		t.Fatalf("registry configuration lost: %+v", config)
+	}
+	key.mesh = "mesh-b"
+	other, err := registryOptions(registryURL, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if registry.NewOptions(other...).Registry.Namespace == config.Namespace {
+		t.Fatal("application references in two meshes share an SDK registry cache key")
 	}
 }
 

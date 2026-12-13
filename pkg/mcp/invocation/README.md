@@ -24,5 +24,8 @@ The safety cluster checks the effective reference and every routed Provider
 candidate, then uses dubbo-go's configured load balancer and invokes only its
 selected candidate. It rejects unsafe cluster or retry overrides without
 dispatching and bypasses cluster interceptors that could add another attempt.
-Application-level and interface-level registry modes each use their native SDK
-directory; the client does not select a Provider URL.
+Both registration modes use the SDK directory and router. The application-level
+registry bridge uses the SDK's instance discovery and reads mappings and
+revision metadata from the registry configured for that reference. In ZooKeeper
+it accepts the Java metadata node under `/<group>/metadata/<app>/<revision>`
+and the Go metadata node under `/<group>/<app>/<revision>`.

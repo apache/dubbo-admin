@@ -40,6 +40,7 @@ type ResolvedContract struct {
 	InputSchema       *structpb.Struct
 	InputFingerprint  string
 	OutputFingerprint string
+	MixedOutput       bool
 }
 
 func DefaultParameterBindings(parameterTypes []string) []*meshproto.MCPParameterBinding {
@@ -73,27 +74,36 @@ func ResolveOperation(
 	}
 
 	var resolved *ResolvedContract
-	matchedDefinitions := 0
+	var outputs []string
 	for _, resource := range resources {
 		if !matchesService(resource, mesh, operation) {
 			continue
 		}
-		matchedDefinitions++
 		contract, err := resolveDefinition(operation, bindings, resource.Spec)
 		if err != nil {
 			return nil, fmt.Errorf("provider definition %s: %w", resource.ResourceKey(), err)
 		}
-		if resolved == nil {
-			resolved = contract
-			continue
-		}
-		if contract.InputFingerprint != resolved.InputFingerprint ||
-			contract.OutputFingerprint != resolved.OutputFingerprint {
+		if resolved != nil && contract.InputFingerprint != resolved.InputFingerprint {
 			return nil, fmt.Errorf("provider definitions disagree for operation %s", operationName(operation))
 		}
+		outputs = append(outputs, contract.OutputFingerprint)
+		// Keep the descriptive return metadata stable across provider order.
+		if resolved == nil || contract.OutputFingerprint < resolved.OutputFingerprint {
+			resolved = contract
+		}
 	}
-	if matchedDefinitions == 0 {
+	if resolved == nil {
 		return nil, fmt.Errorf("no provider definition found for operation %s", operationName(operation))
+	}
+	slices.Sort(outputs)
+	outputs = slices.Compact(outputs)
+	if len(outputs) > 1 {
+		digest, err := fingerprint(outputs)
+		if err != nil {
+			return nil, err
+		}
+		resolved.OutputFingerprint = digest
+		resolved.MixedOutput = true
 	}
 	return resolved, nil
 }

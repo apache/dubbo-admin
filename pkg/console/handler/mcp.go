@@ -22,10 +22,10 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
+	consoleauth "github.com/apache/dubbo-admin/pkg/console/auth"
 	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
 	"github.com/apache/dubbo-admin/pkg/console/model"
 	"github.com/apache/dubbo-admin/pkg/console/service"
@@ -265,9 +265,10 @@ func writeMCPResult(c *gin.Context, value any, err error) {
 }
 
 func auditMCPMutation(c *gin.Context, action, mesh, serverID string) {
+	principal, _ := consoleauth.PrincipalFromContext(c)
 	logger.Sugar().Infow("MCP control-plane mutation",
 		"action", action,
-		"principal", sessions.Default(c).Get("user"),
+		"principal", principal.Subject,
 		"mesh", mesh,
 		"server_id", serverID,
 	)
