@@ -724,6 +724,11 @@ func GetServiceArgumentRouteConfig(ctx consolectx.Context, req model.BaseService
 }
 
 func UpInsertServiceArgumentRouteConfig(ctx consolectx.Context, req model.BaseServiceReq, route model.ServiceArgumentRoute) error {
+	for _, item := range route.Routes {
+		if strings.TrimSpace(item.Method) == "" {
+			return bizerror.New(bizerror.InvalidArgument, "argument route method is required")
+		}
+	}
 	serviceConditionRuleName := req.ServiceKey() + constants.ConditionRuleDotSuffix
 	conditionRouteRes, err := GetConditionRule(ctx, serviceConditionRuleName, req.Mesh)
 	if err != nil {

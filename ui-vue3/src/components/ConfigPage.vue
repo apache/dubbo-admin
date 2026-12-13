@@ -45,14 +45,28 @@
           v-if="currentOption?.ext"
           type="primary"
           size="small"
+          :disabled="waitResponse || Boolean(loading) || Boolean(loadError)"
           @click="currentOption?.ext?.fun(currentOption?.form?.rules)"
         >
           {{ currentOption?.ext?.title }}
         </a-button>
       </header>
 
-      <a-spin :spinning="waitResponse">
+      <a-spin :spinning="waitResponse || Boolean(loading)">
         <div class="config-body">
+          <a-alert
+            v-if="loadError"
+            type="error"
+            show-icon
+            :message="loadError"
+            class="config-load-error"
+          >
+            <template #action>
+              <a-button size="small" type="primary" ghost @click="emit('retry')">
+                {{ $t('configPage.retry') }}
+              </a-button>
+            </template>
+          </a-alert>
           <a-form
             ref="__config_form"
             :key="activeIndex"
@@ -70,11 +84,16 @@
             v-if="currentOption?.submit"
             type="primary"
             :loading="waitResponse"
+            :disabled="Boolean(loading) || Boolean(loadError) || Boolean(submitDisabled)"
             @click="submit"
           >
             {{ $t('submit') }}
           </a-button>
-          <a-button v-if="currentOption?.reset" :disabled="waitResponse" @click="reset">
+          <a-button
+            v-if="currentOption?.reset"
+            :disabled="waitResponse || Boolean(loading) || Boolean(loadError)"
+            @click="reset"
+          >
             {{ $t('reset') }}
           </a-button>
         </footer>
@@ -85,11 +104,15 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { message } from 'ant-design-vue'
 import { PRIMARY_COLOR } from '@/base/constants'
 
 const props = defineProps<{
   activeIndex?: number
+  loading?: boolean
+  loadError?: string
+  submitDisabled?: boolean
   options: {
     list: {
       key: String
@@ -109,8 +132,10 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'update:activeIndex', index: number): void
   (e: 'change', index: number, key: string): void
+  (e: 'retry'): void
 }>()
 
+const { t } = useI18n()
 const primaryColor = PRIMARY_COLOR
 const internalIndex = ref(props.activeIndex ?? props.options.current?.[0] ?? 0)
 watch(
@@ -148,12 +173,15 @@ function selectOption(index: number) {
 }
 
 async function submit() {
+  if (props.loading || props.loadError || props.submitDisabled) {
+    return
+  }
   waitResponse.value = true
   try {
     await __config_form.value?.validate()
   } catch (e: any) {
     const detail = e?.errorFields?.[0]?.errors?.[0] || e?.message || String(e)
-    message.error('submit failed [form check]: ' + detail)
+    message.error(`${t('configPage.submitFormCheckFailed')}: ${detail}`)
     waitResponse.value = false
     return
   }
@@ -161,9 +189,9 @@ async function submit() {
   try {
     const cur = currentOption.value
     await cur.submit(cur.form)
-    message.success('submit success')
+    message.success(t('configPage.submitSuccess'))
   } catch (e: any) {
-    message.error('submit failed [server error]: ' + (e?.message || e))
+    message.error(`${t('configPage.submitServerFailed')}: ${e?.message || e}`)
   } finally {
     waitResponse.value = false
   }
@@ -310,6 +338,10 @@ function reset() {
 .config-body {
   padding: 24px 24px 12px;
   min-height: 220px;
+}
+
+.config-load-error {
+  margin-bottom: 16px;
 }
 
 .config-form {

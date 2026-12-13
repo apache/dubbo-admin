@@ -26,7 +26,7 @@
         <a-space direction="vertical" size="middle" class="flowWeight-box" style="width: 100%">
           <a-empty
             v-if="current.form.rules.length === 0"
-            description="暂无流量权重配置"
+            :description="$t('applicationDomain.emptyFlowWeight')"
             style="width: 100%"
           />
           <a-card
@@ -44,11 +44,11 @@
             <template #extra>
               <a-button danger type="text" size="small" @click="deleteFlowWeight(i)">
                 <Icon icon="fluent:delete-12-filled" />
-                删除
+                {{ $t('applicationDomain.deleteItem') }}
               </a-button>
             </template>
 
-            <a-form-item :name="'rules[' + i + '].weight'" label="权重">
+            <a-form-item :name="'rules[' + i + '].weight'" :label="$t('applicationDomain.weight')">
               <a-input-number
                 min="1"
                 v-model:value="item.weight"
@@ -56,12 +56,12 @@
               ></a-input-number>
             </a-form-item>
 
-            <a-form-item label="作用范围">
+            <a-form-item :label="$t('applicationDomain.scope')">
               <div class="scope-editor">
                 <div class="scope-toolbar">
-                  <a-button type="dashed" size="small" @click="addScopeItem(i)"
-                    >+ 添加条件</a-button
-                  >
+                  <a-button type="dashed" size="small" @click="addScopeItem(i)">
+                    + {{ $t('applicationDomain.addCondition') }}
+                  </a-button>
                 </div>
                 <a-table
                   class="compact-scope-table"
@@ -100,8 +100,8 @@
                     <template v-if="column.key === 'operation'">
                       <a-form-item :key="`operation-${i}-${scopeItemIndex}`">
                         <a-button type="link" @click="deleteScopeItem(i, scopeItemIndex)">
-                          删除</a-button
-                        >
+                          {{ $t('applicationDomain.deleteItem') }}
+                        </a-button>
                       </a-form-item>
                     </template>
                   </template>
@@ -115,7 +115,7 @@
         <a-space direction="vertical" size="middle" style="width: 100%">
           <a-empty
             v-if="current.form.rules.length === 0"
-            description="暂无灰度环境配置"
+            :description="$t('applicationDomain.emptyGray')"
             style="width: 100%"
           />
           <a-card v-for="(item, i) in current.form.rules" :key="i" class="rule-card" size="small">
@@ -125,19 +125,19 @@
             <template #extra>
               <a-button danger type="text" size="small" @click="deleteGrayIsolation(i)">
                 <Icon icon="fluent:delete-12-filled" />
-                删除
+                {{ $t('applicationDomain.deleteItem') }}
               </a-button>
             </template>
 
-            <a-form-item :name="'rules[' + i + '].name'" label="环境名称">
+            <a-form-item :name="'rules[' + i + '].name'" :label="$t('applicationDomain.envName')">
               <a-input v-model:value="item.name" style="max-width: 320px"></a-input>
             </a-form-item>
-            <a-form-item label="作用范围">
+            <a-form-item :label="$t('applicationDomain.scope')">
               <div class="scope-editor">
                 <div class="scope-toolbar">
-                  <a-button type="dashed" size="small" @click="addGrayScopeItem(i)"
-                    >+ 添加条件</a-button
-                  >
+                  <a-button type="dashed" size="small" @click="addGrayScopeItem(i)">
+                    + {{ $t('applicationDomain.addCondition') }}
+                  </a-button>
                 </div>
                 <a-table
                   class="compact-scope-table"
@@ -175,8 +175,8 @@
                     <template v-if="column.key === 'operation'">
                       <a-form-item :key="`gray-operation-${i}-${index}`">
                         <a-button type="link" @click="deleteGrayScopeItem(i, index)">
-                          删除</a-button
-                        >
+                          {{ $t('applicationDomain.deleteItem') }}
+                        </a-button>
                       </a-form-item>
                     </template>
                   </template>
@@ -191,7 +191,8 @@
 </template>
 
 <script setup lang="ts">
-import { nextTick, onMounted, reactive } from 'vue'
+import { computed, nextTick, onMounted, reactive } from 'vue'
+import { useI18n } from 'vue-i18n'
 import ConfigPage from '@/components/ConfigPage.vue'
 import { Icon } from '@iconify/vue'
 import {
@@ -207,13 +208,14 @@ import { scrollIntoView } from '@/utils/UIUtil'
 import { HTTP_STATUS } from '@/base/http/constants'
 
 const route = useRoute()
+const { t } = useI18n()
 
-const scopeColumns = [
+const scopeColumns = computed(() => [
   { key: 'key', title: 'label' },
   { key: 'condition', title: 'condition' },
   { key: 'value', title: 'value' },
-  { key: 'operation', title: '操作' }
-]
+  { key: 'operation', title: t('applicationDomain.operation') }
+])
 
 let options: any = reactive({
   list: [
@@ -236,7 +238,7 @@ let options: any = reactive({
       title: 'applicationDomain.flowWeight',
       key: 'flow',
       ext: {
-        title: '添加权重配置',
+        title: computed(() => t('applicationDomain.addFlowWeight')),
         fun(rules: any) {
           addFlowWeight()
           // 使用 nextTick 确保 DOM 已更新
@@ -266,7 +268,7 @@ let options: any = reactive({
       title: 'applicationDomain.gray',
       key: 'gray',
       ext: {
-        title: '添加灰度环境',
+        title: computed(() => t('applicationDomain.addGray')),
         fun() {
           addGrayIsolation()
         }

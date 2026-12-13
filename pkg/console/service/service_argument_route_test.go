@@ -138,6 +138,17 @@ func TestUpInsertServiceArgumentRouteConfig(t *testing.T) {
 		require.Empty(t, saved.Spec.Conditions)
 	})
 
+	t.Run("rejects route with empty method", func(t *testing.T) {
+		ctx := setupRollbackTestEnv(t)
+		err := UpInsertServiceArgumentRouteConfig(ctx, req, sampleArgumentRoute("   "))
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "method")
+
+		saved, getErr := GetConditionRule(ctx, ruleName, req.Mesh)
+		require.NoError(t, getErr)
+		require.Nil(t, saved)
+	})
+
 	t.Run("clears argument conditions when routes list is empty", func(t *testing.T) {
 		ctx := setupRollbackTestEnv(t)
 		existing := meshresource.NewConditionRouteResourceWithAttributes(ruleName, req.Mesh)

@@ -16,7 +16,13 @@
 -->
 <template>
   <div class="container-services-tabs-scene-config">
-    <config-page v-model:activeIndex="activeIndex" :options="options">
+    <config-page
+      v-model:activeIndex="activeIndex"
+      :options="options"
+      :loading="loadingConfig"
+      :load-error="loadError"
+      @retry="reloadCurrentConfig"
+    >
       <template v-slot:form_timeout="{ current }">
         <a-form-item :label="$t('serviceDomain.timeout')" name="timeout">
           <a-input-number
@@ -349,8 +355,15 @@ const updateServiceIntraRegionPriority = async (enabled: boolean) => {
   await getServiceIntraRegionPriority()
 }
 
+const loadingConfig = ref(false)
+const loadError = ref('')
+let loadRequestSeq = 0
+
 // Load data for a specific config item by key
 const loadConfigData = async (key: string) => {
+  const reqSeq = ++loadRequestSeq
+  loadingConfig.value = true
+  loadError.value = ''
   try {
     switch (key) {
       case 'timeout':
@@ -363,15 +376,34 @@ const loadConfigData = async (key: string) => {
         await getServiceIntraRegionPriority()
         break
       case 'paramRoute':
-        await Promise.all([getParamRoute(), getServiceMethods()])
+        await getParamRoute()
+        try {
+          await getServiceMethods()
+        } catch (methodErr) {
+          console.warn('Failed to load service methods:', methodErr)
+        }
         break
     }
   } catch (error) {
     console.error(`Failed to load ${key}:`, error)
+    if (reqSeq === loadRequestSeq) {
+      loadError.value = t('configPage.loadFailed')
+    }
+  } finally {
+    if (reqSeq === loadRequestSeq) {
+      loadingConfig.value = false
+    }
   }
 }
 
 const activeIndex = ref(0)
+
+const reloadCurrentConfig = () => {
+  const currentKey = options.list[activeIndex.value]?.key
+  if (currentKey) {
+    loadConfigData(currentKey)
+  }
+}
 
 // Watch for tab changes and load data (always reload on tab switch)
 watch(

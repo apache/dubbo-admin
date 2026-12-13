@@ -72,7 +72,11 @@ func AdminMetadata(ctx consolectx.Context) gin.HandlerFunc {
 func isSensitiveQueryKey(key string) bool {
 	lower := strings.ToLower(strings.TrimSpace(key))
 	normalized := strings.NewReplacer("-", "", "_", "", ".", "").Replace(lower)
-	for _, token := range []string{"password", "passwd", "pwd", "secret", "token", "apikey", "accesskey", "secretkey", "auth"} {
+	switch normalized {
+	case "auth", "authorization", "basicauth", "authtoken", "pwd":
+		return true
+	}
+	for _, token := range []string{"password", "passwd", "secret", "token", "apikey", "accesskey", "secretkey"} {
 		if normalized == token || strings.Contains(normalized, token) {
 			return true
 		}
@@ -80,14 +84,29 @@ func isSensitiveQueryKey(key string) bool {
 	return false
 }
 
+func isCleanHostPortList(raw string) bool {
+	parts := strings.Split(raw, ",")
+	if len(parts) == 0 {
+		return false
+	}
+	for _, part := range parts {
+		trimmedPart := strings.TrimSpace(part)
+		host, port, err := net.SplitHostPort(trimmedPart)
+		if err != nil || host == "" || port == "" {
+			return false
+		}
+	}
+	return true
+}
+
 func sanitizeMetadataURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
 	}
-	// Preserve clean scheme-less host:port addresses (e.g. "127.0.0.1:2181") that contain no credentials or query.
+	// Preserve clean scheme-less host:port or comma-separated cluster addresses (e.g. "127.0.0.1:2181,127.0.0.2:2181") that contain no credentials or query.
 	if !strings.Contains(trimmed, "://") && !strings.ContainsAny(trimmed, "@?#/\t\r\n ") {
-		if host, port, err := net.SplitHostPort(trimmed); err == nil && host != "" && port != "" {
+		if isCleanHostPortList(trimmed) {
 			return trimmed
 		}
 	}

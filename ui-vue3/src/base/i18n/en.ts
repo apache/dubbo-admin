@@ -581,6 +581,16 @@ const words: I18nType = {
     operatorLog: 'OperatorLog',
     flowWeight: 'FlowWeight',
     gray: 'Gray',
+    emptyFlowWeight: 'No traffic weight rules configured',
+    emptyGray: 'No gray isolation environments configured',
+    weight: 'Weight',
+    scope: 'Scope',
+    envName: 'Environment',
+    addCondition: 'Add Condition',
+    deleteItem: 'Delete',
+    addFlowWeight: 'Add Weight Rule',
+    addGray: 'Add Gray Environment',
+    operation: 'Operation',
     detail: 'Detail',
     topology: 'Topology',
     instance: 'Instance',
@@ -711,6 +721,14 @@ const words: I18nType = {
     invalidRequestJson: 'Request arguments must be valid JSON',
     selectInstanceFirst: 'Please select a provider instance',
     invokeFailed: 'Invocation failed'
+  },
+  configPage: {
+    submitSuccess: 'Submitted successfully',
+    submitFormCheckFailed: 'Form validation failed',
+    submitServerFailed: 'Submit failed',
+    loadFailed:
+      'Failed to load configuration. Submission is disabled to prevent overwriting live rules. Please retry.',
+    retry: 'Retry'
   },
   noData: 'No data',
   add: 'Add',

@@ -74,6 +74,21 @@ func TestSanitizeMetadataURL(t *testing.T) {
 			expected: "127.0.0.1:2181",
 		},
 		{
+			name:     "preserves comma-separated zk cluster addresses",
+			input:    "127.0.0.1:2181,127.0.0.2:2181",
+			expected: "127.0.0.1:2181,127.0.0.2:2181",
+		},
+		{
+			name:     "preserves non-sensitive query params like authorId",
+			input:    "http://grafana:3000/?orgId=1&authorId=7",
+			expected: "http://grafana:3000/?authorId=7&orgId=1",
+		},
+		{
+			name:     "strips exact auth query param",
+			input:    "http://grafana:3000/?orgId=1&auth=secret&auth_token=tok",
+			expected: "http://grafana:3000/?orgId=1",
+		},
+		{
 			name:     "discards malformed url with credentials",
 			input:    "http://user:s3cr3t@bad host:8848/%zz",
 			expected: "",

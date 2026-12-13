@@ -21,6 +21,12 @@ import { defineComponent, h, reactive } from 'vue'
 import { message } from 'ant-design-vue'
 import ConfigPage from './ConfigPage.vue'
 
+vi.mock('vue-i18n', () => ({
+  useI18n: () => ({
+    t: (key: string) => key
+  })
+}))
+
 vi.mock('ant-design-vue', async () => {
   const actual = await vi.importActual<typeof import('ant-design-vue')>('ant-design-vue')
   return {
@@ -117,8 +123,41 @@ describe('ConfigPage', () => {
     await flushPromises()
 
     expect(message.error).toHaveBeenCalledWith(
-      'submit failed [form check]: timeout must be positive'
+      'configPage.submitFormCheckFailed: timeout must be positive'
     )
     expect(options.list[0].submit).not.toHaveBeenCalled()
+  })
+
+  it('disables submit and emits retry when loadError is set', async () => {
+    const options = createOptions()
+    const wrapper = mount(ConfigPage, {
+      props: {
+        options,
+        loadError: 'Failed to load config'
+      },
+      global: {
+        mocks: { $t: (key: string) => key },
+        stubs: {
+          'a-spin': { template: '<div><slot /></div>' },
+          'a-alert': { template: '<div class="alert-stub"><slot name="action" /></div>' },
+          'a-form': createFormStub(vi.fn().mockResolvedValue(undefined)),
+          'a-button': {
+            emits: ['click'],
+            props: ['disabled'],
+            template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot /></button>'
+          }
+        }
+      }
+    })
+
+    const submitBtn = wrapper.find('.config-footer button')
+    expect(submitBtn.attributes('disabled')).toBeDefined()
+    await submitBtn.trigger('click')
+    await flushPromises()
+    expect(options.list[0].submit).not.toHaveBeenCalled()
+
+    const retryBtn = wrapper.find('.alert-stub button')
+    await retryBtn.trigger('click')
+    expect(wrapper.emitted('retry')).toHaveLength(1)
   })
 })
