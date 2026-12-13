@@ -331,35 +331,63 @@ func TestBusinessEndpointNeverFallsBackBetweenTokenVerifiers(t *testing.T) {
 
 func TestBusinessEndpointKeepsToolDuringReturnTypeRollout(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	ctx, token, _ := newRuntimeFixture(t, corediscovery.SyncState{
-		InitialSyncComplete: true,
-		Healthy:             true,
-	}, true)
-	provider := meshresource.NewServiceProviderMetadataResourceWithAttributes("provider-new", "mesh-1")
-	provider.Spec = &meshproto.ServiceProviderMetadata{
-		ServiceName: "com.example.OrderService",
-		Methods: []*meshproto.Method{{
-			Name:           "echo",
-			ParameterTypes: []string{"java.lang.String"},
-			ReturnType:     "java.lang.String",
-		}},
+	const nonStringMap = "java.util.Map<java.lang.Integer,java.lang.String>"
+	cases := []struct {
+		name          string
+		parameterType string
+		returnType    string
+		types         []*meshproto.Type
+		wantCallable  bool
+	}{
+		{name: "supported return change", parameterType: "java.lang.String", returnType: "java.lang.String", wantCallable: true},
+		{
+			name:          "unsupported return schema",
+			parameterType: "java.lang.String",
+			returnType:    nonStringMap,
+			types:         []*meshproto.Type{{Type: nonStringMap, Items: []string{"java.lang.Integer", "java.lang.String"}}},
+			wantCallable:  true,
+		},
+		{name: "missing return definition", parameterType: "java.lang.String", returnType: "com.example.Reply", wantCallable: true},
+		{name: "input changed", parameterType: "int", returnType: nonStringMap},
 	}
-	require.NoError(t, ctx.providerMetadataStore.Add(provider))
-	invoker := &captureInvoker{}
-	engine := gin.New()
-	RegisterRoutes(engine, NewHandler(ctx, ctx.config.MCP, Options{Invoker: invoker}))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, token, _ := newRuntimeFixture(t, corediscovery.SyncState{
+				InitialSyncComplete: true,
+				Healthy:             true,
+			}, true)
+			provider := meshresource.NewServiceProviderMetadataResourceWithAttributes("provider-new", "mesh-1")
+			provider.Spec = &meshproto.ServiceProviderMetadata{
+				ServiceName: "com.example.OrderService",
+				Methods: []*meshproto.Method{{
+					Name:           "echo",
+					ParameterTypes: []string{tc.parameterType},
+					ReturnType:     tc.returnType,
+				}},
+				Types: tc.types,
+			}
+			require.NoError(t, ctx.providerMetadataStore.Add(provider))
+			invoker := &captureInvoker{}
+			engine := gin.New()
+			RegisterRoutes(engine, NewHandler(ctx, ctx.config.MCP, Options{Invoker: invoker}))
 
-	list := postMCP(t, engine, token, listToolsMessage())
-	require.Equal(t, http.StatusOK, list.Code)
-	tools := decodeJSON(t, list)["result"].(map[string]any)["tools"].([]any)
-	require.Len(t, tools, 1)
-	require.Equal(t, "echo", tools[0].(map[string]any)["name"])
-
-	call := postMCP(t, engine, token,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"arg0":"value"}}}`)
-	require.Equal(t, http.StatusOK, call.Code)
-	require.NotEqual(t, true, decodeJSON(t, call)["result"].(map[string]any)["isError"])
-	require.Equal(t, 1, invoker.count())
+			list := postMCP(t, engine, token, listToolsMessage())
+			require.Equal(t, http.StatusOK, list.Code)
+			tools := decodeJSON(t, list)["result"].(map[string]any)["tools"].([]any)
+			call := postMCP(t, engine, token,
+				`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"arg0":"value"}}}`)
+			require.Equal(t, http.StatusOK, call.Code)
+			if !tc.wantCallable {
+				require.Empty(t, tools)
+				require.Zero(t, invoker.count())
+				return
+			}
+			require.Len(t, tools, 1)
+			require.Equal(t, "echo", tools[0].(map[string]any)["name"])
+			require.NotEqual(t, true, decodeJSON(t, call)["result"].(map[string]any)["isError"])
+			require.Equal(t, 1, invoker.count())
+		})
+	}
 }
 
 func TestUnknownAvailabilityKeepsToolListedButDoesNotExecute(t *testing.T) {

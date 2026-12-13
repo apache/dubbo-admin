@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -179,6 +180,19 @@ func (r *applicationRegistry) readMetadata(instance registry.ServiceInstance) (*
 		return nil, fmt.Errorf("application metadata revision is missing")
 	}
 	if fields[constant.MetadataStorageTypePropertyName] != constant.RemoteMetadataStorageType {
+		// The pinned SDK assumes the advertised metadata service URL is valid.
+		var params map[string]string
+		if err := json.Unmarshal([]byte(fields[constant.MetadataServiceURLParamsPropertyName]), &params); err != nil {
+			return nil, fmt.Errorf("decode local metadata service parameters: %w", err)
+		}
+		protocol := params[constant.ProtocolKey]
+		if protocol != constant.DubboProtocol && protocol != constant.TriProtocol {
+			return nil, fmt.Errorf("invalid local metadata service protocol %q", protocol)
+		}
+		port, err := strconv.ParseUint(params[constant.PortKey], 10, 16)
+		if err != nil || port == 0 {
+			return nil, fmt.Errorf("invalid local metadata service port %q", params[constant.PortKey])
+		}
 		return metadata.GetMetadataFromRpc(revision, instance)
 	}
 	app := instance.GetServiceName()

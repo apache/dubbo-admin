@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -162,6 +163,38 @@ func TestZooKeeperInterfaceCacheSeparatesWireProtocols(t *testing.T) {
 			config.Namespace != "existing/dubbo-admin-mcp/mesh-a/"+protocol {
 			t.Fatalf("unexpected %s registry options: %+v", protocol, config)
 		}
+	}
+}
+
+func TestReadLocalMetadataRejectsInvalidServiceURL(t *testing.T) {
+	cases := []struct {
+		name   string
+		params string
+		want   string
+	}{
+		{name: "missing parameters", want: "decode local metadata service parameters"},
+		{name: "malformed parameters", params: `{"protocol":`, want: "decode local metadata service parameters"},
+		{name: "missing protocol", params: `{"port":"20880"}`, want: "invalid local metadata service protocol"},
+		{name: "unsupported protocol", params: `{"protocol":"registry","port":"20880"}`, want: "invalid local metadata service protocol"},
+		{name: "missing port", params: `{"protocol":"dubbo"}`, want: "invalid local metadata service port"},
+		{name: "zero port", params: `{"protocol":"tri","port":"0"}`, want: "invalid local metadata service port"},
+		{name: "port out of range", params: `{"protocol":"tri","port":"65536"}`, want: "invalid local metadata service port"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			instance := &registry.DefaultServiceInstance{
+				ServiceName: "mcp-test",
+				Metadata: map[string]string{
+					constant.ExportedServicesRevisionPropertyName: "revision-1",
+					constant.MetadataStorageTypePropertyName:      constant.DefaultMetadataStorageType,
+					constant.MetadataServiceURLParamsPropertyName: tc.params,
+				},
+			}
+			metadata, err := (&applicationRegistry{}).readMetadata(instance)
+			if metadata != nil || err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("readMetadata() = %v, %v, want no metadata and an error containing %q", metadata, err, tc.want)
+			}
+		})
 	}
 }
 

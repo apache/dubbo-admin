@@ -446,16 +446,17 @@ func (h *Handler) compileTool(mesh, serverID string, revision int64, published *
 	}
 	h.cacheMu.Unlock()
 
-	contract, err := business.ResolveOperation(mesh, published.Operation, published.Parameters, metadata)
+	contract, err := business.ResolvePublishedOperation(mesh, published, metadata)
 	if err != nil {
 		return nil, err
 	}
 	if contract.InputFingerprint != published.InputFingerprint {
 		return nil, fmt.Errorf("published input contract drifted")
 	}
-	if contract.MixedOutput || contract.OutputFingerprint != published.OutputFingerprint {
+	if contract.OutputError != nil || contract.MixedOutput || contract.OutputFingerprint != published.OutputFingerprint {
 		logger.Sugar().Warnw("MCP tool output contract varies",
-			"mesh", mesh, "server_id", serverID, "tool_id", published.ToolId, "mixed_provider_outputs", contract.MixedOutput)
+			"mesh", mesh, "server_id", serverID, "tool_id", published.ToolId,
+			"mixed_provider_outputs", contract.MixedOutput, "output_error", contract.OutputError)
 	}
 	contract.Operation = proto.Clone(published.Operation).(*meshproto.MCPOperation)
 	contract.Parameters = make([]*meshproto.MCPParameterBinding, len(published.Parameters))

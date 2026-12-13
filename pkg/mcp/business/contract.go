@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -41,6 +42,7 @@ type ResolvedContract struct {
 	InputFingerprint  string
 	OutputFingerprint string
 	MixedOutput       bool
+	OutputError       error
 }
 
 func DefaultParameterBindings(parameterTypes []string) []*meshproto.MCPParameterBinding {
@@ -60,6 +62,26 @@ func ResolveOperation(
 	bindings []*meshproto.MCPParameterBinding,
 	resources []*meshresource.ServiceProviderMetadataResource,
 ) (*ResolvedContract, error) {
+	return resolveOperation(mesh, operation, bindings, resources, false)
+}
+
+// ResolvePublishedOperation checks the current input contract and reports any
+// output validation errors as warnings for a tool that is already published.
+func ResolvePublishedOperation(
+	mesh string,
+	binding *meshproto.MCPToolBinding,
+	resources []*meshresource.ServiceProviderMetadataResource,
+) (*ResolvedContract, error) {
+	return resolveOperation(mesh, binding.GetOperation(), binding.GetParameters(), resources, true)
+}
+
+func resolveOperation(
+	mesh string,
+	operation *meshproto.MCPOperation,
+	bindings []*meshproto.MCPParameterBinding,
+	resources []*meshresource.ServiceProviderMetadataResource,
+	allowInvalidOutput bool,
+) (*ResolvedContract, error) {
 	if operation == nil {
 		return nil, fmt.Errorf("operation is required")
 	}
@@ -75,20 +97,27 @@ func ResolveOperation(
 
 	var resolved *ResolvedContract
 	var outputs []string
+	var outputErrors []error
 	for _, resource := range resources {
 		if !matchesService(resource, mesh, operation) {
 			continue
 		}
 		contract, err := resolveDefinition(operation, bindings, resource.Spec)
 		if err != nil {
-			return nil, fmt.Errorf("provider definition %s: %w", resource.ResourceKey(), err)
+			err = fmt.Errorf("provider definition %s: %w", resource.ResourceKey(), err)
+			if contract == nil || !allowInvalidOutput {
+				return nil, err
+			}
+			outputErrors = append(outputErrors, err)
+		} else {
+			outputs = append(outputs, contract.OutputFingerprint)
 		}
 		if resolved != nil && contract.InputFingerprint != resolved.InputFingerprint {
 			return nil, fmt.Errorf("provider definitions disagree for operation %s", operationName(operation))
 		}
-		outputs = append(outputs, contract.OutputFingerprint)
-		// Keep the descriptive return metadata stable across provider order.
-		if resolved == nil || contract.OutputFingerprint < resolved.OutputFingerprint {
+		// Prefer a valid output and keep its metadata stable across provider order.
+		if resolved == nil || (err == nil &&
+			(resolved.OutputFingerprint == "" || contract.OutputFingerprint < resolved.OutputFingerprint)) {
 			resolved = contract
 		}
 	}
@@ -105,6 +134,7 @@ func ResolveOperation(
 		resolved.OutputFingerprint = digest
 		resolved.MixedOutput = true
 	}
+	resolved.OutputError = errors.Join(outputErrors...)
 	return resolved, nil
 }
 
@@ -169,6 +199,7 @@ func matchesService(
 		resource.Spec.Version == operation.Version
 }
 
+// A nonnil contract with an error contains a validated input and incomplete output.
 func resolveDefinition(
 	operation *meshproto.MCPOperation,
 	bindings []*meshproto.MCPParameterBinding,
@@ -189,24 +220,9 @@ func resolveDefinition(
 	if err != nil {
 		return nil, err
 	}
-	outputTypes, err := reachableTypes([]string{method.ReturnType}, types)
-	if err != nil {
-		return nil, err
-	}
-	allTypes := mergeTypes(inputTypes, outputTypes)
-
 	schema, err := BuildInputSchema(operation.ParameterTypes, bindings, types)
 	if err != nil {
 		return nil, err
-	}
-	if method.ReturnType != "void" && method.ReturnType != "java.lang.Void" {
-		if _, err := BuildInputSchema(
-			[]string{method.ReturnType},
-			DefaultParameterBindings([]string{method.ReturnType}),
-			types,
-		); err != nil {
-			return nil, fmt.Errorf("return type: %w", err)
-		}
 	}
 	inputFingerprint, err := fingerprint(struct {
 		ServiceName    string
@@ -219,23 +235,39 @@ func resolveDefinition(
 	if err != nil {
 		return nil, err
 	}
+	contract := &ResolvedContract{
+		Operation:        cloneOperation(operation),
+		Parameters:       cloneBindings(bindings),
+		ReturnType:       method.ReturnType,
+		InputSchema:      schema,
+		InputFingerprint: inputFingerprint,
+	}
+	outputTypes, outputFingerprint, err := resolveOutput(method.ReturnType, types)
+	if err != nil {
+		contract.RelatedTypes = toProtoTypes(inputTypes)
+		return contract, fmt.Errorf("return type: %w", err)
+	}
+	contract.OutputFingerprint = outputFingerprint
+	contract.RelatedTypes = toProtoTypes(mergeTypes(inputTypes, outputTypes))
+	return contract, nil
+}
+
+func resolveOutput(returnType string, types map[string]*meshproto.MCPTypeDefinition) (map[string]*meshproto.MCPTypeDefinition, string, error) {
+	outputRoots := []string{returnType}
+	outputTypes, err := reachableTypes(outputRoots, types)
+	if err != nil {
+		return nil, "", err
+	}
+	if returnType != "void" && returnType != "java.lang.Void" {
+		if _, err := BuildInputSchema(outputRoots, DefaultParameterBindings(outputRoots), types); err != nil {
+			return nil, "", err
+		}
+	}
 	outputFingerprint, err := fingerprint(struct {
 		ReturnType string
 		Types      []canonicalType
-	}{method.ReturnType, canonicalTypes(outputTypes)})
-	if err != nil {
-		return nil, err
-	}
-
-	return &ResolvedContract{
-		Operation:         cloneOperation(operation),
-		Parameters:        cloneBindings(bindings),
-		ReturnType:        method.ReturnType,
-		RelatedTypes:      toProtoTypes(allTypes),
-		InputSchema:       schema,
-		InputFingerprint:  inputFingerprint,
-		OutputFingerprint: outputFingerprint,
-	}, nil
+	}{returnType, canonicalTypes(outputTypes)})
+	return outputTypes, outputFingerprint, err
 }
 
 func findMethod(methods []*meshproto.Method, name string, parameterTypes []string) (*meshproto.Method, error) {

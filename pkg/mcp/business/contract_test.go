@@ -134,8 +134,22 @@ func TestResolveOperationRejectsInvalidReturnContract(t *testing.T) {
 		Type:  provider.Spec.Methods[0].ReturnType,
 		Items: []string{"java.lang.Integer", "java.lang.String"},
 	})
-	_, err := ResolveOperation("mesh-1", testOperation(), nil, []*meshresource.ServiceProviderMetadataResource{provider})
+	operation := testOperation()
+	metadata := []*meshresource.ServiceProviderMetadataResource{provider}
+	_, err := ResolveOperation("mesh-1", operation, nil, metadata)
 	require.ErrorContains(t, err, "non-string key")
+
+	published := &meshproto.MCPToolBinding{Operation: operation}
+	contract, err := ResolvePublishedOperation("mesh-1", published, metadata)
+	require.NoError(t, err)
+	require.ErrorContains(t, contract.OutputError, "non-string key")
+	require.NotEmpty(t, contract.InputFingerprint)
+	require.Empty(t, contract.OutputFingerprint)
+	require.NotEmpty(t, contract.RelatedTypes)
+
+	conflicting := testProviderMetadata("provider-b", map[string]string{"id": "java.lang.String"})
+	_, err = ResolvePublishedOperation("mesh-1", published, append(metadata, conflicting))
+	require.ErrorContains(t, err, "provider definitions disagree")
 }
 
 func TestRestoreArgumentsRejectsOutOfRangeNestedLong(t *testing.T) {
