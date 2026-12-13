@@ -31,9 +31,13 @@ vi.mock('@/api/service/service', () => api)
 vi.mock('vue-router', () => ({
   useRoute: () => ({ params: { pathId: 'org.apache.dubbo.samples.UserService' } })
 }))
+vi.mock('vue-i18n', () => ({
+  useI18n: () => ({ t: (key: string) => key })
+}))
 vi.mock('@/stores/mesh', () => ({ useMeshStore: () => ({ mesh: 'default' }) }))
 vi.mock('ant-design-vue', () => ({
-  message: { warning: vi.fn(), error: vi.fn() }
+  Empty: { PRESENTED_IMAGE_SIMPLE: 'simple' },
+  message: { warning: vi.fn(), error: vi.fn(), success: vi.fn() }
 }))
 // Keep Monaco's browser runtime out of the test; inspect its actual v-model input.
 vi.mock('@/components/editor/MonacoEditor.vue', () => ({
@@ -81,6 +85,7 @@ afterEach(() => {
 function mountDebug() {
   wrapper = shallowMount(ServiceDebugTab, {
     global: {
+      mocks: { $t: (key: string) => key },
       renderStubDefaultSlot: true,
       stubs: { ...stubs, MonacoEditor: editorStub }
     }
@@ -247,9 +252,7 @@ describe('ServiceDebugTab request templates', () => {
 
     for (const index of [0, 1, 0]) {
       if (api.serviceGenericInvokeAPI.mock.calls.length > 0) {
-        const tabs = mounted.getComponent('a-tabs-stub')
-        tabs.vm.$emit('update:activeKey', String(index))
-        tabs.vm.$emit('change', String(index))
+        await mounted.findAll('.method-item')[index].trigger('click')
         await flushPromises()
       }
       const detail = details[index]
@@ -269,7 +272,7 @@ describe('ServiceDebugTab request templates', () => {
       api.serviceGenericInvokeAPI.mockResolvedValue({
         data: { elapsedMs: 12, rawResult: results[index] }
       })
-      await mounted.findAll('.invoke-btn')[index].trigger('click')
+      await mounted.get('.invoke-btn').trigger('click')
       await flushPromises()
       expect(api.serviceGenericInvokeAPI).toHaveBeenLastCalledWith(
         expect.objectContaining({ methodName: 'query', signature: detail.signature, args })

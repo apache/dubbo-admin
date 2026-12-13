@@ -115,7 +115,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import useClipboard from 'vue-clipboard3'
+import { copyText } from '@/utils/clipboard'
 import { Icon } from '@iconify/vue'
 import { CopyOutlined, ExportOutlined } from '@ant-design/icons-vue'
 import { Empty, message } from 'ant-design-vue'
@@ -138,7 +138,6 @@ const CHART_PALETTE = ['#17b393', '#3b82f6', '#0ea5e9', '#f59e0b', '#8b5cf6', '#
 
 const router = useRouter()
 const { t } = useI18n()
-const { toClipboard } = useClipboard()
 const primaryColor = PRIMARY_COLOR
 const loading = ref(true)
 const chartInstances: Chart[] = []
@@ -310,7 +309,7 @@ function navigateTo(path: string) {
 async function copyValue(value: string) {
   if (!value) return
   try {
-    await toClipboard(value)
+    await copyText(value)
     message.success(t('copySuccessfully'))
   } catch {
     message.error(t('overviewDomain.copyFailed'))

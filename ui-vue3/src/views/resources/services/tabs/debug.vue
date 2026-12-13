@@ -298,7 +298,7 @@
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import useClipboard from 'vue-clipboard3'
+import { copyText } from '@/utils/clipboard'
 import MonacoEditor from '@/components/editor/MonacoEditor.vue'
 import {
   CaretRightOutlined,
@@ -357,7 +357,6 @@ interface ProviderInstance {
 
 const route = useRoute()
 const { t } = useI18n()
-const { toClipboard } = useClipboard()
 const meshStore = useMeshStore()
 const primaryColor = PRIMARY_COLOR
 let detailRequestSeq = 0
@@ -572,7 +571,7 @@ function resetRequestTemplate() {
 async function copyResponse() {
   if (!responseValue.value) return
   try {
-    await toClipboard(responseValue.value)
+    await copyText(responseValue.value)
     message.success(t('copySuccessfully'))
   } catch {
     message.error(t('overviewDomain.copyFailed'))
