@@ -29,6 +29,7 @@ import (
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 	"github.com/apache/dubbo-admin/pkg/common/constants"
 	discoverycfg "github.com/apache/dubbo-admin/pkg/config/discovery"
+	"github.com/apache/dubbo-admin/pkg/core/clients"
 	"github.com/apache/dubbo-admin/pkg/core/controller"
 	"github.com/apache/dubbo-admin/pkg/core/discovery"
 	"github.com/apache/dubbo-admin/pkg/core/events"
@@ -53,6 +54,9 @@ func (f *Factory) Support(d discoverycfg.Type) bool {
 func (f *Factory) NewListWatchers(
 	cfg *discoverycfg.Config) ([]controller.ResourceListerWatcher, error) {
 	nacosConfigClient, nacosNamingClient, err := f.initNacosClients(cfg)
+	if err != nil {
+		return nil, err
+	}
 	listerWatchers, err := f.initListerWatchers(cfg, nacosConfigClient, nacosNamingClient)
 	if err != nil {
 		return nil, err
@@ -63,6 +67,9 @@ func (f *Factory) NewListWatchers(
 func (f *Factory) initNacosClients(
 	cfg *discoverycfg.Config,
 ) (nacosconfigclient.IConfigClient, nacosnamingclient.INamingClient, error) {
+	if cfg.Properties.PlatformNacos != nil {
+		return clients.PlatformNacosClients(cfg)
+	}
 	cfgCenterUrl, err := dubbogocom.NewURL(cfg.Address.ConfigCenter)
 	if err != nil {
 		return nil, nil, err

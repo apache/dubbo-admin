@@ -56,8 +56,18 @@ type AddressConfig struct {
 }
 
 type Properties struct {
-	ConfigWatchPeriod  int `json:"configWatchPeriod" yaml:"configWatchPeriod"`
-	ServiceWatchPeriod int `json:"serviceWatchPeriod" yaml:"serviceWatchPeriod"`
+	// Structured registry settings for the bundled platform. Credentials stay
+	// outside the discovery URL and the configuration displayed by Admin.
+	ZookeeperAuth      bool           `json:"zookeeperAuth,omitempty" yaml:"zookeeperAuth,omitempty"`
+	PlatformNacos      *PlatformNacos `json:"platformNacos,omitempty" yaml:"platformNacos,omitempty"`
+	ConfigWatchPeriod  int            `json:"configWatchPeriod" yaml:"configWatchPeriod"`
+	ServiceWatchPeriod int            `json:"serviceWatchPeriod" yaml:"serviceWatchPeriod"`
+}
+
+type PlatformNacos struct {
+	Namespace string `json:"namespace" yaml:"namespace"`
+	Group     string `json:"group" yaml:"group"`
+	Auth      bool   `json:"auth" yaml:"auth"`
 }
 
 func (c *Config) PreProcess() error {
@@ -76,6 +86,9 @@ func (c *Config) PreProcess() error {
 }
 
 func (c *Config) Validate() error {
+	if scoped := c.Properties.PlatformNacos; scoped != nil && (c.Type != Nacos2 || strutil.IsBlank(scoped.Group) || (c.Address.ConfigCenter != "" && c.Address.ConfigCenter != c.Address.Registry)) {
+		return bizerror.New(bizerror.InvalidArgument, "platform Nacos requires one endpoint and an explicit naming group")
+	}
 	if strutil.IsBlank(c.ID) {
 		return bizerror.New(bizerror.InvalidArgument, "discovery id is needed")
 	}

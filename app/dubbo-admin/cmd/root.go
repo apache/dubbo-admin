@@ -23,6 +23,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/apache/dubbo-admin/pkg/core/cmd/version"
+	"github.com/apache/dubbo-admin/pkg/installer"
 )
 
 // newRootCmd represents the base command when called without any subcommands.
@@ -37,6 +38,7 @@ func newRootCmd() *cobra.Command {
 	// sub-commands
 	cmd.AddCommand(newRunCmdWithOpts())
 	cmd.AddCommand(version.NewVersionCmd())
+	cmd.AddCommand(installer.Commands()...)
 
 	return cmd
 }

@@ -83,7 +83,7 @@ func NewListerWatcherWithAddress(
 	if err != nil {
 		return nil, err
 	}
-	conn, err := clients.NewZKConnection(zkAddress)
+	conn, err := clients.NewZKEndpointConnection(zkAddress, cfg.Properties.ZookeeperAuth)
 	if err != nil {
 		return nil, err
 	}

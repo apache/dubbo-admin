@@ -1,0 +1,35 @@
+Wait for the Admin and controller Deployments to be ready.
+
+  kubectl -n {{ .Release.Namespace }} get deployments
+  kubectl -n {{ .Release.Namespace }} port-forward svc/dubbo-admin 8888:8888
+
+Open http://127.0.0.1:8888/admin/ as admin. Read the password from the
+password key of the dubbo-admin-config Secret in {{ .Release.Namespace }}.
+
+To verify a real Triple call, run these commands in the extracted platform
+bundle only if {{ .Values.apps }} has no inventory or order workloads or service accounts.
+
+  kubectl -n {{ .Values.apps }} create -f platform-demo.yaml
+  ./verify-demo.sh {{ .Values.apps }}
+  kubectl -n {{ .Values.apps }} delete -f platform-demo.yaml
+
+Profile {{ .Values.profile }}
+{{- $defaults := index (.Files.Get "files/profiles.yaml" | fromYaml) .Values.profile }}
+{{- if eq (default $defaults.zookeeper .Values.zookeeper.mode) "managed" }}
+{{- if ne (toString .Values.zookeeper.xds) "false" }}
+Managed applications can use Pod template labels dubbo.apache.org/source=zookeeper
+or dubbo.apache.org/source=dual-zookeeper.
+{{- end }}
+{{- if ne (toString .Values.zookeeper.traditional) "false" }}
+Traditional applications in {{ .Values.apps }} with Pod label dubbo.apache.org/managed="false"
+can use zookeeper://dubbo-zookeeper.{{ .Release.Namespace }}.svc:2181.
+{{- end }}
+{{- end }}
+{{- range $key, $port := dict "prometheus" "9090" "grafana" "3000" "jaeger" "16686" }}
+{{- if eq (default (get $defaults $key) (index $.Values $key).mode) "managed" }}
+  kubectl -n {{ $.Release.Namespace }} port-forward svc/dubbo-{{ $key }} {{ $port }}:{{ $port }}
+{{- if eq $key "grafana" }}
+  Sign in as admin with the password key of Secret dubbo-grafana-auth.
+{{- end }}
+{{- end }}
+{{- end }}

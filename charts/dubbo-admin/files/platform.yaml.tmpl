@@ -1,0 +1,627 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements. See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License. You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: dubbo-controller
+  namespace: {{.Namespace | quote}}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: dubbo-monitor
+  namespace: {{.Namespace | quote}}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: dubbo-admin
+  namespace: {{.Namespace | quote}}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{.Namespace}}-workload-identity
+rules:
+  - apiGroups: [authentication.k8s.io]
+    resources: [tokenreviews]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{.Namespace}}-workload-identity
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{.Namespace}}-workload-identity}
+subjects:
+  - kind: ServiceAccount
+    name: dubbo-controller
+    namespace: {{.Namespace | quote}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: dubbo-controller
+  namespace: {{.Apps | quote}}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get, list, watch, create]
+{{ if .Federation }}
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [dubbo-verify-access]
+    verbs: [get]
+{{ end }}
+  - apiGroups: [apps]
+    resources: [replicasets, deployments]
+    verbs: [get]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, create, update]
+  - apiGroups: [platform.dubbo.apache.org]
+    resources: [dubboworkloads, dubbobindings, dubbopolicies, dubbopolicies/status{{ if .Federation }}, dubboexchanges{{ end }}]
+    verbs: [get, list, watch, create, update, delete]
+  - apiGroups: [networking.istio.io]
+    resources: [virtualservices, destinationrules, serviceentries, gateways]
+    verbs: [get, list, create, update, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: dubbo-controller
+  namespace: {{.Apps | quote}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: dubbo-controller}
+subjects:
+  - kind: ServiceAccount
+    name: dubbo-controller
+    namespace: {{.Namespace | quote}}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: dubbo-workload-issuer
+  namespace: {{.Namespace | quote}}
+type: Opaque
+data:
+  ca.crt: {{.Secrets.CA | quote}}
+  ca.key: {{.Secrets.IssuerKey | quote}}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: dubbo-controller-tls
+  namespace: {{.Namespace | quote}}
+type: kubernetes.io/tls
+data:
+  tls.crt: {{.Secrets.Cert | quote}}
+  tls.key: {{.Secrets.Key | quote}}
+{{ if .ControllerTLSRevision }}
+  revision: {{.ControllerTLSRevision | quote}}
+{{ end }}
+  ca.crt: {{.Secrets.CA | quote}}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dubbo-workload-ca
+  namespace: {{.Apps | quote}}
+binaryData:
+  ca.crt: {{.Secrets.CA | quote}}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dubbo-workload-ca
+  namespace: {{.Namespace | quote}}
+binaryData:
+  ca.crt: {{.Secrets.CA | quote}}
+---
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: dubbo-managed
+  namespace: {{.Apps | quote}}
+spec:
+  selector:
+    matchLabels:
+      dubbo.apache.org/managed: "true"
+  mtls:
+    mode: STRICT
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dubbo-controller
+  namespace: {{.Namespace | quote}}
+spec:
+  selector: {app: dubbo-controller}
+  ports:
+    - {name: https, port: 443, targetPort: 8443}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dubbo-controller
+  namespace: {{.Namespace | quote}}
+spec:
+  replicas: {{.Replicas}}
+  selector:
+    matchLabels: {app: dubbo-controller}
+  template:
+    metadata:
+      labels: {app: dubbo-controller}
+{{ if .Federation }}
+      annotations:
+        platform.dubbo.apache.org/link: {{.Federation.Link | toJson | sha256sum | quote}}
+{{ end }}
+    spec:
+      serviceAccountName: dubbo-controller
+{{ if ge .Replicas 2 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app: dubbo-controller}
+{{ end }}
+{{ if .Images.PullSecret }}
+      imagePullSecrets: [{name: {{.Images.PullSecret | quote}}}]
+{{ end }}
+      containers:
+        - name: controller
+          image: {{.Images.Controller | quote}}
+          args:
+            - serve
+{{ if .Federation }}
+            - -federation
+            - /federation
+{{ end }}
+            - -namespace
+            - {{.Apps | quote}}
+            - -endpoint
+            - {{.Endpoint | quote}}
+            - -admin-account
+            - "{{.Namespace}}:dubbo-admin"
+{{ if .Images.PullSecret }}
+            - -image-pull-secret
+            - {{.Images.PullSecret | quote}}
+{{ end }}
+            - -agent-image
+            - {{.Images.Controller | quote}}
+{{ if ne .ReportBackend "disabled" }}
+            - -metadata-center
+            - {{.ReportBackend | quote}}
+{{ if .ReportSecret }}
+            - -metadata-secret
+            - {{.ReportSecret | quote}}
+{{ end }}
+{{ end }}
+            - -source
+            - {{.Source | quote}}
+            - -cluster
+            - {{.Cluster | quote}}
+            - -network
+            - {{.Network | quote}}
+{{ if ne .Nacos.Mode "disabled" }}
+            - -nacos
+            - {{.Nacos.Address | quote}}
+            - -nacos-group
+            - {{.Nacos.Group | quote}}
+            - -nacos-namespace
+            - {{.Nacos.Namespace | quote}}
+{{ if .Nacos.Secret }}
+            - -nacos-secret
+            - {{.Nacos.Secret | quote}}
+{{ end }}
+{{ end }}
+{{ if .Zookeeper.XDS }}
+            - -zookeeper
+            - {{.Zookeeper.Address | quote}}
+{{ if .Zookeeper.XDSSecret }}
+            - -zookeeper-secret
+            - {{.Zookeeper.XDSSecret | quote}}
+{{ end }}
+{{ end }}
+{{ if or .Zookeeper.XDSSecret .Nacos.Secret }}
+          env:
+{{ if .Zookeeper.XDSSecret }}
+            - name: ZOOKEEPER_USERNAME
+              valueFrom:
+                secretKeyRef: {name: {{.Zookeeper.XDSSecret | quote}}, key: ZOOKEEPER_USERNAME}
+            - name: ZOOKEEPER_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: {{.Zookeeper.XDSSecret | quote}}, key: ZOOKEEPER_PASSWORD}
+{{ end }}
+{{ if .Nacos.Secret }}
+{{ range $key := .CredentialKeys }}
+            - name: {{$key}}
+              valueFrom:
+                secretKeyRef: {name: {{$.Nacos.Secret | quote}}, key: {{$key}}}
+{{ end }}
+{{ end }}
+{{ end }}
+          volumeMounts:
+            - {name: tls, mountPath: /tls, readOnly: true}
+{{ if .Federation }}
+            - {name: federation, mountPath: /federation, readOnly: true}
+{{ end }}
+          readinessProbe:
+            httpGet: {scheme: HTTPS, port: 8443, path: /readyz}
+            periodSeconds: 3
+          resources:
+            requests: {cpu: {{.Requests.CPU | quote}}, memory: {{.Requests.Memory | quote}}}
+      volumes:
+        - name: tls
+          secret: {secretName: dubbo-controller-tls}
+{{ if .Federation }}
+        - name: federation
+          secret: {secretName: dubbo-federation}
+{{ end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: {{.Namespace}}-dubbo-agent
+webhooks:
+  - name: workloads.platform.dubbo.apache.org
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    failurePolicy: Fail
+    timeoutSeconds: 5
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{.Apps | quote}}
+        dubbo.apache.org/enroll: {{.Namespace | quote}}
+    clientConfig:
+      caBundle: {{.Secrets.CA | quote}}
+      service:
+        name: dubbo-controller
+        namespace: {{.Namespace | quote}}
+        path: /inject
+        port: 443
+    rules:
+      - operations: [CREATE, UPDATE]
+        apiGroups: [apps]
+        apiVersions: [v1]
+        resources: [deployments]
+        scope: Namespaced
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: dubbo-admin-config
+  namespace: {{.Namespace | quote}}
+type: Opaque
+stringData:
+  password: {{.Secrets.Password | quote}}
+  session: {{.Secrets.Session | quote}}
+  dubbo-admin.yaml: |
+    log:
+      level: info
+      outputPath: /tmp/dubbo-admin.log
+{{ if or .Grafana.URL .Prometheus.URL }}
+    observability:
+      prometheus: {{.Prometheus.URL | quote}}
+      grafana: {{.Grafana.URL | quote}}
+{{ end }}
+    console:
+{{ if and .Grafana.URL .Prometheus.URL }}
+      metricDashboards:
+        application: {{printf "%s/d/a0b114ca-edf7-4dfe-ac2c-34a4fc545fed?kiosk=1&theme=light" .Grafana.URL | quote}}
+        instance: {{printf "%s/d/dcf5defe-d198-4704-9edf-6520838880e9?kiosk=1&theme=light" .Grafana.URL | quote}}
+        service: {{printf "%s/d/ec689613-b4a1-45b1-b8bd-9d557059f970?kiosk=1&theme=light" .Grafana.URL | quote}}
+{{ end }}
+{{ if and .Grafana.URL .Jaeger.URL }}
+      traceDashboards:
+        application: {{printf "%s/d/e968a89b-f03d-42e3-8ad3-930ae815cb0f?kiosk=1&theme=light" .Grafana.URL | quote}}
+        instance: {{printf "%s/d/f5f48f75-13ec-489b-88ae-635ae38d8618?kiosk=1&theme=light" .Grafana.URL | quote}}
+        service: {{printf "%s/d/b2e178fb-ada3-4d5e-9f54-de99e7f07662?kiosk=1&theme=light" .Grafana.URL | quote}}
+{{ end }}
+      port: 8888
+      ginMode: release
+      auth:
+        user: admin
+        password: {{.Secrets.Password | quote}}
+        sessionSecret: {{.Secrets.Session | quote}}
+        expirationTime: 3600
+{{ if .Secrets.Access }}
+        providers: {{ .Secrets.Access.Providers | toJson }}
+{{ end }}
+{{ if or .Nacos.Traditional .Zookeeper.Traditional }}
+    discovery:
+{{ if .Zookeeper.Traditional }}
+      - id: {{printf "%s-zookeeper" .Cluster | quote}}
+        type: zookeeper
+        name: {{printf "%s / ZooKeeper (traditional)" .Cluster | quote}}
+        address:
+          registry: {{printf "zookeeper://%s" .Zookeeper.Address | quote}}
+          configCenter: {{printf "zookeeper://%s" .Zookeeper.Address | quote}}
+          metadataReport: {{printf "zookeeper://%s" .Zookeeper.Address | quote}}
+        properties:
+          zookeeperAuth: {{if .Zookeeper.Secret}}true{{else}}false{{end}}
+{{ end }}
+{{ if .Nacos.Traditional }}
+      - id: {{printf "%s-traditional" .Cluster | quote}}
+        type: nacos2
+        name: {{printf "%s / Nacos (traditional)" .Cluster | quote}}
+        address:
+          registry: {{printf "nacos://%s" .Nacos.Address | quote}}
+        properties:
+          platformNacos:
+            group: {{.Nacos.TraditionalGroup | quote}}
+            namespace: {{.Nacos.Namespace | quote}}
+            auth: {{if .Nacos.Secret}}true{{else}}false{{end}}
+{{ end }}
+{{ end }}
+    platform:
+      - id: {{.Cluster | quote}}
+{{ if .Zookeeper.Traditional }}
+        zookeeper: {{printf "%s-zookeeper" .Cluster | quote}}
+{{ end }}
+{{ if .Nacos.Traditional }}
+        traditional: {{printf "%s-traditional" .Cluster | quote}}
+{{ end }}
+        namespace: {{.Apps | quote}}
+        endpoint: {{.Endpoint | quote}}
+        caFile: /var/run/dubbo-console/ca.crt
+        tokenFile: /var/run/dubbo-console/token
+{{ if .Secrets.Access }}
+{{ with (index .Secrets.Access.Targets .Cluster) }}
+        readers: {{.Readers | toJson}}
+        publishers: {{.Publishers | toJson}}
+        binders: {{.Binders | toJson}}
+        rollbackers: {{.Rollbackers | toJson}}
+        approvers: {{.Approvers | toJson}}
+{{ end }}
+{{ else }}
+        publishers: ["local:admin"]
+        binders: ["local:admin"]
+        rollbackers: ["local:admin"]
+{{ end }}
+{{ if .Federation }}
+      - id: {{.Federation.Link.Remote.Cluster | quote}}
+        namespace: {{.Federation.Link.Remote.Namespace | quote}}
+        endpoint: {{.Endpoint | quote}}
+        caFile: /var/run/dubbo-console/ca.crt
+        tokenFile: /var/run/dubbo-console/token
+{{ if .Secrets.Access }}
+{{ with (index .Secrets.Access.Targets .Federation.Link.Remote.Cluster) }}
+        readers: {{.Readers | toJson}}
+        publishers: {{.Publishers | toJson}}
+        binders: {{.Binders | toJson}}
+        rollbackers: {{.Rollbackers | toJson}}
+        approvers: {{.Approvers | toJson}}
+{{ end }}
+{{ else }}
+        publishers: ["local:admin"]
+        binders: ["local:admin"]
+        rollbackers: ["local:admin"]
+{{ end }}
+{{ end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dubbo-admin
+  namespace: {{.Namespace | quote}}
+spec:
+  selector: {app: dubbo-admin}
+  ports:
+    - {name: http, port: 8888, targetPort: 8888}
+{{ if .Console.Host }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: dubbo-admin
+  namespace: {{.Namespace | quote}}
+spec:
+  ingressClassName: {{.Console.IngressClass | quote}}
+  tls:
+    - hosts: [{{.Console.Host | quote}}]
+      secretName: {{.Console.TLSSecret | quote}}
+  rules:
+    - host: {{.Console.Host | quote}}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: dubbo-admin
+                port: {number: 8888}
+{{ end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dubbo-admin
+  namespace: {{.Namespace | quote}}
+spec:
+  replicas: {{.Replicas}}
+  selector:
+    matchLabels: {app: dubbo-admin}
+  template:
+    metadata:
+      labels: {app: dubbo-admin}
+      annotations:
+        platform.dubbo.apache.org/config: {{.Options | toJson | sha256sum | quote}}
+{{ if .Secrets.Access }}
+        platform.dubbo.apache.org/access-version: {{.Secrets.AccessVersion | quote}}
+{{ end }}
+    spec:
+      serviceAccountName: dubbo-admin
+{{ if ge .Replicas 2 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app: dubbo-admin}
+{{ end }}
+      automountServiceAccountToken: false
+{{ if .Images.PullSecret }}
+      imagePullSecrets: [{name: {{.Images.PullSecret | quote}}}]
+{{ end }}
+      containers:
+        - name: admin
+          image: {{.Images.Admin | quote}}
+{{ if or .Zookeeper.Secret (and .Nacos.Traditional .Nacos.Secret) }}
+          env:
+{{ if .Zookeeper.Secret }}
+            - name: ZOOKEEPER_USERNAME
+              valueFrom:
+                secretKeyRef: {name: {{.Zookeeper.Secret | quote}}, key: ZOOKEEPER_USERNAME}
+            - name: ZOOKEEPER_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: {{.Zookeeper.Secret | quote}}, key: ZOOKEEPER_PASSWORD}
+            - name: ZOOKEEPER_READER_DIGESTS
+              valueFrom:
+                secretKeyRef: {name: {{.Zookeeper.Secret | quote}}, key: ZOOKEEPER_READER_DIGESTS, optional: true}
+{{ end }}
+{{ end }}
+{{ if and .Nacos.Traditional .Nacos.Secret }}
+{{ range $key := .CredentialKeys }}
+            - name: {{$key}}
+              valueFrom:
+                secretKeyRef: {name: {{$.Nacos.Secret | quote}}, key: {{$key}}}
+{{ end }}
+{{ end }}
+          args: ["run", "-c", "/etc/dubbo-admin/dubbo-admin.yaml"]
+          volumeMounts:
+            - {name: config, mountPath: /etc/dubbo-admin, readOnly: true}
+            - {name: identity, mountPath: /var/run/dubbo-console, readOnly: true}
+          readinessProbe:
+            httpGet: {port: 5680, path: /ready}
+            periodSeconds: 3
+          livenessProbe:
+            httpGet: {port: 5680, path: /healthy}
+            initialDelaySeconds: 30
+          resources:
+            requests: {cpu: {{.Requests.CPU | quote}}, memory: {{.Requests.Memory | quote}}}
+      volumes:
+        - name: config
+          secret:
+            secretName: dubbo-admin-config
+            items: [{key: dubbo-admin.yaml, path: dubbo-admin.yaml}]
+        - name: identity
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 600
+                  audience: dubbo.apache.org/console
+              - configMap:
+                  name: dubbo-workload-ca
+                  items: [{key: ca.crt, path: ca.crt}]
+{{ if eq .Nacos.Mode "managed" }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: dubbo-nacos-identity
+  namespace: {{.Namespace | quote}}
+type: Opaque
+stringData:
+  NACOS_AUTH_TOKEN: {{.Secrets.NacosToken | quote}}
+  NACOS_AUTH_IDENTITY_KEY: dubbo-identity
+  NACOS_AUTH_IDENTITY_VALUE: {{.Secrets.NacosIdentity | quote}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dubbo-nacos
+  namespace: {{.Namespace | quote}}
+spec:
+  selector: {app: dubbo-nacos}
+  ports:
+    - {name: http, port: 8848, targetPort: 8848}
+    - {name: grpc, port: 9848, targetPort: 9848}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: dubbo-nacos
+  namespace: {{.Namespace | quote}}
+spec:
+  podSelector:
+    matchLabels: {app: dubbo-nacos}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app: dubbo-controller}
+{{ if .Nacos.Traditional }}
+        - podSelector:
+            matchLabels: {app: dubbo-admin}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{.Apps | quote}}
+          podSelector:
+            matchLabels:
+              dubbo.apache.org/managed: "false"
+{{ end }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{.Apps | quote}}
+          podSelector:
+            matchLabels:
+              dubbo.apache.org/managed: "true"
+      ports:
+        - {protocol: TCP, port: 8848}
+        - {protocol: TCP, port: 9848}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dubbo-nacos
+  namespace: {{.Namespace | quote}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: dubbo-nacos}
+  template:
+    metadata:
+      labels: {app: dubbo-nacos}
+    spec:
+      automountServiceAccountToken: false
+{{ if .Images.PullSecret }}
+      imagePullSecrets: [{name: {{.Images.PullSecret | quote}}}]
+{{ end }}
+      containers:
+        - name: nacos
+          image: {{.Images.Nacos | quote}}
+          envFrom:
+            - secretRef: {name: dubbo-nacos-identity}
+          env:
+            - {name: MODE, value: standalone}
+            - {name: JVM_XMS, value: 256m}
+            - {name: JVM_XMX, value: 512m}
+          readinessProbe:
+            httpGet: {port: 8848, path: /nacos/v1/console/health/readiness}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 250m, memory: 768Mi}
+{{ end }}

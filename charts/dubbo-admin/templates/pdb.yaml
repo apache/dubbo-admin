@@ -1,0 +1,15 @@
+{{- if ge (int (default (index (.Files.Get "files/profiles.yaml" | fromYaml) .Values.profile).replicas .Values.replicas)) 2 }}
+{{- range $app := list "dubbo-admin" "dubbo-controller" }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $app }}
+  namespace: {{ $.Release.Namespace | quote }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: {{ $app }}
+{{- end }}
+{{- end }}

@@ -380,6 +380,12 @@ export const routes: Readonly<RouteRecordType[]> = [
         },
         children: [
           {
+            path: '/xds',
+            name: 'managedServices',
+            component: () => import('../views/traffic/xds/index.vue'),
+            meta: { icon: 'ant-design:cluster-outlined' }
+          },
+          {
             path: '/routingRule',
             name: 'routingRule',
             redirect: 'index',

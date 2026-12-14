@@ -17,6 +17,9 @@ The main code repositories of Dubbo Admin include:
 
 
 ## Quick Start
+
+For Kubernetes deployments, see the [Dubbo platform guide](docs/platform.md) for installation, Java Triple discovery and traffic management with stock Istio.
+
 Please refer to [official website](https://cn.dubbo.apache.org/zh-cn/overview/home/).
 
 For the Kubernetes manifests, see [Kubernetes deployment](release/kubernetes/dubbo-system/README.md).

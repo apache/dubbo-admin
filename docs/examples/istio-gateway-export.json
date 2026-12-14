@@ -1,0 +1,25 @@
+{
+  "id": "orders-east-to-west",
+  "name": "orders",
+  "providerNamespace": "apps",
+  "consumerNamespace": "apps",
+  "serviceAccount": "orders",
+  "podSelector": {
+    "app": "orders"
+  },
+  "gatewaySelector": {
+    "istio": "eastwestgateway"
+  },
+  "gatewayIP": "192.0.2.10",
+  "gatewayPort": 15443,
+  "servicePort": 7070,
+  "workloadPort": 17070,
+  "kubernetesService": "orders",
+  "nacos": {
+    "host": "nacos.registry.svc.cluster.local",
+    "port": 8848,
+    "namespace": "",
+    "group": "DEFAULT_GROUP",
+    "service": "orders"
+  }
+}

@@ -20,11 +20,10 @@ package handler
 import (
 	"net/http"
 
-	"github.com/duke-git/lancet/v2/slice"
 	"github.com/gin-gonic/gin"
 
-	discoverycfg "github.com/apache/dubbo-admin/pkg/config/discovery"
 	enginecfg "github.com/apache/dubbo-admin/pkg/config/engine"
+	"github.com/apache/dubbo-admin/pkg/console/auth"
 	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
 	"github.com/apache/dubbo-admin/pkg/console/model"
 )
@@ -33,17 +32,24 @@ import (
 // When the discovery list is empty, the handler falls back to a non-mock engine entry.
 func ListMeshes(ctx consolectx.Context) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		discoveries := ctx.Config().Discovery
-		meshes := slice.Map(discoveries, func(index int, item *discoverycfg.Config) model.MeshResp {
-			return model.MeshResp{
-				ID:   item.ID,
-				Name: item.Name,
-				Type: string(item.Type),
+		user, authenticated := auth.PrincipalFromContext(c)
+		meshes := []model.MeshResp{}
+		for _, item := range ctx.Config().Discovery {
+			if !traditionalAllowed(ctx.Config().Platform, item.ID, user.Subject, http.MethodGet, "") {
+				continue
 			}
-		})
+			meshes = append(meshes, model.MeshResp{ID: item.ID, Name: item.Name, Type: string(item.Type)})
+		}
 
+		if authenticated {
+			for _, target := range ctx.Config().Platform {
+				if target.Allows(user.Subject, false) {
+					meshes = append(meshes, model.MeshResp{ID: target.ID, Name: target.ID + " / " + target.Namespace, Type: "kubernetes"})
+				}
+			}
+		}
 		engineCfg := ctx.Config().Engine
-		if len(meshes) == 0 && engineCfg != nil && engineCfg.Type != enginecfg.Mock {
+		if len(ctx.Config().Discovery) == 0 && len(ctx.Config().Platform) == 0 && engineCfg != nil && engineCfg.Type != enginecfg.Mock {
 			meshes = append(meshes, model.MeshResp{
 				ID:   engineCfg.ID,
 				Name: engineCfg.Name,

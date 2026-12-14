@@ -1,0 +1,131 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements. See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License. You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+{{ if .Federation }}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: dubboexchanges.platform.dubbo.apache.org
+spec:
+  group: platform.dubbo.apache.org
+  scope: Namespaced
+  names:
+    kind: DubboExchange
+    plural: dubboexchanges
+    singular: dubboexchange
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: dubbo-federation
+  namespace: {{.Namespace | quote}}
+type: Opaque
+data:
+  link.json: {{.Federation.Link | toJson | base64 | quote}}
+  tls.crt: {{.Secrets.PeerCert | quote}}
+  tls.key: {{.Secrets.PeerKey | quote}}
+  peer-ca.crt: {{.Secrets.PeerCA | quote}}
+{{ if and (eq .Istio.Mode "managed") (not .Istio.ExistingCACerts) }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: cacerts
+  namespace: {{.Istio.Namespace | quote}}
+type: Opaque
+data:
+  root-cert.pem: {{.Secrets.Root | quote}}
+  ca-cert.pem: {{.Secrets.Intermediate | quote}}
+  cert-chain.pem: {{.Secrets.Intermediate | quote}}
+  ca-key.pem: {{.Secrets.IntermediateKey | quote}}
+{{ end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dubbo-federation
+  namespace: {{.Namespace | quote}}
+spec:
+  type: LoadBalancer
+  loadBalancerIP: {{.Federation.Link.Local.Management | host | quote}}
+  selector: {app: dubbo-controller}
+  ports:
+    - {name: tls-management, port: {{.Federation.Link.Local.Management | port}}, targetPort: 9443}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: dubbo-verify
+  namespace: {{.Apps | quote}}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: dubbo-eastwest
+  namespace: {{.Apps | quote}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dubbo-eastwest
+  namespace: {{.Apps | quote}}
+spec:
+  type: LoadBalancer
+  loadBalancerIP: {{.Federation.Link.Local.Gateway | host | quote}}
+  selector: {dubbo.apache.org/east-west: "true"}
+  ports:
+    - name: tls-triple
+      port: {{.Federation.Link.Local.Gateway | port}}
+      targetPort: {{.Federation.Link.Local.Gateway | port}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dubbo-eastwest
+  namespace: {{.Apps | quote}}
+spec:
+  replicas: {{.Replicas}}
+  selector:
+    matchLabels: {dubbo.apache.org/east-west: "true"}
+  template:
+    metadata:
+      annotations:
+        inject.istio.io/templates: gateway
+      labels:
+        dubbo.apache.org/east-west: "true"
+        sidecar.istio.io/inject: "true"
+    spec:
+      serviceAccountName: dubbo-eastwest
+{{ if .Images.PullSecret }}
+      imagePullSecrets: [{name: {{.Images.PullSecret | quote}}}]
+{{ end }}
+      containers:
+        - name: istio-proxy
+          image: auto
+          ports:
+            - containerPort: {{.Federation.Link.Local.Gateway | port}}
+{{ end }}

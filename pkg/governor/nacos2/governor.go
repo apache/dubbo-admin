@@ -50,7 +50,14 @@ func NewNacos2Governor(
 	cfg *discoverycfg.Config,
 	storeRouter store.Router,
 	emitter events.Emitter) (*RuleGovernor, error) {
-	configClient, namingClient, err := clients.CreateNacosClients(cfg.Address.ConfigCenter)
+	var configClient nacosconfigclient.IConfigClient
+	var namingClient nacosnamingclient.INamingClient
+	var err error
+	if cfg.Properties.PlatformNacos != nil {
+		configClient, namingClient, err = clients.PlatformNacosClients(cfg)
+	} else {
+		configClient, namingClient, err = clients.CreateNacosClients(cfg.Address.ConfigCenter)
+	}
 	if err != nil {
 		return nil, err
 	}

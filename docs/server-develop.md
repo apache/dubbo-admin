@@ -31,6 +31,8 @@ control plane then interact with registry directly.
 
 ## Developer documentation
 
+For the stock Istio integration and resource preview API, see [Dubbo control plane](istio-control-plane.md).
+
 The source code guidance of this project. 
 
 With this documentation, developers can learn which part of the project they need to change in order to fix a bug or 

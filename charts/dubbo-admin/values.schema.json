@@ -1,0 +1,311 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apps",
+    "cluster",
+    "network",
+    "source",
+    "images",
+    "nacos",
+    "controllerTLSRevision",
+    "profile",
+    "requests",
+    "zookeeper",
+    "prometheus",
+    "grafana",
+    "jaeger"
+  ],
+  "properties": {
+    "apps": {
+      "type": "string",
+      "maxLength": 63,
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+    },
+    "cluster": {
+      "type": "string",
+      "maxLength": 63,
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+    },
+    "network": {
+      "type": "string",
+      "maxLength": 63,
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+    },
+    "metadataCenter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "secret"],
+      "properties": {
+        "mode": {"type": "string", "enum": ["auto", "disabled", "nacos", "zookeeper"]},
+        "secret": {"type": "string", "maxLength": 253, "pattern": "^([a-z0-9]([-a-z0-9.]*[a-z0-9])?)?$"}
+      }
+    },
+    "source": {
+      "enum": [
+        "kubernetes",
+        "nacos",
+        "zookeeper"
+      ]
+    },
+    "replicas": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1,
+      "maximum": 20
+    },
+    "images": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repository",
+        "tag",
+        "pullSecret",
+        "nacos",
+        "zookeeper",
+        "prometheus",
+        "grafana",
+        "jaeger"
+      ],
+      "properties": {
+        "repository": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._:/-]*[a-z0-9]$"
+        },
+        "tag": {
+          "type": "string",
+          "pattern": "^([a-zA-Z0-9_][a-zA-Z0-9._-]{0,127})?$"
+        },
+        "pullSecret": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"
+        },
+        "nacos": {
+          "type": "string",
+          "pattern": "^\\S+:[a-zA-Z0-9_][a-zA-Z0-9_.-]*$",
+          "not": {
+            "pattern": ":latest$"
+          }
+        },
+        "zookeeper": {
+          "type": "string",
+          "pattern": "^\\S+:[a-zA-Z0-9_][a-zA-Z0-9_.-]*$",
+          "not": {
+            "pattern": ":latest$"
+          }
+        },
+        "prometheus": {
+          "type": "string",
+          "pattern": "^\\S+:[a-zA-Z0-9_][a-zA-Z0-9_.-]*$",
+          "not": {
+            "pattern": ":latest$"
+          }
+        },
+        "grafana": {
+          "type": "string",
+          "pattern": "^\\S+:[a-zA-Z0-9_][a-zA-Z0-9_.-]*$",
+          "not": {
+            "pattern": ":latest$"
+          }
+        },
+        "jaeger": {
+          "type": "string",
+          "pattern": "^\\S+:[a-zA-Z0-9_][a-zA-Z0-9_.-]*$",
+          "not": {
+            "pattern": ":latest$"
+          }
+        }
+      }
+    },
+    "nacos": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "address",
+        "secret",
+        "namespace",
+        "group",
+        "traditionalGroup"
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "managed",
+            "existing",
+            "disabled",
+            null
+          ]
+        },
+        "address": {
+          "type": "string"
+        },
+        "secret": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "group": {
+          "type": "string",
+          "minLength": 1
+        },
+        "traditional": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "traditionalGroup": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "controllerTLSRevision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "profile": {
+      "enum": [
+        "default",
+        "minimal",
+        "kubernetes",
+        "dev",
+        "demo",
+        "production"
+      ]
+    },
+    "requests": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cpu": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[1-9][0-9]*m$"
+        },
+        "memory": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[1-9][0-9]*(Mi|Gi)$"
+        }
+      }
+    },
+    "zookeeper": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "enum": [
+            "managed",
+            "existing",
+            "disabled",
+            null
+          ]
+        },
+        "address": {
+          "type": "string"
+        },
+        "secret": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"
+        },
+        "xdsSecret": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"
+        },
+        "xds": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "traditional": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "address",
+        "secret"
+      ]
+    },
+    "prometheus": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "enum": [
+            "managed",
+            "existing",
+            "disabled",
+            null
+          ]
+        },
+        "url": {
+          "type": "string",
+          "pattern": "^$|^https?://[a-zA-Z0-9.-]+(:[0-9]{1,5})?$"
+        }
+      },
+      "required": [
+        "url"
+      ]
+    },
+    "grafana": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "enum": [
+            "managed",
+            "existing",
+            "disabled",
+            null
+          ]
+        },
+        "url": {
+          "type": "string",
+          "pattern": "^$|^https?://[a-zA-Z0-9.-]+(:[0-9]{1,5})?$"
+        }
+      },
+      "required": [
+        "url"
+      ]
+    },
+    "jaeger": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "enum": [
+            "managed",
+            "existing",
+            "disabled",
+            null
+          ]
+        },
+        "url": {
+          "type": "string",
+          "pattern": "^$|^https?://[a-zA-Z0-9.-]+(:[0-9]{1,5})?$"
+        }
+      },
+      "required": [
+        "url"
+      ]
+    }
+  }
+}

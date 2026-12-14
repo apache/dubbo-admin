@@ -48,6 +48,8 @@ type AdminConfig struct {
 	Store *store.Config `json:"store" yaml:"store"`
 	// Discovery configuration
 	Discovery []*discovery.Config `json:"discovery" yaml:"discovery"`
+	// Each controller is scoped to one Kubernetes cluster and application namespace.
+	Platform []PlatformTarget `json:"platform,omitempty" yaml:"platform,omitempty"`
 	// Engine configuration
 	Engine *engine.Config `json:"engine" yaml:"engine"`
 	// EventBus configuration
@@ -171,7 +173,7 @@ func (c *AdminConfig) Validate() error {
 	} else if err := c.Observability.Validate(); err != nil {
 		return bizerror.Wrap(err, bizerror.ConfigError, "observability config validation failed")
 	}
-	if c.Discovery == nil || len(c.Discovery) == 0 {
+	if len(c.Discovery) == 0 && len(c.Platform) == 0 {
 		return bizerror.New(bizerror.ConfigError, "discover config is needed")
 	}
 	for _, d := range c.Discovery {
@@ -182,6 +184,30 @@ func (c *AdminConfig) Validate() error {
 	discoveryIDList := slice.Map(c.Discovery, func(index int, item *discovery.Config) string {
 		return item.ID
 	})
+	linked := map[string]bool{}
+	for _, target := range c.Platform {
+		if target.Traditional != "" {
+			if linked[target.Traditional] {
+				return bizerror.New(bizerror.ConfigError, "traditional discovery role assignment must be unique")
+			}
+			linked[target.Traditional] = true
+			registry := c.FindDiscovery(target.Traditional)
+			if registry == nil || registry.Type != discovery.Nacos2 || registry.Properties.PlatformNacos == nil {
+				return bizerror.New(bizerror.ConfigError, "traditional discovery is not a scoped Nacos registry")
+			}
+		}
+		if target.Zookeeper != "" {
+			registry := c.FindDiscovery(target.Zookeeper)
+			if linked[target.Zookeeper] || registry == nil || registry.Type != discovery.Zookeeper {
+				return bizerror.New(bizerror.ConfigError, "expected a unique linked ZooKeeper registry")
+			}
+			linked[target.Zookeeper] = true
+		}
+		if err := target.Validate(); err != nil {
+			return bizerror.Wrap(err, bizerror.ConfigError, "invalid platform discovery")
+		}
+		discoveryIDList = append(discoveryIDList, target.ID)
+	}
 	if len(discoveryIDList) != len(slice.Unique(discoveryIDList)) {
 		return bizerror.New(bizerror.ConfigError, "discovery id must be unique")
 	}
