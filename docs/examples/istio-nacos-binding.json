@@ -1,0 +1,30 @@
+{
+  "binding": {
+    "name": "orders",
+    "namespace": "apps",
+    "servicePort": 20880,
+    "dataPlane": "native-xds",
+    "source": {
+      "type": "nacos",
+      "clusterId": "cluster-a",
+      "network": "network-a",
+      "nacos": {
+        "discoveryId": "nacos-a",
+        "serviceName": "dubbo-orders",
+        "endpoints": [
+          {"address": "10.1.0.10", "port": 20880, "ready": true, "labels": {"version": "stable", "security.istio.io/tlsMode": "istio"}},
+          {"address": "10.1.0.20", "port": 20880, "ready": true, "labels": {"version": "canary", "security.istio.io/tlsMode": "istio"}}
+        ]
+      }
+    },
+    "serverIdentities": ["spiffe://cluster.local/ns/apps/sa/orders"],
+    "policy": {
+      "timeoutMillis": 1500,
+      "maxRequests": 100,
+      "subsets": [
+        {"name": "stable", "labels": {"version": "stable"}, "weight": 90},
+        {"name": "canary", "labels": {"version": "canary"}, "weight": 10}
+      ]
+    }
+  }
+}

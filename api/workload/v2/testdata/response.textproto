@@ -1,0 +1,15 @@
+complete:true metadata_protocol:"revision-v1"
+bindings {
+ contract { interface_name:"demo.Price" group:"blue" version:"1" protocol:"tri" }
+ application:"pricing" target:"tri://prices.apps.svc.cluster.local:50051"
+}
+metadata_revisions {
+ key:"tri://prices.apps.svc.cluster.local:50051"
+ value {
+ application:"pricing"
+ generation:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+ revisions:"391fa766d3b4118fce61a86c03a37555"
+ authority:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+ members { key:"cccccccccccccccccccccccccccccccc" value:"dddddddddddddddddddddddddddddddd" }
+ }
+}

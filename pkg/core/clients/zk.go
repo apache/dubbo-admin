@@ -18,8 +18,11 @@
 package clients
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net/url"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/dubbogo/go-zookeeper/zk"
@@ -51,4 +54,47 @@ func NewZKConnection(address string) (*zk.Conn, error) {
 			fmt.Sprintf("cannot connect to zookeeper, url: %s", address))
 	}
 	return conn, nil
+}
+
+// NewZKEndpointConnection authenticates to the selected registry or config center without embedding credentials in URLs.
+func NewZKEndpointConnection(address string, auth bool) (*zk.Conn, error) {
+	if !auth {
+		return NewZKConnection(address)
+	}
+	user, password := os.Getenv("ZOOKEEPER_USERNAME"), os.Getenv("ZOOKEEPER_PASSWORD")
+	if user == "" || password == "" || strings.Contains(user, ":") {
+		return nil, fmt.Errorf("invalid ZooKeeper digest credentials")
+	}
+	conn, err := NewZKConnection(address)
+	if err != nil {
+		return nil, err
+	}
+	if err = conn.AddAuth("digest", []byte(user+":"+password)); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("ZooKeeper authentication failed: %w", err)
+	}
+	return conn, nil
+}
+
+// ZKRuleACL grants only named SDK identities read access to newly created
+// rules. Use ZooKeeper digest ACL IDs so Admin never needs the SDK passwords.
+func ZKRuleACL(auth bool) ([]zk.ACL, error) {
+	if !auth {
+		return zk.WorldACL(zk.PermAll), nil
+	}
+	acl := zk.AuthACL(zk.PermAll)
+	ids := strings.TrimSpace(os.Getenv("ZOOKEEPER_READER_DIGESTS"))
+	if ids == "" {
+		return acl, nil
+	}
+	for _, s := range strings.Split(ids, ",") {
+		id := strings.TrimSpace(s)
+		name, digest, ok := strings.Cut(id, ":")
+		data, err := base64.StdEncoding.Strict().DecodeString(digest)
+		if !ok || name == "" || strings.ContainsAny(id, " \t\n\r") || err != nil || len(data) != 20 {
+			return nil, fmt.Errorf("ZOOKEEPER_READER_DIGESTS requires comma-separated ZooKeeper digest ACL IDs")
+		}
+		acl = append(acl, zk.ACL{Scheme: "digest", ID: id, Perms: zk.PermRead})
+	}
+	return acl, nil
 }

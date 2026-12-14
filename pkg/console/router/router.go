@@ -42,12 +42,20 @@ func InitRouter(r *gin.Engine, ctx consolectx.Context) error {
 
 	protected := api.Group("")
 	protected.Use(consoleauth.RequireLogin())
+	protected.POST("/control-plane/istio/preview", handler.PreviewIstioConfiguration())
+	if err := handler.RegisterPlatform(protected.Group("/control-plane"), ctx.Config().Platform); err != nil {
+		return err
+	}
 	{
 		auth := protected.Group("/auth")
 		auth.POST("/logout", authHandler.Logout)
 		auth.GET("/userinfo", authHandler.UserInfo)
 	}
 
+	// Additional identity providers may authenticate subjects that have no
+	// access to the traditional registry. Keep that authority explicit.
+	protected.GET("/meshes", handler.ListMeshes(ctx))
+	protected.Use(handler.TraditionalAccess(ctx.Config()))
 	{
 		prometheus := protected.Group("/promQL")
 		prometheus.GET("/query", handler.PromQL(ctx))
@@ -201,6 +209,5 @@ func InitRouter(r *gin.Engine, ctx consolectx.Context) error {
 	protected.GET("/search", handler.BannerGlobalSearch(ctx))
 	protected.GET("/overview", handler.ClusterOverview(ctx))
 	protected.GET("/metadata", handler.AdminMetadata(ctx))
-	protected.GET("/meshes", handler.ListMeshes(ctx))
 	return nil
 }

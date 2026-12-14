@@ -1,0 +1,23 @@
+{
+  "binding": {
+    "name": "orders",
+    "namespace": "apps",
+    "servicePort": 20880,
+    "dataPlane": "native-xds",
+    "source": {
+      "type": "kubernetes",
+      "clusterId": "cluster-b",
+      "network": "network-b",
+      "kubernetes": {"serviceName": "orders"}
+    },
+    "serverIdentities": ["spiffe://cluster.local/ns/apps/sa/orders"],
+    "policy": {
+      "timeoutMillis": 1500,
+      "maxRequests": 100,
+      "subsets": [
+        {"name": "stable", "labels": {"version": "stable"}, "weight": 90},
+        {"name": "canary", "labels": {"version": "canary"}, "weight": 10}
+      ]
+    }
+  }
+}

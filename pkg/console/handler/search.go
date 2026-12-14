@@ -49,6 +49,7 @@ func BannerGlobalSearch(ctx consolectx.Context) gin.HandlerFunc {
 			res = convertApplicationsToSearchRes(applications)
 		case "serviceName":
 			sreq := &model.ServiceSearchReq{
+				Mesh:        req.Mesh,
 				ServiceName: "",
 				Keywords:    req.Keywords,
 				PageReq:     req.PageReq,

@@ -1,0 +1,319 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements. See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License. You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+{{ if eq .Zookeeper.Mode "managed" }}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: dubbo-zookeeper, namespace: {{.Namespace | quote}}}
+spec:
+  selector: {app: dubbo-zookeeper}
+  ports: [{name: client, port: 2181}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: dubbo-zookeeper, namespace: {{.Namespace | quote}}}
+spec:
+  podSelector: {matchLabels: {app: dubbo-zookeeper}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+{{ if .Zookeeper.XDS }}
+        - podSelector: {matchLabels: {app: dubbo-controller}}
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: {{.Apps | quote}}}
+          podSelector:
+            matchLabels: {dubbo.apache.org/managed: "true"}
+{{ if ne .ReportBackend "zookeeper" }}
+            matchExpressions:
+              - {key: dubbo.apache.org/source, operator: In, values: [zookeeper, dual-zookeeper]}
+{{ end }}
+{{ end }}
+{{ if .Zookeeper.Traditional }}
+        - podSelector: {matchLabels: {app: dubbo-admin}}
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: {{.Apps | quote}}}
+          podSelector:
+            matchLabels: {dubbo.apache.org/managed: "false"}
+{{ end }}
+      ports: [{protocol: TCP, port: 2181}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: dubbo-zookeeper, namespace: {{.Namespace | quote}}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: dubbo-zookeeper}}
+  template:
+    metadata: {labels: {app: dubbo-zookeeper}}
+    spec:
+      automountServiceAccountToken: false
+{{ if .Images.PullSecret }}
+      imagePullSecrets: [{name: {{.Images.PullSecret | quote}}}]
+{{ end }}
+      containers:
+        - name: zookeeper
+          image: {{.Images.Zookeeper | quote}}
+          env:
+            - {name: ZOO_ADMINSERVER_ENABLED, value: "false"}
+            - {name: JVMFLAGS, value: "-Xms128m -Xmx256m -XX:ActiveProcessorCount=2"}
+          lifecycle:
+            postStart:
+              exec:
+                command:
+                  - bash
+                  - -ec
+                  - |
+                    for i in {1..60}; do
+                      if (echo > /dev/tcp/127.0.0.1/2181) 2>/dev/null; then break; fi
+                      sleep 1
+                    done
+                    printf 'create /dubbo\ncreate /dubbo/config\ncreate /dubbo/metadata\ncreate /dubbo/mapping\ncreate /services\nquit\n' | zkCli.sh -server 127.0.0.1:2181
+          readinessProbe:
+            tcpSocket: {port: 2181}
+            periodSeconds: 3
+          resources: {requests: {cpu: 100m, memory: 384Mi}}
+{{ end }}
+{{ if eq .Prometheus.Mode "managed" }}
+{{ range $ns := .MonitorNamespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: dubbo-monitor, namespace: {{$ns | quote}}}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: dubbo-monitor, namespace: {{$ns | quote}}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: dubbo-monitor}
+subjects:
+  - {kind: ServiceAccount, name: dubbo-monitor, namespace: {{$.Namespace | quote}}}
+{{ end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: dubbo-prometheus, namespace: {{.Namespace | quote}}}
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+    scrape_configs:
+      - job_name: dubbo-controller
+        scheme: https
+        authorization:
+          credentials_file: /etc/dubbo/token
+        tls_config:
+          ca_file: /etc/dubbo/ca.crt
+          server_name: dubbo-controller.{{.Namespace}}.svc
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces: {names: [{{.Namespace | quote}}]}
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app, __meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ready]
+            regex: 'dubbo-controller;controller;true'
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_ip]
+            target_label: __address__
+            replacement: '$1:8443'
+      - job_name: dubbo-applications
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces: {names: [{{.Apps | quote}}]}
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_container_port_name, __meta_kubernetes_pod_ready]
+            regex: 'dubbo-qos;true'
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_ip]
+            target_label: instance
+---
+apiVersion: v1
+kind: Service
+metadata: {name: dubbo-prometheus, namespace: {{.Namespace | quote}}}
+spec:
+  selector: {app: dubbo-prometheus}
+  ports: [{name: http, port: 9090}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: dubbo-prometheus, namespace: {{.Namespace | quote}}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: dubbo-prometheus}}
+  template:
+    metadata: {labels: {app: dubbo-prometheus}}
+    spec:
+      serviceAccountName: dubbo-monitor
+      automountServiceAccountToken: true
+{{ if .Images.PullSecret }}
+      imagePullSecrets: [{name: {{.Images.PullSecret | quote}}}]
+{{ end }}
+      containers:
+        - name: prometheus
+          image: {{.Images.Prometheus | quote}}
+          args: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus", "--storage.tsdb.retention.time=6h", "--storage.tsdb.retention.size=1GB"]
+          volumeMounts:
+            - {name: config, mountPath: /etc/prometheus, readOnly: true}
+            - {name: metrics, mountPath: /etc/dubbo, readOnly: true}
+          readinessProbe:
+            httpGet: {port: 9090, path: /-/ready}
+          resources: {requests: {cpu: 100m, memory: 256Mi}}
+      volumes:
+        - name: config
+          configMap: {name: dubbo-prometheus}
+        - name: metrics
+          projected:
+            sources:
+              - configMap:
+                  name: dubbo-workload-ca
+                  items: [{key: ca.crt, path: ca.crt}]
+              - serviceAccountToken:
+                  path: token
+                  audience: dubbo.apache.org/metrics
+                  expirationSeconds: 3600
+{{ end }}
+{{ if eq .Jaeger.Mode "managed" }}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: dubbo-jaeger, namespace: {{.Namespace | quote}}}
+spec:
+  selector: {app: dubbo-jaeger}
+  ports:
+    - {name: http-query, port: 16686}
+    - {name: grpc-otlp, port: 4317}
+    - {name: http-otlp, port: 4318}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: dubbo-jaeger, namespace: {{.Namespace | quote}}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: dubbo-jaeger}}
+  template:
+    metadata: {labels: {app: dubbo-jaeger}}
+    spec:
+      automountServiceAccountToken: false
+{{ if .Images.PullSecret }}
+      imagePullSecrets: [{name: {{.Images.PullSecret | quote}}}]
+{{ end }}
+      containers:
+        - name: jaeger
+          image: {{.Images.Jaeger | quote}}
+          readinessProbe:
+            httpGet: {port: 16686, path: /}
+          resources: {requests: {cpu: 100m, memory: 192Mi}}
+{{ end }}
+{{ if eq .Grafana.Mode "managed" }}
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: dubbo-grafana-auth, namespace: {{.Namespace | quote}}}
+type: Opaque
+stringData:
+  password: {{.Secrets.GrafanaPassword | quote}}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: dubbo-grafana, namespace: {{.Namespace | quote}}}
+data:
+  sources.yaml: |
+    apiVersion: 1
+    datasources:
+{{ if .Prometheus.URL }}
+      - name: Prometheus
+        type: prometheus
+        uid: dubbo-prometheus
+        access: proxy
+        url: {{.Prometheus.URL | quote}}
+        isDefault: true
+{{ end }}
+{{ if .Jaeger.URL }}
+      - name: Jaeger
+        type: jaeger
+        uid: dubbo-jaeger
+        access: proxy
+        url: {{.Jaeger.URL | quote}}
+{{ end }}
+  dashboards.yaml: |
+    apiVersion: 1
+    providers:
+      - name: Dubbo
+        type: file
+        options:
+          path: /etc/dubbo/dashboards
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: dubbo-dashboards, namespace: {{.Namespace | quote}}}
+data:
+{{ if .Prometheus.URL }}
+  controller.json: |
+    {"uid":"dubbo-control","title":"Dubbo control plane","schemaVersion":39,"panels":[{"id":1,"type":"timeseries","title":"Ready instances and discovered services","gridPos":{"h":9,"w":24,"x":0,"y":0},"datasource":{"type":"prometheus","uid":"dubbo-prometheus"},"targets":[{"refId":"A","expr":"dubbo_controller_available_instances"},{"refId":"B","expr":"dubbo_controller_services"}]},{"id":2,"type":"timeseries","title":"Failed policies and rejected bindings","gridPos":{"h":9,"w":24,"x":0,"y":9},"datasource":{"type":"prometheus","uid":"dubbo-prometheus"},"targets":[{"refId":"A","expr":"dubbo_controller_failed_policies"},{"refId":"B","expr":"dubbo_controller_rejected_bindings"}]}]}
+{{ end }}
+{{ range $name, $content := .Dashboards }}
+  {{$name}}: |
+    {{$content}}
+{{ end }}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: dubbo-grafana, namespace: {{.Namespace | quote}}}
+spec:
+  selector: {app: dubbo-grafana}
+  ports: [{name: http, port: 3000}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: dubbo-grafana, namespace: {{.Namespace | quote}}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: dubbo-grafana}}
+  template:
+    metadata:
+      labels: {app: dubbo-grafana}
+      annotations:
+        platform.dubbo.apache.org/sources: {{.Options | toJson | sha256sum | quote}}
+    spec:
+      automountServiceAccountToken: false
+{{ if .Images.PullSecret }}
+      imagePullSecrets: [{name: {{.Images.PullSecret | quote}}}]
+{{ end }}
+      containers:
+        - name: grafana
+          image: {{.Images.Grafana | quote}}
+          env:
+            - {name: GF_SECURITY_ALLOW_EMBEDDING, value: "true"}
+            - name: GF_SECURITY_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: dubbo-grafana-auth, key: password}
+          readinessProbe:
+            httpGet: {port: 3000, path: /api/health}
+          resources: {requests: {cpu: 100m, memory: 192Mi}}
+          volumeMounts:
+            - {name: config, mountPath: /etc/grafana/provisioning/datasources/sources.yaml, subPath: sources.yaml, readOnly: true}
+            - {name: config, mountPath: /etc/grafana/provisioning/dashboards/dashboards.yaml, subPath: dashboards.yaml, readOnly: true}
+            - {name: dashboards, mountPath: /etc/dubbo/dashboards, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: dubbo-grafana}
+        - name: dashboards
+          configMap: {name: dubbo-dashboards}
+{{ end }}

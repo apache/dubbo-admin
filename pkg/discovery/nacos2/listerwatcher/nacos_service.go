@@ -61,6 +61,13 @@ func NewNacosServiceListerWatcher(cfg *discoverycfg.Config, namingClient nacosna
 	}
 }
 
+func (lw *NacosServiceListerWatcher) group() string {
+	if p := lw.cfg.Properties.PlatformNacos; p != nil {
+		return p.Group
+	}
+	return "DEFAULT_GROUP"
+}
+
 func (lw *NacosServiceListerWatcher) List(_ metav1.ListOptions) (k8sruntime.Object, error) {
 	serviceNames, err := lw.fetchAllServiceNames()
 	if err != nil {
@@ -69,7 +76,7 @@ func (lw *NacosServiceListerWatcher) List(_ metav1.ListOptions) (k8sruntime.Obje
 	nacosServiceList := meshresource.NewNacosServiceResourceListWithItems()
 	resList := make([]*meshresource.NacosServiceResource, 0)
 	for _, serviceName := range serviceNames {
-		service, err := lw.namingClient.GetService(nacosvo.GetServiceParam{
+		service, err := lw.namingClient.GetService(nacosvo.GetServiceParam{GroupName: lw.group(),
 			ServiceName: serviceName,
 		})
 		if err != nil {
@@ -174,7 +181,7 @@ func (lw *NacosServiceListerWatcher) processNacosService(serviceName string) {
 
 func (lw *NacosServiceListerWatcher) listPage(pageNo, pageSize uint32) ([]string, error) {
 	serviceNames := make([]string, 0, pageSize)
-	serviceInfos, err := lw.namingClient.GetAllServicesInfo(nacosvo.GetAllServiceInfoParam{
+	serviceInfos, err := lw.namingClient.GetAllServicesInfo(nacosvo.GetAllServiceInfoParam{GroupName: lw.group(),
 		PageSize: pageSize,
 		PageNo:   pageNo,
 	})
@@ -190,7 +197,7 @@ func (lw *NacosServiceListerWatcher) listPage(pageNo, pageSize uint32) ([]string
 
 func (lw *NacosServiceListerWatcher) subscribeService(serviceName string) error {
 	logger.Infof("subscribe service %s in nacos %s", serviceName, lw.mesh())
-	err := lw.namingClient.Subscribe(&nacosvo.SubscribeParam{
+	err := lw.namingClient.Subscribe(&nacosvo.SubscribeParam{GroupName: lw.group(),
 		ServiceName: serviceName,
 		SubscribeCallback: func(instances []nacosmodel.Instance, err error) {
 			if err != nil {
@@ -218,7 +225,7 @@ func (lw *NacosServiceListerWatcher) unsubscribeService(serviceName string) erro
 	}
 	return lw.namingClient.Unsubscribe(&nacosvo.SubscribeParam{
 		ServiceName: serviceName,
-		GroupName:   "DEFAULT_GROUP",
+		GroupName:   lw.group(),
 		SubscribeCallback: func(instances []nacosmodel.Instance, err error) {
 			if err != nil {
 				logger.Errorf("unsubscribe service %s failed in nacos %s, cause: %v", serviceName, lw.nacosAddress(), err)
@@ -234,6 +241,9 @@ func (lw *NacosServiceListerWatcher) unsubscribeService(serviceName string) erro
 
 func (lw *NacosServiceListerWatcher) toNacosServiceResource(serviceName string, instances []nacosmodel.Instance) *meshresource.NacosServiceResource {
 	resource := meshresource.NewNacosServiceResourceWithAttributes(serviceName, lw.mesh())
+	if lw.cfg.Properties.PlatformNacos != nil {
+		instances = slice.Filter(instances, func(_ int, item nacosmodel.Instance) bool { return item.Metadata["dubbo.apache.org/pod-uid"] == "" })
+	}
 	nacosInstances := slice.Map(instances, func(index int, item nacosmodel.Instance) *meshproto.NacosInstance {
 		return &meshproto.NacosInstance{
 			Ip:       item.Ip,

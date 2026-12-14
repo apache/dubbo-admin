@@ -37,7 +37,7 @@ import (
 const zkConfigRootPath = "/dubbo/config"
 
 type RuleGovernor struct {
-	cfg         *discoverycfg.Config
+	ruleACL     []zk.ACL
 	storeRouter store.Router
 	emitter     events.Emitter
 	conn        *zk.Conn
@@ -47,12 +47,16 @@ func NewZKRuleGovernor(cfg *discoverycfg.Config, router store.Router, emitter ev
 	// Runtime dynamic configuration is stored in the config-center endpoint;
 	// it may intentionally differ from the service registry endpoint.
 	address := cfg.Address.ConfigCenter
-	conn, err := clients.NewZKConnection(address)
+	acl, err := clients.ZKRuleACL(cfg.Properties.ZookeeperAuth)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := clients.NewZKEndpointConnection(address, cfg.Properties.ZookeeperAuth)
 	if err != nil {
 		return nil, err
 	}
 	return &RuleGovernor{
-		cfg:         cfg,
+		ruleACL:     acl,
 		storeRouter: router,
 		emitter:     emitter,
 		conn:        conn,
@@ -69,7 +73,7 @@ func (g *RuleGovernor) CreateRule(r coremodel.Resource) error {
 	if err := g.ensurePath(ruleConfigGroupPath()); err != nil {
 		return err
 	}
-	_, err = g.conn.Create(path, content, 0, zk.WorldACL(zk.PermAll))
+	_, err = g.conn.Create(path, content, 0, g.ruleACL)
 	if err != nil {
 		return bizerror.Wrap(err, bizerror.ZKError,
 			fmt.Sprintf("failed to create zk node, path: %s", path))
@@ -101,7 +105,7 @@ func (g *RuleGovernor) UpdateRule(r coremodel.Resource) error {
 		if ensureErr := g.ensurePath(ruleConfigGroupPath()); ensureErr != nil {
 			return ensureErr
 		}
-		_, err = g.conn.Create(path, content, 0, zk.WorldACL(zk.PermAll))
+		_, err = g.conn.Create(path, content, 0, g.ruleACL)
 	}
 	if err != nil {
 		return bizerror.Wrap(err, bizerror.ZKError,
@@ -163,7 +167,7 @@ func (g *RuleGovernor) ensurePath(targetPath string) error {
 		if exists {
 			continue
 		}
-		_, err = g.conn.Create(current, nil, 0, zk.WorldACL(zk.PermAll))
+		_, err = g.conn.Create(current, nil, 0, g.ruleACL)
 		if err != nil && err != zk.ErrNodeExists {
 			return bizerror.Wrap(err, bizerror.ZKError, fmt.Sprintf("failed to create zk node, path: %s", current))
 		}

@@ -1,0 +1,176 @@
+{{- $v := deepCopy .Values -}}
+{{- $defaults := index (.Files.Get "files/profiles.yaml" | fromYaml) $v.profile -}}
+{{- $_ := set $v "replicas" (default $defaults.replicas $v.replicas) -}}
+{{- $production := eq $v.profile "production" -}}
+{{- if and $production (lt (int $v.replicas) 2) }}{{ fail "production requires at least two replicas" }}{{ end -}}
+{{- $requests := dict "CPU" (default $defaults.cpu $v.requests.cpu) "Memory" (default $defaults.memory $v.requests.memory) -}}
+{{- range $key := list "nacos" "zookeeper" "prometheus" "grafana" "jaeger" -}}
+  {{- $cfg := index $v $key -}}
+  {{- $mode := default (default "disabled" (get $defaults $key)) $cfg.mode -}}
+  {{- $_ := set $cfg "mode" $mode -}}
+  {{- if and $production (eq $mode "managed") }}{{ fail (printf "production cannot use ephemeral %s" $key) }}{{ end -}}
+{{- end -}}
+{{- if and (eq $v.profile "kubernetes") (ne $v.nacos.mode "disabled") }}{{ fail "kubernetes profile excludes Nacos" }}{{ end -}}
+{{- $ns := .Release.Namespace -}}
+{{- $n := $v.nacos -}}
+{{- $managed := eq $n.mode "managed" -}}
+{{- $traditional := $managed -}}
+{{- if kindIs "bool" $n.traditional }}{{ $traditional = $n.traditional }}{{ end -}}
+{{- if eq $ns $v.apps }}{{ fail "apps must differ from the release namespace" }}{{ end -}}
+{{- if and (eq $n.mode "disabled") (or (eq $v.source "nacos") $traditional) -}}
+  {{- fail "source=nacos and nacos.traditional require Nacos" -}}
+{{- end -}}
+{{- if and $traditional (eq $n.group $n.traditionalGroup) -}}
+  {{- fail "traditional and managed services require distinct Nacos groups" -}}
+{{- end -}}
+{{- $address := $n.address -}}
+{{- if eq $n.mode "existing" -}}
+  {{- if or (not (regexMatch "^[a-zA-Z0-9.-]+:[1-9][0-9]{0,4}$" $address)) (gt (int (last (splitList ":" $address))) 64535) (not $n.secret) -}}
+    {{- fail "existing Nacos requires nacos.address=host:port and nacos.secret" -}}
+  {{- end -}}
+{{- else if or $address $n.secret -}}
+  {{- fail "nacos.address and nacos.secret require nacos.mode=existing" -}}
+{{- else if $managed -}}
+  {{- $address = printf "dubbo-nacos.%s.svc:8848" $ns -}}
+{{- end -}}
+{{- $z := $v.zookeeper -}}
+{{- $zkAddress := $z.address -}}
+{{- $zkTraditional := ne $z.mode "disabled" -}}
+{{- if kindIs "bool" $z.traditional }}{{ $zkTraditional = $z.traditional }}{{ end -}}
+{{- $zkXDS := or (eq $z.mode "managed") (eq $v.source "zookeeper") (not (empty $z.xdsSecret)) -}}
+{{- if kindIs "bool" $z.xds }}{{ $zkXDS = $z.xds }}{{ end -}}
+{{- if ne (ne $z.mode "disabled") (or $zkTraditional $zkXDS) }}{{ fail "enable ZooKeeper for xDS or traditional discovery" }}{{ end -}}
+{{- if and (eq $v.source "zookeeper") (not $zkXDS) }}{{ fail "source=zookeeper requires zookeeper.xds" }}{{ end -}}
+{{- if or (and $z.secret (not $zkTraditional)) (and $z.xdsSecret (not $zkXDS)) }}{{ fail "ZooKeeper credentials require their corresponding catalog" }}{{ end -}}
+{{- if and $z.xdsSecret (eq $z.xdsSecret $z.secret) }}{{ fail "use a separate ZooKeeper xDS Secret" }}{{ end -}}
+{{- if eq $z.mode "existing" -}}
+  {{- if or (not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?:[1-9][0-9]{0,4}$" $zkAddress)) (gt (int (last (splitList ":" $zkAddress))) 65535) -}}
+    {{- fail "existing ZooKeeper requires zookeeper.address=host:port" -}}
+  {{- end -}}
+  {{- if and $production $zkTraditional (not $z.secret) }}{{ fail "production requires zookeeper.secret for digest authentication" }}{{ end -}}
+  {{- if and $zkXDS (or $production $z.secret) (not $z.xdsSecret) }}{{ fail "set zookeeper.xdsSecret in both namespaces" }}{{ end -}}
+{{- else if or $zkAddress $z.secret $z.xdsSecret -}}
+  {{- fail "external ZooKeeper addresses and credentials require existing mode" -}}
+{{- else if eq $z.mode "managed" -}}
+  {{- $zkAddress = printf "dubbo-zookeeper.%s.svc:2181" $ns -}}
+{{- end -}}
+{{- $backend := $v.metadataCenter.mode -}}
+{{- $secret := $v.metadataCenter.secret -}}
+{{- if eq $backend "auto" -}}
+  {{- $backend = "disabled" -}}
+  {{- if and (ne $v.source "zookeeper") (ne $n.mode "disabled") }}{{ $backend = "nacos" }}{{ else if $zkXDS }}{{ $backend = "zookeeper" }}{{ end -}}
+  {{- if and (not $secret) (or (and (eq $backend "nacos") $n.secret) (and (eq $backend "zookeeper") $z.xdsSecret)) }}{{ $backend = "disabled" }}{{ end -}}
+{{- end -}}
+{{- if or (and (eq $backend "nacos") (or (eq $n.mode "disabled") (and $n.secret (not $secret)))) (and (eq $backend "zookeeper") (or (not $zkXDS) (and $z.xdsSecret (not $secret)))) -}}
+  {{- fail "metadataCenter requires an enabled xDS backend and metadataCenter.secret when authenticated" -}}
+{{- end -}}
+{{- if and $secret (or (eq $backend "disabled") (has $secret (list $n.secret $z.secret $z.xdsSecret $v.images.pullSecret))) }}{{ fail "use a dedicated metadataCenter.secret with an enabled backend" }}{{ end -}}
+{{- $urls := dict "prometheus" (printf "http://dubbo-prometheus.%s.svc:9090" $ns) "jaeger" (printf "http://dubbo-jaeger.%s.svc:16686" $ns) "grafana" "http://127.0.0.1:3000" -}}
+{{- range $key := list "prometheus" "grafana" "jaeger" -}}
+  {{- $cfg := index $v $key -}}
+  {{- if eq $cfg.mode "existing" -}}
+    {{- if not $cfg.url }}{{ fail (printf "existing %s requires a URL" $key) }}{{ end -}}
+  {{- else if and $cfg.url (not (and (eq $key "grafana") (eq $cfg.mode "managed"))) -}}
+    {{- fail (printf "unexpected %s.url for %s" $key $cfg.mode) -}}
+  {{- else if eq $cfg.mode "managed" -}}
+    {{- $_ := set $cfg "url" (default (get $urls $key) $cfg.url) -}}
+  {{- end -}}
+{{- end -}}
+{{- if and (eq $v.grafana.mode "managed") (not (or $v.jaeger.url $v.prometheus.url)) }}{{ fail "managed Grafana requires Prometheus or Jaeger" }}{{ end -}}
+{{- $dns := printf "dubbo-controller.%s.svc" $ns -}}
+{{- $system := lookup "v1" "Namespace" "" $ns -}}
+{{- if $system -}}
+  {{- if or (ne (get ($system.metadata.labels | default dict) "istio-injection") "disabled") (get ($system.metadata.labels | default dict) "istio.io/rev") }}{{ fail "label the release namespace istio-injection=disabled" }}{{ end -}}
+  {{- if $z.secret -}}
+    {{- $creds := lookup "v1" "Secret" $ns $z.secret -}}
+    {{- if not (and $creds $creds.data.ZOOKEEPER_USERNAME $creds.data.ZOOKEEPER_PASSWORD) }}{{ fail "missing ZooKeeper credentials" }}{{ end -}}
+  {{- end -}}
+  {{- if $secret -}}
+    {{- $credentials := lookup "v1" "Secret" $v.apps $secret -}}
+    {{- range $suffix := list "_USERNAME" "_PASSWORD" -}}
+      {{- if not (and $credentials (get $credentials.data (printf "%s%s" (upper $backend) $suffix))) }}{{ fail "missing application metadata credentials" }}{{ end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $apps := lookup "v1" "Namespace" "" $v.apps -}}
+  {{- $labels := dig "metadata" "labels" (dict) $apps -}}
+  {{- if or (ne (get $labels "dubbo.apache.org/enroll") $ns) (not (or (and (eq (get $labels "istio-injection") "enabled") (not (get $labels "istio.io/rev"))) (and (not (hasKey $labels "istio-injection")) (get $labels "istio.io/rev")))) -}}
+    {{- fail "create and label the application namespace for Dubbo and Istio injection" -}}
+  {{- end -}}
+  {{- range $api := list "security.istio.io/v1/PeerAuthentication" "networking.istio.io/v1/ServiceEntry" "networking.istio.io/v1/VirtualService" "networking.istio.io/v1/DestinationRule" -}}
+    {{- if not ($.Capabilities.APIVersions.Has $api) }}{{ fail (printf "missing Istio API %s" $api) }}{{ end -}}
+  {{- end -}}
+  {{- $zkCredentials := dict -}}
+  {{- range $namespace := list $ns $v.apps -}}
+    {{- if $z.xdsSecret -}}
+      {{- $reg := lookup "v1" "Secret" $namespace $z.xdsSecret -}}
+      {{- if not (and $reg $reg.data.ZOOKEEPER_USERNAME $reg.data.ZOOKEEPER_PASSWORD) }}{{ fail (printf "missing ZooKeeper credentials in %s/%s" $namespace $z.xdsSecret) }}{{ end -}}
+      {{- range $key := list "ZOOKEEPER_USERNAME" "ZOOKEEPER_PASSWORD" -}}
+        {{- if and (hasKey $zkCredentials $key) (ne (get $zkCredentials $key) (index $reg.data $key)) }}{{ fail "ZooKeeper xDS credentials differ between namespaces" }}{{ end -}}
+        {{- $_ := set $zkCredentials $key (index $reg.data $key) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if $n.secret -}}
+      {{- $creds := lookup "v1" "Secret" $namespace $n.secret -}}
+      {{- if not (and $creds $creds.data.NACOS_USERNAME $creds.data.NACOS_PASSWORD) }}{{ fail (printf "missing Nacos credentials in %s/%s" $namespace $n.secret) }}{{ end -}}
+    {{- end -}}
+    {{- if $v.images.pullSecret -}}
+      {{- $pull := lookup "v1" "Secret" $namespace $v.images.pullSecret -}}
+      {{- if not (and $pull (has $pull.type (list "kubernetes.io/dockerconfigjson" "kubernetes.io/dockercfg"))) }}{{ fail (printf "missing image pull credentials in %s/%s" $namespace $v.images.pullSecret) }}{{ end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $ca := include "dubbo.secret" (dict "release" .Release "name" "dubbo-workload-issuer" "keys" (list "ca.crt" "ca.key")) | fromJson -}}
+{{- $tls := include "dubbo.secret" (dict "release" .Release "name" "dubbo-controller-tls" "keys" (list "tls.crt" "tls.key" "ca.crt")) | fromJson -}}
+{{- $auth := include "dubbo.secret" (dict "release" .Release "name" "dubbo-admin-config" "keys" (list "password" "session")) | fromJson -}}
+{{- if and $ca $tls $auth -}}
+  {{- if ne (index $ca "ca.crt") (index $tls "ca.crt") }}{{ fail "controller TLS and workload issuer disagree" }}{{ end -}}
+  {{- $oldRevision := int (default "1" ($tls.revision | default "" | b64dec)) -}}
+  {{- if lt (int $v.controllerTLSRevision) $oldRevision }}{{ fail "keep controllerTLSRevision at or above its current value" }}{{ end -}}
+  {{- if gt (int $v.controllerTLSRevision) $oldRevision -}}
+    {{- $issuer := buildCustomCert (index $ca "ca.crt") (index $ca "ca.key") -}}
+    {{- $leaf := genSignedCert $dns nil (list $dns (printf "%s.cluster.local" $dns)) 365 $issuer -}}
+    {{- $tls = dict "tls.crt" (b64enc $leaf.Cert) "tls.key" (b64enc $leaf.Key) -}}
+  {{- end -}}
+{{- else if or $ca $tls $auth (and $system .Release.IsUpgrade) -}}
+  {{- fail "incomplete installation, restore the original issuer, TLS and Admin Secrets before upgrading" -}}
+{{- else -}}
+  {{- $issuer := genCA "dubbo-workload-ca" 3650 -}}
+  {{- $leaf := genSignedCert $dns nil (list $dns (printf "%s.cluster.local" $dns)) 365 $issuer -}}
+  {{- $ca = dict "ca.crt" (b64enc $issuer.Cert) "ca.key" (b64enc $issuer.Key) -}}
+  {{- $tls = dict "tls.crt" (b64enc $leaf.Cert) "tls.key" (b64enc $leaf.Key) -}}
+  {{- $auth = dict "password" (randAlphaNum 32 | b64enc) "session" (randAlphaNum 48 | b64enc) -}}
+{{- end -}}
+{{- $secrets := dict "CA" (index $ca "ca.crt") "IssuerKey" (index $ca "ca.key") "Cert" (index $tls "tls.crt")
+      "Key" (index $tls "tls.key") "Password" ($auth.password | b64dec) "Session" ($auth.session | b64dec) -}}
+{{- if $managed -}}
+  {{- $id := include "dubbo.secret" (dict "release" .Release "name" "dubbo-nacos-identity" "keys" (list "NACOS_AUTH_TOKEN" "NACOS_AUTH_IDENTITY_VALUE")) | fromJson -}}
+  {{- if and $system $.Release.IsUpgrade (empty $id) }}{{ fail "restore the original managed Nacos identity before upgrading" }}{{ end -}}
+  {{- $_ := set $secrets "NacosToken" (ternary ($id.NACOS_AUTH_TOKEN | default "" | b64dec) (randAlphaNum 36 | b64enc) (not (empty $id))) -}}
+  {{- $_ := set $secrets "NacosIdentity" (ternary ($id.NACOS_AUTH_IDENTITY_VALUE | default "" | b64dec) (randAlphaNum 48) (not (empty $id))) -}}
+{{- end -}}
+{{- $dashboards := dict -}}
+{{- if eq $v.grafana.mode "managed" -}}
+  {{- $auth := include "dubbo.secret" (dict "release" .Release "name" "dubbo-grafana-auth" "keys" (list "password")) | fromJson -}}
+  {{- $_ := set $secrets "GrafanaPassword" (default (randAlphaNum 36) ($auth.password | default "" | b64dec)) -}}
+  {{- range $path, $_ := .Files.Glob "files/dashboards/*.json" -}}
+    {{- if or (and $v.prometheus.url (hasSuffix "-metrics.json" $path)) (and $v.jaeger.url (hasSuffix "-traces.json" $path)) -}}
+      {{- $_ := set $dashboards (base $path) ($.Files.Get $path | trim) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $tag := default .Chart.AppVersion $v.images.tag -}}
+{{- $images := dict "Admin" (printf "%s/dubbo-admin:%s" $v.images.repository $tag)
+      "Controller" (printf "%s/dubbo-controller:%s" $v.images.repository $tag) "PullSecret" $v.images.pullSecret "Nacos" $v.images.nacos
+      "Zookeeper" $v.images.zookeeper "Prometheus" $v.images.prometheus "Jaeger" $v.images.jaeger "Grafana" $v.images.grafana -}}
+{{- $nacos := dict "Mode" $n.mode "Address" $address "Group" $n.group "Namespace" $n.namespace "Secret" $n.secret
+      "Traditional" $traditional "TraditionalGroup" $n.traditionalGroup -}}
+{{- $params := dict "ReportBackend" $backend "ReportSecret" $secret "Template" .Template "Namespace" $ns "Apps" $v.apps "Source" $v.source "Network" $v.network "Cluster" $v.cluster "Replicas" (int $v.replicas)
+      "Zookeeper" (dict "XDS" $zkXDS "Traditional" $zkTraditional "XDSSecret" $z.xdsSecret "Mode" $z.mode "Address" $zkAddress "Secret" $z.secret)
+      "Prometheus" (dict "Mode" $v.prometheus.mode "URL" $v.prometheus.url)
+      "Grafana" (dict "Mode" $v.grafana.mode "URL" $v.grafana.url)
+      "Jaeger" (dict "Mode" $v.jaeger.mode "URL" $v.jaeger.url)
+      "Requests" $requests "Dashboards" $dashboards "MonitorNamespaces" (list $ns $v.apps)
+      "Options" $v "ControllerTLSRevision" (toString $v.controllerTLSRevision | b64enc) "Images" $images "Nacos" $nacos "Secrets" $secrets
+      "Console" (dict) "Endpoint" (printf "https://dubbo-controller.%s.svc:443" $ns) "CredentialKeys" (list "NACOS_USERNAME" "NACOS_PASSWORD") -}}
+{{ tpl (.Files.Get "files/addons.yaml.tmpl") $params }}
+{{ tpl (.Files.Get "files/platform.yaml.tmpl") $params }}

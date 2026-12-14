@@ -1,0 +1,68 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements. See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License. You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Use a dedicated, pre-labelled application namespace. See README.md.
+apps: dubbo-apps
+cluster: local
+network: local
+source: kubernetes # kubernetes, nacos or zookeeper. Override per Deployment for dual or dual-zookeeper.
+metadataCenter:
+  mode: auto # auto, nacos, zookeeper or disabled. One center for all managed SDKs.
+  secret: "" # Dedicated Secret in apps, never implicit registry credentials.
+# Null fields inherit the selected profile. Explicit values override it.
+profile: default
+replicas: null
+requests:
+  cpu: null
+  memory: null
+# Increase during helm upgrade to issue a new controller leaf with the same CA.
+controllerTLSRevision: 1
+images:
+  repository: apache
+  tag: "" # Defaults to the chart appVersion
+  pullSecret: ""
+  nacos: nacos/nacos-server:v2.5.2
+  zookeeper: zookeeper:3.9.5
+  prometheus: prom/prometheus:v3.10.0
+  grafana: grafana/grafana:12.0.1
+  jaeger: jaegertracing/jaeger:2.17.0
+nacos:
+  mode: null # managed, disabled or existing
+  address: ""
+  secret: ""
+  namespace: ""
+  group: DUBBO_XDS
+  # Set to true or false to override the default (true for managed only).
+  traditional: null
+  traditionalGroup: DEFAULT_GROUP
+
+zookeeper:
+  # Bundled ZooKeeper enables both catalogs. External instances default to
+  # traditional unless selected as source or supplied with an xDS Secret.
+  xds: null
+  traditional: null
+  xdsSecret: "" # Managed registration identity in both namespaces
+  mode: null
+  address: ""
+  secret: ""
+prometheus:
+  mode: null
+  url: ""
+grafana:
+  mode: null
+  url: "" # Browser origin. The managed default uses port forwarding.
+jaeger:
+  mode: null
+  url: "" # Query origin reachable from Grafana

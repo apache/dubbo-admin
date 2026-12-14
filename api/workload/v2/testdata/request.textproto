@@ -1,0 +1,13 @@
+application:"inventory" port:50051 started:true ready:true
+incarnation:"b15f6a0d-fc31-4153-801d-fb3af963cbb0" sdk_version:"sample-1" capabilities:"triple-v1"
+providers { interface_name:"demo.Inventory" protocol:"tri" }
+references { interface_name:"demo.Price" group:"blue" version:"1" protocol:"tri" }
+metadata_revision:"391fa766d3b4118fce61a86c03a37555"
+mapping_candidates { key:"demo.Price" value { names:"pricing" } }
+served { successful:9007199254740993 errors:1 elapsed_micros:7 }
+reports {
+ target:"tri://prices.apps.svc.cluster.local:50051" connection:"READY" available:1 ready:true timeout_millis:500 route:"main"
+ resources { kind:"LDS" name:"prices" status:"ACKED" version:"1" accepted_at:1700000000000 }
+ destinations { cluster:"prices" weight:100 max_requests:256 successful:2 logical { successful:1 } }
+ metadata_reads { confirmed:2 center:1 direct:1 }
+}
