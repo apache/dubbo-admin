@@ -612,3 +612,57 @@ func TestOIDCVerifierValidatesIssuerAudienceExpiryAndScope(t *testing.T) {
 	_, err = verifier(context.Background(), sign(notYetValid))
 	require.Error(t, err)
 }
+
+func TestCompileToolRechecksBindingAfterRecreation(t *testing.T) {
+	ctx, _, _ := newRuntimeFixture(t, corediscovery.SyncState{}, true)
+	handler := NewHandler(ctx, ctx.config.MCP, Options{Invoker: &captureInvoker{}})
+	provider := ctx.providerMetadataStore.List()[0].(*meshresource.ServiceProviderMetadataResource)
+	provider.Spec.Methods = append(provider.Spec.Methods, &meshproto.Method{Name: "alternate", ParameterTypes: []string{"java.lang.String"}, ReturnType: "void"})
+	metadata := []*meshresource.ServiceProviderMetadataResource{provider}
+	server, err := handler.publishedServer("mesh-1", "server-1")
+	require.NoError(t, err)
+	original := server.Spec.Published.Snapshot.Tools[0]
+	compile := func(tool *meshproto.MCPToolBinding) *compiledTool {
+		t.Helper()
+		result, err := handler.compileTool(server.Mesh, server.Name, 1, tool, metadata)
+		require.NoError(t, err)
+		return result
+	}
+	first := compile(original)
+	require.Same(t, first, compile(original))
+	replacement := business.CloneTool(original)
+	replacement.Operation.MethodName = "alternate"
+	contract, err := business.ResolveOperation(server.Mesh, replacement.Operation, nil, metadata)
+	require.NoError(t, err)
+	replacement.InputFingerprint = contract.InputFingerprint
+	replacement.OutputFingerprint = contract.OutputFingerprint
+	second := compile(replacement)
+	require.Equal(t, "alternate", second.contract.Operation.MethodName)
+	require.Equal(t, "echo", first.contract.Operation.MethodName)
+	require.Same(t, second, compile(replacement))
+	require.Len(t, handler.cache, 1)
+}
+
+func TestInactiveGraceUsesRuntimeConfig(t *testing.T) {
+	for _, tt := range []struct {
+		seconds int32
+		grace   time.Duration
+	}{{0, time.Minute}, {2, 2 * time.Second}} {
+		ctx, token, _ := newRuntimeFixture(t, corediscovery.SyncState{InitialSyncComplete: true, Healthy: true}, false)
+		ctx.config.MCP.InactiveGraceSeconds = tt.seconds
+		now := time.Unix(1000, 0)
+		engine := gin.New()
+		RegisterRoutes(engine, NewHandler(ctx, ctx.config.MCP, Options{Invoker: &captureInvoker{}, Now: func() time.Time { return now }}))
+		list := func() []any {
+			t.Helper()
+			response := postMCP(t, engine, token, listToolsMessage())
+			require.Equal(t, http.StatusOK, response.Code)
+			return decodeJSON(t, response)["result"].(map[string]any)["tools"].([]any)
+		}
+		require.Len(t, list(), 1)
+		now = now.Add(tt.grace)
+		require.Len(t, list(), 1)
+		now = now.Add(time.Second)
+		require.Empty(t, list())
+	}
+}

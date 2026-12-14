@@ -62,9 +62,11 @@ type AdminConfig struct {
 }
 
 type MCPConfig struct {
-	Enabled       bool   `json:"enabled" yaml:"enabled"`
-	OAuthIssuer   string `json:"oauthIssuer,omitempty" yaml:"oauthIssuer"`
-	OAuthAudience string `json:"oauthAudience,omitempty" yaml:"oauthAudience"`
+	// Zero selects the default 60-second delay before hiding inactive tools.
+	InactiveGraceSeconds int32  `json:"inactiveGraceSeconds,omitempty" yaml:"inactiveGraceSeconds,omitempty"`
+	Enabled              bool   `json:"enabled" yaml:"enabled"`
+	OAuthIssuer          string `json:"oauthIssuer,omitempty" yaml:"oauthIssuer"`
+	OAuthAudience        string `json:"oauthAudience,omitempty" yaml:"oauthAudience"`
 }
 
 var _ = &AdminConfig{}
@@ -155,6 +157,9 @@ func (c *AdminConfig) PostProcess() error {
 }
 
 func (c *AdminConfig) Validate() error {
+	if c.MCP != nil && c.MCP.InactiveGraceSeconds < 0 {
+		return bizerror.New(bizerror.ConfigError, "mcp.inactiveGraceSeconds must be non-negative")
+	}
 	if c.Console == nil {
 		return bizerror.New(bizerror.ConfigError, "console config is needed, but found empty")
 	}

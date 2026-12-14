@@ -117,3 +117,9 @@ discovery:
 	err := config.Load(path, &cfg)
 	require.ErrorContains(t, err, "sessionSecret")
 }
+
+func TestAdminConfigRejectsNegativeMCPGrace(t *testing.T) {
+	cfg := DefaultAdminConfig()
+	cfg.MCP = &MCPConfig{Enabled: true, InactiveGraceSeconds: -1}
+	require.ErrorContains(t, cfg.Validate(), "mcp.inactiveGraceSeconds")
+}

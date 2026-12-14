@@ -106,17 +106,15 @@ type Handler struct {
 }
 
 type cacheKey struct {
-	mesh           string
-	serverID       string
-	revision       int64
-	toolID         string
-	metadataDigest string
+	mesh, serverID, toolID string
 }
 
 type compiledTool struct {
-	published *meshproto.MCPToolBinding
-	contract  *business.ResolvedContract
-	callable  bool
+	revision       int64
+	metadataDigest string
+	published      *meshproto.MCPToolBinding
+	contract       *business.ResolvedContract
+	callable       bool
 }
 
 func NewHandler(ctx consolectx.Context, cfg *app.MCPConfig, options Options) *Handler {
@@ -141,7 +139,7 @@ func NewHandler(ctx consolectx.Context, cfg *app.MCPConfig, options Options) *Ha
 		invoker:      invoker,
 		now:          now,
 		oauthVerify:  oauthVerify,
-		availability: availability.NewLiveServiceIndex(60 * time.Second),
+		availability: availability.NewLiveServiceIndex(time.Duration(cfg.InactiveGraceSeconds) * time.Second),
 		cache:        make(map[cacheKey]*compiledTool),
 	}
 }
@@ -435,16 +433,15 @@ func (h *Handler) compileTool(mesh, serverID string, revision int64, published *
 	if err != nil {
 		return nil, err
 	}
-	key := cacheKey{
-		mesh: mesh, serverID: serverID, revision: revision,
-		toolID: published.ToolId, metadataDigest: digest,
-	}
+	// A recreated server can reuse the same tool ID and published revision.
+	// Cache only the latest compilation per tool and verify the whole binding.
+	key := cacheKey{mesh: mesh, serverID: serverID, toolID: published.ToolId}
 	h.cacheMu.Lock()
-	if cached := h.cache[key]; cached != nil {
-		h.cacheMu.Unlock()
+	cached := h.cache[key]
+	h.cacheMu.Unlock()
+	if cached != nil && cached.revision == revision && cached.metadataDigest == digest && proto.Equal(cached.published, published) {
 		return cached, nil
 	}
-	h.cacheMu.Unlock()
 
 	contract, err := business.ResolvePublishedOperation(mesh, published, metadata)
 	if err != nil {
@@ -473,9 +470,11 @@ func (h *Handler) compileTool(mesh, serverID string, revision int64, published *
 		}
 	}
 	compiled := &compiledTool{
-		published: proto.Clone(published).(*meshproto.MCPToolBinding),
-		contract:  contract,
-		callable:  true,
+		revision:       revision,
+		metadataDigest: digest,
+		published:      proto.Clone(published).(*meshproto.MCPToolBinding),
+		contract:       contract,
+		callable:       true,
 	}
 	h.cacheMu.Lock()
 	h.cache[key] = compiled
