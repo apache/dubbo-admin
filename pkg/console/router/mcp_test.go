@@ -36,7 +36,39 @@ import (
 	"github.com/apache/dubbo-admin/pkg/store/memory"
 )
 
-func TestMCPManagementRequiresOptInAndMeshAccess(t *testing.T) {
+func TestMCPRouteSurface(t *testing.T) {
+	routes := func(cfg *app.MCPConfig) []string {
+		t.Helper()
+		ctx := &routerRuleAPITestContext{config: routerTestContext{}.Config()}
+		ctx.config.MCP = cfg
+		engine := gin.New()
+		require.NoError(t, InitRouter(engine, ctx))
+		var paths []string
+		for _, route := range engine.Routes() {
+			if strings.Contains(route.Path, "/mcp") {
+				paths = append(paths, route.Method+" "+route.Path)
+			}
+		}
+		return paths
+	}
+	require.Empty(t, routes(nil))
+	require.Empty(t, routes(&app.MCPConfig{Enabled: false}))
+
+	enabled := routes(&app.MCPConfig{Enabled: true})
+	require.Contains(t, enabled, "POST /api/v1/mcp/servers")
+	var runtimeRoutes []string
+	for _, route := range enabled {
+		if !strings.Contains(route, " /api/v1/mcp/servers") {
+			runtimeRoutes = append(runtimeRoutes, route)
+		}
+	}
+	require.ElementsMatch(t, []string{
+		"POST /mcp/:mesh/:serverId",
+		"GET /.well-known/oauth-protected-resource/mcp/:mesh/:serverId",
+	}, runtimeRoutes)
+}
+
+func TestMCPManagementRequiresMeshAccess(t *testing.T) {
 	servers := memory.NewMemoryResourceStore(meshresource.MCPServerKind)
 	require.NoError(t, servers.Init(nil))
 	ctx := &routerRuleAPITestContext{
@@ -52,10 +84,8 @@ func TestMCPManagementRequiresOptInAndMeshAccess(t *testing.T) {
 			consoleauth.PutPrincipalInContext(c, consoleauth.LocalPrincipal(user))
 		}
 	}, consoleauth.RequireLogin())
-	registerMCPRoutes(group, ctx)
-	require.Empty(t, router.Routes())
 	ctx.config.MCP = &app.MCPConfig{Enabled: true}
-	registerMCPRoutes(group, ctx)
+	registerMCPRoutes(router, group, ctx)
 	for _, tt := range []struct {
 		user, query string
 		status      int

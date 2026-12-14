@@ -39,7 +39,6 @@ import (
 	"github.com/apache/dubbo-admin/pkg/console/router"
 	"github.com/apache/dubbo-admin/pkg/core/logger"
 	"github.com/apache/dubbo-admin/pkg/core/runtime"
-	mcpruntime "github.com/apache/dubbo-admin/pkg/mcp/runtime"
 )
 
 func init() {
@@ -110,9 +109,6 @@ func (c *consoleWebServer) Start(coreRt runtime.Runtime, stop <-chan struct{}) e
 	c.cs = consolectx.NewConsoleContext(coreRt)
 	if err := router.InitRouter(c.Engine, c.cs); err != nil {
 		return err
-	}
-	if cfg := coreRt.Config().MCP; cfg != nil && cfg.Enabled {
-		mcpruntime.RegisterRoutes(c.Engine, mcpruntime.NewHandler(c.cs, cfg, mcpruntime.Options{}))
 	}
 	httpServer := c.startHttpServer(errChan)
 	select {
