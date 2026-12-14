@@ -24,11 +24,13 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	hessian "github.com/apache/dubbo-go-hessian2"
+	javaexception "github.com/apache/dubbo-go-hessian2/java_exception"
 
 	dubbo "dubbo.apache.org/dubbo-go/v3"
 	"dubbo.apache.org/dubbo-go/v3/client"
@@ -184,7 +186,7 @@ func (c *Client) Call(
 	}
 	completed := make(chan reply, 1)
 	go func() {
-		value, err := ref.service.invoke(callCtx, operation.MethodName, operation.ParameterTypes, params)
+		value, err := ref.service.invoke(callCtx, operation.MethodName, wireParameterTypes(operation.ParameterTypes), params)
 		completed <- reply{value: value, err: err}
 	}()
 	var response reply
@@ -198,7 +200,7 @@ func (c *Client) Call(
 		return callTimedOut()
 	}
 	if err == nil {
-		return value, nil
+		return providerResult(protocol, value)
 	}
 	if dispatch.Load() != dispatchStarted || errors.Is(err, errUnsafeGovernance) || errors.Is(err, errNoProvider) {
 		return reject(err)
@@ -215,6 +217,33 @@ func (c *Client) Call(
 	// Once Invoke starts, transport failures and deadlines can follow a
 	// successful provider execution. Never retry or claim they did not run.
 	return nil, &CallError{Outcome: UnknownOutcome, Protocol: protocol, Cause: err}
+}
+
+// Java resolves $invoke against erased parameter types. Keep generic arguments
+// in the published contract for overload checks, schemas and value conversion.
+func wireParameterTypes(types []string) []string {
+	wire := make([]string, len(types))
+	for i, typ := range types {
+		if start := strings.IndexByte(typ, '<'); start >= 0 {
+			if end := strings.LastIndexByte(typ, '>'); end > start {
+				typ = typ[:start] + typ[end+1:]
+			}
+		}
+		wire[i] = typ
+	}
+	return wire
+}
+
+// Triple can deliver a Hessian exception in the result slot with a nil error.
+// Only convert typed exceptions. Plain Java strings are valid business data.
+func providerResult(protocol string, value any) (any, error) {
+	switch value.(type) {
+	case javaexception.Throwabler, *dubbohessian.GenericException, dubbohessian.GenericException:
+		if exception, ok := dubbohessian.ToGenericException(value); ok {
+			return nil, &CallError{Outcome: RemoteError, Protocol: protocol, Cause: exception}
+		}
+	}
+	return value, nil
 }
 
 func isDubboRemoteError(err error) bool {

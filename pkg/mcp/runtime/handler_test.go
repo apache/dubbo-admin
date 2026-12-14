@@ -109,6 +109,7 @@ func (c *runtimeTestContext) DiscoverySyncState(string) corediscovery.SyncState 
 }
 
 type captureInvoker struct {
+	result       any
 	mu           sync.Mutex
 	calls        int
 	args         []any
@@ -129,6 +130,9 @@ func (i *captureInvoker) Call(
 	i.calls++
 	i.args = append([]any(nil), args...)
 	i.registryMode = registryMode
+	if i.result != nil {
+		return i.result, nil
+	}
 	return map[string]any{"ok": true}, nil
 }
 
@@ -664,5 +668,27 @@ func TestInactiveGraceUsesRuntimeConfig(t *testing.T) {
 		require.Len(t, list(), 1)
 		now = now.Add(time.Second)
 		require.Empty(t, list())
+	}
+}
+
+func TestToolCallEncodesHessianResultWithoutRetry(t *testing.T) {
+	for _, tt := range []struct {
+		value    any
+		expected string
+		failed   bool
+	}{
+		{[]any{map[any]any{"order": map[any]any{"id": int64(42)}}}, `[{"order":{"id":42}}]`, false},
+		{map[any]any{"1": "one", 1: "two"}, "invocation completed but result encoding failed", true},
+	} {
+		ctx, token, _ := newRuntimeFixture(t, corediscovery.SyncState{InitialSyncComplete: true, Healthy: true}, true)
+		invoker := &captureInvoker{result: tt.value}
+		engine := gin.New()
+		RegisterRoutes(engine, NewHandler(ctx, ctx.config.MCP, Options{Invoker: invoker}))
+		response := postMCP(t, engine, token, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"arg0":"value"}}}`)
+		require.Equal(t, http.StatusOK, response.Code)
+		result := decodeJSON(t, response)["result"].(map[string]any)
+		require.Equal(t, tt.failed, result["isError"] == true)
+		require.Contains(t, result["content"].([]any)[0].(map[string]any)["text"], tt.expected)
+		require.Equal(t, 1, invoker.count())
 	}
 }

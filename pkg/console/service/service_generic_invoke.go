@@ -19,10 +19,8 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 	"strings"
 	"time"
 
@@ -36,6 +34,7 @@ import (
 	protocolbase "dubbo.apache.org/dubbo-go/v3/protocol/base"
 
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
+	"github.com/apache/dubbo-admin/pkg/common/util/genericinvoke"
 	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
 	"github.com/apache/dubbo-admin/pkg/console/model"
 	"github.com/apache/dubbo-admin/pkg/core/logger"
@@ -453,77 +452,14 @@ func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvoke
 		return nil, bizerror.New(bizerror.InternalError, "generic invoke failed, please check server logs")
 	}
 
+	normalized, err := genericinvoke.NormalizeResult(result)
+	if err != nil {
+		return nil, bizerror.New(bizerror.InternalError, "generic invocation completed but the result cannot be encoded")
+	}
 	return &model.ServiceGenericInvokeResp{
 		ElapsedMs: elapsedMs,
-		RawResult: normalizeJSONValue(reflect.ValueOf(result)),
+		RawResult: normalized,
 	}, nil
-}
-
-func normalizeJSONValue(value reflect.Value) any {
-	if !value.IsValid() {
-		return nil
-	}
-
-	for value.Kind() == reflect.Interface || value.Kind() == reflect.Pointer {
-		if value.IsNil() {
-			return nil
-		}
-		value = value.Elem()
-	}
-
-	if value.CanInterface() {
-		if _, ok := value.Interface().(json.Marshaler); ok {
-			return value.Interface()
-		}
-	}
-
-	switch value.Kind() {
-	case reflect.Map:
-		normalized := make(map[string]any, value.Len())
-		iter := value.MapRange()
-		for iter.Next() {
-			normalized[fmt.Sprint(normalizeJSONValue(iter.Key()))] = normalizeJSONValue(iter.Value())
-		}
-		return normalized
-	case reflect.Slice, reflect.Array:
-		normalized := make([]any, value.Len())
-		for index := 0; index < value.Len(); index++ {
-			normalized[index] = normalizeJSONValue(value.Index(index))
-		}
-		return normalized
-	case reflect.Struct:
-		return normalizeJSONStruct(value)
-	default:
-		if value.CanInterface() {
-			return value.Interface()
-		}
-		return fmt.Sprint(value)
-	}
-}
-
-func normalizeJSONStruct(value reflect.Value) map[string]any {
-	structType := value.Type()
-	normalized := make(map[string]any, structType.NumField())
-	for index := 0; index < structType.NumField(); index++ {
-		field := structType.Field(index)
-		if field.PkgPath != "" {
-			continue
-		}
-
-		fieldName := field.Name
-		if jsonTag := field.Tag.Get("json"); jsonTag != "" {
-			tagName := strings.TrimSpace(strings.Split(jsonTag, ",")[0])
-			if tagName == "-" {
-				continue
-			}
-			if tagName != "" {
-				fieldName = tagName
-			}
-		}
-
-		normalized[fieldName] = normalizeJSONValue(value.Field(index))
-	}
-	return normalized
 }
 
 func getGenericInvokeInstance(

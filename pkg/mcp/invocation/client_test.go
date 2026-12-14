@@ -21,9 +21,15 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	hessian "github.com/apache/dubbo-go-hessian2"
+	javaexception "github.com/apache/dubbo-go-hessian2/java_exception"
+	"github.com/stretchr/testify/require"
 
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
@@ -31,7 +37,22 @@ import (
 
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
 	discovery "github.com/apache/dubbo-admin/pkg/config/discovery"
+	logcfg "github.com/apache/dubbo-admin/pkg/config/log"
+	"github.com/apache/dubbo-admin/pkg/core/logger"
 )
+
+func TestMain(m *testing.M) {
+	// Match Admin startup before concurrent SDK subscriptions can log.
+	dir, err := os.MkdirTemp("", "dubbo-admin-invocation-test-")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(dir)
+	cfg := logcfg.DefaultLogConfig()
+	cfg.OutputPath = filepath.Join(dir, "dubbo-admin.log")
+	logger.Init(cfg)
+	m.Run()
+}
 
 func TestRegistryReferenceUsesSafeCluster(t *testing.T) {
 	extension.SetRegistry("zookeeper", registry.NewMockRegistry)
@@ -208,5 +229,33 @@ func TestInvalidInvocationNeverCreatesReference(t *testing.T) {
 	var callErr *CallError
 	if !errors.As(err, &callErr) || callErr.Outcome != NotExecuted || len(client.refs) != 0 {
 		t.Fatalf("invalid invocation returned %v and %d references", err, len(client.refs))
+	}
+}
+
+func TestWireParameterTypesPreservePublishedSignature(t *testing.T) {
+	const list = "java.util.List<java.lang.Long>"
+	const nested = "java.util.Map<java.lang.String,java.util.List<com.example.Order>>[]"
+	published := []string{list, nested, "long", "java.lang.String[]"}
+	require.Equal(t, []string{"java.util.List", "java.util.Map[]", "long", "java.lang.String[]"}, wireParameterTypes(published))
+	require.Equal(t, []string{list, nested, "long", "java.lang.String[]"}, published)
+}
+
+func TestProviderResultRecognizesOnlyTypedJavaExceptions(t *testing.T) {
+	business := javaexception.NewDubboGenericException("java.lang.IllegalStateException", "rejected")
+	business.Cause = business
+	for _, v := range []any{business, &hessian.UnknownException{DetailMessage: "rejected"}} {
+		result, err := providerResult(constant.TriProtocol, v)
+		require.Nil(t, result)
+		var remote *CallError
+		require.ErrorAs(t, err, &remote)
+		require.Equal(t, RemoteError, remote.Outcome)
+		require.Equal(t, constant.TriProtocol, remote.Protocol)
+		require.ErrorContains(t, err, "rejected")
+		require.NotContains(t, err.Error(), "StackTrace")
+	}
+	for _, v := range []any{nil, "java exception: normal string", map[string]any{"exception": "ok"}} {
+		result, err := providerResult(constant.TriProtocol, v)
+		require.NoError(t, err)
+		require.Equal(t, v, result)
 	}
 }

@@ -40,6 +40,7 @@ import (
 
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
+	"github.com/apache/dubbo-admin/pkg/common/util/genericinvoke"
 	"github.com/apache/dubbo-admin/pkg/config/app"
 	"github.com/apache/dubbo-admin/pkg/config/discovery"
 	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
@@ -416,8 +417,19 @@ func (h *Handler) callTool(ctx context.Context, mesh, registryMode string, compi
 		return toolError(err), nil
 	}
 	data, err := json.Marshal(value)
+	var unsupported *json.UnsupportedTypeError
+	if errors.As(err, &unsupported) {
+		// Keep the normal JSON representation when possible. Hessian POJOs
+		// and collections can contain maps with interface-typed keys.
+		normalized, normalizeErr := genericinvoke.NormalizeResult(value)
+		if normalizeErr != nil {
+			err = normalizeErr
+		} else {
+			data, err = json.Marshal(normalized)
+		}
+	}
 	if err != nil {
-		return toolError(fmt.Errorf("encode invocation result: %w", err)), nil
+		return toolError(fmt.Errorf("invocation completed but result encoding failed: %w", err)), nil
 	}
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(data)}}}, nil
 }
