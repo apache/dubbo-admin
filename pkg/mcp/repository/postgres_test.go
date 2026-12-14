@@ -46,6 +46,7 @@ func TestPostgresMCPMutationsAcrossReplicas(t *testing.T) {
 	poolA, serversA, credentialsA := postgresMCPReplica(t, dsn)
 	poolB, serversB, credentialsB := postgresMCPReplica(t, dsn)
 	mesh := "mcp-" + uuid.NewString()
+	checkRecreatedServer(t, mesh, serversA, serversB, credentialsB)
 	const serverID = "orders"
 	server, err := serversA.Create(mesh, serverID, &meshproto.MCPServerSnapshot{Description: "Orders"})
 	require.NoError(t, err)

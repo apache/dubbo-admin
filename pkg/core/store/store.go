@@ -24,6 +24,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/google/uuid"
+	"k8s.io/apimachinery/pkg/types"
 	. "k8s.io/client-go/tools/cache"
 
 	"github.com/apache/dubbo-admin/pkg/core/resource/model"
@@ -55,6 +57,7 @@ type ManagedResourceStore interface {
 // concurrency. Existing resources keep their current store semantics.
 type VersionedResource interface {
 	model.Resource
+	SetUID(types.UID)
 	SetResourceVersion(string)
 	SupportsConditionalMutations() bool
 }
@@ -95,22 +98,46 @@ func PrepareInitialVersion(resource model.Resource) error {
 	if resource.ResourceMeta().ResourceVersion != "" {
 		return &PreconditionError{Reason: "resourceVersion must be empty when creating a resource"}
 	}
-	versioned.SetResourceVersion("1")
+	SetVersion(versioned, types.UID(uuid.NewString()), 1)
 	return nil
 }
 
-func NextResourceVersion(resource model.Resource, expectedVersion string) (string, error) {
-	if _, ok := resource.(VersionedResource); !ok {
-		return "", &PreconditionError{Reason: "resource does not support conditional mutations"}
+// SetVersion includes the creation UID so a reused key and revision cannot
+// match an old token. Existing UID-less rows keep their numeric versions.
+func SetVersion(resource VersionedResource, uid types.UID, revision uint64) {
+	token := strconv.FormatUint(revision, 10)
+	if uid != "" {
+		token = string(uid) + "." + token
 	}
-	expected, err := strconv.ParseUint(expectedVersion, 10, 64)
-	if err != nil || expected == 0 {
-		return "", &PreconditionError{Reason: "expected resourceVersion must be a positive integer"}
+	resource.SetUID(uid)
+	resource.SetResourceVersion(token)
+}
+
+// CopyVersion returns the committed metadata to the caller only after a write succeeds.
+func CopyVersion(dst VersionedResource, src model.Resource) {
+	meta := src.ResourceMeta()
+	dst.SetUID(meta.UID)
+	dst.SetResourceVersion(meta.ResourceVersion)
+}
+
+// CheckVersion verifies the opaque token and returns the current revision.
+func CheckVersion(current model.Resource, expectedVersion string) (uint64, error) {
+	if _, ok := current.(VersionedResource); !ok {
+		return 0, &PreconditionError{Reason: "resource does not support conditional mutations"}
 	}
-	if expected == ^uint64(0) {
-		return "", &PreconditionError{Reason: "resourceVersion overflow"}
+	meta := current.ResourceMeta()
+	if meta.ResourceVersion != expectedVersion {
+		return 0, ErrorResourceConflict(current.ResourceKind().ToString(), meta.Name, current.ResourceMesh())
 	}
-	return strconv.FormatUint(expected+1, 10), nil
+	revision := expectedVersion
+	if meta.UID != "" {
+		revision = strings.TrimPrefix(revision, string(meta.UID)+".")
+	}
+	n, err := strconv.ParseUint(revision, 10, 64)
+	if err != nil || n == 0 || n == ^uint64(0) {
+		return 0, &PreconditionError{Reason: "invalid resourceVersion"}
+	}
+	return n, nil
 }
 
 type ResourceConflictError struct {

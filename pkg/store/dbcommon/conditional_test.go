@@ -62,30 +62,55 @@ func TestGormConditionalMutations(t *testing.T) {
 
 	resource := meshresource.NewMCPServerResourceWithAttributes("server-1", "mesh-1")
 	require.NoError(t, managed.Add(resource))
-	require.Equal(t, "1", resource.ResourceVersion)
+	require.NotEmpty(t, resource.UID)
+	require.NotEmpty(t, resource.ResourceVersion)
 
 	updated := resource.DeepCopyObject().(*meshresource.MCPServerResource)
 	updated.Spec.Draft = &meshproto.MCPServerSnapshot{DisplayName: "Orders"}
-	require.NoError(t, conditional.CompareAndSwap(updated, "1"))
-	require.Equal(t, "2", updated.ResourceVersion)
+	require.NoError(t, conditional.CompareAndSwap(updated, resource.ResourceVersion))
+	require.NotEqual(t, resource.ResourceVersion, updated.ResourceVersion)
+	require.Equal(t, resource.UID, updated.UID)
 
 	stale := resource.DeepCopyObject().(*meshresource.MCPServerResource)
-	err := conditional.CompareAndSwap(stale, "1")
+	err := conditional.CompareAndSwap(stale, resource.ResourceVersion)
 	require.True(t, errors.Is(err, store.ErrorResourceConflict("", "", "")))
 
 	item, exists, err := managed.GetByKey(updated.ResourceKey())
 	require.NoError(t, err)
 	require.True(t, exists)
-	require.Equal(t, "2", item.(*meshresource.MCPServerResource).ResourceVersion)
+	require.Equal(t, updated.ResourceVersion, item.(*meshresource.MCPServerResource).ResourceVersion)
 	require.Equal(t, "Orders", item.(*meshresource.MCPServerResource).Spec.Draft.DisplayName)
 	listed := managed.List()
 	require.Len(t, listed, 1)
-	require.Equal(t, "2", listed[0].(*meshresource.MCPServerResource).ResourceVersion)
+	require.Equal(t, updated.ResourceVersion, listed[0].(*meshresource.MCPServerResource).ResourceVersion)
 
-	require.NoError(t, conditional.CompareAndDelete(updated, "2"))
+	require.NoError(t, conditional.CompareAndDelete(updated, updated.ResourceVersion))
 	_, exists, err = managed.GetByKey(updated.ResourceKey())
 	require.NoError(t, err)
 	require.False(t, exists)
+
+	replacement := meshresource.NewMCPServerResourceWithAttributes(resource.Name, resource.Mesh)
+	require.NoError(t, managed.Add(replacement))
+	require.NotEqual(t, resource.UID, replacement.UID)
+	require.ErrorIs(t, conditional.CompareAndDelete(resource, resource.ResourceVersion), store.ErrorResourceConflict("", "", ""))
+	require.NoError(t, conditional.CompareAndDelete(replacement, replacement.ResourceVersion))
+}
+
+func TestGormLegacyVersionSurvivesUpgrade(t *testing.T) {
+	managed := setupConditionalStore(t)
+	legacy := meshresource.NewMCPServerResourceWithAttributes("orders", "mesh")
+	resource, err := FromResource(legacy)
+	require.NoError(t, err)
+	row := &VersionedResourceModel{ResourceModel: *resource, Version: 7}
+	require.NoError(t, managed.pool.GetDB().Scopes(TableScope(row.ResourceKind)).Create(row).Error)
+	item, exists, err := managed.GetByKey(legacy.ResourceKey())
+	require.NoError(t, err)
+	require.True(t, exists)
+	current := item.(*meshresource.MCPServerResource)
+	require.Equal(t, "7", current.ResourceVersion)
+	require.NoError(t, managed.CompareAndSwap(current, "7"))
+	require.Equal(t, "8", current.ResourceVersion)
+	require.NoError(t, managed.CompareAndDelete(current, "8"))
 }
 
 func TestGormVersionColumnOnlyForVersionedResources(t *testing.T) {
@@ -114,13 +139,13 @@ func TestGormCredentialRevokeDoesNotAffectOtherCredentials(t *testing.T) {
 	revoked := first.DeepCopyObject().(*meshresource.MCPCredentialResource)
 	revoked.Spec.Status = "revoked"
 	conditional := any(credentials).(store.ConditionalResourceStore)
-	require.NoError(t, conditional.CompareAndSwap(revoked, "1"))
-	require.Equal(t, "2", revoked.ResourceVersion)
-	require.ErrorIs(t, conditional.CompareAndSwap(first, "1"), store.ErrorResourceConflict("", "", ""))
+	require.NoError(t, conditional.CompareAndSwap(revoked, first.ResourceVersion))
+	require.NotEqual(t, first.ResourceVersion, revoked.ResourceVersion)
+	require.ErrorIs(t, conditional.CompareAndSwap(first, first.ResourceVersion), store.ErrorResourceConflict("", "", ""))
 	item, exists, err := credentials.GetByKey(second.ResourceKey())
 	require.NoError(t, err)
 	require.True(t, exists)
-	require.Equal(t, "1", item.(*meshresource.MCPCredentialResource).ResourceVersion)
+	require.Equal(t, second.ResourceVersion, item.(*meshresource.MCPCredentialResource).ResourceVersion)
 	require.Empty(t, item.(*meshresource.MCPCredentialResource).Spec.Status)
 }
 
@@ -137,9 +162,9 @@ func TestGormVersionedReadsAcrossStoreInstances(t *testing.T) {
 	require.NoError(t, serverA.Add(server))
 	first := server.DeepCopyObject().(*meshresource.MCPServerResource)
 	first.Spec.Draft = &meshproto.MCPServerSnapshot{Description: "first publish"}
-	require.NoError(t, serverA.CompareAndSwap(first, "1"))
+	require.NoError(t, serverA.CompareAndSwap(first, server.ResourceVersion))
 	stale := server.DeepCopyObject().(*meshresource.MCPServerResource)
-	require.ErrorIs(t, serverB.CompareAndSwap(stale, "1"), store.ErrorResourceConflict("", "", ""))
+	require.ErrorIs(t, serverB.CompareAndSwap(stale, server.ResourceVersion), store.ErrorResourceConflict("", "", ""))
 
 	credential := meshresource.NewMCPCredentialResourceWithAttributes("credential-1", "mesh-1")
 	credential.Spec.ServerId = "server-1"
@@ -151,12 +176,12 @@ func TestGormVersionedReadsAcrossStoreInstances(t *testing.T) {
 	require.Equal(t, "active", seenOnB.(*meshresource.MCPCredentialResource).Spec.Status)
 	revoked := credential.DeepCopyObject().(*meshresource.MCPCredentialResource)
 	revoked.Spec.Status = "revoked"
-	require.NoError(t, credentialA.CompareAndSwap(revoked, "1"))
+	require.NoError(t, credentialA.CompareAndSwap(revoked, credential.ResourceVersion))
 	seenOnB, exists, err = credentialB.GetByKey(credential.ResourceKey())
 	require.NoError(t, err)
 	require.True(t, exists)
 	require.Equal(t, "revoked", seenOnB.(*meshresource.MCPCredentialResource).Spec.Status)
-	require.Equal(t, "2", seenOnB.(*meshresource.MCPCredentialResource).ResourceVersion)
+	require.Equal(t, revoked.ResourceVersion, seenOnB.(*meshresource.MCPCredentialResource).ResourceVersion)
 
 	second := meshresource.NewMCPCredentialResourceWithAttributes("credential-2", "mesh-1")
 	second.Spec.ServerId = "server-1"
@@ -189,7 +214,7 @@ func TestGormServerDeleteCascadesCredentials(t *testing.T) {
 		{IndexName: index.ByMCPCredentialServerID, Value: "first", Operator: index.Equals},
 	}
 	require.ErrorIs(t, server.CompareAndDeleteWithDependents(first, "2", credentials, conditions), store.ErrorResourceConflict("", "", ""))
-	require.NoError(t, server.CompareAndDeleteWithDependents(first, "1", credentials, conditions))
+	require.NoError(t, server.CompareAndDeleteWithDependents(first, first.ResourceVersion, credentials, conditions))
 	removed, err := credentials.ListByIndexes(conditions)
 	require.NoError(t, err)
 	require.Empty(t, removed)

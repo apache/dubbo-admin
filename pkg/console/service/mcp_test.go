@@ -207,7 +207,7 @@ func TestMCPProtocolValidation(t *testing.T) {
 
 		stored, err := GetMCPServerInMesh(ctx, "mesh-1", "server-1")
 		require.NoError(t, err)
-		require.Equal(t, "1", stored.ResourceVersion)
+		require.Equal(t, server.ResourceVersion, stored.ResourceVersion)
 		require.Equal(t, int64(7), stored.Spec.Published.Revision)
 		require.Equal(t, "published", stored.Spec.Published.Snapshot.Description)
 	})
@@ -226,7 +226,7 @@ func TestMCPProtocolValidation(t *testing.T) {
 			ExpectedResourceVersion: server.ResourceVersion,
 		})
 		require.NoError(t, err)
-		require.Equal(t, "2", published.ResourceVersion)
+		require.NotEqual(t, server.ResourceVersion, published.ResourceVersion)
 		require.Equal(t, int64(8), published.Spec.Published.Revision)
 	})
 

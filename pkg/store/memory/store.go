@@ -96,7 +96,7 @@ func (rs *resourceStore) Add(obj interface{}) error {
 		if err := rs.add(candidate); err != nil {
 			return err
 		}
-		resource.SetResourceVersion(candidate.ResourceMeta().ResourceVersion)
+		store.CopyVersion(resource, candidate)
 		return nil
 	}
 	return rs.add(obj)
@@ -123,7 +123,7 @@ func (rs *resourceStore) AddWithParent(parent coremodel.Resource, parentStore st
 	if err := rs.add(candidate); err != nil {
 		return err
 	}
-	child.(store.VersionedResource).SetResourceVersion(candidate.ResourceMeta().ResourceVersion)
+	store.CopyVersion(child.(store.VersionedResource), candidate)
 	return nil
 }
 
@@ -264,10 +264,7 @@ func (rs *resourceStore) CompareAndSwap(obj coremodel.Resource, expectedVersion 
 	if !ok {
 		return bizerror.NewAssertionError("Resource", reflect.TypeOf(currentObj).Name())
 	}
-	if current.ResourceMeta().ResourceVersion != expectedVersion {
-		return store.ErrorResourceConflict(obj.ResourceKind().ToString(), obj.ResourceMeta().Name, obj.ResourceMesh())
-	}
-	nextVersion, err := store.NextResourceVersion(obj, expectedVersion)
+	revision, err := store.CheckVersion(current, expectedVersion)
 	if err != nil {
 		return err
 	}
@@ -279,11 +276,11 @@ func (rs *resourceStore) CompareAndSwap(obj coremodel.Resource, expectedVersion 
 	if !ok {
 		return &store.PreconditionError{Reason: "resource does not support conditional mutations"}
 	}
-	candidateVersioned.SetResourceVersion(nextVersion)
+	store.SetVersion(candidateVersioned, current.ResourceMeta().UID, revision+1)
 	if err := rs.update(candidate); err != nil {
 		return err
 	}
-	obj.(store.VersionedResource).SetResourceVersion(nextVersion)
+	store.CopyVersion(obj.(store.VersionedResource), candidate)
 	return nil
 }
 
@@ -302,10 +299,7 @@ func (rs *resourceStore) CompareAndDelete(obj coremodel.Resource, expectedVersio
 	if !ok {
 		return bizerror.NewAssertionError("Resource", reflect.TypeOf(currentObj).Name())
 	}
-	if current.ResourceMeta().ResourceVersion != expectedVersion {
-		return store.ErrorResourceConflict(obj.ResourceKind().ToString(), obj.ResourceMeta().Name, obj.ResourceMesh())
-	}
-	if _, err := store.NextResourceVersion(obj, expectedVersion); err != nil {
+	if _, err := store.CheckVersion(current, expectedVersion); err != nil {
 		return err
 	}
 	return rs.delete(current)
@@ -329,10 +323,7 @@ func (rs *resourceStore) CompareAndDeleteWithDependents(obj coremodel.Resource, 
 		return store.ErrorResourceNotFound(obj.ResourceKind().ToString(), obj.ResourceMeta().Name, obj.ResourceMesh())
 	}
 	current := currentObj.(coremodel.Resource)
-	if current.ResourceMeta().ResourceVersion != expectedVersion {
-		return store.ErrorResourceConflict(obj.ResourceKind().ToString(), obj.ResourceMeta().Name, obj.ResourceMesh())
-	}
-	if _, err := store.NextResourceVersion(obj, expectedVersion); err != nil {
+	if _, err := store.CheckVersion(current, expectedVersion); err != nil {
 		return err
 	}
 	keys, err := dependentStore.getKeysByIndexes(conditions)

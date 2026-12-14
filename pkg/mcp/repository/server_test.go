@@ -46,14 +46,14 @@ func TestServerDraftPublishIsolation(t *testing.T) {
 	draft := &meshproto.MCPServerSnapshot{Description: "original"}
 	created, err := repo.Create("mesh-1", "server-1", draft)
 	require.NoError(t, err)
-	require.Equal(t, "1", created.ResourceVersion)
+	require.NotEmpty(t, created.ResourceVersion)
 	draft.Description = "changed after create"
 	stored, err := repo.Get("mesh-1", "server-1")
 	require.NoError(t, err)
 	require.Equal(t, "original", stored.Spec.Draft.Description)
 	require.Nil(t, stored.Spec.Published)
 
-	published, err := repo.Publish("mesh-1", "server-1", "1", func(snapshot *meshproto.MCPServerSnapshot) error {
+	published, err := repo.Publish("mesh-1", "server-1", created.ResourceVersion, func(snapshot *meshproto.MCPServerSnapshot) error {
 		snapshot.DisplayName = "compiled"
 		return nil
 	})
@@ -62,19 +62,19 @@ func TestServerDraftPublishIsolation(t *testing.T) {
 	require.Equal(t, "compiled", published.Spec.Published.Snapshot.DisplayName)
 	require.Empty(t, published.Spec.Draft.DisplayName)
 
-	updated, err := repo.UpdateDraft("mesh-1", "server-1", "2", &meshproto.MCPServerSnapshot{Description: "new draft"})
+	updated, err := repo.UpdateDraft("mesh-1", "server-1", published.ResourceVersion, &meshproto.MCPServerSnapshot{Description: "new draft"})
 	require.NoError(t, err)
-	require.Equal(t, "3", updated.ResourceVersion)
+	require.NotEqual(t, published.ResourceVersion, updated.ResourceVersion)
 	require.Equal(t, "original", updated.Spec.Published.Snapshot.Description)
-	_, err = repo.Publish("mesh-1", "server-1", "3", func(*meshproto.MCPServerSnapshot) error { return fmt.Errorf("invalid contract") })
+	_, err = repo.Publish("mesh-1", "server-1", updated.ResourceVersion, func(*meshproto.MCPServerSnapshot) error { return fmt.Errorf("invalid contract") })
 	require.EqualError(t, err, "invalid contract")
 	afterFailure, err := repo.Get("mesh-1", "server-1")
 	require.NoError(t, err)
-	require.Equal(t, "3", afterFailure.ResourceVersion)
+	require.Equal(t, updated.ResourceVersion, afterFailure.ResourceVersion)
 	require.Equal(t, int64(1), afterFailure.Spec.Published.Revision)
 	require.Equal(t, "original", afterFailure.Spec.Published.Snapshot.Description)
 
-	_, err = repo.Publish("mesh-1", "server-1", "2", func(*meshproto.MCPServerSnapshot) error { return nil })
+	_, err = repo.Publish("mesh-1", "server-1", published.ResourceVersion, func(*meshproto.MCPServerSnapshot) error { return nil })
 	require.True(t, errors.Is(err, store.ErrorResourceConflict("", "", "")))
 }
 
@@ -114,6 +114,44 @@ func TestMemoryServerDeleteCascadesCredentials(t *testing.T) {
 	require.Len(t, listed, 1)
 	_, _, err = credentials.Create("mesh-1", "first", "late", expiry)
 	require.Error(t, err)
+	checkRecreatedServer(t, "mesh-1", servers, servers, credentials)
+}
+
+// The replacement has the same key and published revision as the deleted
+// resource. An old client must not update it or cascade-delete its credentials.
+func checkRecreatedServer(t *testing.T, mesh string, writer, reader *Servers, credentials *Credentials) {
+	t.Helper()
+	const name = "recreated"
+	validate := func(*meshproto.MCPServerSnapshot) error { return nil }
+	publish := func(description string) *meshresource.MCPServerResource {
+		created, err := writer.Create(mesh, name, &meshproto.MCPServerSnapshot{Description: description})
+		require.NoError(t, err)
+		published, err := writer.Publish(mesh, name, created.ResourceVersion, validate)
+		require.NoError(t, err)
+		return published
+	}
+	original := publish("original")
+	require.NoError(t, reader.Delete(mesh, name, original.ResourceVersion))
+	replacement := publish("replacement")
+	t.Cleanup(func() { require.NoError(t, writer.Delete(mesh, name, replacement.ResourceVersion)) })
+	require.Equal(t, original.Spec.Published.Revision, replacement.Spec.Published.Revision)
+	require.NotEqual(t, original.ResourceVersion, replacement.ResourceVersion)
+	credential, _, err := credentials.Create(mesh, name, "new key", time.Time{})
+	require.NoError(t, err)
+	conflict := store.ErrorResourceConflict("", "", "")
+	_, err = reader.UpdateDraft(mesh, name, original.ResourceVersion, original.Spec.Draft)
+	require.ErrorIs(t, err, conflict)
+	_, err = reader.Publish(mesh, name, original.ResourceVersion, validate)
+	require.ErrorIs(t, err, conflict)
+	require.ErrorIs(t, reader.Delete(mesh, name, original.ResourceVersion), conflict)
+	current, err := reader.Get(mesh, name)
+	require.NoError(t, err)
+	require.Equal(t, replacement.ResourceVersion, current.ResourceVersion)
+	require.Equal(t, "replacement", current.Spec.Published.Snapshot.Description)
+	keys, err := credentials.List(mesh, name)
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	require.Equal(t, credential.Name, keys[0].Name)
 }
 
 func TestConcurrentPublishHasOneWinner(t *testing.T) {
@@ -124,7 +162,7 @@ func TestConcurrentPublishHasOneWinner(t *testing.T) {
 	}}, nil)
 	repo, err := NewServers(resources)
 	require.NoError(t, err)
-	_, err = repo.Create("mesh-1", "server-1", &meshproto.MCPServerSnapshot{Description: "ready"})
+	created, err := repo.Create("mesh-1", "server-1", &meshproto.MCPServerSnapshot{Description: "ready"})
 	require.NoError(t, err)
 
 	results := make(chan error, 2)
@@ -135,7 +173,7 @@ func TestConcurrentPublishHasOneWinner(t *testing.T) {
 		go func() {
 			started.Done()
 			<-start
-			_, err := repo.Publish("mesh-1", "server-1", "1", func(*meshproto.MCPServerSnapshot) error { return nil })
+			_, err := repo.Publish("mesh-1", "server-1", created.ResourceVersion, func(*meshproto.MCPServerSnapshot) error { return nil })
 			results <- err
 		}()
 	}

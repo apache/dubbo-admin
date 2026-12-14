@@ -35,7 +35,8 @@ func TestConditionalMutations(t *testing.T) {
 
 	resource := meshresource.NewMCPServerResourceWithAttributes("server-1", "mesh-1")
 	require.NoError(t, managed.Add(resource))
-	require.Equal(t, "1", resource.ResourceVersion)
+	require.NotEmpty(t, resource.UID)
+	require.NotEmpty(t, resource.ResourceVersion)
 	resource.Spec.Draft = &meshproto.MCPServerSnapshot{DisplayName: "Unstored change"}
 	stored, exists, err := managed.GetByKey(resource.ResourceKey())
 	require.NoError(t, err)
@@ -45,24 +46,31 @@ func TestConditionalMutations(t *testing.T) {
 
 	updated := resource.DeepCopyObject().(*meshresource.MCPServerResource)
 	updated.Spec.Draft = &meshproto.MCPServerSnapshot{DisplayName: "Orders"}
-	require.NoError(t, conditional.CompareAndSwap(updated, "1"))
-	require.Equal(t, "2", updated.ResourceVersion)
+	require.NoError(t, conditional.CompareAndSwap(updated, resource.ResourceVersion))
+	require.NotEqual(t, resource.ResourceVersion, updated.ResourceVersion)
+	require.Equal(t, resource.UID, updated.UID)
 
 	stale := resource.DeepCopyObject().(*meshresource.MCPServerResource)
-	err = conditional.CompareAndSwap(stale, "1")
+	err = conditional.CompareAndSwap(stale, resource.ResourceVersion)
 	require.True(t, errors.Is(err, store.ErrorResourceConflict("", "", "")))
 
 	item, exists, err := managed.GetByKey(updated.ResourceKey())
 	require.NoError(t, err)
 	require.True(t, exists)
 	require.Equal(t, "Orders", item.(*meshresource.MCPServerResource).Spec.Draft.DisplayName)
-	require.Equal(t, "2", item.(*meshresource.MCPServerResource).ResourceVersion)
+	require.Equal(t, updated.ResourceVersion, item.(*meshresource.MCPServerResource).ResourceVersion)
 	require.ErrorIs(t, managed.Add(meshresource.NewMCPServerResourceWithAttributes("server-1", "mesh-1")), store.ErrorResourceAlreadyExists("", "", ""))
 
-	require.NoError(t, conditional.CompareAndDelete(updated, "2"))
+	require.NoError(t, conditional.CompareAndDelete(updated, updated.ResourceVersion))
 	_, exists, err = managed.GetByKey(updated.ResourceKey())
 	require.NoError(t, err)
 	require.False(t, exists)
+
+	replacement := meshresource.NewMCPServerResourceWithAttributes(resource.Name, resource.Mesh)
+	require.NoError(t, managed.Add(replacement))
+	require.NotEqual(t, resource.UID, replacement.UID)
+	require.ErrorIs(t, conditional.CompareAndDelete(resource, resource.ResourceVersion), store.ErrorResourceConflict("", "", ""))
+	require.NoError(t, conditional.CompareAndDelete(replacement, replacement.ResourceVersion))
 }
 
 func TestVersionedResourcesRejectUnconditionalMutation(t *testing.T) {

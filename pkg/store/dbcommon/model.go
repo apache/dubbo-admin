@@ -19,7 +19,6 @@ package dbcommon
 
 import (
 	"encoding/json"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -27,6 +26,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/apache/dubbo-admin/pkg/core/resource/model"
+	"github.com/apache/dubbo-admin/pkg/core/store"
 )
 
 // ResourceModel is the database model for storing Dubbo resources
@@ -116,8 +116,8 @@ func (rm *ResourceModel) ToResourceWithVersion(version uint64) (model.Resource, 
 	if err := json.Unmarshal(rm.Data, resource); err != nil {
 		return nil, err
 	}
-	if versioned, ok := resource.(interface{ SetResourceVersion(string) }); ok && version > 0 {
-		versioned.SetResourceVersion(strconv.FormatUint(version, 10))
+	if versioned, ok := resource.(store.VersionedResource); ok && version > 0 {
+		store.SetVersion(versioned, resource.ResourceMeta().UID, version)
 	}
 	return resource, nil
 }
