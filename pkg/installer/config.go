@@ -35,7 +35,7 @@ import (
 
 const (
 	IstioVersion = "1.31.1"
-	Release      = "0.8.0-dev"
+	Release      = "0.8.0"
 	ManagedBy    = "dubbo-admin-installer"
 	Owner        = "platform.dubbo.apache.org/installation"
 	Component    = "platform.dubbo.apache.org/component"
