@@ -77,7 +77,6 @@ func (d *discoveryComponent) RequiredDependencies() []runtime.ComponentType {
 func newDiscoveryComponent() Component {
 	return &discoveryComponent{
 		informers:   make(map[string]Informers),
-		watched:     make(map[string][]*watchedInformer),
 		subscribers: make([]events.Subscriber, 0),
 	}
 }
@@ -219,6 +218,9 @@ func (d *discoveryComponent) initInformers(cfg *discovery.Config, storeRouter st
 	lwList, err := factory.NewListWatchers(cfg)
 	if err != nil {
 		return nil, err
+	}
+	if d.watched == nil {
+		d.watched = make(map[string][]*watchedInformer)
 	}
 	var informers = make([]controller.Informer, len(lwList))
 	for i, lw := range lwList {

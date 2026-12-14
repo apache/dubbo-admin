@@ -48,7 +48,7 @@ func (p *groupProbe) Subscribe(param *vo.SubscribeParam) error {
 func TestPlatformNacosGroups(t *testing.T) {
 	cfg := &discovery.Config{ID: "local-traditional", Properties: discovery.Properties{PlatformNacos: &discovery.PlatformNacos{Group: "ORDERS"}}}
 	probe := &groupProbe{}
-	lw := NewNacosServiceListerWatcher(cfg, probe)
+	lw := NewNacosServiceListerWatcher(cfg, probe, nil)
 	if _, err := lw.List(metav1.ListOptions{}); err != nil {
 		t.Fatal(err)
 	}

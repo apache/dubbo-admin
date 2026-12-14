@@ -61,6 +61,17 @@ func CreateMCPServer(ctx consolectx.Context) gin.HandlerFunc {
 			util.HandleArgumentError(c, err)
 			return
 		}
+		// Creation carries the mesh in the body. Authorize that exact registry
+		// before invoking the service, even when a query parameter is present.
+		cfg := ctx.Config()
+		user, ok := consoleauth.PrincipalFromContext(c)
+		values := c.QueryArray("mesh")
+		if !ok || len(values) > 1 || (len(values) == 1 && values[0] != req.Mesh) ||
+			cfg.FindDiscovery(req.Mesh) == nil ||
+			!traditionalAllowed(cfg.Platform, req.Mesh, user.Subject, c.Request.Method, c.FullPath()) {
+			c.AbortWithStatus(http.StatusForbidden)
+			return
+		}
 		server, err := service.CreateMCPServer(ctx, req)
 		if err != nil {
 			writeMCPResult(c, nil, err)

@@ -76,7 +76,7 @@ func TestSyncStateWaitsForNormalizationAndRecoversAfterReconciliation(t *testing
 	item.informer = controller.NewInformerWithOptions(list,
 		trackedEmitter{Emitter: emitterFunc(func(e events.Event) { _ = normalization.ProcessEvent(e) }), generation: &item.generation},
 		st, keyFunc, controller.Options{})
-	d.watched["mesh-1"] = []*watchedInformer{item}
+	d.watched = map[string][]*watchedInformer{"mesh-1": {item}}
 	require.False(t, d.SyncState("mesh-1").InitialSyncComplete)
 	stop := make(chan struct{})
 	defer close(stop)

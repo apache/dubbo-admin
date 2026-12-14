@@ -42,7 +42,6 @@ type ListerWatcher[T coremodel.Resource] struct {
 	rk                   coremodel.ResourceKind
 	conn                 zkwatcher.Connection
 	cfg                  *discoverycfg.Config
-	zkAddress            string
 	toUpsertResourceFunc ToUpsertResourceFunc
 	toDeleteResourceFunc ToDeleteResourceFunc
 	newResourceFunc      coremodel.NewResourceFunc
@@ -95,7 +94,6 @@ func NewListerWatcherWithAddress(
 		basePath:             basePath,
 		conn:                 conn,
 		cfg:                  cfg,
-		zkAddress:            zkAddress,
 		newResourceFunc:      newResourceFunc,
 		newResListFunc:       newResListFunc,
 	}, nil
@@ -176,17 +174,6 @@ func (lw *ListerWatcher[T]) reportWatchHealth(err error) {
 	if handler != nil {
 		handler(err)
 	}
-}
-
-func (lw *ListerWatcher[T]) zkAddr() string {
-	if lw.zkAddress != "" {
-		return lw.zkAddress
-	}
-	return lw.cfg.Address.Registry
-}
-
-func (lw *ListerWatcher[T]) mesh() string {
-	return lw.cfg.ID
 }
 
 func (lw *ListerWatcher[T]) toWatchEvent(event zkwatcher.ZookeeperEvent) *watch.Event {

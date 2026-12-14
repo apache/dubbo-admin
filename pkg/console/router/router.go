@@ -52,6 +52,7 @@ func InitRouter(r *gin.Engine, ctx consolectx.Context) error {
 		auth.GET("/userinfo", authHandler.UserInfo)
 	}
 
+	registerMCPRoutes(protected, ctx)
 	// Additional identity providers may authenticate subjects that have no
 	// access to the traditional registry. Keep that authority explicit.
 	protected.GET("/meshes", handler.ListMeshes(ctx))
@@ -203,27 +204,6 @@ func InitRouter(r *gin.Engine, ctx consolectx.Context) error {
 		scriptRule.DELETE("/:ruleName", handler.DeleteScriptRuleWithRuleName(ctx))
 	}
 
-	{
-		mcp := protected.Group("/mcp/servers")
-		mcp.GET("", handler.RequireMCPMesh(), handler.ListMCPServers(ctx))
-		mcp.POST("", handler.CreateMCPServer(ctx))
-		mcp.Use(handler.RequireMCPMesh())
-		mcp.GET("/:serverId", handler.GetMCPServer(ctx))
-		mcp.DELETE("/:serverId", handler.DeleteMCPServer(ctx))
-		mcp.PUT("/:serverId/draft", handler.ReplaceMCPDraft(ctx))
-		mcp.POST("/:serverId/validate", handler.ValidateMCPServer(ctx))
-		mcp.POST("/:serverId/publish", handler.PublishMCPServer(ctx))
-		mcp.GET("/:serverId/tools", handler.ListMCPTools(ctx))
-		mcp.POST("/:serverId/tools", handler.CreateMCPTool(ctx))
-		mcp.GET("/:serverId/tools/:toolId", handler.GetMCPTool(ctx))
-		mcp.PUT("/:serverId/tools/:toolId", handler.UpdateMCPTool(ctx))
-		mcp.DELETE("/:serverId/tools/:toolId", handler.DeleteMCPTool(ctx))
-		mcp.POST("/:serverId/tools/:toolId/validate", handler.ValidateMCPTool(ctx))
-		mcp.GET("/:serverId/credentials", handler.ListMCPCredentials(ctx))
-		mcp.POST("/:serverId/credentials", handler.CreateMCPCredential(ctx))
-		mcp.DELETE("/:serverId/credentials/:credentialId", handler.RevokeMCPCredential(ctx))
-	}
-
 	protected.GET("/prometheus", handler.GetPrometheus(ctx))
 	protected.GET("/trace/start-time", handler.GetTraceStartTime(ctx))
 	protected.GET("/trace/log-dashboard", handler.GetTraceLogDashboard(ctx))
@@ -231,4 +211,29 @@ func InitRouter(r *gin.Engine, ctx consolectx.Context) error {
 	protected.GET("/overview", handler.ClusterOverview(ctx))
 	protected.GET("/metadata", handler.AdminMetadata(ctx))
 	return nil
+}
+
+func registerMCPRoutes(protected *gin.RouterGroup, ctx consolectx.Context) {
+	cfg := ctx.Config()
+	if cfg.MCP == nil || !cfg.MCP.Enabled {
+		return
+	}
+	mcp := protected.Group("/mcp/servers")
+	mcp.POST("", handler.CreateMCPServer(ctx))
+	mcp.Use(handler.TraditionalAccess(cfg), handler.RequireMCPMesh())
+	mcp.GET("", handler.ListMCPServers(ctx))
+	mcp.GET("/:serverId", handler.GetMCPServer(ctx))
+	mcp.DELETE("/:serverId", handler.DeleteMCPServer(ctx))
+	mcp.PUT("/:serverId/draft", handler.ReplaceMCPDraft(ctx))
+	mcp.POST("/:serverId/validate", handler.ValidateMCPServer(ctx))
+	mcp.POST("/:serverId/publish", handler.PublishMCPServer(ctx))
+	mcp.GET("/:serverId/tools", handler.ListMCPTools(ctx))
+	mcp.POST("/:serverId/tools", handler.CreateMCPTool(ctx))
+	mcp.GET("/:serverId/tools/:toolId", handler.GetMCPTool(ctx))
+	mcp.PUT("/:serverId/tools/:toolId", handler.UpdateMCPTool(ctx))
+	mcp.DELETE("/:serverId/tools/:toolId", handler.DeleteMCPTool(ctx))
+	mcp.POST("/:serverId/tools/:toolId/validate", handler.ValidateMCPTool(ctx))
+	mcp.GET("/:serverId/credentials", handler.ListMCPCredentials(ctx))
+	mcp.POST("/:serverId/credentials", handler.CreateMCPCredential(ctx))
+	mcp.DELETE("/:serverId/credentials/:credentialId", handler.RevokeMCPCredential(ctx))
 }
