@@ -106,7 +106,8 @@ const words: I18nType = {
     served: 'Executions / errors / avg',
     logical: 'Logical calls / errors / avg',
     share: 'Call share',
-    metadataReads: 'Metadata for current membership (revision confirmations / center reads / provider reads)',
+    metadataReads:
+      'Metadata for current membership (revision confirmations / center reads / provider reads)',
     metadataRevision: 'Metadata revision',
     activeCallers: 'Callers on this revision',
     noTraffic: 'No attributable calls',
