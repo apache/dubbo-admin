@@ -15,6 +15,27 @@ Istio, Nacos, ZooKeeper or observability images. The standalone chart is
 extracted from a reviewed bundle. Users can install the downloaded chart
 directly with Helm. No separate chart repository is required.
 
+## What happens on a tag push
+
+Pushing a version tag such as `v0.8.0` to `apache/dubbo-admin` runs the
+build, candidate assembly and draft upload in the same workflow. The draft
+job checks the tag commit and the candidate manifest. It creates a draft
+from the tagged `RELEASE_NOTES.md` or keeps the notes already on the draft.
+It attaches the two Linux bundles, the standalone chart and
+`checksums.sha512`. The source ZIP and image archives stay in the candidate
+artifact. The upload uses the built-in GitHub token and requires no Docker
+credentials or vote result.
+
+If the upload is interrupted, rerun the **draft** job. It compares GitHub's
+SHA-256 digests with the local files and uploads only missing assets.
+It stops on a mismatch, a different target commit or a public release.
+To check a downloaded candidate against its draft without uploading:
+
+```sh
+export MANIFEST_SHA512='<SHA-512 of SHA512SUMS from the candidate job>'
+bash release/platform/github-assets.sh verify "$TAG" "$COMMIT" "$CANDIDATE_DIR"
+```
+
 ## Prepare
 
 1. Align `Release` in `pkg/installer/config.go` with `version` and `appVersion`
@@ -49,8 +70,7 @@ Local rehearsals default to `dubbo-local/rehearsal`. Only the separate
 `publish.sh` step pushes images. It creates the two architecture tags before
 the version tag. If a push fails partway through, compare the existing tags
 with the voted images before completing the missing uploads. The script stops
-on existing final version tags. Review an existing GitHub prerelease and
-change its status manually after checking all assets. To fetch a released
+on existing final version tags. To fetch a released
 bundle on Linux, run `DUBBO_VERSION=vX.Y.Z sh release/downloadDubboCandidate.sh`.
 
 ## Vote and promote
@@ -70,5 +90,7 @@ workflow manually **on the same tag** within the artifact retention period
 `manifest_sha512` and `vote_url` (the result thread on lists.apache.org).
 The approver must read the result and match the tag, commit and digest.
 The workflow checks the URL format and the candidate bytes. It cannot
-determine the vote outcome. If the artifact expires, prepare a new candidate
+determine the vote outcome. After approval, it verifies the draft against
+the voted artifacts, pushes the three multi-platform images and publishes
+the draft without rebuilding or re-uploading the bundles. If the artifact expires, prepare a new candidate
 and repeat review. Never substitute a fresh build for voted artifacts.

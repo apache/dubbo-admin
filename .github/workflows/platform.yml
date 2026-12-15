@@ -61,6 +61,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Test draft release assets without GitHub credentials
+        run: bash release/platform/test-github-assets.sh
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -93,7 +95,7 @@ jobs:
           export NODE_PATH="$PWD/bin/platform/browser/node_modules"
           node "$NODE_PATH/playwright-core/cli.js" install --with-deps chromium
           DUBBO_BROWSER_TEST=1 release/platform/package.sh
-          (cd bin/platform && sha256sum -c *.sha256)
+          (cd bin/platform && sha256sum -c -- *.sha256)
       - name: Test the bundled Nacos version without external ports
         run: |
           docker pull nacos/nacos-server:v2.5.2
@@ -147,4 +149,4 @@ jobs:
           DUBBO_TEST_REPORT=zookeeper release/platform/test-sdk.sh
           DUBBO_TEST_REPORT=nacos DUBBO_TEST_NACOS_AUTH=1 release/platform/test-sdk.sh
           DUBBO_TEST_REPORT=nacos DUBBO_TEST_KUBERNETES_SOURCE=1 release/platform/test-sdk.sh
-          (cd bin/platform && sha256sum -c *.sha256)
+          (cd bin/platform && sha256sum -c -- *.sha256)

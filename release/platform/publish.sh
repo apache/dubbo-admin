@@ -24,9 +24,6 @@ version=$(awk '$1 == "Release" && $2 == "=" {gsub(/"/,"",$3); print $3}' pkg/ins
 [[ $GITHUB_REF == "refs/tags/v$version" && $version != *-dev* && $version != *SNAPSHOT* ]]
 components=(dubbo-admin dubbo-controller dubbo-xds-probe)
 cd bin/release
-assets=(dubbo-platform-*.tar.gz "dubbo-admin-$version.tgz")
-[[ ${#assets[@]} == 3 ]]
-shasum -a 512 "${assets[@]}" > checksums.sha512
 for arch in amd64 arm64; do
   docker load -i "images-$arch.tar.gz"
   for part in "${components[@]}"; do
@@ -50,10 +47,3 @@ for part in "${components[@]}"; do
   docker buildx imagetools create -t "$ref" "$ref-amd64" "$ref-arm64"
   docker buildx imagetools inspect "$ref" | tee -a "$GITHUB_STEP_SUMMARY"
 done
-if gh release view "v$version" >/dev/null 2>&1; then
-  gh release upload "v$version" "${assets[@]}" checksums.sha512
-else
-  flags=(--verify-tag --generate-notes)
-  if [[ $version == *-* ]]; then flags+=(--prerelease); fi
-  gh release create "v$version" "${flags[@]}" "${assets[@]}" checksums.sha512
-fi
