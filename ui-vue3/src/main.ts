@@ -32,10 +32,47 @@ import { updateAuthState } from '@/utils/AuthUtil'
 import { createPinia } from 'pinia'
 import { loadAuthConfiguration, syncAuthenticatedPrincipal } from '@/auth/session'
 
+const MOCK_RELOAD_FLAG = '__msw_mock_reload__'
+
+/**
+ * `worker.start()` resolves once the Service Worker is registered and
+ * activated, which does not mean it already controls this client. Until the
+ * takeover happens every request bypasses MSW and reaches the real backend
+ * through the Vite dev proxy, so the first request fired by the router guard
+ * fails whenever no backend is listening.
+ *
+ * Returns whether bootstrap may continue. On a cold load the worker cannot
+ * claim the page before the initial requests are dispatched, so the page is
+ * reloaded once; the sessionStorage flag keeps that from looping.
+ */
+async function waitForMockWorkerControl(): Promise<boolean> {
+  if (navigator.serviceWorker.controller) {
+    sessionStorage.removeItem(MOCK_RELOAD_FLAG)
+    return true
+  }
+
+  if (!sessionStorage.getItem(MOCK_RELOAD_FLAG)) {
+    sessionStorage.setItem(MOCK_RELOAD_FLAG, '1')
+    location.reload()
+    return false
+  }
+
+  await new Promise<void>((resolve) => {
+    navigator.serviceWorker.addEventListener('controllerchange', () => resolve(), {
+      once: true
+    })
+    window.setTimeout(resolve, 3000)
+  })
+  sessionStorage.removeItem(MOCK_RELOAD_FLAG)
+  return true
+}
+
 async function bootstrap() {
   if (import.meta.env.VITE_MOCK_ENABLED === 'true') {
     const { worker, workerStartOptions } = await import('./mocks/browser')
     await worker.start(workerStartOptions)
+    if (!(await waitForMockWorkerControl())) return
+
     updateAuthState(true, 'admin')
     console.info('[Mock Mode] MSW enabled, auto-logged in as admin')
   }
