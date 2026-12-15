@@ -109,6 +109,15 @@ func executeModelCall(
 		CallID:        callID,
 		StartedAt:     startedAt,
 	}
+	if messages, ok := input.([]*ai.Message); ok && s.hookManager.HasHooks() {
+		// The compiler puts the rendered system template before the selected context.
+		if s.Compilation != nil && len(messages) > 0 && messages[0].Role == ai.RoleSystem {
+			messages = messages[1:]
+		}
+		startState = startState.WithContextSize(func() hooks.ContextSize {
+			return measureContextSize(messages)
+		})
+	}
 	startState = withHookInput(s.hookManager, hooks.EventModelCallStart, "", startState, func() any {
 		return genAIInputMessages(input)
 	})
