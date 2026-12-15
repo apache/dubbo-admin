@@ -1,3 +1,18 @@
+// Licensed to the Apache Software Foundation (ASF) under one or more
+// contributor license agreements.  See the NOTICE file distributed with
+// this work for additional information regarding copyright ownership.
+// The ASF licenses this file to You under the Apache License, Version 2.0
+// (the "License"); you may not use this file except in compliance with
+// the License.  You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package engine
 
 import (
@@ -43,6 +58,8 @@ const (
 	clientInternalError     = "Internal server error"
 	clientAgentError        = "Agent interaction failed"
 	clientFinishStreamError = "Failed to finish stream"
+	chatRequestMaxBytes     = 8 << 20
+	clientMessageTooLarge   = "Message exceeds the 8 MiB request limit"
 )
 
 // NewAgentHandler creates an AI Agent handler
@@ -78,9 +95,14 @@ func (h *AgentHandler) StreamChat(c *gin.Context) {
 	)
 
 	// Parse request
-	if err = c.ShouldBindJSON(&req); err != nil {
+	if err = strictJSONWithLimit(c, &req, chatRequestMaxBytes); err != nil || req.Message == "" || req.SessionID == "" {
 		if errors.Is(err, conversationstore.ErrMemoryInvalid) {
 			memoryError(c, err)
+			return
+		}
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			c.JSON(http.StatusRequestEntityTooLarge, NewAPIErrorResponse("MESSAGE_TOO_LARGE", clientMessageTooLarge))
 			return
 		}
 		rt.GetLogger().Warn("Invalid stream request", "error_type", fmt.Sprintf("%T", err))

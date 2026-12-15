@@ -258,7 +258,7 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 		answer = fallbackAnswer
 	}
 	s.FinalAnswer = answer
-	if err := ra.finish(ctx, chans, history, s.Session, turnID, answer); err != nil {
+	if err := ra.finish(ctx, chans, history, s, turnID, answer); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -316,7 +316,7 @@ func (ra *ReActAgent) execTools(ctx context.Context, history *memory.HistoryMemo
 // finish records the answer into history and streams it to the user, closing the
 // content block exactly once.
 
-func (ra *ReActAgent) finish(ctx context.Context, chans *agent.Channels, history *memory.HistoryMemory, sessionID string, turnID uint64, answer string) error {
+func (ra *ReActAgent) finish(ctx context.Context, chans *agent.Channels, history *memory.HistoryMemory, s *interactionTrace, turnID uint64, answer string) error {
 	if answer != "" {
 		message := ai.NewMessage(ai.RoleModel, nil, ai.NewTextPart(answer))
 		if ra.messageStore != nil {
@@ -326,11 +326,15 @@ func (ra *ReActAgent) finish(ctx context.Context, chans *agent.Channels, history
 			}
 			persistCtx, cancel := persistenceContext(ctx)
 			defer cancel()
-			if err := ra.messageStore.AddHistoryToTurn(persistCtx, access, sessionID, turnID, message); err != nil {
-				return fmt.Errorf("failed to persist final answer: %w", err)
+			if err := ra.messageStore.AddHistoryToTurn(persistCtx, access, s.Session, turnID, message); err != nil {
+				s.FinalAnswerPersistenceFailed = true
+				s.Degraded = true
+				s.FallbackReason = schema.DegradationReasonPersistenceUnavailable
+				runtime.GetLogger().Error("Failed to persist final answer",
+					"session_id", s.Session, "turn_id", turnID, "error_type", hooks.ErrorType(err))
 			}
 		} else {
-			history.AddHistory(sessionID, message)
+			history.AddHistory(s.Session, message)
 		}
 	}
 	if chans == nil {

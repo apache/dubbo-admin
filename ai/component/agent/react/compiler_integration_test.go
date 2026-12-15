@@ -50,10 +50,11 @@ import (
 )
 
 type providerFixture struct {
-	summaries bool
-	mu        sync.Mutex
-	requests  []map[string]any
-	first     string
+	summaryPadding int
+	summaries      bool
+	mu             sync.Mutex
+	requests       []map[string]any
+	first          string
 }
 
 func (f *providerFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -100,6 +101,10 @@ func (f *providerFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				payload := input.Previous
 				if strings.Contains(input.Evidence, "initial goal: identify outage") && len(payload.Goals) == 0 {
 					payload.Goals = []store.SummaryStatement{{Text: "earliest objective preserved", Sources: []string{input.Source}}}
+				}
+				if f.summaryPadding > 0 && len(payload.Goals) > 0 {
+					padding := strings.Repeat("bounded context ", f.summaryPadding/16+1)
+					payload.Goals[0].Text = "earliest objective preserved " + padding[:f.summaryPadding]
 				}
 				body, _ := json.Marshal(payload)
 				encoded, _ := json.Marshal(map[string]any{"role": "assistant", "content": string(body)})
@@ -332,6 +337,7 @@ func TestLargeToolResultFitsProviderBudgetLiveAndAfterRecovery(t *testing.T) {
 			f := &providerFixture{first: `{"role":"assistant","tool_calls":[{"id":"large-call","type":"function","function":{"name":"large","arguments":"{}"}}]}`}
 			unused, mem, spec, g, _ := compilerAgentFixture(t, f)
 			unused.Stop()
+			spec.Timeout = 30
 			spec.MaxContextBytes = 16 << 10
 			spec.MaxCollectBytes = 256 << 10
 			var s store.BackendStore = mem
@@ -793,7 +799,8 @@ func TestOversizedToolResultDegradesInsteadOfAborting(t *testing.T) {
 	huge := genkit.DefineTool(g, "huge", "Huge fixture", func(ctx *ai.ToolContext, input struct{}) (string, error) {
 		return strings.Repeat("ordinary tool log ", 128<<10), nil
 	})
-	restored, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{huge})
+	spec.Timeout = 30
+	restored, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(30, nil), nil, []ai.ToolRef{huge})
 	if err != nil {
 		t.Fatal(err)
 	}

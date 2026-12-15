@@ -59,6 +59,7 @@ func NewServerComponent(spec ServerSpec) (runtime.Component, error) {
 	spec.Auth.applyDefaults()
 	spec.Authentication.applyDefaults()
 	return &ServerComponent{
+		memoryProjects: spec.MemoryProjects,
 		port:           spec.Port,
 		host:           normalizeHost(spec.Host),
 		debug:          spec.Debug,
@@ -68,7 +69,6 @@ func NewServerComponent(spec ServerSpec) (runtime.Component, error) {
 		auth:           spec.Auth,
 		authentication: spec.Authentication,
 		features:       spec.Features,
-		memoryProjects: spec.MemoryProjects,
 	}, nil
 }
 

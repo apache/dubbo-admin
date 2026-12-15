@@ -1,17 +1,24 @@
-/* Licensed to the Apache Software Foundation (ASF) under one or more
- * contributor license agreements. See the NOTICE file distributed with this
- * work for additional information regarding copyright ownership.
- * The ASF licenses this file under the Apache License, Version 2.0
- * (the "License"); you may not use this file except in compliance with it.
- * You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
- * Unless required by law or agreed in writing, software is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.
- */
+// Licensed to the Apache Software Foundation (ASF) under one or more
+// contributor license agreements.  See the NOTICE file distributed with
+// this work for additional information regarding copyright ownership.
+// The ASF licenses this file to You under the Apache License, Version 2.0
+// (the "License"); you may not use this file except in compliance with
+// the License.  You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package engine
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -23,6 +30,7 @@ import (
 	"dubbo-admin-ai/store"
 	memorystore "dubbo-admin-ai/store/memory"
 	"dubbo-admin-ai/testutils"
+	"github.com/gin-gonic/gin"
 )
 
 func TestMemoryAPIAndChatMatching(t *testing.T) {
@@ -192,5 +200,60 @@ func TestMatchHashCompatibility(t *testing.T) {
 	}
 	if legacy == hashChatRequest(ChatRequest{SessionID: "session", Message: "hello", MatchContext: a}) {
 		t.Fatal("matching not hashed")
+	}
+}
+
+func TestMemoryStrictJSONKeepsIndependentLimit(t *testing.T) {
+	body := strings.NewReader(`{"value":"` + strings.Repeat("a", 32<<10) + `"}`)
+	request := httptest.NewRequest(http.MethodPost, "/memories", body)
+	response := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(response)
+	c.Request = request
+	var value store.MemoryWrite
+	err := strictJSON(c, &value)
+	var maxBytesErr *http.MaxBytesError
+	if !errors.As(err, &maxBytesErr) {
+		t.Fatalf("strictJSON() error = %v, want MaxBytesError", err)
+	}
+}
+
+func TestMemoryOptionsApplyCatalogOwnership(t *testing.T) {
+	a := testutils.TestAccess()
+	catalog := ProjectCatalog{
+		{ID: "b", TenantID: a.Subject.TenantID, OwnerIDs: []string{a.Subject.UserID}},
+		{ID: "a", TenantID: a.Subject.TenantID, OwnerIDs: []string{a.Subject.UserID}},
+		{ID: "a", TenantID: a.Subject.TenantID, OwnerIDs: []string{a.Subject.UserID}},
+		{ID: "other-user", TenantID: a.Subject.TenantID, OwnerIDs: []string{"someone-else"}},
+		{ID: "other-tenant", TenantID: "another-tenant", OwnerIDs: []string{a.Subject.UserID}},
+	}
+	backend := memorystore.NewMemoryStore()
+	auth, err := security.NewStaticAuthenticator(a.Subject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router, err := NewRouter(&captureAgent{}, backend, backend, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = router.Close() })
+	router.SetMatchContextValidator(catalog)
+	w := httptest.NewRecorder()
+	router.GetEngine().ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/ai/memory-options", nil))
+	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	var result struct {
+		Data MemoryOptions `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Data.Projects) != 2 || result.Data.Projects[0].ID != "a" || result.Data.Projects[1].ID != "b" || len(result.Data.TaskTypes) != 3 {
+		t.Fatal("unfiltered or unstable options", w.Body.String())
+	}
+	for _, field := range []string{"tenant_id", "owner_ids", "other-user", "other-tenant"} {
+		if strings.Contains(w.Body.String(), field) {
+			t.Fatal("private catalog metadata exposed", field)
+		}
 	}
 }
