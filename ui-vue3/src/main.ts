@@ -53,15 +53,26 @@ async function waitForMockWorkerControl(): Promise<boolean> {
 
   if (!sessionStorage.getItem(MOCK_RELOAD_FLAG)) {
     sessionStorage.setItem(MOCK_RELOAD_FLAG, '1')
+    console.warn('[Mock Mode] MSW worker not controlling the page; reloading once')
     location.reload()
     return false
   }
 
   await new Promise<void>((resolve) => {
-    navigator.serviceWorker.addEventListener('controllerchange', () => resolve(), {
-      once: true
-    })
-    window.setTimeout(resolve, 3000)
+    const timer = window.setTimeout(() => {
+      console.warn(
+        '[Mock Mode] MSW worker did not take control within 3000ms; continuing bootstrap'
+      )
+      resolve()
+    }, 3000)
+    navigator.serviceWorker.addEventListener(
+      'controllerchange',
+      () => {
+        window.clearTimeout(timer)
+        resolve()
+      },
+      { once: true }
+    )
   })
   sessionStorage.removeItem(MOCK_RELOAD_FLAG)
   return true
