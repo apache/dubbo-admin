@@ -36,14 +36,12 @@ const MOCK_RELOAD_FLAG = '__msw_mock_reload__'
 
 /**
  * `worker.start()` resolves once the Service Worker is registered and
- * activated, which does not mean it already controls this client. Until the
- * takeover happens every request bypasses MSW and reaches the real backend
- * through the Vite dev proxy, so the first request fired by the router guard
- * fails whenever no backend is listening.
- *
- * Returns whether bootstrap may continue. On a cold load the worker cannot
- * claim the page before the initial requests are dispatched, so the page is
- * reloaded once; the sessionStorage flag keeps that from looping.
+ * activated, but `clients.claim()` only controls pages whose URL is inside the
+ * worker scope. A document initially loaded at `/admin` while the worker scope
+ * is `/admin/` is not claimed, even if the router later rewrites the address
+ * to `/admin/`. The dev server redirects `/admin` to `/admin/`; keep a one-shot
+ * reload fallback for any remaining first-load case where this client is still
+ * uncontrolled.
  */
 async function waitForMockWorkerControl(): Promise<boolean> {
   if (navigator.serviceWorker.controller) {

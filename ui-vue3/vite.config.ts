@@ -42,6 +42,24 @@ export default defineConfig({
         },
     },
     plugins: [
+        {
+            name: 'redirect-admin-base',
+            configureServer(server) {
+                server.middlewares.use((req, res, next) => {
+                    const url = req.url ?? ''
+                    const queryIndex = url.indexOf('?')
+                    const pathname = queryIndex === -1 ? url : url.slice(0, queryIndex)
+                    if (pathname !== '/admin') {
+                        next()
+                        return
+                    }
+                    const query = queryIndex === -1 ? '' : url.slice(queryIndex)
+                    res.statusCode = 302
+                    res.setHeader('Location', `/admin/${query}`)
+                    res.end()
+                })
+            }
+        },
         vue(),
         vueJsx(),
     ],
