@@ -19,7 +19,7 @@ export interface Session {
   session_id: string
   created_at: string
   updated_at: string
-  message_count: number
+  message_count?: number
   status: string
 }
 
@@ -72,6 +72,7 @@ export interface AIChatLabels {
   newChat: string
   history: string
   clearHistory: string
+  clearHistoryConfirm: string
   placeholder: string
   thinking: string
   errorTitle: string
@@ -110,7 +111,8 @@ export const DEFAULT_AI_CHAT_LABELS: AIChatLabels = {
   totalTokens: 'Total tokens',
   newChat: 'New chat',
   history: 'History',
-  clearHistory: 'Clear history',
+  clearHistory: 'Clear current chat',
+  clearHistoryConfirm: 'Delete this conversation and its messages? This cannot be undone.',
   placeholder: 'Ask a question. Press Shift + Enter for a new line.',
   thinking: 'Thinking...',
   errorTitle: 'Something went wrong',
@@ -136,7 +138,7 @@ export const DEFAULT_AI_CHAT_LABELS: AIChatLabels = {
   persistenceDegraded:
     'The answer was generated, but a storage error occurred. Check the conversation history before continuing.',
   processingError: 'Sorry, an error occurred while processing the message.',
-  historyCleared: 'History cleared',
+  historyCleared: 'Current conversation cleared',
   newChatCreated: 'New chat created',
   loadSessionFailed: 'Failed to load the session'
 }

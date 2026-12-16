@@ -89,6 +89,9 @@ const words: I18nType = {
     }
   },
   aiChat: {
+    clearHistory: '清空当前对话',
+    clearHistoryConfirm: '将删除当前会话及其中的消息，且无法恢复。其他会话不受影响。',
+    historyCleared: '已清空当前对话',
     errors: {
       SESSION_BUSY: '当前会话正在处理其他请求，请等待完成。',
       INTERACTION_IN_PROGRESS: '原请求仍在处理中，请稍后重试。',

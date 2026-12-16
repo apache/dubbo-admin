@@ -99,6 +99,9 @@ const words: I18nType = {
     }
   },
   aiChat: {
+    clearHistory: 'Clear current chat',
+    clearHistoryConfirm: 'Delete this conversation and its messages? This cannot be undone.',
+    historyCleared: 'Current conversation cleared',
     errors: {
       SESSION_BUSY: 'This session is already processing another request. Please wait.',
       INTERACTION_IN_PROGRESS:

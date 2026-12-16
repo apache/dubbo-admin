@@ -33,7 +33,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { aiService } from '@/api/service/ai'
 import { type AIChatRequestContext, type MatchContext } from '@/api/service/aiMemory'
@@ -62,7 +62,7 @@ const formatError = (error: unknown) => {
 }
 const matchContext = ref<MatchContext>({})
 
-const labels: Partial<AIChatLabels> = {
+const labels = computed<Partial<AIChatLabels>>(() => ({
   title: 'Dubbo Admin AI',
   welcomeMessage:
     '我是Dubbo Admin的AI小助手，你可以问我任何关于kubernetes的问题，我尽量给你提供最准确的答案。',
@@ -72,7 +72,8 @@ const labels: Partial<AIChatLabels> = {
   totalTokens: '总 Tokens',
   newChat: '新对话',
   history: '对话历史',
-  clearHistory: '清空历史',
+  clearHistory: t('aiChat.clearHistory'),
+  clearHistoryConfirm: t('aiChat.clearHistoryConfirm'),
   placeholder: '输入你的问题，Shift + Enter 换行',
   thinking: '正在思考...',
   errorTitle: '出现错误',
@@ -97,10 +98,10 @@ const labels: Partial<AIChatLabels> = {
   serverError: '服务器响应错误，请稍后重试',
   persistenceDegraded: '回答已生成，但保存过程中发生异常。请核对历史记录后继续。',
   processingError: '抱歉，处理消息时发生错误，请稍后再试。',
-  historyCleared: '历史记录已清空',
+  historyCleared: t('aiChat.historyCleared'),
   newChatCreated: '已创建新对话',
   loadSessionFailed: '加载会话失败'
-}
+}))
 
 const suggestions: ChatSuggestion[] = [
   {
