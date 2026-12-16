@@ -49,7 +49,8 @@ permissions:
 
 jobs:
   console:
-    runs-on: ubuntu-latest
+    # Playwright 1.56.1 ships Chromium dependencies for Ubuntu 24.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       CYPRESS_INSTALL_BINARY: '0'
@@ -65,9 +66,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.19.5
+          checksum-policy: required
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -93,7 +95,7 @@ jobs:
           export NODE_PATH="$PWD/bin/platform/browser/node_modules"
           node "$NODE_PATH/playwright-core/cli.js" install --with-deps chromium
           DUBBO_BROWSER_TEST=1 release/platform/package.sh
-          (cd bin/platform && sha256sum -c *.sha256)
+          (cd bin/platform && sha256sum -c -- *.sha256)
       - name: Test the bundled Nacos version without external ports
         run: |
           docker pull nacos/nacos-server:v2.5.2
@@ -147,4 +149,4 @@ jobs:
           DUBBO_TEST_REPORT=zookeeper release/platform/test-sdk.sh
           DUBBO_TEST_REPORT=nacos DUBBO_TEST_NACOS_AUTH=1 release/platform/test-sdk.sh
           DUBBO_TEST_REPORT=nacos DUBBO_TEST_KUBERNETES_SOURCE=1 release/platform/test-sdk.sh
-          (cd bin/platform && sha256sum -c *.sha256)
+          (cd bin/platform && sha256sum -c -- *.sha256)
