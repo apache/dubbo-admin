@@ -24,6 +24,7 @@ import (
 	"time"
 
 	gormstore "dubbo-admin-ai/store/gorm"
+	storetest "dubbo-admin-ai/store/test"
 )
 
 // Use dedicated test databases. An empty database exercises concurrent DDL
@@ -72,6 +73,9 @@ func TestGormStore_ConcurrentMigration(t *testing.T) {
 						t.Errorf("round %d: %v", round, err)
 					}
 				}
+			}
+			if !t.Failed() {
+				storetest.RunInteractionReplayContract(t, replicas[0], replicas[1])
 			}
 		})
 	}

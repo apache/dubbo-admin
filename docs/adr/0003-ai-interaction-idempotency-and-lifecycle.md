@@ -57,3 +57,32 @@ Quota limits remain finite. External configuration requires positive values
 (`max_turns` controls Turns per Session); omitted values receive defaults.
 Explicit zero is invalid configuration, not an unlimited setting. Direct Go
 Store construction uses non-positive policy fields as default-value sentinels.
+
+## GORM upgrade notes
+
+PostgreSQL replicas serialize schema changes and repairs with a transaction
+advisory lock per schema. MySQL replicas use a named lock on one connection
+per database, with a 60-second acquisition timeout. Allow time for MySQL to
+alter the interaction table and indexes. Avoid restarting older migrators
+during rollout. They do not participate in these locks and may try to restore
+the old column types.
+
+Idempotency keys are case-sensitive. MySQL stores their bytes in
+`VARBINARY(512)` to preserve existing keys of up to 128 utf8mb4 characters.
+The HTTP limit remains 128 printable ASCII characters. MySQL stores ordinary
+answers in `LONGTEXT`. Answers containing NUL use `result_payload` for
+lossless replay across databases. Older readers cannot replay that field.
+Previously truncated answers cannot be reconstructed by this migration.
+
+A GORM Turn without an Interaction holds the Session for
+`interaction_lease_seconds` (default 1800) from creation or the latest
+persisted message, whichever is later. Startup, `BeginTurn` and
+`PrepareInteraction` recheck activity under the Session lock. They reclaim
+idle Turns and release their message reservations in the same transaction.
+
+When a user ledger is unreadable, retention keeps the Session and its data.
+Inspect `ai_sessions.cleanup_attempts` and `cleanup_retry_at` to find affected
+Sessions. After ledger repair, the next eligible sweep retries deletion.
+A usage backfill keeps the ledger's prior reservation or charges the raw
+payload size when no reservation exists. Database failures still abort
+the affected operation.
