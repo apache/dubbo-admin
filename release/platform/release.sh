@@ -30,7 +30,7 @@ if [[ ${GITHUB_REF_TYPE:-} == tag ]]; then
   [[ $GITHUB_REF_NAME == "v$version" && $version != *-dev* && $version != *SNAPSHOT* ]] || exit 1
 fi
 
-components=(dubbo-admin dubbo-controller dubbo-xds-probe)
+source release/platform/images.sh
 out=bin/release
 case ${1:-build} in
   build)
@@ -53,13 +53,11 @@ case ${1:-build} in
       if grep -q '<revision>.*SNAPSHOT' "$DUBBO_SDK_DIR/pom.xml"; then exit 1; fi
     fi
     release/platform/package.sh
-    images=()
-    for part in "${components[@]}"; do
-      ref="$IMAGE_PREFIX/$part:$version"
+    dubbo_image_refs "$IMAGE_PREFIX" "$version"
+    for ref in "${dubbo_images[@]}"; do
       [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$ref") == "linux/$arch" ]]
-      images+=("$ref")
     done
-    docker image save "${images[@]}" | gzip -1 > "$OUTPUT_DIR/images-$arch.tar.gz"
+    docker image save "${dubbo_images[@]}" | gzip -1 > "$OUTPUT_DIR/images-$arch.tar.gz"
     (cd "$OUTPUT_DIR" && shasum -a 256 -c ./*.sha256)
     ;;
   assemble)

@@ -84,7 +84,7 @@ jobs:
         with:
           version: v3.19.5
           checksum-policy: required
-      - name: Build the UI, CLI, chart and three Linux images
+      - name: Build the UI, CLI, chart and four Linux images
         env:
           TARGETARCH: ${{ matrix.arch }}
           IMAGE_PREFIX: apache

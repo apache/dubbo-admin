@@ -1,6 +1,6 @@
 # Dubbo on Kubernetes
 
-This distribution is for a dedicated application namespace. It includes an installer, the embedded Admin UI, a controller that also runs as a Pod agent, and a Java Triple probe. Use the matching Dubbo Java SDK with `dubbo-xds` and the native Netty transport for your Linux architecture. The installer renders the bundled, checksum-pinned Istio 1.31.1 charts in memory. The CLI requires no Helm client or Istio source.
+This distribution is for a dedicated application namespace. It includes an installer, the embedded Admin UI, a Kubernetes controller, a standalone workload agent, and a Java Triple probe. Use the matching Dubbo Java SDK with `dubbo-xds` and the native Netty transport for your Linux architecture. The installer renders the bundled, checksum-pinned Istio 1.31.1 charts in memory. The CLI requires no Helm client or Istio source.
 
 ## Build a distribution
 
@@ -17,9 +17,30 @@ By default the CLI targets the build host. To build and smoke-test a Linux CLI f
 
 Obtain this archive from the official Istio release even when running the CLI on Linux. Only architecture-independent charts are read. The builder verifies the archive by executing the CLI's dry run. Extract `bin/platform/dubbo-platform-*.tar.gz`, verify `shasum -a 256 -c SHA256SUMS` inside and keep the chart archive next to `dubbo-admin`. To sign the checksum list set `SIGNING_KEY` to a GPG key fingerprint in the release environment. Check the trusted signing key and run `gpg --verify SHA256SUMS.asc SHA256SUMS` before using a signed package.
 
-The CLI embeds the selected image prefix. Publish the three Dubbo images from `IMAGES` to the corresponding repository or preload them on every node. For an isolated environment, preload the pinned Istio pilot and proxyv2 images and all five optional images (Nacos, ZooKeeper, Prometheus, Grafana and Jaeger) into the build engine, set `OFFLINE=1` and import the resulting `images.tar` into the runtime on each node. The offline package targets one Linux CPU architecture. No registry credentials are embedded. For private pulls, pre-create all three namespaces and the named image pull Secret in each. Set `existingNamespaces=true`, `istio.existingNamespace=true` and `images.pullSecret`. For an internal Istio mirror set `istio.hub`. Use `images.nacos`, `images.zookeeper`, `images.prometheus`, `images.grafana` and `images.jaeger` for mirrors.
+### Platform images
 
-A full build also records the SDK jar checksum and source revisions in `VERSIONS`. The suffix `-dirty` identifies an uncommitted working tree. `IMAGE-IDS` records local image content IDs for the three built images and, for an offline bundle, the dependencies. Use registry digests from the actual push when mirroring images. Set `ADMIN_CA_BUNDLE` to a PEM bundle of public roots at build time if the console needs a private identity provider.
+| Image for 0.8.0 | Role |
+| --- | --- |
+| `apache/dubbo-admin:0.8.0` | Admin service and web console |
+| `apache/dubbo-control-plane:0.8.0` | `dubbo-controller` Deployment and admission webhook |
+| `apache/dubbo-agent:0.8.0` | Sidecar injected into managed workloads |
+| `apache/dubbo-demo:xds-probe-0.8.0` | Java workloads for verification and the example application |
+
+Mirror all four images under the same prefix. Helm uses `images.repository` for the
+platform images and `images.tag` for their version. The CLI also accepts explicit
+`images.controller`, `images.agent` and `images.probe` references. The controller
+and agent can use different repositories. Keep their versions aligned.
+
+When upgrading from a shared controller image, update the control plane first.
+Roll out each managed Deployment again to let the webhook update its Pod template.
+The new sidecar runs `/dubbo-agent` and its readiness probe runs `/dubbo-agent ready`.
+Existing Pods keep their original image until replaced. If you roll back to an
+older controller, restore the matching application Pod templates as well. The
+old shared image uses a different command and readiness probe.
+
+The CLI embeds the selected image prefix. Publish the four Dubbo images from `IMAGES` to the corresponding repository or preload them on every node. For an isolated environment, preload the pinned Istio pilot and proxyv2 images and all five optional images (Nacos, ZooKeeper, Prometheus, Grafana and Jaeger) into the build engine, set `OFFLINE=1` and import the resulting `images.tar` into the runtime on each node. The offline package targets one Linux CPU architecture. No registry credentials are embedded. For private pulls, pre-create all three namespaces and the named image pull Secret in each. Set `existingNamespaces=true`, `istio.existingNamespace=true` and `images.pullSecret`. For an internal Istio mirror set `istio.hub`. Use `images.nacos`, `images.zookeeper`, `images.prometheus`, `images.grafana` and `images.jaeger` for mirrors.
+
+A full build also records the SDK jar checksum and source revisions in `VERSIONS`. The suffix `-dirty` identifies an uncommitted working tree. `IMAGE-IDS` records local image content IDs for the four built images and, for an offline bundle, the dependencies. Use registry digests from the actual push when mirroring images. Set `ADMIN_CA_BUNDLE` to a PEM bundle of public roots at build time if the console needs a private identity provider.
 
 ## Install from the extracted bundle
 

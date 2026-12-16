@@ -27,6 +27,42 @@ import (
 	"time"
 )
 
+func TestPlatformImageNames(t *testing.T) {
+	o, err := LoadOptions("default", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.Images.Controller != imagePrefix+"/dubbo-control-plane:"+Release || o.Images.Agent != imagePrefix+"/dubbo-agent:"+Release ||
+		o.Images.Probe != imagePrefix+"/dubbo-demo:xds-probe-"+Release {
+		t.Fatalf("unexpected images: %+v", o.Images)
+	}
+	o, err = LoadOptions("default", "", []string{"images.agent=registry.example/team/agent:1"})
+	if err != nil || o.Images.Agent != "registry.example/team/agent:1" || o.Images.Controller != imagePrefix+"/dubbo-control-plane:"+Release {
+		t.Fatal("agent override should be independent", err)
+	}
+	if _, err := LoadOptions("default", "", []string{"images.agent=registry.example/agent:latest"}); err == nil {
+		t.Fatal("an unversioned agent should be rejected")
+	}
+}
+
+func TestStoredAgentImage(t *testing.T) {
+	o, err := LoadOptions("default", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.Images.Controller = "internal.example/team/controller:old"
+	o.Images.Agent = ""
+	o.upgradeStoredDefaults()
+	if o.Images.Agent != o.Images.Controller || o.Validate() != nil {
+		t.Fatal("lost the original sidecar image from a shared-image installation")
+	}
+	o.Images.Agent = "internal.example/team/agent:new"
+	o.upgradeStoredDefaults()
+	if o.Images.Agent != "internal.example/team/agent:new" {
+		t.Fatal("standalone agent image overwritten")
+	}
+}
+
 func TestProfileComposition(t *testing.T) {
 	const dev = "../../docs/examples/platform-dev-zookeeper.yaml"
 	const metrics = "../../docs/examples/platform-observability.yaml"

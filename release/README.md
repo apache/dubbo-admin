@@ -2,15 +2,18 @@
 
 The [release workflow](../.github/workflows/release.yaml) builds the current
 [platform](../docs/platform.md) on Linux amd64 and arm64. The CLI embeds the
-Vue console. The controller and the Java xDS probe ship as images.
+Vue console. The controller, workload agent and Java xDS probe ship as separate images.
 
 | Output | Distribution |
 | --- | --- |
 | `apache-dubbo-admin-<version>-src.zip` and signature | ASF Dubbo distribution, under `dubbo-admin/` |
 | Two `dubbo-platform-*.tar.gz` bundles, `dubbo-admin-<version>.tgz` Helm chart and checksums | GitHub Releases in `apache/dubbo-admin` |
-| `apache/dubbo-admin`, `apache/dubbo-controller`, `apache/dubbo-xds-probe` | Docker Hub, versioned multi-platform tags |
+| `apache/dubbo-admin:<version>` | Admin service and console |
+| `apache/dubbo-control-plane:<version>` | Kubernetes controller and injection webhook |
+| `apache/dubbo-agent:<version>` | Workload sidecar |
+| `apache/dubbo-demo:xds-probe-<version>` | Java verification and demo workloads |
 
-The workflow archives exactly these three images for review. It does not push
+The workflow archives exactly these four Docker Hub images for review. It does not push
 Istio, Nacos, ZooKeeper or observability images. The standalone chart is
 extracted from a reviewed bundle. Users can install the downloaded chart
 directly with Helm. No separate chart repository is required.
@@ -47,7 +50,7 @@ bash release/platform/github-assets.sh verify "$TAG" "$COMMIT" "$CANDIDATE_DIR"
    can supply `sdk_commit` instead. Check that the SDK source and the image
    dependencies are eligible for redistribution. An SDK snapshot can be
    rehearsed on a branch.
-3. Create the three Docker Hub repositories and protect the GitHub environment
+3. Verify access to the four existing Docker Hub repositories and protect the GitHub environment
    `release` with reviewers and allowed release tags. Configure its secrets
    `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` for read and push access to
    those repositories. Enable the environment variable `RELEASE_ENABLED=true`.
@@ -91,6 +94,6 @@ workflow manually **on the same tag** within the artifact retention period
 The approver must read the result and match the tag, commit and digest.
 The workflow checks the URL format and the candidate bytes. It cannot
 determine the vote outcome. After approval, it verifies the draft against
-the voted artifacts, pushes the three multi-platform images and publishes
+the voted artifacts, pushes the four multi-platform images and publishes
 the draft without rebuilding or re-uploading the bundles. If the artifact expires, prepare a new candidate
 and repeat review. Never substitute a fresh build for voted artifacts.
