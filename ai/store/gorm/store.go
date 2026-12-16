@@ -662,7 +662,7 @@ func (s *GormStore) DeleteExpiredPage(ctx context.Context, access security.Acces
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		query := tx.Where(`(status = ? AND (cleanup_retry_at IS NULL OR cleanup_retry_at <= ?)
 			AND ((expires_at IS NOT NULL AND expires_at <= ?) OR (expires_at IS NULL AND updated_at < ?)))
-			OR status IN ?`, conversationstore.SessionStatusActive, now, now, cutoff,
+			OR status IN ?`, conversationstore.SessionStatusActive, now.Truncate(time.Microsecond), now, cutoff,
 			[]string{conversationstore.SessionStatusDeletionPending, conversationstore.SessionStatusDerivedCleanup})
 		if cursor.Valid {
 			query = query.Where(
@@ -882,6 +882,18 @@ func (s *GormStore) RegisterDerivedArtifact(ctx context.Context, access security
 	})
 }
 
+// MySQL rounds a higher-precision query parameter to the nearest microsecond.
+// Floor the clock so a scan just before the stored deadline cannot claim a retry.
+func (s *GormStore) artifactCleanupQuery(ctx context.Context, now time.Time) *gorm.DB {
+	return s.db.WithContext(normalizeContext(ctx)).Table("ai_derived_artifacts AS artifact").
+		Select("artifact.*").
+		Joins("LEFT JOIN ai_sessions AS session ON artifact.source_session_id = session.id").
+		Where("artifact.status <> ? AND (artifact.next_retry_at IS NULL OR artifact.next_retry_at <= ?)", "deleted", now.Truncate(time.Microsecond)).
+		Where("session.id IS NULL OR session.tenant_id <> artifact.tenant_id OR session.status IN ?",
+			[]string{conversationstore.SessionStatusDeletionPending, conversationstore.SessionStatusDerivedCleanup, conversationstore.SessionStatusDeleted}).
+		Order("COALESCE(artifact.next_retry_at, artifact.created_at) ASC, artifact.tenant_id ASC, artifact.id ASC")
+}
+
 func (s *GormStore) ListDerivedArtifactsForCleanup(ctx context.Context, access security.AccessContext, now time.Time, limit int) ([]conversationstore.DerivedArtifact, error) {
 	if err := s.checkContext(ctx); err != nil {
 		return nil, err
@@ -892,11 +904,7 @@ func (s *GormStore) ListDerivedArtifactsForCleanup(ctx context.Context, access s
 	if !access.IsSystem() {
 		return nil, security.ErrResourceNotAccessible
 	}
-	query := s.db.WithContext(normalizeContext(ctx)).Table("ai_derived_artifacts AS artifact").
-		Select("artifact.*").
-		Joins("LEFT JOIN ai_sessions AS session ON artifact.source_session_id = session.id").
-		Where("artifact.status <> ? AND (artifact.next_retry_at IS NULL OR artifact.next_retry_at <= ?) AND (session.id IS NULL OR session.tenant_id <> artifact.tenant_id OR session.status IN ?)", "deleted", now, []string{conversationstore.SessionStatusDeletionPending, conversationstore.SessionStatusDerivedCleanup, conversationstore.SessionStatusDeleted}).
-		Order("COALESCE(artifact.next_retry_at, artifact.created_at) ASC, artifact.tenant_id ASC, artifact.id ASC")
+	query := s.artifactCleanupQuery(ctx, now)
 	if limit > 0 {
 		query = query.Limit(limit)
 	}
@@ -929,11 +937,11 @@ func (s *GormStore) ListDerivedArtifactsForCleanupPage(ctx context.Context, acce
 	if limit <= 0 {
 		limit = expirationCleanupBatchSize
 	}
-	query := s.db.WithContext(normalizeContext(ctx)).Table("ai_derived_artifacts AS artifact").Select("artifact.*").Joins("LEFT JOIN ai_sessions AS session ON artifact.source_session_id = session.id").Where("artifact.status <> ? AND (artifact.next_retry_at IS NULL OR artifact.next_retry_at <= ?) AND (session.id IS NULL OR session.tenant_id <> artifact.tenant_id OR session.status IN ?)", "deleted", now, []string{conversationstore.SessionStatusDeletionPending, conversationstore.SessionStatusDerivedCleanup, conversationstore.SessionStatusDeleted})
+	query := s.artifactCleanupQuery(ctx, now)
 	if cursor.Valid {
 		query = query.Where("(COALESCE(artifact.next_retry_at, artifact.created_at) > ?) OR (COALESCE(artifact.next_retry_at, artifact.created_at) = ? AND artifact.tenant_id > ?) OR (COALESCE(artifact.next_retry_at, artifact.created_at) = ? AND artifact.tenant_id = ? AND artifact.id > ?)", cursor.SortTime, cursor.SortTime, cursor.TenantID, cursor.SortTime, cursor.TenantID, cursor.ID)
 	}
-	query = query.Order("COALESCE(artifact.next_retry_at, artifact.created_at) ASC, artifact.tenant_id ASC, artifact.id ASC").Limit(limit)
+	query = query.Limit(limit)
 	var models []DerivedArtifactModel
 	if err := query.Scan(&models).Error; err != nil {
 		return nil, cursor, err

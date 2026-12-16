@@ -782,11 +782,11 @@ func RunStoreContractTests(t *testing.T, newStore func() conversationstore.Backe
 		if err := s.BackendStore.MarkDerivedArtifactDeleted(ctx, security.SystemAccessContext(), second[0].ID); err != nil {
 			t.Fatal(err)
 		}
-		if pending, err := s.BackendStore.ListDerivedArtifactsForCleanup(ctx, security.SystemAccessContext(), failedAt.Add(2*time.Second), 1); err != nil || len(pending) != 0 {
+		retryAt := conversationstore.DerivedArtifactRetryAt(failedAt, 1)
+		if pending, err := s.BackendStore.ListDerivedArtifactsForCleanup(ctx, security.SystemAccessContext(), retryAt.Add(-time.Nanosecond), 1); err != nil || len(pending) != 0 {
 			t.Fatalf("artifact became eligible before retry = %#v, %v", pending, err)
 		}
 
-		retryAt := conversationstore.DerivedArtifactRetryAt(failedAt, 1)
 		retried, err := s.BackendStore.ListDerivedArtifactsForCleanup(ctx, security.SystemAccessContext(), retryAt, 1)
 		if err != nil || len(retried) != 1 || retried[0].ID != first[0].ID {
 			t.Fatalf("retry artifact batch = %#v, %v", retried, err)
