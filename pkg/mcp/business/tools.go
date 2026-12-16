@@ -28,7 +28,15 @@ import (
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
 )
 
-var toolNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+var namePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+
+// ValidateServerName checks a name used as both a resource key component and a single HTTP path segment.
+func ValidateServerName(name string) error {
+	if !namePattern.MatchString(name) {
+		return fmt.Errorf("server name must match %s", namePattern)
+	}
+	return nil
+}
 
 // NewToolID returns the opaque identifier assigned by the control plane when
 // a tool is created. Tool names are mutable, so callers must use this ID when
@@ -75,7 +83,7 @@ func ValidateToolIdentity(snapshot *meshproto.MCPServerSnapshot) error {
 			return fmt.Errorf("toolId %q is duplicated", tool.ToolId)
 		}
 		seenIDs[tool.ToolId] = struct{}{}
-		if !toolNamePattern.MatchString(tool.ToolName) {
+		if !namePattern.MatchString(tool.ToolName) {
 			return fmt.Errorf("tool %q has invalid name", tool.ToolName)
 		}
 		if _, exists := seenNames[tool.ToolName]; exists {

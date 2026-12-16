@@ -18,6 +18,10 @@
 package app
 
 import (
+	"net"
+	"net/url"
+	"strings"
+
 	"github.com/duke-git/lancet/v2/slice"
 	"go.uber.org/multierr"
 
@@ -66,7 +70,42 @@ type MCPConfig struct {
 	InactiveGraceSeconds int32  `json:"inactiveGraceSeconds,omitempty" yaml:"inactiveGraceSeconds,omitempty"`
 	Enabled              bool   `json:"enabled" yaml:"enabled"`
 	OAuthIssuer          string `json:"oauthIssuer,omitempty" yaml:"oauthIssuer"`
-	OAuthAudience        string `json:"oauthAudience,omitempty" yaml:"oauthAudience"`
+	// PublicBaseURL is the trusted external origin used for MCP resource URLs.
+	PublicBaseURL string `json:"publicBaseURL,omitempty" yaml:"publicBaseURL"`
+	// OAuthAudience, when set, is required in addition to the server's resource URL.
+	OAuthAudience string `json:"oauthAudience,omitempty" yaml:"oauthAudience"`
+}
+
+func (c *MCPConfig) Validate() error {
+	if c.InactiveGraceSeconds < 0 {
+		return bizerror.New(bizerror.ConfigError, "mcp.inactiveGraceSeconds must be non-negative")
+	}
+	if !c.Enabled {
+		return nil
+	}
+	if c.OAuthIssuer != "" || c.PublicBaseURL != "" {
+		if !validMCPURL(c.PublicBaseURL, true) {
+			return bizerror.New(bizerror.ConfigError, "mcp.publicBaseURL must be an HTTPS origin (HTTP only for loopback)")
+		}
+	}
+	if c.OAuthIssuer != "" || c.OAuthAudience != "" {
+		if !validMCPURL(c.OAuthIssuer, false) {
+			return bizerror.New(bizerror.ConfigError, "mcp.oauthIssuer must be an HTTPS issuer URL (HTTP only for loopback)")
+		}
+	}
+	return nil
+}
+
+func validMCPURL(raw string, originOnly bool) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil || strings.ContainsAny(raw, "?#") {
+		return false
+	}
+	if originOnly && u.EscapedPath() != "" && u.EscapedPath() != "/" {
+		return false
+	}
+	loopback := strings.EqualFold(u.Hostname(), "localhost") || net.ParseIP(u.Hostname()).IsLoopback()
+	return u.Scheme == "https" || (u.Scheme == "http" && loopback)
 }
 
 var _ = &AdminConfig{}
@@ -157,8 +196,10 @@ func (c *AdminConfig) PostProcess() error {
 }
 
 func (c *AdminConfig) Validate() error {
-	if c.MCP != nil && c.MCP.InactiveGraceSeconds < 0 {
-		return bizerror.New(bizerror.ConfigError, "mcp.inactiveGraceSeconds must be non-negative")
+	if c.MCP != nil {
+		if err := c.MCP.Validate(); err != nil {
+			return err
+		}
 	}
 	if c.Console == nil {
 		return bizerror.New(bizerror.ConfigError, "console config is needed, but found empty")

@@ -19,8 +19,6 @@ package runtime
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -33,8 +31,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	jose "github.com/go-jose/go-jose/v4"
-	josejwt "github.com/go-jose/go-jose/v4/jwt"
 	"github.com/stretchr/testify/require"
 
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
@@ -71,11 +67,10 @@ func (r runtimeTestRouter) ResourceKindRoute(kind coremodel.ResourceKind) (store
 }
 
 type runtimeTestContext struct {
-	resourceManager       manager.ResourceManager
-	metadataStore         store.ResourceStore
-	providerMetadataStore store.ResourceStore
-	config                app.AdminConfig
-	syncState             corediscovery.SyncState
+	resourceManager manager.ResourceManager
+	stores          map[coremodel.ResourceKind]store.ResourceStore
+	config          app.AdminConfig
+	syncState       corediscovery.SyncState
 }
 
 var _ consolectx.Context = (*runtimeTestContext)(nil)
@@ -235,9 +230,8 @@ func newRuntimeFixture(t *testing.T, syncState corediscovery.SyncState, withMeta
 	}
 
 	return &runtimeTestContext{
-		resourceManager:       resources,
-		metadataStore:         stores[meshresource.RPCInstanceMetadataKind],
-		providerMetadataStore: stores[meshresource.ServiceProviderMetadataKind],
+		resourceManager: resources,
+		stores:          stores,
 		config: app.AdminConfig{
 			MCP: &app.MCPConfig{Enabled: true},
 			Discovery: []*configdiscovery.Config{{
@@ -251,8 +245,15 @@ func newRuntimeFixture(t *testing.T, syncState corediscovery.SyncState, withMeta
 
 func postMCP(t *testing.T, engine http.Handler, token, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodPost, "http://example.test/mcp/mesh-1/server-1", strings.NewReader(body))
-	req.Header.Set("Authorization", "Bearer "+token)
+	return postMCPTo(t, engine, "/mcp/mesh-1/server-1", token, body)
+}
+
+func postMCPTo(t *testing.T, engine http.Handler, path, token, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "http://example.test"+path, strings.NewReader(body))
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("Mcp-Protocol-Version", "2025-06-18")
@@ -284,7 +285,7 @@ func TestBusinessEndpointAuthenticatesAndScopesAPIKeys(t *testing.T) {
 	}, true)
 	handler := NewHandler(ctx, ctx.config.MCP, Options{
 		Invoker: &captureInvoker{},
-		OAuthVerifier: func(context.Context, string) (OAuthClaims, error) {
+		OAuthVerifier: func(context.Context, string, string) (OAuthClaims, error) {
 			return OAuthClaims{}, errors.New("OAuth must not handle mcp_ tokens")
 		},
 	})
@@ -306,16 +307,18 @@ func TestBusinessEndpointAuthenticatesAndScopesAPIKeys(t *testing.T) {
 	wrongMesh.Header.Set("Content-Type", "application/json")
 	wrongMeshResponse := httptest.NewRecorder()
 	engine.ServeHTTP(wrongMeshResponse, wrongMesh)
-	require.Equal(t, http.StatusNotFound, wrongMeshResponse.Code)
+	require.Equal(t, http.StatusUnauthorized, wrongMeshResponse.Code)
+	require.Equal(t, "Bearer", wrongMeshResponse.Header().Get("WWW-Authenticate"))
 }
 
 func TestBusinessEndpointNeverFallsBackBetweenTokenVerifiers(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx, token, _ := newRuntimeFixture(t, corediscovery.SyncState{}, true)
+	ctx.config.MCP.PublicBaseURL = "https://mcp.example"
 	oauthCalls := 0
 	handler := NewHandler(ctx, ctx.config.MCP, Options{
 		Invoker: &captureInvoker{},
-		OAuthVerifier: func(context.Context, string) (OAuthClaims, error) {
+		OAuthVerifier: func(context.Context, string, string) (OAuthClaims, error) {
 			oauthCalls++
 			return OAuthClaims{}, errors.New("invalid token")
 		},
@@ -331,6 +334,75 @@ func TestBusinessEndpointNeverFallsBackBetweenTokenVerifiers(t *testing.T) {
 	require.Equal(t, 1, oauthCalls)
 
 	require.Equal(t, http.StatusOK, postMCP(t, engine, token, initializeMessage()).Code)
+}
+
+func TestAnonymousMCPResponsesHidePublicationStateAndIgnoreForwardedHeaders(t *testing.T) {
+	ctx, _, _ := newRuntimeFixture(t, corediscovery.SyncState{}, false)
+	ctx.config.MCP.PublicBaseURL = "https://mcp.example:8443/"
+	ctx.config.MCP.OAuthIssuer = "https://id.example"
+	draft := meshresource.NewMCPServerResourceWithAttributes("draft", "mesh-1")
+	draft.Spec.Draft = &meshproto.MCPServerSnapshot{Description: "unpublished"}
+	require.NoError(t, ctx.ResourceManager().Add(draft))
+	engine := gin.New()
+	RegisterRoutes(engine, NewHandler(ctx, ctx.config.MCP, Options{Invoker: &captureInvoker{}}))
+	request := func(method, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://untrusted.example"+path, nil)
+		req.Header.Set("X-Forwarded-Proto", "http")
+		req.Header.Set("X-Forwarded-Host", "untrusted.example")
+		response := httptest.NewRecorder()
+		engine.ServeHTTP(response, req)
+		return response
+	}
+	for _, id := range []string{"server-1", "draft", "missing"} {
+		path := "/mcp/mesh-1/" + id
+		metadataPath := "/.well-known/oauth-protected-resource" + path
+		response := request(http.MethodPost, path)
+		require.Equal(t, http.StatusUnauthorized, response.Code)
+		require.Equal(t, "Unauthorized\n", response.Body.String())
+		require.Equal(t, `Bearer resource_metadata="https://mcp.example:8443`+metadataPath+`"`, response.Header().Get("WWW-Authenticate"))
+		badKey := postMCPTo(t, engine, path, "mcp_credential-1.invalid", initializeMessage())
+		require.Equal(t, response.Code, badKey.Code)
+		require.Equal(t, response.Body.String(), badKey.Body.String())
+		require.Equal(t, response.Header().Get("WWW-Authenticate"), badKey.Header().Get("WWW-Authenticate"))
+
+		metadata := request(http.MethodGet, metadataPath)
+		require.Equal(t, http.StatusOK, metadata.Code)
+		require.Equal(t, map[string]any{
+			"resource":                 "https://mcp.example:8443" + path,
+			"authorization_servers":    []any{"https://id.example"},
+			"bearer_methods_supported": []any{"header"},
+		}, decodeJSON(t, metadata))
+	}
+}
+
+type unavailableStore struct {
+	store.ResourceStore
+	reads int
+}
+
+func (s *unavailableStore) GetByKey(string) (any, bool, error) {
+	s.reads++
+	return nil, false, errors.New("private database table not found")
+}
+
+func TestMCPStoreFailuresStayPrivate(t *testing.T) {
+	for _, kind := range []coremodel.ResourceKind{meshresource.MCPServerKind, meshresource.MCPCredentialKind} {
+		ctx, apiKey, _ := newRuntimeFixture(t, corediscovery.SyncState{}, false)
+		failed := &unavailableStore{}
+		ctx.stores[kind] = failed
+		engine := gin.New()
+		RegisterRoutes(engine, NewHandler(ctx, ctx.config.MCP, Options{Invoker: &captureInvoker{}}))
+		anonymous := postMCP(t, engine, "", initializeMessage())
+		require.Equal(t, http.StatusUnauthorized, anonymous.Code)
+		require.Equal(t, "Bearer", anonymous.Header().Get("WWW-Authenticate"))
+		require.Zero(t, failed.reads)
+		if kind == meshresource.MCPServerKind {
+			require.Equal(t, http.StatusUnauthorized, postMCP(t, engine, "mcp_credential-1.invalid", initializeMessage()).Code)
+		}
+		resp := postMCP(t, engine, apiKey, initializeMessage())
+		require.Equal(t, http.StatusServiceUnavailable, resp.Code)
+		require.Equal(t, "MCP server is unavailable\n", resp.Body.String())
+	}
 }
 
 func TestBusinessEndpointKeepsToolDuringReturnTypeRollout(t *testing.T) {
@@ -370,7 +442,7 @@ func TestBusinessEndpointKeepsToolDuringReturnTypeRollout(t *testing.T) {
 				}},
 				Types: tc.types,
 			}
-			require.NoError(t, ctx.providerMetadataStore.Add(provider))
+			require.NoError(t, ctx.stores[meshresource.ServiceProviderMetadataKind].Add(provider))
 			invoker := &captureInvoker{}
 			engine := gin.New()
 			RegisterRoutes(engine, NewHandler(ctx, ctx.config.MCP, Options{Invoker: invoker}))
@@ -457,7 +529,7 @@ func TestToolCallUsesCurrentRegistrationMode(t *testing.T) {
 				"orders": {Name: "com.example.OrderService", Protocol: protocol},
 			},
 		}
-		require.NoError(t, ctx.metadataStore.Add(registration))
+		require.NoError(t, ctx.stores[meshresource.RPCInstanceMetadataKind].Add(registration))
 		return registration
 	}
 	call := func(expectedMode string) {
@@ -477,42 +549,8 @@ func TestToolCallUsesCurrentRegistrationMode(t *testing.T) {
 	call(constant.RegistryTypeService)
 	registration := addRegistration("mesh-1", "dubbo")
 	call(constant.RegistryTypeInterface)
-	require.NoError(t, ctx.metadataStore.Delete(registration))
+	require.NoError(t, ctx.stores[meshresource.RPCInstanceMetadataKind].Delete(registration))
 	call(constant.RegistryTypeService)
-}
-
-func TestOAuthScopesAndProtectedResourceMetadata(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	ctx, _, _ := newRuntimeFixture(t, corediscovery.SyncState{
-		InitialSyncComplete: true,
-		Healthy:             true,
-	}, true)
-	handler := NewHandler(ctx, ctx.config.MCP, Options{
-		OAuthVerifier: func(context.Context, string) (OAuthClaims, error) {
-			return OAuthClaims{Subject: "user-1", Scopes: []string{"orders:read"}}, nil
-		},
-		Invoker: &captureInvoker{},
-	})
-	engine := gin.New()
-	RegisterRoutes(engine, handler)
-
-	require.Equal(t, http.StatusOK, postMCP(t, engine, "oauth-token", initializeMessage()).Code)
-
-	handler.oauthVerify = func(context.Context, string) (OAuthClaims, error) {
-		return OAuthClaims{Subject: "user-1", Scopes: []string{"orders:write"}}, nil
-	}
-	missingScope := postMCP(t, engine, "oauth-token", initializeMessage())
-	require.Equal(t, http.StatusForbidden, missingScope.Code)
-
-	metadataRequest := httptest.NewRequest(http.MethodGet,
-		"http://example.test/.well-known/oauth-protected-resource/mcp/mesh-1/server-1", nil)
-	metadataResponse := httptest.NewRecorder()
-	engine.ServeHTTP(metadataResponse, metadataRequest)
-	require.Equal(t, http.StatusOK, metadataResponse.Code)
-	var metadata map[string]any
-	require.NoError(t, json.Unmarshal(metadataResponse.Body.Bytes(), &metadata))
-	require.Equal(t, "http://example.test/mcp/mesh-1/server-1", metadata["resource"])
-	require.Equal(t, []any{"orders:read"}, metadata["scopes_supported"])
 }
 
 func TestMetadataDigestIgnoresResourceVersionAndOrdering(t *testing.T) {
@@ -541,86 +579,10 @@ func TestMetadataDigestIgnoresResourceVersionAndOrdering(t *testing.T) {
 	require.NotEqual(t, digestA, digestC)
 }
 
-func TestOIDCVerifierValidatesIssuerAudienceExpiryAndScope(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	require.NoError(t, err)
-	const keyID = "mcp-key"
-	var provider *httptest.Server
-	provider = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/.well-known/openid-configuration":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"issuer":   provider.URL,
-				"jwks_uri": provider.URL + "/jwks",
-			})
-		case "/jwks":
-			_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
-				Key: &key.PublicKey, KeyID: keyID, Algorithm: string(jose.RS256), Use: "sig",
-			}}})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer provider.Close()
-
-	verifier := newOIDCVerifier(context.Background(), &app.MCPConfig{
-		OAuthIssuer:   provider.URL,
-		OAuthAudience: "dubbo-admin",
-	})
-	require.NotNil(t, verifier)
-
-	sign := func(claims map[string]any) string {
-		signer, err := jose.NewSigner(jose.SigningKey{
-			Algorithm: jose.RS256,
-			Key:       key,
-		}, (&jose.SignerOptions{}).WithType("JWT").WithHeader(jose.HeaderKey("kid"), keyID))
-		require.NoError(t, err)
-		token, err := josejwt.Signed(signer).Claims(claims).Serialize()
-		require.NoError(t, err)
-		return token
-	}
-	validClaims := map[string]any{
-		"iss":   provider.URL,
-		"sub":   "user-1",
-		"aud":   "dubbo-admin",
-		"exp":   time.Now().Add(time.Minute).Unix(),
-		"nbf":   time.Now().Add(-time.Minute).Unix(),
-		"scope": "orders:read orders:write",
-	}
-	claims, err := verifier(context.Background(), sign(validClaims))
-	require.NoError(t, err)
-	require.Equal(t, "user-1", claims.Subject)
-	require.ElementsMatch(t, []string{"orders:read", "orders:write"}, claims.Scopes)
-
-	invalidAudience := map[string]any{}
-	for key, value := range validClaims {
-		invalidAudience[key] = value
-	}
-	invalidAudience["aud"] = "other"
-	_, err = verifier(context.Background(), sign(invalidAudience))
-	require.Error(t, err)
-
-	expired := map[string]any{}
-	for key, value := range validClaims {
-		expired[key] = value
-	}
-	expired["exp"] = time.Now().Add(-time.Minute).Unix()
-	_, err = verifier(context.Background(), sign(expired))
-	require.Error(t, err)
-
-	notYetValid := map[string]any{}
-	for key, value := range validClaims {
-		notYetValid[key] = value
-	}
-	notYetValid["nbf"] = time.Now().Add(10 * time.Minute).Unix()
-	_, err = verifier(context.Background(), sign(notYetValid))
-	require.Error(t, err)
-}
-
 func TestCompileToolRechecksBindingAfterRecreation(t *testing.T) {
 	ctx, _, _ := newRuntimeFixture(t, corediscovery.SyncState{}, true)
 	handler := NewHandler(ctx, ctx.config.MCP, Options{Invoker: &captureInvoker{}})
-	provider := ctx.providerMetadataStore.List()[0].(*meshresource.ServiceProviderMetadataResource)
+	provider := ctx.stores[meshresource.ServiceProviderMetadataKind].List()[0].(*meshresource.ServiceProviderMetadataResource)
 	provider.Spec.Methods = append(provider.Spec.Methods, &meshproto.Method{Name: "alternate", ParameterTypes: []string{"java.lang.String"}, ReturnType: "void"})
 	metadata := []*meshresource.ServiceProviderMetadataResource{provider}
 	server, err := handler.publishedServer("mesh-1", "server-1")

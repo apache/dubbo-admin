@@ -93,6 +93,9 @@ func (rm *resourcesManager) GetByKey(rk model.ResourceKind, key string) (r model
 		return nil, false, err
 	}
 	item, exist, err := rs.GetByKey(key)
+	if err != nil {
+		return nil, false, bizerror.Wrap(err, bizerror.StoreError, "resource lookup failed")
+	}
 	if !exist {
 		return nil, false, nil
 	}
@@ -100,7 +103,7 @@ func (rm *resourcesManager) GetByKey(rk model.ResourceKind, key string) (r model
 	if !ok {
 		return nil, false, bizerror.NewAssertionError("Resource", reflect.TypeOf(res).Name())
 	}
-	return res, exist, err
+	return res, true, nil
 }
 
 func (rm *resourcesManager) GetByKeys(rk model.ResourceKind, keys []string) ([]model.Resource, error) {

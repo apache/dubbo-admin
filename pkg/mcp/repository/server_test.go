@@ -44,6 +44,8 @@ func TestServerDraftPublishIsolation(t *testing.T) {
 	require.NoError(t, err)
 
 	draft := &meshproto.MCPServerSnapshot{Description: "original"}
+	_, err = repo.Create("mesh-1", "nested/server", draft)
+	require.ErrorContains(t, err, "server name")
 	created, err := repo.Create("mesh-1", "server-1", draft)
 	require.NoError(t, err)
 	require.NotEmpty(t, created.ResourceVersion)

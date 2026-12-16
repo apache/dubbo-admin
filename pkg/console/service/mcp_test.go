@@ -21,6 +21,7 @@ import (
 	stdctx "context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -160,6 +161,29 @@ func newMCPServiceTestContext(t *testing.T, unavailable bool) (*mcpServiceTestCo
 	}
 	require.NoError(t, stores[meshresource.MCPServerKind].Add(server))
 	return &mcpServiceTestContext{resourceManager: resources}, server
+}
+
+func TestCreateMCPServerValidatesNameBeforeStorage(t *testing.T) {
+	ctx, _ := newMCPServiceTestContext(t, false)
+	create := func(name string) (*meshresource.MCPServerResource, error) {
+		return CreateMCPServer(ctx, &model.MCPServerCreateReq{
+			Mesh: "mesh-1", Name: name, Draft: &meshproto.MCPServerSnapshot{Description: "Orders"},
+		})
+	}
+	for _, name := range []string{"", ".", "..", "-abc", "a/b", "a%2Fb", "a b", " a", "a\n", "a?b", "a#b", strings.Repeat("a", 129)} {
+		_, err := create(name)
+		var invalid bizerror.Error
+		require.ErrorAs(t, err, &invalid, name)
+		require.Equal(t, bizerror.InvalidArgument, invalid.Code(), name)
+	}
+	servers, err := ListMCPServers(ctx, "mesh-1")
+	require.NoError(t, err)
+	require.Len(t, servers, 1) // Only the initial fixture.
+	for _, name := range []string{"1", "Orders.v1_A-2", strings.Repeat("a", 128)} {
+		server, err := create(name)
+		require.NoError(t, err)
+		require.Equal(t, name, server.Name)
+	}
 }
 
 func TestMCPValidationResult(t *testing.T) {

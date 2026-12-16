@@ -28,6 +28,7 @@ import (
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
 	"github.com/apache/dubbo-admin/pkg/core/store/index"
+	"github.com/apache/dubbo-admin/pkg/mcp/business"
 )
 
 // Servers persists the editable Draft and effective Published snapshot as one
@@ -53,6 +54,9 @@ func NewServers(resources manager.ResourceManager) (*Servers, error) {
 func (r *Servers) Create(mesh, name string, draft *meshproto.MCPServerSnapshot) (*meshresource.MCPServerResource, error) {
 	if mesh == "" || name == "" || draft == nil {
 		return nil, fmt.Errorf("mesh, name and draft are required")
+	}
+	if err := business.ValidateServerName(name); err != nil {
+		return nil, err
 	}
 	server := meshresource.NewMCPServerResourceWithAttributes(name, mesh)
 	server.Spec.Draft = proto.Clone(draft).(*meshproto.MCPServerSnapshot)

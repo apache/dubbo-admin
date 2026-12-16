@@ -25,17 +25,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/gin-gonic/gin"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/modelcontextprotocol/go-sdk/oauthex"
-	"golang.org/x/oauth2"
 	"google.golang.org/protobuf/proto"
 
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
@@ -56,10 +52,9 @@ import (
 	"github.com/apache/dubbo-admin/pkg/mcp/repository"
 )
 
-const (
-	defaultToolTimeout = 30 * time.Second
-	oidcHTTPTimeout    = 10 * time.Second
-)
+const defaultToolTimeout = 30 * time.Second
+
+var errUnauthorized = errors.New("unauthorized")
 
 type MCPPrincipal struct {
 	Kind     string
@@ -74,7 +69,8 @@ type OAuthClaims struct {
 	Scopes  []string
 }
 
-type OAuthVerifier func(context.Context, string) (OAuthClaims, error)
+// OAuthVerifier must verify that the signed access token is intended for resource.
+type OAuthVerifier func(ctx context.Context, token, resource string) (OAuthClaims, error)
 
 type Invoker interface {
 	Call(
@@ -131,8 +127,8 @@ func NewHandler(ctx consolectx.Context, cfg *app.MCPConfig, options Options) *Ha
 		now = time.Now
 	}
 	oauthVerify := options.OAuthVerifier
-	if oauthVerify == nil && ctx != nil {
-		oauthVerify = newOIDCVerifier(ctx.AppContext(), cfg)
+	if oauthVerify == nil {
+		oauthVerify = newOIDCVerifier(cfg, now)
 	}
 	return &Handler{
 		ctx:          ctx,
@@ -165,23 +161,35 @@ func (h *Handler) ServeHTTP(mesh, serverID string, w http.ResponseWriter, r *htt
 		http.Error(w, "mesh and serverId are required", http.StatusBadRequest)
 		return
 	}
-	server, err := h.publishedServer(mesh, serverID)
-	if err != nil {
-		http.Error(w, err.Error(), statusForLookupError(err))
+	server, principal, err := h.authenticatedServer(r, mesh, serverID)
+	if errors.Is(err, errUnauthorized) {
+		w.Header().Set("WWW-Authenticate", h.challenge(mesh, serverID))
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
-	principal, status, err := h.authenticate(r, mesh, serverID, server.Spec.Published.Snapshot.RequiredOauthScopes)
 	if err != nil {
-		if status == http.StatusUnauthorized {
-			w.Header().Set("WWW-Authenticate", fmt.Sprintf("Bearer resource_metadata=%q", h.metadataURL(r, mesh, serverID)))
+		if !errors.Is(err, errOIDCUnavailable) {
+			logger.Sugar().Errorw("MCP request authorization unavailable", "mesh", mesh, "server_id", serverID, "error", err)
 		}
-		http.Error(w, err.Error(), status)
+		http.Error(w, "MCP server is unavailable", http.StatusServiceUnavailable)
 		return
+	}
+	if principal.Kind == "oauth" {
+		required := server.Spec.Published.Snapshot.RequiredOauthScopes
+		for _, scope := range required {
+			if !slices.Contains(principal.Scopes, scope) {
+				w.Header().Set("WWW-Authenticate", fmt.Sprintf(`%s, error="insufficient_scope", scope=%q`,
+					h.challenge(mesh, serverID), strings.Join(required, " ")))
+				http.Error(w, "Insufficient scope", http.StatusForbidden)
+				return
+			}
+		}
 	}
 	r = r.WithContext(context.WithValue(r.Context(), principalKey{}, principal))
 
 	mcpServer, err := h.buildServer(mesh, serverID, server.Spec.Published)
 	if err != nil {
+		logger.Sugar().Errorw("MCP server build failed", "mesh", mesh, "server_id", serverID, "error", err)
 		http.Error(w, "MCP server is unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -200,68 +208,45 @@ func (h *Handler) ServeHTTP(mesh, serverID string, w http.ResponseWriter, r *htt
 	stream.ServeHTTP(w, r)
 }
 
-func (h *Handler) ServeProtectedResourceMetadata(mesh, serverID string, w http.ResponseWriter, r *http.Request) {
-	server, err := h.publishedServer(mesh, serverID)
-	if err != nil {
-		http.Error(w, err.Error(), statusForLookupError(err))
-		return
-	}
-	metadata := &oauthex.ProtectedResourceMetadata{
-		Resource:               h.endpointURL(r, mesh, serverID),
-		ScopesSupported:        append([]string(nil), server.Spec.Published.Snapshot.RequiredOauthScopes...),
-		BearerMethodsSupported: []string{"header"},
-	}
-	if strings.TrimSpace(h.cfg.OAuthIssuer) != "" {
-		metadata.AuthorizationServers = []string{h.cfg.OAuthIssuer}
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(metadata)
-}
-
-func (h *Handler) authenticate(
-	r *http.Request,
-	mesh, serverID string,
-	requiredScopes []string,
-) (MCPPrincipal, int, error) {
+func (h *Handler) authenticatedServer(r *http.Request, mesh, serverID string) (*v1alpha1.MCPServerResource, MCPPrincipal, error) {
 	fields := strings.Fields(r.Header.Get("Authorization"))
 	if len(fields) != 2 || !strings.EqualFold(fields[0], "Bearer") {
-		return MCPPrincipal{}, http.StatusUnauthorized, errors.New("bearer token is required")
+		return nil, MCPPrincipal{}, errUnauthorized
 	}
 	token := fields[1]
-	if strings.HasPrefix(token, "mcp_") {
-		principal, err := h.authenticateAPIKey(mesh, serverID, token)
+	if encoded, ok := strings.CutPrefix(token, "mcp_"); ok {
+		credentialID, secret, ok := strings.Cut(encoded, ".")
+		if !ok || credentialID == "" || secret == "" {
+			return nil, MCPPrincipal{}, errUnauthorized
+		}
+		// Read the snapshot before the authoritative key check so a concurrent
+		// delete/recreate cannot pair an old key with a new server. Never expose
+		// the lookup result until the key has been validated.
+		server, lookupErr := h.publishedServer(mesh, serverID)
+		principal, err := h.authenticateAPIKey(mesh, serverID, credentialID, secret)
 		if err != nil {
-			return MCPPrincipal{}, http.StatusUnauthorized, err
+			return nil, MCPPrincipal{}, err
 		}
-		return principal, 0, nil
+		return server, principal, lookupErr
 	}
-	if h.oauthVerify == nil {
-		return MCPPrincipal{}, http.StatusUnauthorized, errors.New("OAuth token verification is unavailable")
+	if h.oauthVerify == nil || h.cfg.PublicBaseURL == "" {
+		return nil, MCPPrincipal{}, errUnauthorized
 	}
-	claims, err := h.oauthVerify(r.Context(), token)
-	if err != nil {
-		return MCPPrincipal{}, http.StatusUnauthorized, errors.New("invalid OAuth access token")
+	claims, err := h.oauthVerify(r.Context(), token, h.endpointURL(mesh, serverID))
+	if errors.Is(err, errOIDCUnavailable) {
+		return nil, MCPPrincipal{}, err
 	}
-	if strings.TrimSpace(claims.Subject) == "" {
-		return MCPPrincipal{}, http.StatusUnauthorized, errors.New("OAuth access token subject is missing")
+	if err != nil || strings.TrimSpace(claims.Subject) == "" {
+		return nil, MCPPrincipal{}, errUnauthorized
 	}
-	for _, required := range requiredScopes {
-		if !slices.Contains(claims.Scopes, required) {
-			return MCPPrincipal{}, http.StatusForbidden, fmt.Errorf("missing required scope %q", required)
-		}
-	}
-	return MCPPrincipal{
+	server, err := h.publishedServer(mesh, serverID)
+	return server, MCPPrincipal{
 		Kind: "oauth", Subject: claims.Subject, Mesh: mesh, ServerID: serverID,
 		Scopes: append([]string(nil), claims.Scopes...),
-	}, 0, nil
+	}, err
 }
 
-func (h *Handler) authenticateAPIKey(mesh, serverID, token string) (MCPPrincipal, error) {
-	encoded := strings.TrimPrefix(token, "mcp_")
-	credentialID, secret, ok := strings.Cut(encoded, ".")
-	if !ok || strings.TrimSpace(credentialID) == "" || secret == "" {
-		return MCPPrincipal{}, errors.New("invalid MCP API key")
-	}
+func (h *Handler) authenticateAPIKey(mesh, serverID, credentialID, secret string) (MCPPrincipal, error) {
 	credential, exists, err := manager.GetByKey[*v1alpha1.MCPCredentialResource](
 		h.ctx.ResourceManager(),
 		v1alpha1.MCPCredentialKind,
@@ -270,16 +255,16 @@ func (h *Handler) authenticateAPIKey(mesh, serverID, token string) (MCPPrincipal
 	if err != nil {
 		return MCPPrincipal{}, err
 	}
-	if !exists || credential.Spec == nil ||
+	if !exists || credential.Mesh != mesh || credential.Name != credentialID || credential.Spec == nil ||
 		credential.Spec.ServerId != serverID ||
 		credential.Spec.Status != "active" ||
 		!repository.VerifySecretHash(credential.Spec.SecretHash, secret) {
-		return MCPPrincipal{}, errors.New("invalid MCP API key")
+		return MCPPrincipal{}, errUnauthorized
 	}
 	if strings.TrimSpace(credential.Spec.ExpiresAt) != "" {
 		expiresAt, err := time.Parse(time.RFC3339, credential.Spec.ExpiresAt)
 		if err != nil || !h.now().Before(expiresAt) {
-			return MCPPrincipal{}, errors.New("invalid MCP API key")
+			return MCPPrincipal{}, errUnauthorized
 		}
 	}
 	return MCPPrincipal{
@@ -563,17 +548,11 @@ func (h *Handler) publishedServer(mesh, serverID string) (*v1alpha1.MCPServerRes
 	if err != nil {
 		return nil, err
 	}
-	if !exists || server.Spec == nil || server.Spec.Published == nil || server.Spec.Published.Snapshot == nil {
-		return nil, fmt.Errorf("published MCP server %q not found", serverID)
+	if !exists || server.Mesh != mesh || server.Name != serverID ||
+		server.Spec == nil || server.Spec.Published == nil || server.Spec.Published.Snapshot == nil {
+		return nil, errUnauthorized
 	}
 	return server, nil
-}
-
-func statusForLookupError(err error) int {
-	if strings.Contains(err.Error(), "not found") {
-		return http.StatusNotFound
-	}
-	return http.StatusInternalServerError
 }
 
 type principalKey struct{}
@@ -591,60 +570,4 @@ func (h *Handler) readAvailabilitySnapshot(mesh string) (availability.Snapshot, 
 		source = candidate
 	}
 	return availability.ReadSnapshot(h.ctx.ResourceManager(), source, mesh)
-}
-
-func (h *Handler) endpointURL(r *http.Request, mesh, serverID string) string {
-	return h.baseURL(r) + "/mcp/" + url.PathEscape(mesh) + "/" + url.PathEscape(serverID)
-}
-
-func (h *Handler) metadataURL(r *http.Request, mesh, serverID string) string {
-	return h.baseURL(r) + "/.well-known/oauth-protected-resource/mcp/" +
-		url.PathEscape(mesh) + "/" + url.PathEscape(serverID)
-}
-
-func (h *Handler) baseURL(r *http.Request) string {
-	scheme := r.Header.Get("X-Forwarded-Proto")
-	if scheme == "" {
-		scheme = "http"
-		if r.TLS != nil {
-			scheme = "https"
-		}
-	}
-	return scheme + "://" + r.Host
-}
-
-func newOIDCVerifier(ctx context.Context, cfg *app.MCPConfig) OAuthVerifier {
-	if cfg == nil || strings.TrimSpace(cfg.OAuthIssuer) == "" || strings.TrimSpace(cfg.OAuthAudience) == "" {
-		return nil
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	httpClient := &http.Client{Timeout: oidcHTTPTimeout}
-	discoveryContext := context.WithValue(ctx, oauth2.HTTPClient, httpClient)
-	provider, err := oidc.NewProvider(discoveryContext, cfg.OAuthIssuer)
-	if err != nil {
-		logger.Sugar().Warnw("MCP OAuth verifier unavailable", "issuer", cfg.OAuthIssuer, "error", err)
-		return nil
-	}
-	verifier := provider.Verifier(&oidc.Config{
-		ClientID: cfg.OAuthAudience,
-	})
-	return func(ctx context.Context, token string) (OAuthClaims, error) {
-		idToken, err := verifier.Verify(ctx, token)
-		if err != nil {
-			return OAuthClaims{}, err
-		}
-		var claims struct {
-			Scope string   `json:"scope"`
-			Scp   []string `json:"scp"`
-		}
-		if err := idToken.Claims(&claims); err != nil {
-			return OAuthClaims{}, err
-		}
-		scopes := append([]string(nil), claims.Scp...)
-		scopes = append(scopes, strings.Fields(claims.Scope)...)
-		slices.Sort(scopes)
-		return OAuthClaims{Subject: idToken.Subject, Scopes: slices.Compact(scopes)}, nil
-	}
 }

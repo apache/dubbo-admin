@@ -88,6 +88,9 @@ func CreateMCPServer(ctx consolectx.Context, req *model.MCPServerCreateReq) (*me
 	if req == nil || strings.TrimSpace(req.Mesh) == "" || strings.TrimSpace(req.Name) == "" {
 		return nil, bizerror.New(bizerror.InvalidArgument, "mesh and name are required")
 	}
+	if err := business.ValidateServerName(req.Name); err != nil {
+		return nil, bizerror.New(bizerror.InvalidArgument, err.Error())
+	}
 	draft := req.Draft
 	if draft == nil {
 		draft = &meshproto.MCPServerSnapshot{}

@@ -123,3 +123,21 @@ func TestAdminConfigRejectsNegativeMCPGrace(t *testing.T) {
 	cfg.MCP = &MCPConfig{Enabled: true, InactiveGraceSeconds: -1}
 	require.ErrorContains(t, cfg.Validate(), "mcp.inactiveGraceSeconds")
 }
+
+func TestMCPOAuthConfiguration(t *testing.T) {
+	for _, origin := range []string{
+		"", "/relative", "http://mcp.example", "https://user@mcp.example", "https://mcp.example/path",
+		"https://mcp.example?x=1", "https://mcp.example#fragment", "https://mcp.example#", "https://:8443", "https://mcp.example:bad",
+	} {
+		cfg := DefaultAdminConfig()
+		cfg.MCP = &MCPConfig{Enabled: true, OAuthIssuer: "https://id.example", PublicBaseURL: origin}
+		require.ErrorContains(t, cfg.Validate(), "mcp.publicBaseURL", origin)
+	}
+	for _, origin := range []string{"https://mcp.example:8443/", "http://localhost:8888", "http://[::1]:8888"} {
+		cfg := &MCPConfig{Enabled: true, OAuthIssuer: "https://id.example/tenant", PublicBaseURL: origin}
+		require.NoError(t, cfg.Validate())
+	}
+	require.NoError(t, (&MCPConfig{Enabled: true}).Validate())
+	require.ErrorContains(t, (&MCPConfig{Enabled: true, OAuthAudience: "admin"}).Validate(), "mcp.oauthIssuer")
+	require.ErrorContains(t, (&MCPConfig{Enabled: true, OAuthIssuer: "http://id.example", PublicBaseURL: "https://mcp.example"}).Validate(), "mcp.oauthIssuer")
+}
