@@ -26,6 +26,7 @@
     <div class="flex w-full flex-col h-full">
       <!-- 使用消息列表组件 -->
       <MessageList
+        :key="currentSessionId"
         ref="messageListRef"
         :messages="messages"
         :is-ai-thinking="isAiThinking"
@@ -215,6 +216,9 @@ const messages = ref<ChatMessage[]>([])
 const isLoading = ref(false)
 const isAiThinking = ref(false) // AI是否正在思考（用于显示思考中的动画）
 const currentSessionId = ref('')
+// Only inactive drafts live here. The drawer is scoped to the signed-in user.
+const drafts = new Map<string, string>()
+let nextMessageId = 0
 const sessions = ref<Session[]>([])
 const historyModalVisible = ref(false)
 
@@ -276,7 +280,7 @@ const scrollToBottom = async () => {
 // 添加错误消息气泡
 const addErrorMessage = (errorText: string) => {
   const errorMessage: ChatMessage = {
-    id: Date.now().toString(),
+    id: 'local-' + ++nextMessageId,
     content: errorText,
     role: 'assistant',
     timestamp: Date.now(),
@@ -306,10 +310,21 @@ async function createNewSession() {
   }
 }
 
-function forgetSession() {
-  currentSessionId.value = ''
-  messages.value = []
+function switchSession(sessionId: string, transcript: ChatMessage[]) {
+  const input = chatInputRef.value
+  if (input) {
+    if (input.inputMessage) drafts.set(currentSessionId.value, input.inputMessage)
+    input.inputMessage = drafts.get(sessionId) ?? ''
+    drafts.delete(sessionId)
+  }
+  currentSessionId.value = sessionId
+  messages.value = transcript
   resetRequest()
+}
+
+function forgetSession() {
+  if (chatInputRef.value) chatInputRef.value.inputMessage = ''
+  switchSession('', [])
 }
 
 async function deleteSession(sessionId: string, clearing = false) {
@@ -319,6 +334,7 @@ async function deleteSession(sessionId: string, clearing = false) {
     await props.service.deleteSession(sessionId)
     if (lifetime.signal.aborted) return
     sessions.value = sessions.value.filter((item) => item.session_id !== sessionId)
+    drafts.delete(sessionId)
     if (currentSessionId.value === sessionId) forgetSession()
     message.success(
       clearing ? resolvedLabels.value.historyCleared : resolvedLabels.value.sessionDeleted
@@ -417,7 +433,7 @@ async function sendMessage(options: SendOptions = {}) {
   if (isRetry) {
     const existing = [...messages.value].reverse().find((item) => item.role === 'user')
     userMessage = existing || {
-      id: Date.now().toString(),
+      id: 'local-' + ++nextMessageId,
       content: inputMsg,
       role: 'user',
       timestamp: Date.now()
@@ -426,7 +442,7 @@ async function sendMessage(options: SendOptions = {}) {
     if (!existing) messages.value.push(userMessage)
   } else {
     userMessage = {
-      id: Date.now().toString(),
+      id: 'local-' + ++nextMessageId,
       content: inputMsg,
       role: 'user',
       timestamp: Date.now()
@@ -435,7 +451,7 @@ async function sendMessage(options: SendOptions = {}) {
   }
 
   const aiMessage: ChatMessage = {
-    id: (Date.now() + 1).toString(),
+    id: 'local-' + ++nextMessageId,
     content: '',
     role: 'assistant',
     timestamp: Date.now() + 1
@@ -466,7 +482,7 @@ async function sendMessage(options: SendOptions = {}) {
     }
     emit('request-accepted', context)
     // Clear only after the request is accepted; rejected sends keep the draft.
-    if (!isRetry && chatInputRef.value) {
+    if (chatInputRef.value?.inputMessage === inputMsg) {
       chatInputRef.value.inputMessage = ''
     }
 
@@ -516,20 +532,10 @@ async function sendMessage(options: SendOptions = {}) {
       }
     }
 
-    // 检查是否有部分内容需要保留
-    if (aiMessage.content.trim()) {
-      // 如果有内容，保留AI消息并添加单独的错误消息
-      const lastIndex = messages.value.length - 1
-      if (lastIndex >= 0) {
-        messages.value[lastIndex] = { ...aiMessage }
-      }
-      // 添加单独的错误消息气泡
-      addErrorMessage(errorMessage)
-    } else {
-      // 如果没有内容，移除AI消息并添加纯错误消息
-      messages.value.pop()
-      addErrorMessage(errorMessage)
-    }
+    // Keep unfinished text in the retryable error, never in a completed assistant message.
+    messages.value.pop()
+    const partial = aiMessage.content
+    addErrorMessage(partial.trim() ? errorMessage + '\n\n' + partial : errorMessage)
   } finally {
     isLoading.value = false
     isAiThinking.value = false
@@ -564,19 +570,11 @@ async function confirmRemoval() {
   removal.value = undefined
 }
 
-// 处理新对话按钮点击
-async function handleNewChat() {
+// Allocate a server session only on the first send.
+function handleNewChat() {
   if (isLoading.value) return
-  isLoading.value = true
-  try {
-    // 创建新对话
-    const session = await createNewSession()
-    if (!session) return
-    resetRequest()
-    message.success(resolvedLabels.value.newChatCreated)
-  } finally {
-    isLoading.value = false
-  }
+  switchSession('', [])
+  chatInputRef.value?.focus()
 }
 
 async function handleViewHistory() {
@@ -630,9 +628,7 @@ async function loadSession(sessionId: string) {
       message.error(resolvedLabels.value.loadSessionFailed)
       return
     }
-    currentSessionId.value = sessionId
-    resetRequest()
-    messages.value = data.messages
+    switchSession(sessionId, data.messages)
     historyModalVisible.value = false
     await scrollToBottom()
   } catch {

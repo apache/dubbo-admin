@@ -217,8 +217,7 @@ describe('AiChatDrawer', () => {
     await send(wrapper)
     const list = wrapper.findComponent(MessageListStub)
     expect(list.props('messages').slice(1)).toMatchObject([
-      { content: 'partial' },
-      { type: 'error' }
+      { type: 'error', content: DEFAULT_AI_CHAT_LABELS.parseStreamError + '\n\npartial' }
     ])
     await wrapper.find('.retry-message').trigger('click')
     await flushPromises()
@@ -262,18 +261,22 @@ describe('AiChatDrawer', () => {
     const wrapper = mountConversation(service)
     await send(wrapper)
     const history = wrapper.findComponent(SessionHistoryModalStub)
-    const list = wrapper.findComponent(MessageListStub)
+    const field = wrapper.get('textarea')
+    await field.setValue('unsent')
     await clickAction(wrapper, DEFAULT_AI_CHAT_LABELS.history)
     expect(history.props('visible')).toBe(true)
     history.vm.$emit('loadSession', 'old')
     await flushPromises()
     expect(error).toHaveBeenCalledWith(DEFAULT_AI_CHAT_LABELS.loadSessionFailed)
-    expect(list.props('messages')[1].content).toBe('answer')
+    expect(wrapper.findComponent(MessageListStub).props('messages')[1].content).toBe('answer')
+    expect(field.element.value).toBe('unsent')
+    expect(wrapper.emitted('session-changed')).toBeUndefined()
     expect(wrapper.text()).toContain('135')
     history.vm.$emit('loadSession', 'old')
     await flushPromises()
     expect(history.props('visible')).toBe(false)
-    expect(list.props('messages')).toEqual(saved)
+    expect(wrapper.findComponent(MessageListStub).props('messages')).toEqual(saved)
+    expect(field.element.value).toBe('')
     expect(wrapper.text()).not.toContain('135')
     await send(wrapper, 'follow up')
     expect(service.sendChatMessage.mock.calls[1][1]).toBe('old')
@@ -288,6 +291,8 @@ describe('AiChatDrawer', () => {
       if (!success) service.deleteSession.mockRejectedValueOnce(new Error('offline'))
       const wrapper = mountConversation(service)
       await send(wrapper)
+      const field = wrapper.get('textarea')
+      await field.setValue('draft to clear')
       await clickAction(wrapper, DEFAULT_AI_CHAT_LABELS.clearHistory)
       expect(service.deleteSession).not.toHaveBeenCalled()
       await wrapper.get('[data-testid="cancel-action"]').trigger('click')
@@ -296,12 +301,94 @@ describe('AiChatDrawer', () => {
       await wrapper.get('[data-testid="confirm-action"]').trigger('click')
       await flushPromises()
       expect(service.deleteSession).toHaveBeenCalledWith('first')
+      expect(field.element.value).toBe(success ? '' : 'draft to clear')
       expect(wrapper.findComponent(MessageListStub).props('messages')).toHaveLength(success ? 0 : 2)
       await send(wrapper, 'another question')
       expect(service.sendChatMessage.mock.calls[1][1]).toBe(success ? 'next' : 'first')
       wrapper.unmount()
     }
   )
+
+  it('isolates message controls when different sessions return the same turn IDs', async () => {
+    const service = historyService()
+    service.getSessionInfo.mockImplementation(async (id: string) => ({
+      data: {
+        session_id: id,
+        messages: [{ id: '1-assistant', role: 'assistant', timestamp: 1, content: id }]
+      }
+    }))
+    const wrapper = mountConversation(service)
+    const history = wrapper.findComponent(SessionHistoryModalStub)
+    history.vm.$emit('loadSession', 'A')
+    await flushPromises()
+    const firstList = wrapper.findComponent(MessageListStub)
+    history.vm.$emit('loadSession', 'B')
+    await flushPromises()
+    const secondList = wrapper.findComponent(MessageListStub)
+    expect(secondList.vm).not.toBe(firstList.vm)
+    expect(secondList.props('messages')[0].content).toBe('B')
+    wrapper.unmount()
+  })
+
+  it('creates a session only on the first send, even after repeated new chat clicks', async () => {
+    const service = historyService()
+    const wrapper = mountConversation(service)
+    const start = () => clickAction(wrapper, DEFAULT_AI_CHAT_LABELS.newChat)
+    await start()
+    await start()
+    expect(service.createSession).not.toHaveBeenCalled()
+    await send(wrapper)
+    const field = wrapper.get('textarea')
+    await field.setValue('draft for first')
+    await start()
+    await start()
+    expect(field.element.value).toBe('')
+    expect(wrapper.findComponent(MessageListStub).props('messages')).toEqual([])
+    expect(service.createSession).toHaveBeenCalledOnce()
+    await send(wrapper, 'fresh question')
+    expect(service.createSession).toHaveBeenCalledTimes(2)
+    expect(service.sendChatMessage.mock.calls[1][1]).toBe('next')
+    wrapper.unmount()
+  })
+
+  it('restores drafts by session and forgets inactive drafts only after a successful delete', async () => {
+    vi.spyOn(message, 'success').mockImplementation(() => undefined as never)
+    vi.spyOn(message, 'error').mockImplementation(() => undefined as never)
+    const service = historyService()
+    service.getSessionInfo.mockImplementation(async (id: string) => ({
+      data: { session_id: id, messages: [] }
+    }))
+    service.deleteSession.mockRejectedValueOnce(new Error('offline'))
+    const wrapper = mountConversation(service)
+    const field = wrapper.get('textarea')
+    const history = wrapper.findComponent(SessionHistoryModalStub)
+    const open = async (id: string) => {
+      history.vm.$emit('loadSession', id)
+      await flushPromises()
+    }
+    const remove = async () => {
+      history.vm.$emit('deleteSession', 'first')
+      await flushPromises()
+      await wrapper.get('[data-testid="confirm-action"]').trigger('click')
+      await flushPromises()
+    }
+    await send(wrapper)
+    await field.setValue('first draft')
+    await open('second')
+    expect(field.element.value).toBe('')
+    await field.setValue('second draft')
+    await remove()
+    await open('first')
+    expect(field.element.value).toBe('first draft')
+    await open('second')
+    expect(field.element.value).toBe('second draft')
+    await remove()
+    expect(field.element.value).toBe('second draft')
+    // Simulate the service reusing the ID. No text from the deleted chat should remain.
+    await open('first')
+    expect(field.element.value).toBe('')
+    wrapper.unmount()
+  })
 
   it('maps chat transport errors independently from memory errors', () => {
     expect(chatErrorKey(new AIAPIError('SESSION_BUSY', 409))).toBe('aiChat.errors.SESSION_BUSY')
@@ -579,6 +666,7 @@ describe('AiChatDrawer', () => {
       type?: string
     }>
     expect(afterFailure.map((item) => item.type)).toEqual(['error'])
+    expect(exposed.inputMessage.value).toBe('hello')
 
     await wrapper.find('.retry-message').trigger('click')
     await flushPromises()
@@ -589,6 +677,7 @@ describe('AiChatDrawer', () => {
     }>
     expect(afterRetry.map((item) => item.role)).toEqual(['user', 'assistant'])
     expect(afterRetry.some((item) => item.type === 'error')).toBe(false)
+    expect(exposed.inputMessage.value).toBe('')
   })
 
   it('does not retry the previous request after a context snapshot failure', async () => {
@@ -648,7 +737,7 @@ describe('AiChatDrawer', () => {
     expect(service.sendChatMessage).toHaveBeenCalledTimes(1)
   })
 
-  it('allows another new chat after session creation fails', async () => {
+  it('retries a failed first send after starting a new chat', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined)
     const service: ChatService<unknown> = {
       createSession: vi
@@ -665,7 +754,19 @@ describe('AiChatDrawer', () => {
     await input.find('.new-chat').trigger('click')
     await flushPromises()
 
+    expect(service.createSession).not.toHaveBeenCalled()
+    const composer = wrapper.findComponent(ChatInputStub).vm.$.exposed as {
+      inputMessage: { value: string }
+    }
+    composer.inputMessage.value = 'first send'
+    await wrapper.get('.send-message').trigger('click')
+    await flushPromises()
+    expect(composer.inputMessage.value).toBe('first send')
+    await wrapper.get('.retry-message').trigger('click')
+    await flushPromises()
     expect(service.createSession).toHaveBeenCalledTimes(2)
+    expect(service.sendChatMessage).toHaveBeenCalledOnce()
+    expect(composer.inputMessage.value).toBe('')
   })
 
   it('shows a persistence warning without hiding the generated answer', async () => {
