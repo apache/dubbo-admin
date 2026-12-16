@@ -122,7 +122,7 @@ paths:
                 event: message_delta
 
                 data:
-                {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
+                {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"inputTokens":12,"outputTokens":8,"totalTokens":20}}
 
 
                 event: message_stop
@@ -195,7 +195,6 @@ paths:
                   session_id: sess_20240118143022_abcd1234
                   created_at: "2024-01-18T14:30:22Z"
                   updated_at: "2024-01-18T14:30:22Z"
-                  message_count: 0
                   status: active
                 request_id: req_20240118143022_efgh56
                 timestamp: 1642512185
@@ -235,7 +234,7 @@ paths:
     get:
       summary: 获取会话信息
       deprecated: false
-      description: 获取特定会话的详细信息
+      description: 返回会话详情、消息数和已完成轮次的用户提问与最终回答。空会话的 messages 是空数组。
       operationId: getSession
       tags:
         - 会话管理
@@ -255,7 +254,21 @@ paths:
             application/json:
               schema:
                 type: object
-                properties: {}
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      session_id: { type: string }
+                      message_count: { type: integer }
+                      messages:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            id: { type: string }
+                            role: { type: string, enum: [user, assistant] }
+                            content: { type: string }
+                            timestamp: { type: integer, format: int64, description: 轮次开始时间（Unix 毫秒） }
           headers: {}
         "404":
           description: 资源未找到

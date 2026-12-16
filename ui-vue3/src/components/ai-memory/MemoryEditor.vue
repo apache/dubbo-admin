@@ -26,8 +26,8 @@
   >
     <a-alert v-if="error" type="error" :message="error" show-icon class="mb-3" />
     <a-alert v-if="conflict" type="warning" :message="conflictMessage" class="mb-3">
-      <template #action>
-        <a-space>
+      <template #description>
+        <a-space wrap class="conflict-actions">
           <a-button
             v-if="refreshState === 'failed'"
             size="small"
@@ -283,6 +283,11 @@ async function save() {
 }
 </script>
 <style scoped>
+.conflict-actions :deep(.ant-btn) {
+  height: auto;
+  white-space: normal;
+}
+
 .expiry-input {
   width: 100%;
   padding: 5px 10px;

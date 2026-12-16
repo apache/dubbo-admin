@@ -170,7 +170,12 @@ func (sw *StreamWriter) WriteEvent(eventType SSEType, data any) error {
 				if usage, exists := deltaData["usage"]; exists {
 					eventData["usage"] = usage
 				}
-
+				if deltaData["degradation_reason"] == schema.DegradationReasonPersistenceUnavailable {
+					eventData["final"] = map[string]any{
+						"degraded":           true,
+						"degradation_reason": schema.DegradationReasonPersistenceUnavailable,
+					}
+				}
 			}
 		case ErrorEvent:
 			if errorInfo, ok := data.(*ErrorInfo); ok {
@@ -327,10 +332,14 @@ func (sh *SSEHandler) MessageDeltaWithUsage(stopReason string, output schema.Sch
 	delta := &Delta{
 		StopReason: &stopReason,
 	}
-	if err := sh.writer.WriteMessageDelta(delta, output.Usage()); err != nil {
-		return err
+	// Never serialize the entire observation (evidence, reasoning, or answer).
+	if observation, ok := output.(*schema.Observation); ok && observation.DegradationReason == schema.DegradationReasonPersistenceUnavailable {
+		return sh.writer.WriteEvent(MessageDelta, map[string]any{
+			"delta": delta, "usage": output.Usage(),
+			"degradation_reason": observation.DegradationReason,
+		})
 	}
-	return nil
+	return sh.writer.WriteMessageDelta(delta, output.Usage())
 }
 
 // FinishStream completes streaming response and sends stop event

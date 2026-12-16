@@ -222,6 +222,51 @@ func RunStoreContractTests(t *testing.T, newStore func() conversationstore.Backe
 		return turnID
 	}
 
+	t.Run("chat history only exposes completed exchanges to their owner", func(t *testing.T) {
+		ctx := context.Background()
+		s := withAccess(newStore())
+		now := time.Now()
+		session := &conversationstore.Session{ID: "chat-session", CreatedAt: now, UpdatedAt: now, Status: "active"}
+		if err := s.Create(ctx, session); err != nil {
+			t.Fatal(err)
+		}
+		legacy := begin(t, s, ctx, session.ID)
+		if err := s.AddHistoryToTurn(ctx, session.ID, legacy, ai.NewSystemMessage(ai.NewTextPart("private context")), ai.NewUserMessage(ai.NewTextPart("first")), ai.NewModelTextMessage("intermediate"), ai.NewModelTextMessage("answer")); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.NextTurnForTurn(ctx, session.ID, legacy); err != nil {
+			t.Fatal(err)
+		}
+		p, err := s.PrepareInteraction(ctx, contractAccess, session.ID, "request-2", "hash", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.AddHistoryToTurn(ctx, session.ID, p.TurnID, ai.NewUserMessage(ai.NewTextPart("second")), ai.NewModelTextMessage("internal tool data")); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.CompleteInteraction(ctx, contractAccess, session.ID, p.InteractionID, p.TurnID, "final"); err != nil {
+			t.Fatal(err)
+		}
+		active := begin(t, s, ctx, session.ID)
+		if err := s.AddHistoryToTurn(ctx, session.ID, active, ai.NewUserMessage(ai.NewTextPart("in progress"))); err != nil {
+			t.Fatal(err)
+		}
+		turns, err := s.ChatHistory(ctx, contractAccess, session.ID)
+		if err != nil || len(turns) != 2 || turns[0].ID != legacy || turns[0].Question != "first" || turns[0].Answer != "answer" || turns[1].Question != "second" || turns[1].Answer != "final" || turns[1].CreatedAt.IsZero() {
+			t.Fatalf("history = %#v, err = %v", turns, err)
+		}
+		other := security.MustAccessContext(security.Subject{TenantID: contractAccess.Subject.TenantID, UserID: "other", AuthMethod: security.AuthMethodStatic})
+		if turns, err := s.ChatHistory(ctx, other, session.ID); err == nil || len(turns) != 0 {
+			t.Fatal("another user could read history")
+		}
+		if err := s.Delete(ctx, session.ID); err != nil {
+			t.Fatal(err)
+		}
+		if turns, err := s.ChatHistory(ctx, contractAccess, session.ID); err == nil || len(turns) != 0 {
+			t.Fatal("deleted history still accessible")
+		}
+	})
+
 	t.Run("ownership isolation", func(t *testing.T) {
 		ctx := context.Background()
 		s := newStore()

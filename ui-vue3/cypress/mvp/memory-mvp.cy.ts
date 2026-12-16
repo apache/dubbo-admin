@@ -143,8 +143,9 @@ describe('MVP real HTTP and Provider user flows', () => {
     })
     panel()
     cy.get(testID('memory-edit')).first().click()
-    cy.get(testID('memory-value')).clear()
-    cy.get(testID('memory-value')).type('remembered-v2')
+    cy.get(testID('memory-value')).should('have.value', 'remembered-v1').click()
+    cy.get(testID('memory-value')).type('{selectall}remembered-v2')
+    cy.get(testID('memory-value')).should('have.value', 'remembered-v2')
     cy.get(testID('memory-save')).click()
     cy.get(testID('memory-record')).should('contain.text', 'remembered-v2')
     closePanel()
@@ -170,6 +171,8 @@ describe('MVP real HTTP and Provider user flows', () => {
     cy.contains('button', '对话历史').click()
     cy.then(() => cy.get(`[data-session-id="${originalSession}"]`).click())
     cy.get('.ant-modal:visible').should('not.exist')
+    cy.contains('.ant-drawer', 'hello').should('be.visible')
+    cy.contains('.ant-drawer', 'remembered-v1').should('be.visible')
     send('restore original conversation').then((session) =>
       expect(session).to.equal(originalSession)
     )
@@ -194,7 +197,7 @@ describe('MVP real HTTP and Provider user flows', () => {
     cy.get(testID('memory-save')).click()
     // Same identity already exists: the backend conflict must be shown, no overwrite.
     cy.contains('Memory changed elsewhere or this fact already exists').should('be.visible')
-    cy.get('.ant-modal:visible').last().find('.ant-modal-close').click()
+    cy.get(testID('memory-discard-draft')).click()
     closePanel()
     select('chat-project', 'project-a')
     select('chat-task', 'Diagnosis')
@@ -345,5 +348,20 @@ describe('MVP real HTTP and Provider user flows', () => {
     cy.request(`${api}/__test/state`).then(({ body }) =>
       expect(body.requests.length).to.equal(count)
     )
+  })
+
+  it('clears only the confirmed conversation and sends the next question in a fresh session', () => {
+    send('question to remove').then((oldID) => {
+      cy.intercept('DELETE', api + '/sessions/' + oldID).as('deleteSession')
+      cy.contains('button', 'Clear current chat').click()
+      cy.contains('.ai-action-confirm', 'question to remove').should('be.visible')
+      cy.get(testID('cancel-action')).click()
+      cy.contains('.ant-drawer', 'question to remove').should('exist')
+      cy.get(testID('clear-chat')).click()
+      cy.get(testID('confirm-action')).click()
+      cy.wait('@deleteSession').its('response.statusCode').should('be.oneOf', [200, 204])
+      cy.get('.ant-drawer').should('not.contain.text', 'question to remove')
+      send('unrelated question').should('not.equal', oldID)
+    })
   })
 })

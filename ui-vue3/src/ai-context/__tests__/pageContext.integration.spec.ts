@@ -131,6 +131,7 @@ vi.mock('@/components/ai-chat/SessionHistoryModal.vue', async () => {
 const createEmptyStream = () =>
   new ReadableStream({
     start(controller) {
+      controller.enqueue(new TextEncoder().encode('event: message_stop\ndata: {}\n\n'))
       controller.close()
     }
   })

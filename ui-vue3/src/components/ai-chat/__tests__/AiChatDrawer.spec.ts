@@ -22,7 +22,7 @@ import { message } from 'ant-design-vue'
 import AiChatDrawer from '../AiChatDrawer.vue'
 import { AIAPIError } from '@/api/service/aiMemory'
 import { chatErrorKey } from '../errors'
-import type { ChatService, ChatSuggestion } from '../types'
+import { DEFAULT_AI_CHAT_LABELS, type ChatService, type ChatSuggestion } from '../types'
 
 const DrawerStub = defineComponent({
   name: 'DrawerStub',
@@ -76,6 +76,7 @@ const SessionHistoryModalStub = defineComponent({
 const createEmptyStream = () =>
   new ReadableStream<Uint8Array>({
     start(controller) {
+      controller.enqueue(new TextEncoder().encode('event: message_stop\ndata: {}\n\n'))
       controller.close()
     }
   })
@@ -132,11 +133,175 @@ const mountDrawerWithMessages = (service: ChatService<unknown>) => {
   })
 }
 
+const mountConversation = (service: ChatService<unknown>) =>
+  mount(AiChatDrawer, {
+    props: { open: true, service },
+    global: {
+      stubs: {
+        'a-drawer': DrawerStub,
+        'a-modal': { props: ['open'], template: '<section v-if="open"><slot /></section>' },
+        'a-button': { template: '<button><slot /></button>' },
+        MessageList: MessageListStub,
+        SessionHistoryModal: SessionHistoryModalStub
+      }
+    }
+  })
+
+const send = async (wrapper: ReturnType<typeof mountConversation>, text = 'question') => {
+  const field = wrapper.get('textarea')
+  await field.setValue(text)
+  await field.trigger('keydown', { key: 'Enter' })
+  await flushPromises()
+}
+
+const clickAction = async (wrapper: ReturnType<typeof mountConversation>, label: string) => {
+  const button = wrapper.findAll('button').find((item) => item.text().trim() === label)
+  expect(button?.isVisible()).toBe(true)
+  await button!.trigger('click')
+  await flushPromises()
+}
+
+const historyService = () => ({
+  createSession: vi.fn().mockResolvedValueOnce('first').mockResolvedValue('next'),
+  getSessions: vi.fn().mockResolvedValue([]),
+  getSessionInfo: vi.fn(),
+  deleteSession: vi.fn(),
+  sendChatMessage: vi.fn().mockImplementation(async () => createMessageStream('answer'))
+})
+
 describe('AiChatDrawer', () => {
   afterEach(() => {
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
   })
+
+  it('reads fragmented UTF-8, multiline SSE data and top-level usage without filtering JSON answers', async () => {
+    const content = '{"summary":"超时","usage":"查调用方","heartbeat":0}'
+    const payload =
+      ': keep-alive\r\n\r\nevent:content_block_delta\r\ndata: {"index":0,\r\ndata: "delta":{"type":"text_delta","text":' +
+      JSON.stringify(content) +
+      '}}\r\n\r\n' +
+      'event: message_delta\ndata: {"usage":{"inputTokens":17,"outputTokens":32,"totalTokens":49}}\n\n' +
+      'event: message_stop\ndata: {}\n\n'
+    const service = historyService()
+    service.sendChatMessage.mockResolvedValue(
+      new ReadableStream({
+        start(controller) {
+          for (const byte of new TextEncoder().encode(payload))
+            controller.enqueue(Uint8Array.of(byte))
+          controller.close()
+        }
+      })
+    )
+    const wrapper = mountConversation(service)
+    await send(wrapper)
+    expect(wrapper.findComponent(MessageListStub).props('messages')[1].content).toBe(content)
+    for (const value of ['17', '32', '49']) expect(wrapper.text()).toContain(value)
+  })
+
+  it('retains the partial response and offers a retry when an SSE stream is truncated', async () => {
+    const service = historyService()
+    service.sendChatMessage.mockResolvedValueOnce(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode(
+              'event: content_block_delta\ndata: {"delta":{"type":"text_delta","text":"partial"}}\n\nevent: message_'
+            )
+          )
+          controller.close()
+        }
+      })
+    )
+    const wrapper = mountConversation(service)
+    await send(wrapper)
+    const list = wrapper.findComponent(MessageListStub)
+    expect(list.props('messages').slice(1)).toMatchObject([
+      { content: 'partial' },
+      { type: 'error' }
+    ])
+    await wrapper.find('.retry-message').trigger('click')
+    await flushPromises()
+    expect(list.props('messages')).toMatchObject([{ content: 'question' }, { content: 'answer' }])
+    expect(service.sendChatMessage.mock.calls[1][3]).toBe(service.sendChatMessage.mock.calls[0][3])
+  })
+
+  it('cancels a pending reader when the authenticated drawer is unmounted', async () => {
+    const service = historyService()
+    const cancel = vi.fn()
+    const stream = new ReadableStream({ cancel })
+    service.sendChatMessage.mockResolvedValueOnce(stream)
+    const wrapper = mountConversation(service)
+    await send(wrapper)
+    expect(stream.locked).toBe(true)
+    wrapper.unmount()
+    await flushPromises()
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(stream.locked).toBe(false)
+  })
+
+  it('allows opening history before sending the first message', async () => {
+    const service = historyService()
+    const wrapper = mountConversation(service)
+    await clickAction(wrapper, DEFAULT_AI_CHAT_LABELS.history)
+    expect(wrapper.findComponent(SessionHistoryModalStub).props('visible')).toBe(true)
+    expect(service.createSession).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('switches only after loading the selected transcript and discards stale usage', async () => {
+    const service = historyService()
+    const error = vi.spyOn(message, 'error').mockImplementation(() => undefined as never)
+    const saved = [{ id: '1', role: 'user', timestamp: 1, content: 'saved' }]
+    service.getSessionInfo
+      .mockResolvedValueOnce({ data: { session_id: 'old' } })
+      .mockResolvedValueOnce({ data: { session_id: 'old', messages: saved } })
+    service.sendChatMessage.mockResolvedValueOnce(
+      createMessageStream('answer', { usage: { totalTokens: 135 } })
+    )
+    const wrapper = mountConversation(service)
+    await send(wrapper)
+    const history = wrapper.findComponent(SessionHistoryModalStub)
+    const list = wrapper.findComponent(MessageListStub)
+    await clickAction(wrapper, DEFAULT_AI_CHAT_LABELS.history)
+    expect(history.props('visible')).toBe(true)
+    history.vm.$emit('loadSession', 'old')
+    await flushPromises()
+    expect(error).toHaveBeenCalledWith(DEFAULT_AI_CHAT_LABELS.loadSessionFailed)
+    expect(list.props('messages')[1].content).toBe('answer')
+    expect(wrapper.text()).toContain('135')
+    history.vm.$emit('loadSession', 'old')
+    await flushPromises()
+    expect(history.props('visible')).toBe(false)
+    expect(list.props('messages')).toEqual(saved)
+    expect(wrapper.text()).not.toContain('135')
+    await send(wrapper, 'follow up')
+    expect(service.sendChatMessage.mock.calls[1][1]).toBe('old')
+  })
+
+  it.each([true, false])(
+    'confirms clearing only this session and resets its ID only on success (%s)',
+    async (success) => {
+      vi.spyOn(message, 'success').mockImplementation(() => undefined as never)
+      vi.spyOn(message, 'error').mockImplementation(() => undefined as never)
+      const service = historyService()
+      if (!success) service.deleteSession.mockRejectedValueOnce(new Error('offline'))
+      const wrapper = mountConversation(service)
+      await send(wrapper)
+      await clickAction(wrapper, DEFAULT_AI_CHAT_LABELS.clearHistory)
+      expect(service.deleteSession).not.toHaveBeenCalled()
+      await wrapper.get('[data-testid="cancel-action"]').trigger('click')
+      expect(service.deleteSession).not.toHaveBeenCalled()
+      await clickAction(wrapper, DEFAULT_AI_CHAT_LABELS.clearHistory)
+      await wrapper.get('[data-testid="confirm-action"]').trigger('click')
+      await flushPromises()
+      expect(service.deleteSession).toHaveBeenCalledWith('first')
+      expect(wrapper.findComponent(MessageListStub).props('messages')).toHaveLength(success ? 0 : 2)
+      await send(wrapper, 'another question')
+      expect(service.sendChatMessage.mock.calls[1][1]).toBe(success ? 'next' : 'first')
+      wrapper.unmount()
+    }
+  )
 
   it('maps chat transport errors independently from memory errors', () => {
     expect(chatErrorKey(new AIAPIError('SESSION_BUSY', 409))).toBe('aiChat.errors.SESSION_BUSY')
