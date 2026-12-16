@@ -24,6 +24,9 @@ import (
 	"errors"
 	"time"
 
+	"dubbo-admin-ai/security"
+	conversationstore "dubbo-admin-ai/store"
+
 	"gorm.io/gorm"
 )
 
@@ -74,4 +77,32 @@ func (s *GormStore) migrateMySQL(db *gorm.DB) (err error) {
 		err = errors.Join(err, errors.New("failed to release AI schema migration lock"), releaseErr)
 	}()
 	return s.migrate(db.Session(&gorm.Session{NewDB: true}))
+}
+
+// Read candidates outside the repair transactions. Under MySQL REPEATABLE
+// READ the first consistent read in each transaction must follow the Session
+// lock so that a writer completing or appending a message wins the race.
+func (s *GormStore) recoverStandaloneTurns(db *gorm.DB, now time.Time) error {
+	var sessions []string
+	if err := db.Model(&TurnModel{}).Distinct("session_id").
+		Where(standaloneTurnFilter).Where("created_at <= ?", now.Add(-s.lifecycle.InteractionLease)).
+		Order("session_id").Pluck("session_id", &sessions).Error; err != nil {
+		return err
+	}
+	for _, id := range sessions {
+		err := db.Transaction(func(tx *gorm.DB) error {
+			session, err := s.findSession(tx, security.SystemAccessContext(), id, true)
+			if errors.Is(err, conversationstore.ErrSessionNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			return s.releaseIdleTurns(tx, session, now)
+		})
+		if err != nil && !errors.Is(err, conversationstore.ErrSessionBusy) {
+			return err
+		}
+	}
+	return nil
 }

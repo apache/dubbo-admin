@@ -792,7 +792,125 @@ func TestGormStore_MigrateUsageBackfillRunsOnce(t *testing.T) {
 	}
 }
 
-func TestGormStore_RestartDropsLegacyActiveTurn(t *testing.T) {
+func TestGormStore_RollingMigrationPreservesActiveTurn(t *testing.T) {
+	ctx, a := context.Background(), testutils.TestAccess()
+	path := filepath.Join(t.TempDir(), "rolling.db")
+	writer := newSQLiteStore(t, path)
+	session := testutils.TestSession("rolling", time.Now())
+	if err := writer.Create(ctx, a, session); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := writer.BeginTurn(ctx, a, session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.AddHistoryToTurn(ctx, a, session.ID, turn, ai.NewUserTextMessage("hello")); err != nil {
+		t.Fatal(err)
+	}
+	replica := newSQLiteStore(t, path)
+	// An older turn with recent messages is also live.
+	if err := writer.DB().Model(&gormstore.TurnModel{}).Where("id = ?", turn).
+		UpdateColumn("created_at", time.Now().Add(-time.Hour)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := replica.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := replica.PrepareInteraction(ctx, a, session.ID, "other", "other", time.Minute); !errors.Is(err, conversationstore.ErrSessionBusy) {
+		t.Fatalf("prepare while original writer is active: %v", err)
+	}
+	if err := writer.AddHistoryToTurn(ctx, a, session.ID, turn, ai.NewModelTextMessage("answer")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.NextTurnForTurn(ctx, a, session.ID, turn); err != nil {
+		t.Fatal(err)
+	}
+	got, err := replica.AllMemory(ctx, a, session.ID)
+	if err != nil || len(got) != 2 || got[0].Text() != "hello" || got[1].Text() != "answer" {
+		t.Fatalf("history after rolling restart = %#v, %v", got, err)
+	}
+}
+
+func TestGormStore_IdleTurnReleasesQuota(t *testing.T) {
+	for _, path := range []string{"migration", "prepare", "begin"} {
+		t.Run(path, func(t *testing.T) {
+			ctx, a := context.Background(), testutils.TestAccess()
+			db := newSQLiteStore(t, ":memory:").DB()
+			quota := conversationstore.DefaultQuotaPolicy()
+			quota.MaxSessionBytes, quota.MaxTenantBytes = 90, 90
+			s, err := gormstore.NewGormStoreWithPolicy(db, quota)
+			if err != nil {
+				t.Fatal(err)
+			}
+			session := testutils.TestSession("idle", time.Now())
+			if err := s.Create(ctx, a, session); err != nil {
+				t.Fatal(err)
+			}
+			turn, err := s.BeginTurn(ctx, a, session.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg := ai.NewUserTextMessage("work in progress")
+			if err := s.AddHistoryToTurn(ctx, a, session.ID, turn, msg); err != nil {
+				t.Fatal(err)
+			}
+			expireStandaloneTurn(t, db, session.ID)
+			if path == "migration" {
+				if err := s.Migrate(ctx); err != nil {
+					t.Fatal(err)
+				}
+				var count int64
+				if err := db.Model(&gormstore.TurnModel{}).Where("id = ?", turn).Count(&count).Error; err != nil || count != 0 {
+					t.Fatalf("stale turn count = %d, %v", count, err)
+				}
+			}
+			var next uint64
+			if path == "prepare" {
+				p, err := s.PrepareInteraction(ctx, a, session.ID, "new", "new", time.Minute)
+				if err != nil {
+					t.Fatal(err)
+				}
+				next = p.TurnID
+			} else {
+				next, err = s.BeginTurn(ctx, a, session.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			var sessionRow gormstore.SessionModel
+			var usage gormstore.TenantUsageModel
+			if err := db.First(&sessionRow, "id = ?", session.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.First(&usage, "tenant_id = ?", a.Subject.TenantID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if sessionRow.StoredBytes != 0 || usage.StoredBytes != 0 {
+				t.Fatalf("leaked bytes: session=%d tenant=%d", sessionRow.StoredBytes, usage.StoredBytes)
+			}
+			if err := s.AddHistoryToTurn(ctx, a, session.ID, next, msg); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func expireStandaloneTurn(t *testing.T, db *gorm.DB, id string) {
+	t.Helper()
+	old := time.Now().Add(-time.Hour)
+	var turn gormstore.TurnModel
+	if err := db.First(&turn, "session_id = ? AND completed_at IS NULL", id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&turn).UpdateColumn("created_at", old).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&gormstore.MessageModel{}).Where("turn_id = ?", turn.ID).UpdateColumn("created_at", old).Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGormStore_RestartDropsIdleLegacyTurn(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "conversation.db")
 	ctx := context.Background()
 	access := testutils.TestAccess()
@@ -810,6 +928,7 @@ func TestGormStore_RestartDropsLegacyActiveTurn(t *testing.T) {
 	if err := first.AddHistory(ctx, access, session.ID, ai.NewModelTextMessage("answer")); err != nil {
 		t.Fatalf("second AddHistory() error = %v", err)
 	}
+	expireStandaloneTurn(t, first.DB(), session.ID)
 	if err := first.Close(); err != nil {
 		t.Fatalf("first Close() error = %v", err)
 	}

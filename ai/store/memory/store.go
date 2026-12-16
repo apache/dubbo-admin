@@ -858,6 +858,13 @@ func (m *MemoryStore) PrepareInteraction(ctx context.Context, access security.Ac
 // caller replaces its own expired Turn; only a different holder is reclaimed here.
 func (m *MemoryStore) releaseExpiredInteractionLocked(sessionID, retryID string, now time.Time) error {
 	activeID := m.activeInteractions[sessionID]
+	if history := m.history[sessionID]; history != nil {
+		for _, turn := range history.active {
+			if turn.interactionID == "" {
+				return conversationstore.ErrSessionBusy
+			}
+		}
+	}
 	if activeID == "" || activeID == retryID {
 		return nil
 	}

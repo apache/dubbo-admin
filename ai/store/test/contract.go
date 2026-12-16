@@ -433,6 +433,44 @@ func RunStoreContractTests(t *testing.T, newStore func() conversationstore.Backe
 		}
 	})
 
+	t.Run("standalone and prepared turns exclude each other", func(t *testing.T) {
+		ctx := context.Background()
+		s := withAccess(newStore())
+		now := time.Now()
+		session := &conversationstore.Session{ID: "mixed-turns", CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}
+		if err := s.Create(ctx, session); err != nil {
+			t.Fatal(err)
+		}
+		prepare := func(key string) (*conversationstore.PreparedInteraction, error) {
+			return s.BackendStore.PrepareInteraction(ctx, s.access, session.ID, key, "hash-"+key, time.Minute)
+		}
+		first, err := prepare("retry")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.BeginTurn(ctx, session.ID); !errors.Is(err, conversationstore.ErrSessionBusy) {
+			t.Fatalf("begin during prepared turn: %v", err)
+		}
+		if err := s.BackendStore.FailInteraction(ctx, s.access, session.ID, first.InteractionID, first.TurnID); err != nil {
+			t.Fatal(err)
+		}
+		turn, err := s.BeginTurn(ctx, session.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{"new", "retry"} {
+			if p, err := prepare(key); p != nil || !errors.Is(err, conversationstore.ErrSessionBusy) {
+				t.Fatalf("prepare %q during standalone turn = %+v, %v", key, p, err)
+			}
+		}
+		if err := s.AbortTurnForTurn(ctx, session.ID, turn); err != nil {
+			t.Fatal(err)
+		}
+		if p, err := prepare("retry"); err != nil || p == nil || p.InteractionID != first.InteractionID || p.TurnID == first.TurnID {
+			t.Fatalf("retry after release = %+v, %v", p, err)
+		}
+	})
+
 	t.Run("idempotent interaction lifecycle", func(t *testing.T) {
 		ctx := context.Background()
 		s := withAccess(newStore())

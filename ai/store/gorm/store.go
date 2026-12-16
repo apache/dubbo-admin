@@ -144,6 +144,9 @@ func (s *GormStore) migrate(db *gorm.DB) error {
 	}); err != nil {
 		return err
 	}
+	if err := s.recoverStandaloneTurns(db, time.Now()); err != nil {
+		return err
+	}
 	for _, entry := range []struct {
 		kind  string
 		model any
@@ -231,20 +234,6 @@ func (s *GormStore) migrateLegacyRows(tx *gorm.DB) error {
 		if err := tx.Model(&DerivedArtifactModel{}).Where("id = ?", artifacts[i].ID).UpdateColumn("source_session_id", sessionID).Error; err != nil {
 			return err
 		}
-	}
-	// Pre-PR3 active Turns have no durable Interaction or lease and cannot be
-	// resumed safely after deployment.
-	var orphaned []TurnModel
-	if err := tx.Where("completed_at IS NULL AND (interaction_id IS NULL OR interaction_id = ?)", "").Find(&orphaned).Error; err != nil {
-		return err
-	}
-	for i := range orphaned {
-		if err := tx.Where("turn_id = ?", orphaned[i].ID).Delete(&MessageModel{}).Error; err != nil {
-			return err
-		}
-	}
-	if err := tx.Where("completed_at IS NULL AND (interaction_id IS NULL OR interaction_id = ?)", "").Delete(&TurnModel{}).Error; err != nil {
-		return err
 	}
 	// Restrict the repair to rows that are not already completed. Without this
 	// predicate every restart rewrites the whole table and takes write locks on
@@ -1325,9 +1314,42 @@ func (s *GormStore) PrepareInteraction(ctx context.Context, access security.Acce
 	return &prepared, nil
 }
 
+const standaloneTurnFilter = "completed_at IS NULL AND (interaction_id IS NULL OR interaction_id = '')"
+
+// BeginTurn and the pre-Store AddHistory API do not create Interactions.
+// Under the Session lock, use creation or the latest message as activity for
+// their idle lease. This also protects writers running the previous schema.
+func (s *GormStore) releaseIdleTurns(tx *gorm.DB, session *SessionModel, now time.Time) error {
+	var open []TurnModel
+	if err := tx.Select("id", "created_at").
+		Where("session_id = ?", session.ID).Where(standaloneTurnFilter).Find(&open).Error; err != nil {
+		return err
+	}
+	cutoff := now.Add(-s.lifecycle.InteractionLease)
+	for _, turn := range open {
+		if turn.CreatedAt.After(cutoff) {
+			return conversationstore.ErrSessionBusy
+		}
+		var recent int64
+		if err := tx.Model(&MessageModel{}).Where("turn_id = ? AND created_at > ?", turn.ID, cutoff).Count(&recent).Error; err != nil {
+			return err
+		}
+		if recent > 0 {
+			return conversationstore.ErrSessionBusy
+		}
+		if err := s.deleteTurnAndReleaseUsage(tx, session.TenantID, session.ID, turn.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // releaseExpiredInteraction runs under the Session lock in PrepareInteraction.
 // A live holder blocks a retry before any Turn or attempt is changed.
 func (s *GormStore) releaseExpiredInteraction(tx *gorm.DB, session *SessionModel, retryID string, now time.Time) error {
+	if err := s.releaseIdleTurns(tx, session, now); err != nil {
+		return err
+	}
 	if session.ActiveInteractionID == nil || *session.ActiveInteractionID == "" {
 		return nil
 	}
@@ -1463,27 +1485,25 @@ func (s *GormStore) BeginTurn(ctx context.Context, access security.AccessContext
 		if err != nil {
 			return err
 		}
-		if err := checkSummaryHistoryCapacity(tx, sessionID); err != nil {
-			return err
-		}
 		if session.ActiveInteractionID != nil && *session.ActiveInteractionID != "" {
 			return conversationstore.ErrSessionBusy
 		}
-		var activeCount int64
-		if err := tx.Model(&TurnModel{}).Where("session_id = ? AND completed_at IS NULL", sessionID).Count(&activeCount).Error; err != nil {
+		if err := s.releaseIdleTurns(tx, session, time.Now()); err != nil {
 			return err
 		}
-		if activeCount > 0 {
-			return conversationstore.ErrSessionBusy
+		if err := checkSummaryHistoryCapacity(tx, sessionID); err != nil {
+			return err
 		}
 
-		var turnCount int64
-		if err := tx.Model(&TurnModel{}).
-			Where("session_id = ?", sessionID).
-			Count(&turnCount).Error; err != nil {
+		var turns struct{ Total, Unfinished int64 }
+		if err := tx.Model(&TurnModel{}).Where("session_id = ?", sessionID).
+			Select("COUNT(*) AS total, COUNT(*) - COUNT(completed_at) AS unfinished").Scan(&turns).Error; err != nil {
 			return err
 		}
-		if turnCount >= int64(s.limit) {
+		if turns.Unfinished > 0 {
+			return conversationstore.ErrSessionBusy
+		}
+		if turns.Total >= int64(s.limit) {
 			return fmt.Errorf("%w: current session's context is full, please create a new session", conversationstore.ErrTurnLimitReached)
 		}
 		turn := TurnModel{SessionID: sessionID, Status: conversationstore.InteractionStatusRunning, CreatedAt: time.Now()}
