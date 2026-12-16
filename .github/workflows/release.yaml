@@ -84,7 +84,7 @@ jobs:
         with:
           version: v3.19.5
           checksum-policy: required
-      - name: Build the UI, CLI, chart and three Linux images
+      - name: Build the UI, CLI, chart and four Linux images
         env:
           TARGETARCH: ${{ matrix.arch }}
           IMAGE_PREFIX: apache
@@ -105,6 +105,8 @@ jobs:
     if: inputs.candidate_run == ''
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      manifest_sha512: ${{ steps.manifest.outputs.sha512 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -118,14 +120,39 @@ jobs:
           SDK_COMMIT: ${{ inputs.sdk_commit || vars.DUBBO_SDK_COMMIT || '8307abdbdb970602acb420c1655ea7aace8bf00a' }}
         run: bash release/platform/release.sh assemble
       - name: Record the digest for the vote
+        id: manifest
         working-directory: bin/release
-        run: shasum -a 512 SHA512SUMS | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          digest=$(shasum -a 512 SHA512SUMS | awk '{print $1}')
+          echo "sha512=$digest" >> "$GITHUB_OUTPUT"
+          echo "$digest  SHA512SUMS" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: candidate-${{ github.sha }}
           path: bin/release/
           if-no-files-found: error
           retention-days: 30
+
+  draft:
+    needs: candidate
+    if: github.repository == 'apache/dubbo-admin' && github.ref_type == 'tag' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: candidate-${{ github.sha }}
+          path: bin/release
+      - name: Attach verified bundles and chart to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST_SHA512: ${{ needs.candidate.outputs.manifest_sha512 }}
+        run: bash release/platform/github-assets.sh draft "$GITHUB_REF_NAME" "$GITHUB_SHA" bin/release
 
   publish:
     if: inputs.candidate_run != '' && github.repository == 'apache/dubbo-admin'
@@ -158,10 +185,15 @@ jobs:
           echo "$DIGEST  SHA512SUMS" | shasum -a 512 -c -
           mv SHA512SUMS "$RUNNER_TEMP/SHA512SUMS"
           LC_ALL=C bash -c 'shasum -a 512 -- *' | diff - "$RUNNER_TEMP/SHA512SUMS"
+          mv "$RUNNER_TEMP/SHA512SUMS" .
           echo "Vote result: $VOTE" >> "$GITHUB_STEP_SUMMARY"
-      - name: Push reviewed images and release assets
+      - name: Match the draft attachments to the approved candidate
         env:
           GH_TOKEN: ${{ github.token }}
+          MANIFEST_SHA512: ${{ inputs.manifest_sha512 }}
+        run: bash release/platform/github-assets.sh verify "$GITHUB_REF_NAME" "$GITHUB_SHA" bin/release
+      - name: Push reviewed images
+        env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
@@ -169,3 +201,10 @@ jobs:
           unset DOCKERHUB_TOKEN
           trap 'docker logout' EXIT
           bash release/platform/publish.sh
+      - name: Publish the verified draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST_SHA512: ${{ inputs.manifest_sha512 }}
+        run: |
+          bash release/platform/github-assets.sh verify "$GITHUB_REF_NAME" "$GITHUB_SHA" bin/release
+          gh release edit "$GITHUB_REF_NAME" --verify-tag --draft=false

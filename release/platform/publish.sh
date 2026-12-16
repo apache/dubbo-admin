@@ -22,38 +22,25 @@ cd "$(dirname "$0")/../.."
    ${GITHUB_REF_TYPE:-} == tag && ${GITHUB_EVENT_NAME:-} == workflow_dispatch ]]
 version=$(awk '$1 == "Release" && $2 == "=" {gsub(/"/,"",$3); print $3}' pkg/installer/config.go)
 [[ $GITHUB_REF == "refs/tags/v$version" && $version != *-dev* && $version != *SNAPSHOT* ]]
-components=(dubbo-admin dubbo-controller dubbo-xds-probe)
-cd bin/release
-assets=(dubbo-platform-*.tar.gz "dubbo-admin-$version.tgz")
-[[ ${#assets[@]} == 3 ]]
-shasum -a 512 "${assets[@]}" > checksums.sha512
+source release/platform/images.sh
+dubbo_image_refs apache "$version"
 for arch in amd64 arm64; do
-  docker load -i "images-$arch.tar.gz"
-  for part in "${components[@]}"; do
-    ref="apache/$part:$version"
+  docker load -i "bin/release/images-$arch.tar.gz"
+  for ref in "${dubbo_images[@]}"; do
     [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$ref") == "linux/$arch" ]]
     docker tag "$ref" "$ref-$arch"
   done
 done
 # Check all public version tags before pushing the first image.
-for part in "${components[@]}"; do
-  ref="apache/$part:$version"
+for ref in "${dubbo_images[@]}"; do
   if result=$(docker buildx imagetools inspect "$ref" 2>&1); then
     echo "$ref already exists" >&2; exit 1
   fi
   [[ $result == *"not found"* || $result == *"manifest unknown"* ]] || { echo "$result" >&2; exit 1; }
 done
-for part in "${components[@]}"; do
-  ref="apache/$part:$version"
+for ref in "${dubbo_images[@]}"; do
   docker push "$ref-amd64"
   docker push "$ref-arm64"
   docker buildx imagetools create -t "$ref" "$ref-amd64" "$ref-arm64"
   docker buildx imagetools inspect "$ref" | tee -a "$GITHUB_STEP_SUMMARY"
 done
-if gh release view "v$version" >/dev/null 2>&1; then
-  gh release upload "v$version" "${assets[@]}" checksums.sha512
-else
-  flags=(--verify-tag --generate-notes)
-  if [[ $version == *-* ]]; then flags+=(--prerelease); fi
-  gh release create "v$version" "${flags[@]}" "${assets[@]}" checksums.sha512
-fi

@@ -26,6 +26,7 @@ on:
     paths:
       - '.github/workflows/platform.yml'
       - 'app/dubbo-*/**'
+      - 'app/internal/registry/**'
       - 'api/workload/**'
       - 'pkg/controlplane/**'
       - 'pkg/installer/**'
@@ -49,7 +50,8 @@ permissions:
 
 jobs:
   console:
-    runs-on: ubuntu-latest
+    # Playwright 1.56.1 ships Chromium dependencies for Ubuntu 24.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       CYPRESS_INSTALL_BINARY: '0'
@@ -61,13 +63,18 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Test draft release assets without GitHub credentials
+        run: bash release/platform/test-github-assets.sh
+      - name: Test multi-platform image tags with a Docker stub
+        run: bash release/platform/test-publish.sh
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.19.5
+          checksum-policy: required
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -86,14 +93,14 @@ jobs:
         run: |
           mkdir -p app/dubbo-ui/dist
           cp -R ui-vue3/dist/admin app/dubbo-ui/dist/
-          go test -mod=readonly -race ./pkg/controlplane/... ./pkg/installer ./pkg/config/app ./pkg/console/handler ./app/dubbo-controller ./pkg/config/discovery ./pkg/discovery/nacos2/... ./pkg/governor/nacos2/... ./pkg/core/clients ./pkg/console/router
+          go test -mod=readonly -race ./pkg/controlplane/... ./pkg/installer ./pkg/config/app ./pkg/console/handler ./app/dubbo-controller ./app/dubbo-agent ./app/internal/registry ./pkg/config/discovery ./pkg/discovery/nacos2/... ./pkg/governor/nacos2/... ./pkg/core/clients ./pkg/console/router
       - name: Verify the CLI and browser using temporary local services
         run: |
           npm install --prefix bin/platform/browser --no-save --ignore-scripts --no-audit --no-fund playwright-core@1.56.1
           export NODE_PATH="$PWD/bin/platform/browser/node_modules"
           node "$NODE_PATH/playwright-core/cli.js" install --with-deps chromium
           DUBBO_BROWSER_TEST=1 release/platform/package.sh
-          (cd bin/platform && sha256sum -c *.sha256)
+          (cd bin/platform && sha256sum -c -- *.sha256)
       - name: Test the bundled Nacos version without external ports
         run: |
           docker pull nacos/nacos-server:v2.5.2
@@ -147,4 +154,4 @@ jobs:
           DUBBO_TEST_REPORT=zookeeper release/platform/test-sdk.sh
           DUBBO_TEST_REPORT=nacos DUBBO_TEST_NACOS_AUTH=1 release/platform/test-sdk.sh
           DUBBO_TEST_REPORT=nacos DUBBO_TEST_KUBERNETES_SOURCE=1 release/platform/test-sdk.sh
-          (cd bin/platform && sha256sum -c *.sha256)
+          (cd bin/platform && sha256sum -c -- *.sha256)

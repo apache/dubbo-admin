@@ -41,7 +41,6 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 
 	"github.com/apache/dubbo-admin/pkg/controlplane/controller"
-	"github.com/apache/dubbo-admin/pkg/controlplane/workload"
 )
 
 func main() {
@@ -85,13 +84,8 @@ func kubeConfig(path string) (*rest.Config, error) {
 }
 
 func run(ctx context.Context, args []string, output io.Writer) error {
-	if len(args) > 0 {
-		switch args[0] {
-		case "serve", "agent":
-			return runPlatform(ctx, args[0], args[1:])
-		case "ready":
-			return workload.CheckReady(ctx, workload.Socket)
-		}
+	if len(args) > 0 && args[0] == "serve" {
+		return runPlatform(ctx, args[1:])
 	}
 	flags := flag.NewFlagSet("dubbo-controller", flag.ContinueOnError)
 	config := flags.String("config", "", "path to one gateway export JSON document")

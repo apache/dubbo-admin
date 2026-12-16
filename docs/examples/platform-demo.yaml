@@ -40,7 +40,7 @@ spec:
       serviceAccountName: inventory
       containers:
         - name: inventory
-          image: apache/dubbo-xds-probe:0.8.0
+          image: apache/dubbo-demo:xds-probe-0.8.0
           args: ["inventory", "inventory", "demo"]
           resources:
             requests: {cpu: 100m, memory: 256Mi}
@@ -60,7 +60,7 @@ spec:
       serviceAccountName: inventory
       containers:
         - name: inventory
-          image: apache/dubbo-xds-probe:0.8.0
+          image: apache/dubbo-demo:xds-probe-0.8.0
           args: ["inventory", "inventory", "demo"]
           resources:
             requests: {cpu: 100m, memory: 256Mi}
@@ -80,7 +80,7 @@ spec:
       serviceAccountName: order
       containers:
         - name: order
-          image: apache/dubbo-xds-probe:0.8.0
+          image: apache/dubbo-demo:xds-probe-0.8.0
           args: ["traffic", "order", "demo"]
           resources:
             requests: {cpu: 100m, memory: 256Mi}
