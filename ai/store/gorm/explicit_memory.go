@@ -78,16 +78,27 @@ func (s *GormStore) memoryLedger(tx *gorm.DB, a security.AccessContext, lock, cr
 		}
 		return l, nil, err
 	}
-	if len(row.Payload) > (2<<20)+8192 {
-		return l, nil, errors.Join(errUnreadableLedger, store.ErrResourceExhausted)
+	decoded, err := decodeMemoryLedger(row.Payload, a.Subject.TenantID, a.Subject.UserID)
+	if err != nil {
+		return l, nil, err
 	}
-	if err := json.Unmarshal(row.Payload, &l); err != nil {
-		return l, nil, errors.Join(errUnreadableLedger, err)
+	return decoded, &row, nil
+}
+
+func decodeMemoryLedger(payload []byte, tenantID, ownerID string) (store.MemoryLedger, error) {
+	// Decode without preset ownership. A null or incomplete payload must
+	// never inherit the requesting user's identity.
+	l := store.NewMemoryLedger()
+	if len(payload) > (2<<20)+8192 {
+		return l, errors.Join(errUnreadableLedger, store.ErrResourceExhausted)
 	}
-	if l.TenantID != a.Subject.TenantID || l.OwnerID != a.Subject.UserID {
-		return l, nil, errors.Join(errUnreadableLedger, security.ErrResourceNotAccessible)
+	if err := json.Unmarshal(payload, &l); err != nil {
+		return l, errors.Join(errUnreadableLedger, err)
 	}
-	return l, &row, nil
+	if l.TenantID != tenantID || l.OwnerID != ownerID {
+		return l, errors.Join(errUnreadableLedger, security.ErrResourceNotAccessible)
+	}
+	return l, nil
 }
 
 func memoryOwnerAccess(tenantID, ownerID string) (security.AccessContext, error) {

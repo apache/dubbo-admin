@@ -20,7 +20,6 @@ package gormstore
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -406,15 +405,23 @@ func (s *GormStore) backfillUsage(tx *gorm.DB) error {
 		byTenant[sessions[i].TenantID] = current
 	}
 	var memories []MemoryLedgerModel
-	if err := tx.Select("id, tenant_id, payload").Where("tenant_id IN ?", tenantIDs).Find(&memories).Error; err != nil {
+	if err := tx.Where("tenant_id IN ?", tenantIDs).Find(&memories).Error; err != nil {
 		return err
 	}
 	for _, row := range memories {
-		var ledger conversationstore.MemoryLedger
-		if err := json.Unmarshal(row.Payload, &ledger); err != nil {
-			return err
+		ledger, err := decodeMemoryLedger(row.Payload, row.TenantID, row.OwnerID)
+		var contentBytes int64
+		if err != nil {
+			// Keep the last reservation until repair. For old rows without a
+			// reservation, charge the payload bytes instead of dropping usage.
+			contentBytes = row.StoredBytes
+			if contentBytes <= 0 {
+				contentBytes = int64(len(row.Payload))
+			}
+			tx.Logger.Warn(tx.Statement.Context, "preserving quota for unreadable memory ledger during migration")
+		} else {
+			contentBytes = conversationstore.MemoryContentBytes(ledger)
 		}
-		contentBytes := conversationstore.MemoryContentBytes(ledger)
 		if err := tx.Model(&MemoryLedgerModel{}).Where("id = ?", row.ID).UpdateColumn("stored_bytes", contentBytes).Error; err != nil {
 			return err
 		}

@@ -1271,6 +1271,21 @@ func TestGormStore_CleanupDefersUnreadableLedger(t *testing.T) {
 		}
 	}
 	setPayload([]byte("{"))
+	// A deployment that still has to backfill counters must be able to
+	// start the sweeper without losing the damaged ledger's reservation.
+	if err := s.DB().Where("1 = 1").Delete(&gormstore.SchemaMigrationModel{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var usage gormstore.TenantUsageModel
+	if err := s.DB().First(&usage, "tenant_id = ?", owner.Subject.TenantID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if ledger.StoredBytes == 0 || usage.StoredBytes != ledger.StoredBytes {
+		t.Fatalf("reserved bytes after migration = %d, want %d", usage.StoredBytes, ledger.StoredBytes)
+	}
 	other := security.MustAccessContext(security.Subject{TenantID: "other", UserID: "second", AuthMethod: "test"})
 	healthy := testutils.TestSession("healthy", now)
 	healthy.TenantID, healthy.OwnerID = other.Subject.TenantID, other.Subject.UserID
@@ -1298,11 +1313,36 @@ func TestGormStore_CleanupDefersUnreadableLedger(t *testing.T) {
 		row.CleanupRetryAt == nil || !row.CleanupRetryAt.Equal(retryAt) || !row.UpdatedAt.Equal(expired.UpdatedAt) {
 		t.Fatalf("unexpected deferred session: %+v", row)
 	}
+	setPayload([]byte("null"))
+	if n, err := s.DeleteExpired(ctx, system, retryAt); err != nil || n != 0 {
+		t.Fatalf("null ledger accepted as an empty ledger = %d, %v", n, err)
+	}
+	retryAt = conversationstore.CleanupRetryAt(retryAt, 2)
 	setPayload(ledger.Payload)
-	if n, err := s.DeleteExpired(ctx, system, retryAt.Add(-time.Microsecond)); err != nil || n != 0 {
+	if n, err := s.DeleteExpired(ctx, system, retryAt.Add(-time.Nanosecond)); err != nil || n != 0 {
 		t.Fatalf("early retry = %d, %v", n, err)
 	}
 	if n, err := s.DeleteExpired(ctx, system, retryAt); err != nil || n != 1 {
 		t.Fatalf("repaired session cleanup = %d, %v", n, err)
+	}
+}
+
+func TestGormStore_CleanupPropagatesLedgerReadFailure(t *testing.T) {
+	s := newSQLiteStore(t, ":memory:")
+	ctx, now := context.Background(), time.Now()
+	expired := testutils.TestSession("database-error", now.Add(-50*time.Hour))
+	if err := s.Create(ctx, testutils.TestAccess(), expired); err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("ledger query failed")
+	if err := s.DB().Callback().Query().Before("gorm:query").Register("test:ledger-read-failure", func(tx *gorm.DB) {
+		if tx.Statement.Table == "ai_memory_ledgers" {
+			tx.AddError(failure)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.DeleteExpired(ctx, security.SystemAccessContext(), now); !errors.Is(err, failure) || n != 0 {
+		t.Fatalf("cleanup masked a database failure: %d, %v", n, err)
 	}
 }
