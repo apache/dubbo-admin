@@ -232,7 +232,13 @@ function methodNotFound(serviceName: string, methodName: string, signature?: str
 }
 
 const providerInstances: ProviderInstance[] = [
-  { name: 'dubbo-provider-0', appName: 'dubbo-sample-provider', ip: '10.20.30.11' },
+  {
+    name: 'dubbo-provider-0',
+    appName: 'dubbo-sample-provider',
+    ip: '10.20.30.11',
+    serialization: 'hessian2',
+    preferSerialization: 'hessian2,fastjson2'
+  },
   { name: 'dubbo-provider-1', appName: 'dubbo-sample-provider', ip: '10.20.30.12' }
 ]
 
@@ -300,7 +306,12 @@ export const serviceHandlers: HttpHandler[] = [
   }),
 
   http.post(`${base}/service/generic/invoke`, async ({ request }) => {
-    let body: { serviceName?: string; methodName?: string; signature?: string } | null
+    let body: {
+      serviceName?: string
+      methodName?: string
+      signature?: string
+      generic?: string
+    } | null
     try {
       body = (await request.json()) as typeof body
     } catch {
@@ -314,7 +325,13 @@ export const serviceHandlers: HttpHandler[] = [
     if (!signature) return invalidArgument('signature is empty', 'signature')
     const fixture = findMethodFixture(methodName, signature)
     return fixture
-      ? success({ elapsedMs: 12, rawResult: fixture.result })
+      ? success({
+          generic: body?.generic || 'true',
+          protocol: 'dubbo',
+          serialization: 'hessian2',
+          elapsedMs: 12,
+          rawResult: fixture.result
+        })
       : methodNotFound(serviceName, methodName, signature)
   }),
 

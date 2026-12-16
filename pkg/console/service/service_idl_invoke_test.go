@@ -117,8 +117,12 @@ func TestIDLUnaryCatalogInvoke(t *testing.T) {
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(func() { server.Stop(); _ = listener.Close() })
 	ctx, req := idlTestCatalog(t, int64(listener.Addr().(*net.TCPAddr).Port))
+	req.Generic = "false"
 	result, err := InvokeServiceGeneric(ctx, req)
 	require.NoError(t, err)
+	require.Equal(t, "false", result.Generic)
+	require.Equal(t, "tri", result.Protocol)
+	require.Equal(t, "protobuf", result.Serialization)
 	require.Equal(t, "SERVING", result.RawResult.(map[string]any)["status"])
 }
 

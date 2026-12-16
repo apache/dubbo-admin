@@ -138,6 +138,19 @@ describe('ServiceDebugTab request templates', () => {
     expect(await requestTemplate([type])).toEqual([false])
   })
 
+  it.each([
+    ['', 'debugDomain.modeUnknown'],
+    [' TRUE ', ''],
+    ['gson', 'debugDomain.modeMismatch']
+  ])('checks the provider generic declaration "%s"', async (generic, hint) => {
+    api.getServiceProviderInstancesAPI.mockResolvedValue({
+      data: [{ name: 'dubbo-provider-0', appName: 'provider', generic }]
+    })
+    const mounted = await mountDetail(['java.lang.String'])
+    if (hint) expect(mounted.text()).toContain(hint)
+    else expect(mounted.text()).not.toMatch(/modeUnknown|modeMismatch/)
+  })
+
   it('keeps zero for int', async () => {
     expect(await requestTemplate(['int'])).toEqual([0])
   })
@@ -215,6 +228,7 @@ describe('ServiceDebugTab request templates', () => {
 
     expect(api.serviceGenericInvokeAPI).toHaveBeenCalledWith({
       mesh: 'default',
+      generic: 'true',
       instanceName: 'dubbo-provider-0',
       serviceName: 'org.apache.dubbo.samples.UserService',
       methodName: 'query',
