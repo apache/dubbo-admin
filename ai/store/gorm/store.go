@@ -645,66 +645,12 @@ func (s *GormStore) Delete(ctx context.Context, access security.AccessContext, s
 }
 
 func (s *GormStore) DeleteExpired(ctx context.Context, access security.AccessContext, now time.Time, batchSizes ...int) (int, error) {
-	if err := s.checkContext(ctx); err != nil {
-		return 0, err
+	limit := expirationCleanupBatchSize
+	if len(batchSizes) > 0 {
+		limit = batchSizes[0]
 	}
-	if err := access.Validate(); err != nil {
-		return 0, err
-	}
-	if !access.IsSystem() {
-		return 0, security.ErrResourceNotAccessible
-	}
-	cutoff := now.Add(-s.lifecycle.Retention)
-	batchLimit := expirationCleanupBatchSize
-	if len(batchSizes) > 0 && batchSizes[0] > 0 {
-		batchLimit = batchSizes[0]
-	}
-	deleted := 0
-	for {
-		batchDeleted := 0
-		err := s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
-			query := tx.Where("((status = ?) AND ((expires_at IS NOT NULL AND expires_at <= ?) OR (expires_at IS NULL AND updated_at < ?))) OR status IN ?", conversationstore.SessionStatusActive, now, cutoff, []string{conversationstore.SessionStatusDeletionPending, conversationstore.SessionStatusDerivedCleanup}).Order(sessionCleanupOrder).Limit(batchLimit)
-			if supportsRowLock(tx) {
-				query = query.Clauses(clause.Locking{Strength: "UPDATE"})
-			}
-			var sessions []SessionModel
-			if err := query.Find(&sessions).Error; err != nil {
-				return err
-			}
-			for i := range sessions {
-				// Re-read the row after acquiring the transaction lock. This prevents
-				// cleanup from deleting a session refreshed by another instance.
-				current, err := s.findSession(tx, access, sessions[i].ID, true)
-				if err != nil {
-					if errors.Is(err, conversationstore.ErrSessionNotFound) {
-						continue
-					}
-					return err
-				}
-				if current.Status == conversationstore.SessionStatusActive && !s.isExpired(current, now) {
-					continue
-				}
-				if current.Status == conversationstore.SessionStatusActive {
-					if err := s.markSessionForDeletion(tx, current, now); err != nil {
-						return err
-					}
-				}
-				finalized, err := cleanupSessionData(tx, current.ID, current.TenantID, now)
-				if err != nil {
-					return err
-				}
-				if finalized {
-					batchDeleted++
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			return deleted, err
-		}
-		deleted += batchDeleted
-		return deleted, nil
-	}
+	deleted, _, err := s.DeleteExpiredPage(ctx, access, now, conversationstore.CleanupCursor{}, limit)
+	return deleted, err
 }
 
 func (s *GormStore) DeleteExpiredPage(ctx context.Context, access security.AccessContext, now time.Time, cursor conversationstore.CleanupCursor, limit int) (int, conversationstore.CleanupCursor, error) {
@@ -720,10 +666,14 @@ func (s *GormStore) DeleteExpiredPage(ctx context.Context, access security.Acces
 	if limit <= 0 {
 		limit = expirationCleanupBatchSize
 	}
+	ctx = normalizeContext(ctx)
 	cutoff := now.Add(-s.lifecycle.Retention)
 	var sessions []SessionModel
-	err := s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
-		query := tx.Where("((status = ?) AND ((expires_at IS NOT NULL AND expires_at <= ?) OR (expires_at IS NULL AND updated_at < ?))) OR status IN ?", conversationstore.SessionStatusActive, now, cutoff, []string{conversationstore.SessionStatusDeletionPending, conversationstore.SessionStatusDerivedCleanup})
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		query := tx.Where(`(status = ? AND (cleanup_retry_at IS NULL OR cleanup_retry_at <= ?)
+			AND ((expires_at IS NOT NULL AND expires_at <= ?) OR (expires_at IS NULL AND updated_at < ?)))
+			OR status IN ?`, conversationstore.SessionStatusActive, now, now, cutoff,
+			[]string{conversationstore.SessionStatusDeletionPending, conversationstore.SessionStatusDerivedCleanup})
 		if cursor.Valid {
 			query = query.Where(
 				"(updated_at > ?) OR (updated_at = ? AND COALESCE(tenant_id, '') > ?) OR (updated_at = ? AND COALESCE(tenant_id, '') = ? AND id > ?)",
@@ -752,7 +702,8 @@ func (s *GormStore) DeleteExpiredPage(ctx context.Context, access security.Acces
 		if err := ctx.Err(); err != nil {
 			return deleted, next, err
 		}
-		if err := s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
+		var finalized bool
+		if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			current, err := s.findSession(tx, access, sessions[i].ID, true)
 			if err != nil {
 				// Another replica already removed or rejected this candidate.
@@ -761,24 +712,32 @@ func (s *GormStore) DeleteExpiredPage(ctx context.Context, access security.Acces
 				}
 				return err
 			}
-			if current.Status == conversationstore.SessionStatusActive && !s.isExpired(current, now) {
-				return nil
-			}
 			if current.Status == conversationstore.SessionStatusActive {
+				// Recheck after locking: another replica may have refreshed or deferred it.
+				if !s.isExpired(current, now) || (current.CleanupRetryAt != nil && current.CleanupRetryAt.After(now)) {
+					return nil
+				}
 				if err := s.markSessionForDeletion(tx, current, now); err != nil {
-					return err
+					if !errors.Is(err, errUnreadableLedger) {
+						return err
+					}
+					// The ledger is validated before any deletion. Retain the session
+					// and its original activity timestamp until the ledger is repaired.
+					attempt := current.CleanupAttempts + 1
+					retryAt := conversationstore.CleanupRetryAt(now, attempt)
+					tx.Logger.Warn(ctx, "session cleanup deferred due to unreadable memory ledger (attempt %d, retry at %s)", attempt, retryAt)
+					return tx.Model(&SessionModel{}).Where("id = ?", current.ID).UpdateColumns(map[string]any{
+						"cleanup_attempts": attempt, "cleanup_retry_at": retryAt,
+					}).Error
 				}
 			}
-			finalized, err := cleanupSessionData(tx, current.ID, current.TenantID, now)
-			if err != nil {
-				return err
-			}
-			if finalized {
-				deleted++
-			}
-			return nil
+			finalized, err = cleanupSessionData(tx, current.ID, current.TenantID, now)
+			return err
 		}); err != nil {
 			return deleted, next, err
+		}
+		if finalized {
+			deleted++
 		}
 	}
 	return deleted, next, nil
@@ -794,6 +753,7 @@ func (s *GormStore) markSessionForDeletion(tx *gorm.DB, source *SessionModel, no
 	result := tx.Model(&SessionModel{}).Where("id = ? AND status = ?", sessionID, conversationstore.SessionStatusActive).Updates(map[string]any{
 		"status": conversationstore.SessionStatusDeletionPending, "version": gorm.Expr("version + 1"),
 		"updated_at": now, "active_interaction_id": nil,
+		"cleanup_attempts": 0, "cleanup_retry_at": nil,
 	})
 	if result.Error != nil {
 		return result.Error

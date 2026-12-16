@@ -46,6 +46,10 @@ func (MemoryLedgerModel) TableName() string { return "ai_memory_ledgers" }
 
 var _ store.ExplicitMemoryStore = (*GormStore)(nil)
 
+// Only persisted data errors can be deferred by the retention sweeper.
+// Storage and transaction errors must still abort the sweep.
+var errUnreadableLedger = errors.New("unreadable memory ledger")
+
 func (s *GormStore) memoryLedger(tx *gorm.DB, a security.AccessContext, lock, create bool) (store.MemoryLedger, *MemoryLedgerModel, error) {
 	l := store.NewMemoryLedger()
 	l.TenantID = a.Subject.TenantID
@@ -75,13 +79,13 @@ func (s *GormStore) memoryLedger(tx *gorm.DB, a security.AccessContext, lock, cr
 		return l, nil, err
 	}
 	if len(row.Payload) > (2<<20)+8192 {
-		return l, nil, store.ErrResourceExhausted
+		return l, nil, errors.Join(errUnreadableLedger, store.ErrResourceExhausted)
 	}
 	if err := json.Unmarshal(row.Payload, &l); err != nil {
-		return l, nil, err
+		return l, nil, errors.Join(errUnreadableLedger, err)
 	}
 	if l.TenantID != a.Subject.TenantID || l.OwnerID != a.Subject.UserID {
-		return l, nil, security.ErrResourceNotAccessible
+		return l, nil, errors.Join(errUnreadableLedger, security.ErrResourceNotAccessible)
 	}
 	return l, &row, nil
 }

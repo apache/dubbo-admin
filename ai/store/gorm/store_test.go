@@ -1119,3 +1119,65 @@ func containsMessageDecodeError(err error) bool {
 	return err != nil && len(err.Error()) >= len("failed to decode message") &&
 		err.Error()[:len("failed to decode message")] == "failed to decode message"
 }
+
+func TestGormStore_CleanupDefersUnreadableLedger(t *testing.T) {
+	s := newSQLiteStore(t, ":memory:")
+	ctx := context.Background()
+	owner, system := testutils.TestAccess(), security.SystemAccessContext()
+	now := time.Now().UTC()
+	expired := testutils.TestSession("expired", now.Add(-50*time.Hour))
+	if err := s.Create(ctx, owner, expired); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SaveMemory(ctx, owner, conversationstore.MemoryWrite{
+		Generation: 1, StateVersion: 1, ScopeType: "user", MemoryType: "preference",
+		FactKey: "response.language", Value: "Chinese",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var ledger gormstore.MemoryLedgerModel
+	if err := s.DB().First(&ledger).Error; err != nil {
+		t.Fatal(err)
+	}
+	setPayload := func(data []byte) {
+		t.Helper()
+		if err := s.DB().Model(&gormstore.MemoryLedgerModel{}).Where("id = ?", ledger.ID).UpdateColumn("payload", data).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	setPayload([]byte("{"))
+	other := security.MustAccessContext(security.Subject{TenantID: "other", UserID: "second", AuthMethod: "test"})
+	healthy := testutils.TestSession("healthy", now)
+	healthy.TenantID, healthy.OwnerID = other.Subject.TenantID, other.Subject.UserID
+	if err := s.Create(ctx, other, healthy); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(ctx, other, healthy.ID); err != nil {
+		t.Fatal(err)
+	}
+	sweep := now.Add(time.Second)
+	n, cursor, err := s.DeleteExpiredPage(ctx, system, sweep, conversationstore.CleanupCursor{}, 1)
+	if err != nil || n != 0 || !cursor.Valid || cursor.ID != expired.ID {
+		t.Fatalf("deferred page = %d, %+v, %v", n, cursor, err)
+	}
+	// Even a caller that restarts from the first page can now make progress.
+	if n, err := s.DeleteExpired(ctx, system, sweep, 1); err != nil || n != 1 {
+		t.Fatalf("healthy tenant cleanup = %d, %v", n, err)
+	}
+	var row gormstore.SessionModel
+	if err := s.DB().First(&row, "id = ?", expired.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	retryAt := conversationstore.CleanupRetryAt(sweep, 1)
+	if row.Status != conversationstore.SessionStatusActive || row.CleanupAttempts != 1 ||
+		row.CleanupRetryAt == nil || !row.CleanupRetryAt.Equal(retryAt) || !row.UpdatedAt.Equal(expired.UpdatedAt) {
+		t.Fatalf("unexpected deferred session: %+v", row)
+	}
+	setPayload(ledger.Payload)
+	if n, err := s.DeleteExpired(ctx, system, retryAt.Add(-time.Microsecond)); err != nil || n != 0 {
+		t.Fatalf("early retry = %d, %v", n, err)
+	}
+	if n, err := s.DeleteExpired(ctx, system, retryAt); err != nil || n != 1 {
+		t.Fatalf("repaired session cleanup = %d, %v", n, err)
+	}
+}

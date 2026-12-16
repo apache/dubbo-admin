@@ -33,6 +33,8 @@ type SessionModel struct {
 	ExpiresAt           *time.Time `gorm:"index"`
 	Status              string     `gorm:"size:24;not null;index"`
 	ActiveInteractionID *string    `gorm:"size:64;index"`
+	CleanupRetryAt      *time.Time `gorm:"precision:6"`
+	CleanupAttempts     uint32     `gorm:"not null;default:0"`
 	StoredBytes         int64      `gorm:"not null;default:0"`
 }
 
@@ -112,7 +114,7 @@ type DerivedArtifactModel struct {
 	Status            string     `gorm:"size:24;not null;index"`
 	CleanupAttempts   uint32     `gorm:"not null;default:0"`
 	LastErrorCode     string     `gorm:"size:64"`
-	NextRetryAt       *time.Time `gorm:"index"`
+	NextRetryAt       *time.Time `gorm:"precision:6;index"`
 	CreatedAt         time.Time  `gorm:"not null"`
 	UpdatedAt         time.Time  `gorm:"not null"`
 }
@@ -126,7 +128,7 @@ type CleanupJobModel struct {
 	Status            string     `gorm:"size:24;not null;index"`
 	Attempts          uint32     `gorm:"not null"`
 	LastErrorCode     string     `gorm:"size:64"`
-	NextRetryAt       *time.Time `gorm:"index"`
+	NextRetryAt       *time.Time `gorm:"precision:6;index"`
 	CreatedAt         time.Time  `gorm:"not null"`
 	UpdatedAt         time.Time  `gorm:"not null"`
 }
