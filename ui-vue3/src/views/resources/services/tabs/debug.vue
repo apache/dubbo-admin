@@ -317,6 +317,7 @@ import {
   serviceGenericInvokeAPI
 } from '@/api/service/service'
 import { useMeshStore } from '@/stores/mesh'
+import { parseJsonWithSafeNumbers } from '@/utils/JsonUtil'
 
 defineOptions({
   name: 'ServiceDebugTab'
@@ -708,11 +709,13 @@ async function handleInvoke() {
     )
     return
   }
-  let args: any[]
+  let args: unknown[]
   try {
-    args = JSON.parse(requestValue.value)
-    if (!Array.isArray(args)) {
-      args = [args]
+    const parsedArgs = parseJsonWithSafeNumbers(requestValue.value)
+    if (Array.isArray(parsedArgs)) {
+      args = parsedArgs
+    } else {
+      args = [parsedArgs]
     }
   } catch (error: any) {
     message.error(t('debugDomain.invalidRequestJson'))
