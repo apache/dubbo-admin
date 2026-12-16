@@ -297,6 +297,82 @@ func TestGormStore_MigratesAndAdoptsLegacySessions(t *testing.T) {
 	}
 }
 
+func TestGormStore_DeleteExpiredPageCleansUnadoptedSessions(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "legacy-expiry.db")), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AutoMigrate(&legacySessionModel{}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	old := now.Add(-48 * time.Hour)
+	// Both expired rows have NULL ownership and the same cursor timestamp.
+	if err := db.Create(&[]legacySessionModel{
+		{ID: "old-a", CreatedAt: old, UpdatedAt: old, Status: "active"},
+		{ID: "old-b", CreatedAt: old, UpdatedAt: old, Status: "active"},
+		{ID: "recent", CreatedAt: now, UpdatedAt: now, Status: "active"},
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	s, err := gormstore.NewGormStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	access := testutils.TestAccess()
+	if err := s.Create(ctx, access, testutils.TestSession("owned", now)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(ctx, access, "owned"); err != nil {
+		t.Fatal(err)
+	}
+
+	var cursor conversationstore.CleanupCursor
+	for _, id := range []string{"old-a", "old-b", "owned"} {
+		deleted, next, err := s.DeleteExpiredPage(ctx, security.SystemAccessContext(), now, cursor, 1)
+		if err != nil || deleted != 1 || !next.Valid || next.ID != id {
+			t.Fatalf("cleanup page for %s = %d, %+v, %v", id, deleted, next, err)
+		}
+		cursor = next
+	}
+	var live int64
+	if err := db.Model(&gormstore.SessionModel{}).Where("id = ? AND tenant_id IS NULL AND owner_id IS NULL AND status = ?", "recent", conversationstore.SessionStatusActive).Count(&live).Error; err != nil || live != 1 {
+		t.Fatalf("unexpired unowned sessions = %d, %v", live, err)
+	}
+	var usage gormstore.TenantUsageModel
+	if err := db.First(&usage, "tenant_id = ?", "").Error; err != nil || usage.SessionCount != 1 {
+		t.Fatalf("unowned usage = %+v, %v", usage, err)
+	}
+}
+
+func TestGormStore_DeleteExpiredWithIncompleteOwnership(t *testing.T) {
+	s := newSQLiteStore(t, filepath.Join(t.TempDir(), "partial-expiry.db"))
+	now := time.Now()
+	old := now.Add(-48 * time.Hour)
+	rows := []gormstore.SessionModel{
+		{ID: "empty"},
+		{ID: "no-tenant", OwnerID: "owner"},
+		{ID: "no-owner", TenantID: "tenant"},
+		{ID: "blank-owner", TenantID: "tenant", OwnerID: " "},
+	}
+	for i := range rows {
+		rows[i].CreatedAt, rows[i].UpdatedAt = old, old
+		rows[i].Status = conversationstore.SessionStatusActive
+	}
+	if err := s.DB().Create(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := s.DeleteExpired(context.Background(), security.SystemAccessContext(), now)
+	if err != nil || deleted != len(rows) {
+		t.Fatalf("DeleteExpired() = %d, %v, want %d", deleted, err, len(rows))
+	}
+}
+
 func TestGormStore_AdoptLegacySessionsMigratesTenantUsage(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy-usage.db")
 	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})

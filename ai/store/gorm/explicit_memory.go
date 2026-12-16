@@ -86,10 +86,22 @@ func (s *GormStore) memoryLedger(tx *gorm.DB, a security.AccessContext, lock, cr
 	return l, &row, nil
 }
 
+func memoryOwnerAccess(tenantID, ownerID string) (security.AccessContext, error) {
+	return security.NewAccessContext(security.Subject{TenantID: tenantID, UserID: ownerID, AuthMethod: "internal-owner"})
+}
+
 // Source tombstones and dependent commits serialize on the same user row.
 // Removing associated records makes locking reads safe under REPEATABLE READ.
-func (s *GormStore) deleteSessionMemories(tx *gorm.DB, session SessionModel) error {
-	a := security.MustAccessContext(security.Subject{TenantID: session.TenantID, UserID: session.OwnerID, AuthMethod: "internal-owner"})
+func (s *GormStore) deleteSessionMemories(tx *gorm.DB, session *SessionModel) error {
+	a, err := memoryOwnerAccess(session.TenantID, session.OwnerID)
+	if errors.Is(err, security.ErrAuthenticationRequired) {
+		// Unadopted or partially owned legacy sessions have no valid user
+		// ledger. Retention still applies to the session and its artifacts.
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	l, row, err := s.memoryLedger(tx, a, true, false)
 	if err != nil || row == nil {
 		return err
@@ -315,7 +327,10 @@ func (s *GormStore) validateMemoryDependencyGroups(tx *gorm.DB, a security.Acces
 	if err != nil {
 		return nil, err
 	}
-	owner := security.MustAccessContext(security.Subject{TenantID: session.TenantID, UserID: session.OwnerID, AuthMethod: "internal-owner"})
+	owner, err := memoryOwnerAccess(session.TenantID, session.OwnerID)
+	if err != nil {
+		return nil, err
+	}
 	l, _, err := s.memoryLedger(tx, owner, lock, false)
 	if err != nil {
 		return nil, err
@@ -437,7 +452,10 @@ func (s *GormStore) DeleteSourceMemory(ctx context.Context, a security.AccessCon
 		return store.ErrMemoryInvalid
 	}
 	ownerID, id := artifact.Locator[:split], artifact.Locator[split+1:]
-	owner := security.MustAccessContext(security.Subject{TenantID: artifact.TenantID, UserID: ownerID, AuthMethod: "internal-owner"})
+	owner, err := memoryOwnerAccess(artifact.TenantID, ownerID)
+	if err != nil {
+		return store.ErrMemoryInvalid
+	}
 	return s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
 		var session SessionModel
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND tenant_id = ?", source, artifact.TenantID).First(&session).Error

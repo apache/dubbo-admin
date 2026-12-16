@@ -39,6 +39,10 @@ import (
 
 const expirationCleanupBatchSize = 100
 
+// Legacy NULL tenants map to the empty tenant in CleanupCursor and usage
+// accounting. Sort and seek on that same value, including timestamp ties.
+const sessionCleanupOrder = "updated_at ASC, COALESCE(tenant_id, '') ASC, id ASC"
+
 // usageBackfillMigration identifies the current one-time rebuild of absolute
 // usage counters. Each version must run exactly once per database: re-running
 // one while other replicas serve traffic would overwrite live counters.
@@ -632,10 +636,11 @@ func (s *GormStore) Delete(ctx context.Context, access security.AccessContext, s
 		return err
 	}
 	return s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
-		if _, err := s.findActiveSession(tx, access, sessionID, true); err != nil {
+		session, err := s.findActiveSession(tx, access, sessionID, true)
+		if err != nil {
 			return err
 		}
-		return s.markSessionForDeletion(tx, sessionID, access.Subject.TenantID, time.Now())
+		return s.markSessionForDeletion(tx, session, time.Now())
 	})
 }
 
@@ -658,7 +663,7 @@ func (s *GormStore) DeleteExpired(ctx context.Context, access security.AccessCon
 	for {
 		batchDeleted := 0
 		err := s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
-			query := tx.Where("((status = ?) AND ((expires_at IS NOT NULL AND expires_at <= ?) OR (expires_at IS NULL AND updated_at < ?))) OR status IN ?", conversationstore.SessionStatusActive, now, cutoff, []string{conversationstore.SessionStatusDeletionPending, conversationstore.SessionStatusDerivedCleanup}).Order("updated_at ASC, tenant_id ASC, id ASC").Limit(batchLimit)
+			query := tx.Where("((status = ?) AND ((expires_at IS NOT NULL AND expires_at <= ?) OR (expires_at IS NULL AND updated_at < ?))) OR status IN ?", conversationstore.SessionStatusActive, now, cutoff, []string{conversationstore.SessionStatusDeletionPending, conversationstore.SessionStatusDerivedCleanup}).Order(sessionCleanupOrder).Limit(batchLimit)
 			if supportsRowLock(tx) {
 				query = query.Clauses(clause.Locking{Strength: "UPDATE"})
 			}
@@ -680,7 +685,7 @@ func (s *GormStore) DeleteExpired(ctx context.Context, access security.AccessCon
 					continue
 				}
 				if current.Status == conversationstore.SessionStatusActive {
-					if err := s.markSessionForDeletion(tx, current.ID, current.TenantID, now); err != nil {
+					if err := s.markSessionForDeletion(tx, current, now); err != nil {
 						return err
 					}
 				}
@@ -720,9 +725,11 @@ func (s *GormStore) DeleteExpiredPage(ctx context.Context, access security.Acces
 	err := s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
 		query := tx.Where("((status = ?) AND ((expires_at IS NOT NULL AND expires_at <= ?) OR (expires_at IS NULL AND updated_at < ?))) OR status IN ?", conversationstore.SessionStatusActive, now, cutoff, []string{conversationstore.SessionStatusDeletionPending, conversationstore.SessionStatusDerivedCleanup})
 		if cursor.Valid {
-			query = query.Where("(updated_at > ?) OR (updated_at = ? AND tenant_id > ?) OR (updated_at = ? AND tenant_id = ? AND id > ?)", cursor.SortTime, cursor.SortTime, cursor.TenantID, cursor.SortTime, cursor.TenantID, cursor.ID)
+			query = query.Where(
+				"(updated_at > ?) OR (updated_at = ? AND COALESCE(tenant_id, '') > ?) OR (updated_at = ? AND COALESCE(tenant_id, '') = ? AND id > ?)",
+				cursor.SortTime, cursor.SortTime, cursor.TenantID, cursor.SortTime, cursor.TenantID, cursor.ID)
 		}
-		query = query.Order("updated_at ASC, tenant_id ASC, id ASC").Limit(limit)
+		query = query.Order(sessionCleanupOrder).Limit(limit)
 		if supportsRowLock(tx) {
 			query = query.Clauses(clause.Locking{Strength: "UPDATE"})
 		}
@@ -758,7 +765,7 @@ func (s *GormStore) DeleteExpiredPage(ctx context.Context, access security.Acces
 				return nil
 			}
 			if current.Status == conversationstore.SessionStatusActive {
-				if err := s.markSessionForDeletion(tx, current.ID, current.TenantID, now); err != nil {
+				if err := s.markSessionForDeletion(tx, current, now); err != nil {
 					return err
 				}
 			}
@@ -777,14 +784,13 @@ func (s *GormStore) DeleteExpiredPage(ctx context.Context, access security.Acces
 	return deleted, next, nil
 }
 
-func (s *GormStore) markSessionForDeletion(tx *gorm.DB, sessionID, tenantID string, now time.Time) error {
-	var source SessionModel
-	if err := tx.Where("id = ? AND tenant_id = ?", sessionID, tenantID).First(&source).Error; err != nil {
-		return err
-	}
+// Use the session already locked and validated by the caller. A legacy NULL
+// tenant scans as "" and cannot be matched by a second tenant_id = ? lookup.
+func (s *GormStore) markSessionForDeletion(tx *gorm.DB, source *SessionModel, now time.Time) error {
 	if err := s.deleteSessionMemories(tx, source); err != nil {
 		return err
 	}
+	sessionID, tenantID := source.ID, source.TenantID
 	result := tx.Model(&SessionModel{}).Where("id = ? AND status = ?", sessionID, conversationstore.SessionStatusActive).Updates(map[string]any{
 		"status": conversationstore.SessionStatusDeletionPending, "version": gorm.Expr("version + 1"),
 		"updated_at": now, "active_interaction_id": nil,
