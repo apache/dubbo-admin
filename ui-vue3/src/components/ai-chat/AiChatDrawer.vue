@@ -109,7 +109,18 @@
     :labels="resolvedLabels"
     @update:visible="handleHistoryModalVisibleUpdate"
     @load-session="loadSession"
-    @delete-session="deleteSession"
+    @delete-session="requestRemoval"
+  />
+  <ActionConfirm
+    :open="Boolean(removal)"
+    :busy="isLoading"
+    :title="removal?.clearing ? resolvedLabels.clearHistory : resolvedLabels.deleteConversation"
+    :description="resolvedLabels.clearHistoryConfirm"
+    :preview="removal?.preview"
+    :confirm-text="resolvedLabels.deleteConversation"
+    :cancel-text="resolvedLabels.cancel"
+    @cancel="removal = undefined"
+    @confirm="confirmRemoval"
   />
 </template>
 
@@ -121,6 +132,7 @@ import hljs from 'highlight.js'
 import 'highlight.js/styles/github.css' // 使用 GitHub 风格的代码高亮主题
 import MessageList from './MessageList.vue'
 import ChatInput from './ChatInput.vue'
+import ActionConfirm from './ActionConfirm.vue'
 import SessionHistoryModal from './SessionHistoryModal.vue'
 import { generateIdempotencyKey } from '@/utils/IdempotencyUtil'
 import {
@@ -309,22 +321,26 @@ async function fetchSessionInfo(sessionId: string) {
   }
 }
 
-// 删除会话
-async function deleteSession(sessionId: string) {
-  if (isLoading.value) return
-  if (!props.service.deleteSession) return
+function forgetSession() {
+  currentSessionId.value = ''
+  messages.value = []
+  resetRequest()
+}
+
+async function deleteSession(sessionId: string, clearing = false) {
+  if (isLoading.value || !props.service.deleteSession) return
+  isLoading.value = true
   try {
     await props.service.deleteSession(sessionId)
-    if (currentSessionId.value === sessionId) {
-      currentSessionId.value = ''
-      messages.value = []
-      resetRequest()
-    }
-    await fetchSessions()
-    message.success(resolvedLabels.value.sessionDeleted)
-  } catch (error) {
+    sessions.value = sessions.value.filter((item) => item.session_id !== sessionId)
+    if (currentSessionId.value === sessionId) forgetSession()
+    message.success(
+      clearing ? resolvedLabels.value.historyCleared : resolvedLabels.value.sessionDeleted
+    )
+  } catch {
     message.error(resolvedLabels.value.deleteSessionFailed)
-    console.error(resolvedLabels.value.deleteSessionFailed, error)
+  } finally {
+    isLoading.value = false
   }
 }
 
@@ -495,12 +511,10 @@ async function sendMessage(options: SendOptions = {}) {
         const nextLine = lines[i + 1]
 
         if (line.trim() === '') continue
-        console.log('[ line ] >', line)
 
         // 解析事件类型和数据
         if (line.startsWith('event: ')) {
           const eventType = line.substring(7).trim()
-          console.log('[ eventType ] >', eventType)
 
           // 确保下一行是数据行
           if (!nextLine || !nextLine.startsWith('data: ')) continue
@@ -519,13 +533,11 @@ async function sendMessage(options: SendOptions = {}) {
             // 根据事件类型处理数据
             switch (eventType) {
               case 'message_start':
-                console.log('开始新的消息')
                 aiMessage.content = ''
                 // isAiThinking.value = true // 已在函数开始时设置
                 break
 
               case 'content_block_start':
-                console.log('开始新的内容块', data.index)
                 // 如果是新的内容块且已有内容，添加适当的间距
                 if (aiMessage.content && data.index > 0) {
                   aiMessage.content += '\n\n'
@@ -533,75 +545,23 @@ async function sendMessage(options: SendOptions = {}) {
                 break
 
               case 'content_block_delta':
-                if (data.delta?.type === 'text_delta' && data.delta?.text) {
-                  const textContent = data.delta.text
-                  console.log('内容块 delta', data.index, textContent)
-                  // 过滤掉可能包含的元数据或token信息
-                  const isMetadata =
-                    textContent.includes('"inputCharacters"') ||
-                    textContent.includes('"outputTokens"') ||
-                    textContent.includes('"usage"') ||
-                    textContent.includes('"totalTokens"') ||
-                    textContent.includes('"evidence"') ||
-                    textContent.includes('"final_answer"') ||
-                    textContent.includes('"summary"') ||
-                    textContent.includes('"heartbeat"') ||
-                    textContent.includes('"stop_reason"') ||
-                    textContent.includes('"inputTokens"') ||
-                    textContent.includes('"outputCharacters"')
-
-                  if (!isMetadata) {
-                    // 将新文本添加到消息内容中
-                    aiMessage.content += textContent
-                    // 直接更新最后一条消息，避免创建新数组
-                    const lastIndex = messages.value.length - 1
-                    if (lastIndex >= 0) {
-                      messages.value[lastIndex] = { ...aiMessage }
-                    }
-                    // 实时滚动到底部（节流）
-                    throttledScrollToBottom()
-                  }
+                // A text delta may contain JSON examples with keys such as "usage".
+                if (data.delta?.type === 'text_delta' && typeof data.delta.text === 'string') {
+                  aiMessage.content += data.delta.text
+                  messages.value[messages.value.length - 1] = { ...aiMessage }
+                  throttledScrollToBottom()
                 }
                 break
-
-              case 'content_block_stop': {
-                console.log('内容块结束')
-                // 在内容块结束时添加水平分隔线
-                if (aiMessage.content.trim()) {
-                  aiMessage.content += '\n\n---\n\n'
-                }
-                // 创建新的消息数组以触发响应式更新
-                const updatedBlockMessages = [...messages.value]
-                // 更新最后一条消息
-                updatedBlockMessages[updatedBlockMessages.length - 1] = { ...aiMessage }
-                // 更新消息列表
-                messages.value = updatedBlockMessages
+              case 'content_block_stop':
                 break
-              }
-
               case 'message_delta':
-                // 处理消息更新，比如处理建议的动作等
-                if (data.delta?.suggested_actions) {
-                  console.log('收到建议动作:', data.delta.suggested_actions)
-                }
-                console.log('lg', data)
-
-                // 如果包含final字段，说明是最终的元数据，不需要显示
-                if (data.final) {
-                  console.log('收到最终元数据:', data.final)
-                  // 保存使用情况信息
-                  if (data.final.usage) {
-                    usageInfo.value = data.final.usage
-                  }
-                  if (data.final.degradation_reason === 'PERSISTENCE_UNAVAILABLE') {
-                    message.warning(resolvedLabels.value.persistenceDegraded)
-                  }
-                  // 不处理final数据，避免显示在聊天界面
+                usageInfo.value = data.usage ?? data.final?.usage ?? usageInfo.value
+                if (data.final?.degradation_reason === 'PERSISTENCE_UNAVAILABLE') {
+                  message.warning(resolvedLabels.value.persistenceDegraded)
                 }
                 break
 
               case 'message_stop':
-                console.log('消息结束')
                 // 标记AI不再思考
                 isAiThinking.value = false
                 break
@@ -631,12 +591,8 @@ async function sendMessage(options: SendOptions = {}) {
                   addErrorMessage(errorMsg)
                 }
                 break
-
-              default:
-                console.log(`收到事件: ${eventType}`, data)
             }
-          } catch (e) {
-            console.error(`解析 ${eventType} 事件数据失败:`, e, dataStr)
+          } catch {
             // 如果解析失败，检查是否是错误事件
             if (eventType === 'error') {
               hasError = true
@@ -693,12 +649,32 @@ async function sendMessage(options: SendOptions = {}) {
   }
 }
 
-// 清空历史消息
+const removal = ref<{ id: string; clearing: boolean; preview: string }>()
+
+function requestRemoval(id: string, clearing = false) {
+  if (isLoading.value || removal.value) return
+  const question = clearing && messages.value.find((item) => item.role === 'user')?.content
+  removal.value = {
+    id,
+    clearing,
+    preview: question || resolvedLabels.value.session + ' #' + id.slice(-8)
+  }
+}
+
 function clearHistory() {
-  messages.value = []
-  usageInfo.value = null
-  resetRetryState()
-  message.success(resolvedLabels.value.historyCleared)
+  if (isLoading.value || !messages.value.length) return
+  if (!currentSessionId.value || !props.service.deleteSession) {
+    forgetSession()
+    return
+  }
+  requestRemoval(currentSessionId.value, true)
+}
+
+async function confirmRemoval() {
+  const target = removal.value
+  if (!target || isLoading.value) return
+  await deleteSession(target.id, target.clearing)
+  removal.value = undefined
 }
 
 // 处理新对话按钮点击
@@ -710,8 +686,6 @@ async function handleNewChat() {
     const session = await createNewSession()
     if (!session) return
     resetRequest()
-    // 清空使用情况信息
-    usageInfo.value = null
     message.success(resolvedLabels.value.newChatCreated)
   } finally {
     isLoading.value = false
@@ -774,6 +748,7 @@ async function loadSession(sessionId: string) {
 }
 
 function resetRequest() {
+  usageInfo.value = null
   resetRetryState()
   emit('session-changed')
 }

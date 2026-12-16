@@ -73,6 +73,8 @@ export interface AIChatLabels {
   history: string
   clearHistory: string
   clearHistoryConfirm: string
+  deleteConversation: string
+  cancel: string
   placeholder: string
   thinking: string
   errorTitle: string
@@ -112,7 +114,10 @@ export const DEFAULT_AI_CHAT_LABELS: AIChatLabels = {
   newChat: 'New chat',
   history: 'History',
   clearHistory: 'Clear current chat',
-  clearHistoryConfirm: 'Delete this conversation and its messages? This cannot be undone.',
+  clearHistoryConfirm:
+    'All messages in this conversation will be deleted. This cannot be undone. Other conversations will be kept.',
+  deleteConversation: 'Delete conversation',
+  cancel: 'Cancel',
   placeholder: 'Ask a question. Press Shift + Enter for a new line.',
   thinking: 'Thinking...',
   errorTitle: 'Something went wrong',

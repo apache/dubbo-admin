@@ -90,7 +90,9 @@ const words: I18nType = {
   },
   aiChat: {
     clearHistory: '清空当前对话',
-    clearHistoryConfirm: '将删除当前会话及其中的消息，且无法恢复。其他会话不受影响。',
+    clearHistoryConfirm: '将永久删除这段对话中的所有消息，其他对话不受影响。',
+    deleteConversation: '删除对话',
+    cancel: '取消',
     historyCleared: '已清空当前对话',
     errors: {
       SESSION_BUSY: '当前会话正在处理其他请求，请等待完成。',
