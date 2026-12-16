@@ -126,13 +126,7 @@ func (s *GormStore) currentUsageAuditPolicy() conversationstore.UsageAuditPolicy
 	return s.usagePolicy
 }
 
-// Migrate creates or updates the Store tables. Gorm's model associations are
-// not declared, so this migration does not create foreign-key constraints.
-func (s *GormStore) Migrate(ctx context.Context) error {
-	if err := s.checkContext(ctx); err != nil {
-		return err
-	}
-	db := s.db.WithContext(normalizeContext(ctx))
+func (s *GormStore) migrate(db *gorm.DB) error {
 	if err := db.AutoMigrate(
 		&MemoryLedgerModel{},
 		&HistoryEntryModel{}, &SummaryModel{},
