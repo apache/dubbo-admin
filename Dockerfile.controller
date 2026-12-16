@@ -16,11 +16,24 @@ FROM golang:1.24.11 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
-COPY app/dubbo-controller ./app/dubbo-controller
+COPY app/internal ./app/internal
+COPY api/workload ./api/workload
 COPY pkg ./pkg
+
+FROM build AS agent-build
+COPY app/dubbo-agent ./app/dubbo-agent
+RUN CGO_ENABLED=0 go build -mod=readonly -trimpath -o /dubbo-agent ./app/dubbo-agent
+
+FROM gcr.io/distroless/static-debian12:nonroot AS agent
+COPY --from=agent-build /dubbo-agent /dubbo-agent
+USER 65532:65532
+ENTRYPOINT ["/dubbo-agent"]
+
+FROM build AS controller-build
+COPY app/dubbo-controller ./app/dubbo-controller
 RUN CGO_ENABLED=0 go build -mod=readonly -trimpath -o /dubbo-controller ./app/dubbo-controller
 
 FROM gcr.io/distroless/static-debian12:nonroot
-COPY --from=build /dubbo-controller /dubbo-controller
+COPY --from=controller-build /dubbo-controller /dubbo-controller
 USER 65532:65532
 ENTRYPOINT ["/dubbo-controller"]

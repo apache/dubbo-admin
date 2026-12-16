@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements. See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership. The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+[[ ${GITHUB_ACTIONS:-} == true && ${GITHUB_REPOSITORY:-} == apache/dubbo-admin &&
+   ${GITHUB_REF_TYPE:-} == tag && ${GITHUB_EVENT_NAME:-} == workflow_dispatch ]]
+version=$(awk '$1 == "Release" && $2 == "=" {gsub(/"/,"",$3); print $3}' pkg/installer/config.go)
+[[ $GITHUB_REF == "refs/tags/v$version" && $version != *-dev* && $version != *SNAPSHOT* ]]
+source release/platform/images.sh
+dubbo_image_refs apache "$version"
+for arch in amd64 arm64; do
+  docker load -i "bin/release/images-$arch.tar.gz"
+  for ref in "${dubbo_images[@]}"; do
+    [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$ref") == "linux/$arch" ]]
+    docker tag "$ref" "$ref-$arch"
+  done
+done
+# Check all public version tags before pushing the first image.
+for ref in "${dubbo_images[@]}"; do
+  if result=$(docker buildx imagetools inspect "$ref" 2>&1); then
+    echo "$ref already exists" >&2; exit 1
+  fi
+  [[ $result == *"not found"* || $result == *"manifest unknown"* ]] || { echo "$result" >&2; exit 1; }
+done
+for ref in "${dubbo_images[@]}"; do
+  docker push "$ref-amd64"
+  docker push "$ref-arm64"
+  docker buildx imagetools create -t "$ref" "$ref-amd64" "$ref-arm64"
+  docker buildx imagetools inspect "$ref" | tee -a "$GITHUB_STEP_SUMMARY"
+done

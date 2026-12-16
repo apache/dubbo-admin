@@ -17,5 +17,5 @@ apiVersion: v2
 name: dubbo-admin
 description: Dubbo Admin and the Dubbo xDS controller for an existing Istio mesh
 type: application
-version: 0.8.0-dev
-appVersion: "0.8.0-dev"
+version: 0.8.0
+appVersion: "0.8.0"

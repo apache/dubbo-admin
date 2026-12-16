@@ -411,6 +411,34 @@ func TestWorkloadIdentityAndInjection(t *testing.T) {
 	if *tmpl.Spec.Containers[1].SecurityContext.RunAsUser != 65532 {
 		t.Fatal("agent needs write access to the image's private /tmp")
 	}
+	agent := tmpl.Spec.Containers[1]
+	if agent.Name != "dubbo-agent" || agent.Image != inject.Image || agent.Args[0] != "-endpoint" ||
+		!reflect.DeepEqual(agent.ReadinessProbe.Exec.Command, []string{"/dubbo-agent", "ready"}) {
+		t.Fatal("expected a standalone agent", agent)
+	}
+	legacy := dep.DeepCopy()
+	old := &legacy.Spec.Template.Spec.Containers[1]
+	old.Image = "apache/dubbo-controller:old"
+	old.Args = append([]string{"agent"}, old.Args...)
+	old.ReadinessProbe.Exec.Command[0] = "/dubbo-controller"
+	migration, err := inject.mutate(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, _ := json.Marshal(migration)
+	upgrade, err := jsonpatch.DecodePatch(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := json.Marshal(legacy)
+	after, err := upgrade.Apply(before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var updated apps.Deployment
+	if err := json.Unmarshal(after, &updated); err != nil || !reflect.DeepEqual(updated.Spec.Template, tmpl) {
+		t.Fatalf("legacy agent upgrade differs from fresh injection: %s (%v)", encoded, err)
+	}
 	upgraded := inject
 	upgraded.Image += "-new"
 	changes, err := upgraded.mutate(dep)

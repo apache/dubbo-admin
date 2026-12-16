@@ -24,29 +24,24 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
-	"github.com/nacos-group/nacos-sdk-go/v2/clients"
-	"github.com/nacos-group/nacos-sdk-go/v2/clients/naming_client"
-	"github.com/nacos-group/nacos-sdk-go/v2/common/constant"
-	"github.com/nacos-group/nacos-sdk-go/v2/vo"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/apache/dubbo-admin/app/internal/registry"
 	"github.com/apache/dubbo-admin/pkg/controlplane/controller"
 	"github.com/apache/dubbo-admin/pkg/controlplane/istio"
 	"github.com/apache/dubbo-admin/pkg/controlplane/workload"
 )
 
-func runPlatform(ctx context.Context, mode string, args []string) error {
-	flags := flag.NewFlagSet(mode, flag.ContinueOnError)
+func runPlatform(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
 	var p controller.Platform
 	var i controller.Injector
 	flags.StringVar(&i.Endpoint, "endpoint", "", "workload HTTPS origin")
@@ -66,9 +61,6 @@ func runPlatform(ctx context.Context, mode string, args []string) error {
 	flags.StringVar(&p.Network, "network", "local", "network ID")
 	federation := flags.String("federation", "", "path to federation configuration directory")
 	account := flags.String("admin-account", "", "authorized console service account (namespace:name)")
-	ca := flags.String("ca", "", "workload controller CA")
-	dual := flags.Bool("dual", false, "keep native Pod readiness independent of the secondary registry")
-	token := flags.String("token", "", "projected Pod identity")
 	cert := flags.String("cert", "/tls/tls.crt", "HTTPS certificate")
 	key := flags.String("key", "/tls/tls.key", "HTTPS key")
 	listen := flags.String("listen", ":8443", "HTTPS listen address")
@@ -82,64 +74,26 @@ func runPlatform(ctx context.Context, mode string, args []string) error {
 	if err := i.ValidateReport(); err != nil {
 		return err
 	}
-	var zoo *workload.ZooKeeperRegistry
 	if i.ZooKeeperAddress != "" {
-		if mode == "agent" && i.NacosAddress != "" {
-			return fmt.Errorf("agent requires a single external registry")
-		}
-		user, password := os.Getenv("ZOOKEEPER_USERNAME"), os.Getenv("ZOOKEEPER_PASSWORD")
-		if i.ZooKeeperSecret != "" && (user == "" || password == "") {
-			return fmt.Errorf("missing ZooKeeper registration credentials")
-		}
-		var err error
-		zoo, err = workload.OpenZooKeeper(i.ZooKeeperAddress, p.Cluster, i.Namespace, user, password)
+		zoo, err := registry.OpenZooKeeper(i.ZooKeeperAddress, p.Cluster, i.Namespace, i.ZooKeeperSecret)
 		if err != nil {
 			return err
 		}
 		defer zoo.Close()
 		p.ZooKeeper = zoo
 	}
-	var registry naming_client.INamingClient
 	if i.NacosAddress != "" {
-		host, port, err := net.SplitHostPort(i.NacosAddress)
-		n, parseErr := strconv.ParseUint(port, 10, 16)
-		if err != nil || host == "" || parseErr != nil || n == 0 || n > 64535 || i.NacosGroup == "" {
-			return fmt.Errorf("invalid Nacos configuration")
-		}
-		dir, err := os.MkdirTemp("", "dubbo-nacos-")
+		client, closeClient, err := registry.OpenNacos(i.NacosAddress, i.NacosNamespace, i.NacosGroup)
 		if err != nil {
 			return err
 		}
-		defer os.RemoveAll(dir)
-		registry, err = clients.NewNamingClient(vo.NacosClientParam{
-			ServerConfigs: []constant.ServerConfig{{IpAddr: host, Port: n}},
-			ClientConfig: &constant.ClientConfig{NamespaceId: i.NacosNamespace, TimeoutMs: 4000,
-				Username: os.Getenv("NACOS_USERNAME"), Password: os.Getenv("NACOS_PASSWORD"),
-				LogDir: filepath.Join(dir, "logs"), CacheDir: filepath.Join(dir, "cache"), LogLevel: "warn",
-				NotLoadCacheAtStart: true, UpdateCacheWhenEmpty: true, DisableUseSnapShot: true},
-		})
-		if err != nil {
-			return err
-		}
-		defer registry.CloseClient()
-	}
-	if mode == "agent" {
-		agent, err := workload.NewAgent(i.Endpoint, *token, *ca)
-		if err != nil {
-			return err
-		}
-		agent.Dual = *dual
-		if zoo != nil {
-			agent.Registration = &workload.ZooKeeperRegistration{Registry: zoo, IP: os.Getenv("POD_IP"), UID: os.Getenv("POD_UID")}
-		} else if registry != nil {
-			agent.Registration = &workload.Registration{Client: registry, Group: i.NacosGroup, IP: os.Getenv("POD_IP"), UID: os.Getenv("POD_UID")}
-		}
-		return agent.Serve(ctx, workload.Socket)
+		defer closeClient()
+		p.Nacos = client
 	}
 	namespace, name, ok := strings.Cut(*account, ":")
 	if !ok || len(validation.IsDNS1123Label(namespace)) != 0 || len(validation.IsDNS1123Subdomain(name)) != 0 ||
 		len(validation.IsDNS1123Label(i.Namespace)) != 0 || i.Image == "" || p.Cluster == "" || p.Network == "" ||
-		(i.Source != istio.SourceKubernetes && !(i.Source == istio.SourceNacos && registry != nil) && !(i.Source == istio.SourceZooKeeper && zoo != nil)) {
+		(i.Source != istio.SourceKubernetes && !(i.Source == istio.SourceNacos && p.Nacos != nil) && !(i.Source == istio.SourceZooKeeper && p.ZooKeeper != nil)) {
 		return fmt.Errorf("invalid platform namespace, identity, image or source")
 	}
 	cfg, err := kubeConfig("in-cluster")
@@ -150,7 +104,7 @@ func runPlatform(ctx context.Context, mode string, args []string) error {
 	cfg.Burst = 160
 	cfg.Timeout = 0 // watches use their own server timeouts
 	p.Installation = namespace
-	p.Namespace, p.Nacos, p.NacosGroup = i.Namespace, registry, i.NacosGroup
+	p.Namespace, p.NacosGroup = i.Namespace, i.NacosGroup
 	p.Kube, err = kubernetes.NewForConfig(cfg)
 	if err != nil {
 		return err
