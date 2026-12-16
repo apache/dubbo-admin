@@ -9,7 +9,7 @@
 
 ## Installation and upgrade
 
-Choose a Linux amd64 or arm64 platform bundle, or use the standalone `dubbo-admin-0.8.0.tgz` chart. The Admin service, controller and xDS probe use the `0.8.0` image tag. The CLI includes the web console.
+Choose a Linux amd64 or arm64 platform bundle, or use the standalone `dubbo-admin-0.8.0.tgz` chart. The Admin service (`apache/dubbo-admin`), controller (`apache/dubbo-control-plane`) and workload sidecar (`apache/dubbo-agent`) use the `0.8.0` tag. Verification and example workloads use `apache/dubbo-demo:xds-probe-0.8.0`. Roll out existing managed Deployments after upgrading the controller to switch to the standalone agent. The CLI includes the web console.
 
 **Upgrade the Admin backend and Grafana dashboards together.** The Instance Metric dashboard now uses a bare IP for `var-instance`. Change saved links from values such as `10.42.1.10:22222` to `10.42.1.10`. Keep the Prometheus scrape labels unchanged.
 

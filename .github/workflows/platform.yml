@@ -26,6 +26,7 @@ on:
     paths:
       - '.github/workflows/platform.yml'
       - 'app/dubbo-*/**'
+      - 'app/internal/registry/**'
       - 'api/workload/**'
       - 'pkg/controlplane/**'
       - 'pkg/installer/**'
@@ -63,6 +64,8 @@ jobs:
           persist-credentials: false
       - name: Test draft release assets without GitHub credentials
         run: bash release/platform/test-github-assets.sh
+      - name: Test multi-platform image tags with a Docker stub
+        run: bash release/platform/test-publish.sh
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -89,7 +92,7 @@ jobs:
         run: |
           mkdir -p app/dubbo-ui/dist
           cp -R ui-vue3/dist/admin app/dubbo-ui/dist/
-          go test -mod=readonly -race ./pkg/controlplane/... ./pkg/installer ./pkg/config/app ./pkg/console/handler ./app/dubbo-controller ./pkg/config/discovery ./pkg/discovery/nacos2/... ./pkg/governor/nacos2/... ./pkg/core/clients ./pkg/console/router
+          go test -mod=readonly -race ./pkg/controlplane/... ./pkg/installer ./pkg/config/app ./pkg/console/handler ./app/dubbo-controller ./app/dubbo-agent ./app/internal/registry ./pkg/config/discovery ./pkg/discovery/nacos2/... ./pkg/governor/nacos2/... ./pkg/core/clients ./pkg/console/router
       - name: Verify the CLI and browser using temporary local services
         run: |
           npm install --prefix bin/platform/browser --no-save --ignore-scripts --no-audit --no-fund playwright-core@1.56.1

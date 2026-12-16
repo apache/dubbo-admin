@@ -97,6 +97,7 @@ type Options struct {
 		Jaeger     string `json:"jaeger"`
 		Admin      string `json:"admin"`
 		Controller string `json:"controller"`
+		Agent      string `json:"agent"`
 		Nacos      string `json:"nacos"`
 		Probe      string `json:"probe"`
 		PullSecret string `json:"pullSecret"`
@@ -177,8 +178,9 @@ func decodeOptions(profile string, base map[string]any, validate bool) (Options,
 	o.Zookeeper.Traditional = mode != "disabled"
 	o.Zookeeper.XDS = mode == "managed" || base["source"] == "zookeeper" || xdsSecret != ""
 	o.Images.Admin = imagePrefix + "/dubbo-admin:" + Release
-	o.Images.Controller = imagePrefix + "/dubbo-controller:" + Release
-	o.Images.Probe = imagePrefix + "/dubbo-xds-probe:" + Release
+	o.Images.Controller = imagePrefix + "/dubbo-control-plane:" + Release
+	o.Images.Agent = imagePrefix + "/dubbo-agent:" + Release
+	o.Images.Probe = imagePrefix + "/dubbo-demo:xds-probe-" + Release
 	o.Images.Nacos = "nacos/nacos-server:v2.5.2"
 	o.defaultAddonImages()
 	raw, err := json.Marshal(base)
@@ -283,7 +285,7 @@ func (o Options) Validate() error {
 			return fmt.Errorf("invalid Secret name")
 		}
 	}
-	for _, image := range []string{o.Images.Admin, o.Images.Controller, o.Images.Probe, o.Images.Nacos, o.Images.Zookeeper, o.Images.Prometheus, o.Images.Grafana, o.Images.Jaeger, o.Istio.Hub} {
+	for _, image := range []string{o.Images.Admin, o.Images.Controller, o.Images.Agent, o.Images.Probe, o.Images.Nacos, o.Images.Zookeeper, o.Images.Prometheus, o.Images.Grafana, o.Images.Jaeger, o.Istio.Hub} {
 		if image == "" || strings.ContainsAny(image, " \n\r\t") || strings.HasSuffix(image, ":latest") {
 			return fmt.Errorf("provide versioned images and a valid Istio hub")
 		}
@@ -302,6 +304,11 @@ func (o *Options) defaultAddonImages() {
 
 // States written before profiles existed never included any optional component.
 func (o *Options) upgradeStoredDefaults() {
+	// Older releases ran the agent from the controller image. Preserve that
+	// exact reference for status and rollback, including private registries.
+	if o.Images.Agent == "" {
+		o.Images.Agent = o.Images.Controller
+	}
 	if (o.Zookeeper.Mode == "existing" || o.Zookeeper.Mode == "managed") && !o.Zookeeper.Traditional && !o.Zookeeper.XDS {
 		o.Zookeeper.Traditional = true
 	}
