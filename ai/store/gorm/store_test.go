@@ -732,6 +732,12 @@ func TestGormStore_MigrateBackfillPreservesActivityAndCountsBytes(t *testing.T) 
 	if err := db.Create(&interaction).Error; err != nil {
 		t.Fatal(err)
 	}
+	payload := []byte("abc\x00def")
+	interaction.ID, interaction.IdempotencyKey = "binary-reply", "other"
+	interaction.Result, interaction.ResultPayload = "", payload
+	if err := db.Create(&interaction).Error; err != nil {
+		t.Fatal(err)
+	}
 	store, err := gormstore.NewGormStore(db)
 	if err != nil {
 		t.Fatal(err)
@@ -748,7 +754,7 @@ func TestGormStore_MigrateBackfillPreservesActivityAndCountsBytes(t *testing.T) 
 	if !row.UpdatedAt.Equal(lastActivity) {
 		t.Fatalf("Migrate() rewrote UpdatedAt = %v, want %v", row.UpdatedAt, lastActivity)
 	}
-	wantBytes := int64(len([]byte(result)))
+	wantBytes := int64(len(result) + len(payload))
 	if row.StoredBytes != wantBytes {
 		t.Fatalf("StoredBytes = %d, want %d UTF-8 bytes", row.StoredBytes, wantBytes)
 	}

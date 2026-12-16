@@ -341,7 +341,8 @@ func (ra *ReActAgent) finish(ctx context.Context, chans *agent.Channels, history
 		return nil
 	}
 	if answer != "" {
-		chans.Send(schema.NewStreamFeedback(answer + "\n"))
+		// The first response and an idempotent replay must carry the same text.
+		chans.Send(schema.NewStreamFeedback(answer))
 	}
 	chans.Send(schema.StreamEnd())
 	return nil

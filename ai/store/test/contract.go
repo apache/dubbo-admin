@@ -404,6 +404,35 @@ func RunStoreContractTests(t *testing.T, newStore func() conversationstore.Backe
 		}
 	})
 
+	t.Run("replay preserves exact keys and answer bytes", func(t *testing.T) {
+		ctx := context.Background()
+		s := withAccess(newStore())
+		now := time.Now()
+		session := &conversationstore.Session{ID: "replay-bytes", CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}
+		if err := s.Create(ctx, session); err != nil {
+			t.Fatal(err)
+		}
+		replies := []struct{ key, answer string }{
+			{"March", strings.Repeat("界", 21845) + "X"}, // 65536 UTF-8 bytes
+			{"march", "ok\x00done"},
+		}
+		for _, reply := range replies {
+			p, err := s.BackendStore.PrepareInteraction(ctx, s.access, session.ID, reply.key, "hash-"+reply.key, time.Minute)
+			if err != nil || p == nil || p.Replayed {
+				t.Fatalf("prepare %q: %v", reply.key, err)
+			}
+			if err := s.BackendStore.CompleteInteraction(ctx, s.access, session.ID, p.InteractionID, p.TurnID, reply.answer); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, reply := range replies {
+			p, err := s.BackendStore.PrepareInteraction(ctx, s.access, session.ID, reply.key, "hash-"+reply.key, time.Minute)
+			if err != nil || p == nil || !p.Replayed || p.Result != reply.answer {
+				t.Fatalf("replay %q did not preserve the original %d bytes: %v", reply.key, len(reply.answer), err)
+			}
+		}
+	})
+
 	t.Run("idempotent interaction lifecycle", func(t *testing.T) {
 		ctx := context.Background()
 		s := withAccess(newStore())

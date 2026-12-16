@@ -360,6 +360,13 @@ func (s *GormStore) backfillUsage(tx *gorm.DB) error {
 	if err != nil {
 		return err
 	}
+	payloadBytes, err := groupedByteTotals(tx, "ai_interactions", "session_id", "result_payload", "")
+	if err != nil {
+		return err
+	}
+	for id, size := range payloadBytes {
+		resultBytes[id] += size
+	}
 	toolBytes, err := groupedByteTotals(tx, "ai_tool_batches", "session_id", "payload", "")
 	if err != nil {
 		return err
@@ -1197,7 +1204,7 @@ func (s *GormStore) PrepareInteraction(ctx context.Context, access security.Acce
 				return conversationstore.ErrIdempotencyConflict
 			}
 			if existing.Status == conversationstore.InteractionStatusCompleted {
-				prepared = conversationstore.PreparedInteraction{InteractionID: existing.ID, TurnID: existing.TurnID, Replayed: true, Result: existing.Result}
+				prepared = conversationstore.PreparedInteraction{InteractionID: existing.ID, TurnID: existing.TurnID, Replayed: true, Result: existing.replayResult()}
 				return nil
 			}
 			if existing.Status == conversationstore.InteractionStatusRunning && existing.LeaseExpiresAt.After(now) {
@@ -1225,7 +1232,7 @@ func (s *GormStore) PrepareInteraction(ctx context.Context, access security.Acce
 			if err := tx.Create(&turn).Error; err != nil {
 				return err
 			}
-			updates := map[string]any{"turn_id": turn.ID, "status": conversationstore.InteractionStatusRunning, "attempt": gorm.Expr("attempt + 1"), "result": "", "lease_expires_at": now.Add(leaseDuration), "updated_at": now, "completed_at": nil}
+			updates := map[string]any{"turn_id": turn.ID, "status": conversationstore.InteractionStatusRunning, "attempt": gorm.Expr("attempt + 1"), "result": "", "result_payload": nil, "lease_expires_at": now.Add(leaseDuration), "updated_at": now, "completed_at": nil}
 			if err := tx.Model(&InteractionModel{}).Where("id = ?", existing.ID).Updates(updates).Error; err != nil {
 				return err
 			}
@@ -1262,7 +1269,7 @@ func (s *GormStore) PrepareInteraction(ctx context.Context, access security.Acce
 		}
 		interaction := InteractionModel{
 			ID: interactionID, TenantID: access.Subject.TenantID, OwnerID: access.Subject.UserID,
-			SessionID: sessionID, IdempotencyKey: idempotencyKey, RequestHash: requestHash,
+			SessionID: sessionID, IdempotencyKey: storedIdempotencyKey(idempotencyKey), RequestHash: requestHash,
 			TurnID: turn.ID, Status: conversationstore.InteractionStatusRunning, Attempt: 1,
 			LeaseExpiresAt: now.Add(leaseDuration), CreatedAt: now, UpdatedAt: now,
 		}
@@ -1298,7 +1305,7 @@ func (s *GormStore) PrepareInteraction(ctx context.Context, access security.Acce
 				return conversationstore.ErrIdempotencyConflict
 			}
 			if existing.Status == conversationstore.InteractionStatusCompleted {
-				prepared = conversationstore.PreparedInteraction{InteractionID: existing.ID, TurnID: existing.TurnID, Replayed: true, Result: existing.Result}
+				prepared = conversationstore.PreparedInteraction{InteractionID: existing.ID, TurnID: existing.TurnID, Replayed: true, Result: existing.replayResult()}
 				return nil
 			}
 			if existing.Status == conversationstore.InteractionStatusRunning && existing.LeaseExpiresAt.After(time.Now()) {
@@ -1389,7 +1396,14 @@ func (s *GormStore) CompleteInteraction(ctx context.Context, access security.Acc
 			}
 		}
 		now := time.Now()
-		updated := tx.Model(&InteractionModel{}).Where("id = ? AND session_id = ? AND turn_id = ? AND status = ?", interactionID, sessionID, turnID, conversationstore.InteractionStatusRunning).Updates(map[string]any{"status": conversationstore.InteractionStatusCompleted, "result": result, "updated_at": now, "completed_at": now})
+		var payload []byte
+		if strings.IndexByte(result, 0) >= 0 {
+			payload, result = []byte(result), ""
+		}
+		updated := tx.Model(&InteractionModel{}).Where("id = ? AND session_id = ? AND turn_id = ? AND status = ?", interactionID, sessionID, turnID, conversationstore.InteractionStatusRunning).Updates(map[string]any{
+			"status": conversationstore.InteractionStatusCompleted, "result": result, "result_payload": payload,
+			"updated_at": now, "completed_at": now,
+		})
 		if updated.Error != nil {
 			return updated.Error
 		}
