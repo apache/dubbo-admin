@@ -21,15 +21,61 @@ MAKEFLAGS += --warn-undefined-variables
 MAKEFLAGS += --no-builtin-rules
 MAKEFLAGS += --no-print-directory
 
-.PHONY: help test test-router-rule-chain-e2e fmt clean lint
+.PHONY: help build build-dubbo-admin build-dubbo-cp build-dubboctl test test-router-rule-chain-e2e fmt clean lint
+
+# Build settings for the release binaries. GOOS/GOARCH/GIT_VERSION are passed
+# through from the release workflow; the defaults keep the targets usable locally.
+GOOS ?= linux
+GOARCH ?= amd64
+GIT_VERSION ?= dev
+BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+GIT_COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "-")
+
+# Inject build metadata into github.com/apache/dubbo-admin/pkg/version, matching
+# the BuildInfo fields exposed there.
+BUILD_LDFLAGS := \
+	-X github.com/apache/dubbo-admin/pkg/version.gitTag=$(GIT_VERSION) \
+	-X github.com/apache/dubbo-admin/pkg/version.gitCommit=$(GIT_COMMIT) \
+	-X github.com/apache/dubbo-admin/pkg/version.buildDate=$(BUILD_DATE)
+
+BIN_DIR := bin
 
 help:
 	@echo "Available commands:"
+	@echo "  build-dubbo-admin - Build the console backend into bin/dubbo-admin"
+	@echo "  build-dubbo-cp     - Build the control-plane console into bin/dubbo-cp (legacy release name)"
+	@echo "  build-dubboctl    - Build the legacy dubboctl release artifact (same console backend)"
 	@echo "  test       - Run unit tests"
 	@echo "  test-router-rule-chain-e2e - Run router-rule-chain E2E tests with Dubbo-Go v3.3.2"
 	@echo "  clean      - Clean test generate files"
 	@echo "  fmt        - Format code"
 	@echo "  lint       - Run golangci-lint"
+
+# build-dubbo-admin builds the console backend, the single Go binary this
+# repository ships, into bin/dubbo-admin.
+build-dubbo-admin:
+	@mkdir -p $(BIN_DIR)
+	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) \
+		go build -ldflags "$(BUILD_LDFLAGS)" -o $(BIN_DIR)/dubbo-admin ./app/dubbo-admin
+
+# build-dubbo-cp keeps the legacy release-workflow artifact name for the
+# control-plane console. After the Go rewrite the former cp/ctl assemblies were
+# consolidated into the single console backend; see issue #1646.
+build-dubbo-cp:
+	@mkdir -p $(BIN_DIR)
+	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) \
+		go build -ldflags "$(BUILD_LDFLAGS)" -o $(BIN_DIR)/dubbo-cp ./app/dubbo-admin
+
+# build-dubboctl keeps the legacy release-workflow target name. The standalone
+# dubboctl CLI was dropped during the Go rewrite and has no Go implementation
+# yet; until the release artifact split is redesigned, this target builds the
+# same console backend under the legacy dubboctl name. See issue #1646.
+build-dubboctl:
+	@mkdir -p $(BIN_DIR)
+	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) \
+		go build -ldflags "$(BUILD_LDFLAGS)" -o $(BIN_DIR)/dubboctl ./app/dubbo-admin
+
+build: build-dubbo-admin
 
 # Run unit tests
 test: clean
