@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"time"
 
 	"dubbo-admin-ai/component/agent"
 	"dubbo-admin-ai/component/server/engine/session"
@@ -61,8 +62,10 @@ func NewRouterWithLifecycle(agent agent.Agent, store conversationstore.Store, ma
 	handler := NewAgentHandler(agent, sessionMgr, store)
 	handler.SetInteractionLease(lifecycle.InteractionLease)
 
+	engine := gin.New()
+	engine.Use(accessLogMiddleware(), gin.Recovery())
 	router := &Router{
-		engine:        gin.Default(),
+		engine:        engine,
 		handler:       handler,
 		sessionMgr:    sessionMgr,
 		authenticator: authenticator,
@@ -70,6 +73,19 @@ func NewRouterWithLifecycle(agent agent.Agent, store conversationstore.Store, ma
 
 	router.setupRoutes(corsOrigins, middleware...)
 	return router, nil
+}
+
+func accessLogMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		started := time.Now()
+		c.Next()
+		route := c.FullPath()
+		if route == "" {
+			route = "unmatched"
+		}
+		fmt.Fprintf(gin.DefaultWriter, "[GIN] %s | %3d | %13v | %-7s %s\n",
+			started.Format("2006/01/02 - 15:04:05"), c.Writer.Status(), time.Since(started), c.Request.Method, route)
+	}
 }
 
 func (r *Router) setupRoutes(corsOrigins []string, middleware ...gin.HandlerFunc) {

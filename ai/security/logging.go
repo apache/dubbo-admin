@@ -52,10 +52,34 @@ func (h *RedactingHandler) Enabled(ctx context.Context, level slog.Level) bool {
 func (h *RedactingHandler) Handle(ctx context.Context, record slog.Record) error {
 	clean := slog.NewRecord(record.Time, record.Level, h.sanitizer.SanitizeText(record.Message).Value, record.PC)
 	record.Attrs(func(attr slog.Attr) bool {
+		if isGenkitActionPayload(record.Message, attr.Key) {
+			return true
+		}
+		if record.Message == "Action.Run" && attr.Key == "err" {
+			if errType := errorTypeName(attr.Value.Resolve()); errType != "" {
+				clean.AddAttrs(slog.String("err_type", errType))
+			}
+			return true
+		}
 		clean.AddAttrs(h.sanitizeAttr(attr))
 		return true
 	})
 	return h.next.Handle(ctx, clean)
+}
+
+func isGenkitActionPayload(message, key string) bool {
+	return message == "Action.Run" && (key == "input" || key == "output")
+}
+
+func errorTypeName(value slog.Value) string {
+	if value.Kind() != slog.KindAny {
+		return ""
+	}
+	err, ok := value.Any().(error)
+	if !ok || err == nil {
+		return ""
+	}
+	return fmt.Sprintf("%T", err)
 }
 
 func (h *RedactingHandler) WithAttrs(attrs []slog.Attr) slog.Handler {

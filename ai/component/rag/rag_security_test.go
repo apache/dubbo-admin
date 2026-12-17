@@ -27,7 +27,9 @@ import (
 	"dubbo-admin-ai/component/rag/indexers"
 	"dubbo-admin-ai/component/rag/rerankers"
 	"dubbo-admin-ai/security"
+	"dubbo-admin-ai/utils"
 
+	"github.com/cloudwego/eino/components/document"
 	"github.com/cloudwego/eino/components/indexer"
 	"github.com/cloudwego/eino/components/retriever"
 	"github.com/cloudwego/eino/schema"
@@ -239,5 +241,89 @@ func assertProviderInputsSanitized(t *testing.T, secret, retrieverQuery, reranke
 	}
 	if strings.Contains(fmt.Sprint(rerankerDocs[0].MetaData), secret) {
 		t.Fatalf("reranker received raw metadata: %#v", rerankerDocs[0].MetaData)
+	}
+}
+
+type recordingTransformer struct {
+	called bool
+}
+
+func (r *recordingTransformer) Transform(_ context.Context, docs []*schema.Document, _ ...document.TransformerOption) ([]*schema.Document, error) {
+	r.called = true
+	return docs, nil
+}
+
+func sensitivePrivateKeyDocument() *schema.Document {
+	return &schema.Document{
+		ID:      "private-key-source",
+		Content: "-----BEGIN PRIVATE KEY-----\n" + strings.Repeat("a", 1200) + "\n-----END PRIVATE KEY-----",
+	}
+}
+
+func TestIngestRejectsSensitiveSourceBeforeSplitting(t *testing.T) {
+	for _, seed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("seed=%t", seed), func(t *testing.T) {
+			backend := &recordingIndexer{}
+			splitter := &recordingTransformer{}
+			engine, err := NewRAG(&Components{Indexer: backend, Splitter: splitter})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if seed {
+				_, err = engine.seed(context.Background(), []*schema.Document{sensitivePrivateKeyDocument()})
+			} else {
+				_, err = engine.Ingest(context.Background(), "", []*schema.Document{sensitivePrivateKeyDocument()}, 0)
+			}
+			if !errors.Is(err, security.ErrSensitiveDerivedData) {
+				t.Fatalf("Ingest() error = %v, want ErrSensitiveDerivedData", err)
+			}
+			if splitter.called {
+				t.Fatal("sensitive source reached the splitter")
+			}
+			if backend.called {
+				t.Fatal("sensitive source reached the index backend")
+			}
+		})
+	}
+}
+
+func TestIngestUsesRequestedBatchSize(t *testing.T) {
+	backend := &preparedRecordingIndexer{}
+	engine, err := NewRAG(&Components{Indexer: backend})
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs := make([]*schema.Document, 25)
+	for i := range docs {
+		docs[i] = &schema.Document{ID: fmt.Sprintf("doc-%d", i), Content: "safe document"}
+	}
+	ids, err := engine.Ingest(context.Background(), "", docs, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 3 || backend.storePreparedCalls != 3 || backend.storeCalls != 0 {
+		t.Fatalf("unexpected batch execution: ids=%d prepared=%d store=%d", len(ids), backend.storePreparedCalls, backend.storeCalls)
+	}
+}
+
+func TestProviderDocumentsViewRemovesGenkitReservedID(t *testing.T) {
+	canonical := &schema.Document{
+		ID:       "doc-1",
+		Content:  "safe document",
+		MetaData: map[string]any{"source": "docs/guide.md"},
+	}
+	roundTrip := utils.ToEinoDocument(utils.ToGenkitDocument(canonical))
+	view := providerDocumentsView([]*schema.Document{roundTrip})
+	if len(view) != 1 || view[0].ID != "" {
+		t.Fatalf("provider document ID was not cleared: %#v", view)
+	}
+	if _, ok := view[0].MetaData["_id"]; ok {
+		t.Fatalf("provider metadata retained reserved ID: %#v", view[0].MetaData)
+	}
+	if roundTrip.ID != "doc-1" || roundTrip.MetaData["_id"] != "doc-1" {
+		t.Fatalf("round-trip document was mutated: %#v", roundTrip)
+	}
+	if canonical.ID != "doc-1" || canonical.MetaData["source"] != "docs/guide.md" {
+		t.Fatalf("canonical document was mutated: %#v", canonical)
 	}
 }

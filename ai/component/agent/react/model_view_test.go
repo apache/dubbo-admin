@@ -150,7 +150,7 @@ func TestModelInputViewFailsClosedForOversizedJSONPart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view[0].Content[0].Text != "[REDACTED]" {
+	if view[0].Content[0].Text != `"[REDACTED]"` || !json.Valid([]byte(view[0].Content[0].Text)) {
 		t.Fatalf("oversized JSON part was not redacted whole: %q", view[0].Content[0].Text)
 	}
 	if canonical.Content[0].Text != input {
@@ -205,7 +205,7 @@ func TestModelInputViewFailsClosedForPersistedOversizedToolOutput(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view[0].Content[0].Text != "[REDACTED]" {
+	if view[0].Content[0].Text != `"[REDACTED]"` || !json.Valid([]byte(view[0].Content[0].Text)) {
 		t.Fatalf("persisted oversized tool output was not redacted whole: %q", view[0].Content[0].Text)
 	}
 	if canonical.Content[0].Text != input {
@@ -381,5 +381,34 @@ func TestModelInputViewRedactsCredentialVariants(t *testing.T) {
 		if canonical.Content[0].Text != input {
 			t.Fatalf("canonical message was changed: %q", canonical.Content[0].Text)
 		}
+	}
+}
+
+func TestModelInputViewPreservesLargeToolIdentifiers(t *testing.T) {
+	const identifier = "9007199254740993"
+	request := &ai.ToolRequest{
+		Name:  "lookup",
+		Input: map[string]any{"resource_id": int64(9007199254740993)},
+	}
+	canonical := ai.NewMessage(ai.RoleModel, nil, ai.NewToolRequestPart(request))
+	view, err := modelInputView([]*ai.Message{canonical})
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied := view[0].Content[0].ToolRequest
+	if copied == nil || copied == request {
+		t.Fatal("tool request was not deep copied")
+	}
+	input, ok := copied.Input.(map[string]any)
+	if !ok {
+		t.Fatalf("copied tool input type = %T", copied.Input)
+	}
+	number, ok := input["resource_id"].(json.Number)
+	if !ok || number.String() != identifier {
+		t.Fatalf("large tool identifier changed: %#v", input["resource_id"])
+	}
+	original := request.Input.(map[string]any)["resource_id"]
+	if original != int64(9007199254740993) {
+		t.Fatalf("canonical tool identifier changed: %#v", original)
 	}
 }

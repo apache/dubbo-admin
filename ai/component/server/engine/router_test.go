@@ -207,3 +207,41 @@ func TestAuthenticationMiddlewareRejectsSystemAccess(t *testing.T) {
 		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
 	}
 }
+
+func TestRouterAccessLogOmitsQueryValues(t *testing.T) {
+	previousMode := gin.Mode()
+	previousWriter := gin.DefaultWriter
+	var output bytes.Buffer
+	gin.SetMode(gin.ReleaseMode)
+	gin.DefaultWriter = &output
+	t.Cleanup(func() {
+		gin.SetMode(previousMode)
+		gin.DefaultWriter = previousWriter
+	})
+
+	store := memorystore.NewMemoryStore()
+	authenticator, err := security.NewStaticAuthenticator(security.Subject{
+		TenantID: "tenant-a", UserID: "owner-a", AuthMethod: security.AuthMethodStatic,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router, err := NewRouter(nil, store, store, authenticator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = router.Close() })
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/ai/sessions?access_token=router-query-secret&q=private", nil)
+	response := httptest.NewRecorder()
+	router.GetEngine().ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+	}
+	logs := output.String()
+	if !strings.Contains(logs, "GET") || !strings.Contains(logs, "200") || !strings.Contains(logs, "/api/v1/ai/sessions") {
+		t.Fatalf("access log is missing route metadata: %s", logs)
+	}
+	if strings.Contains(logs, "router-query-secret") || strings.Contains(logs, "private") || strings.Contains(logs, "access_token") || strings.Contains(logs, "?") {
+		t.Fatalf("access log leaked query data: %s", logs)
+	}
+}

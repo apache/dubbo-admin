@@ -99,28 +99,17 @@ func (r *RAG) Seed(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 
-	chunks, err := r.Split(ctx, docs)
-	if err != nil {
-		return 0, fmt.Errorf("failed to split seed documents: %w", err)
-	}
+	// The embedding backend caps each request at 10 inputs. Empty namespace uses
+	// the indexer's configured default target, which is also read by retrieval.
+	return r.seed(ctx, docs)
+}
 
-	// The embedding backend (dashscope text-embedding-v4) caps each request at 10
-	// inputs, so index in batches of at most seedEmbedBatch. Empty namespace ->
-	// indexer uses its configured default target, the same target the runtime
-	// retriever reads from.
-	total := 0
-	for start := 0; start < len(chunks); start += seedEmbedBatch {
-		end := start + seedEmbedBatch
-		if end > len(chunks) {
-			end = len(chunks)
-		}
-		ids, err := r.Index(ctx, "", chunks[start:end])
-		if err != nil {
-			return total, fmt.Errorf("failed to index seed documents batch %d-%d: %w", start, end, err)
-		}
-		total += len(ids)
+func (r *RAG) seed(ctx context.Context, docs []*schema.Document) (int, error) {
+	ids, err := r.Ingest(ctx, "", docs, seedEmbedBatch)
+	if err != nil {
+		return len(ids), fmt.Errorf("failed to ingest seed documents: %w", err)
 	}
-	return total, nil
+	return len(ids), nil
 }
 
 // seedEmbedBatch is the maximum number of chunks embedded per indexing request,
