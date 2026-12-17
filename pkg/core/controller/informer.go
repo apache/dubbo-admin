@@ -46,6 +46,8 @@ type Informer interface {
 	// Adding event handlers to already stopped informers is not possible.
 	// An informer already stopped will never be started again.
 	IsStopped() bool
+	// HasSynced reports initial cache sync for the active run only.
+	HasSynced() bool
 
 	// SetTransform The TransformFunc is called for each object which is about to be stored.
 	//
@@ -102,6 +104,8 @@ type informer struct {
 	resyncCheckPeriod time.Duration
 
 	started, stopped bool
+	synced           bool
+	stopCh           <-chan struct{}
 	startedLock      sync.Mutex
 	// blockDeltas gives a way to stop all event distribution so that a late event handler
 	// can safely join the shared informer.
@@ -201,10 +205,37 @@ func (s *informer) Run(stopCh <-chan struct{}) {
 		}
 
 		s.controller = cache.New(cfg)
+		s.stopCh = stopCh
 		s.started = true
 	}()
 
-	s.controller.Run(stopCh)
+	// DeltaFIFO holds its lock while applying changes to the store. Wait for
+	// initial sync off the HTTP path so probes never wait on that lock.
+	ctrl := s.controller
+	go func() {
+		if !cache.WaitForCacheSync(stopCh, ctrl.HasSynced) {
+			return
+		}
+		s.startedLock.Lock()
+		defer s.startedLock.Unlock()
+		if s.stopCh == stopCh && !s.stopped {
+			s.synced = true
+		}
+	}()
+	ctrl.Run(stopCh)
+}
+
+func (s *informer) HasSynced() bool {
+	s.startedLock.Lock()
+	defer s.startedLock.Unlock()
+	// The original run's stop channel closes on leadership loss, even
+	// before Run returns. A late sync cannot qualify a subsequent term.
+	select {
+	case <-s.stopCh:
+		return false
+	default:
+		return s.synced && !s.stopped
+	}
 }
 
 func (s *informer) HasStarted() bool {

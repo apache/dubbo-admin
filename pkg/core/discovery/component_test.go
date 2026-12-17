@@ -18,6 +18,7 @@
 package discovery
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -175,6 +176,64 @@ func ingestCatalogZKMetadata(t *testing.T, bus *catalogTestBus, router catalogTe
 	e := nextCatalogEvent(t, bus.ch)
 	require.Equal(t, cache.Added, e.Type())
 	return e.NewObj()
+}
+
+func TestDiscoveryReadiness(t *testing.T) {
+	logger.Init(&logcfg.Config{Level: logcfg.LevelError, OutputPath: filepath.Join(t.TempDir(), "test.log")})
+	ctx := context.Background()
+	d := &discoveryComponent{informers: make(map[string]Informers)}
+	check := func() bool {
+		ready, err := d.IsReady(ctx)
+		require.NoError(t, err)
+		return ready
+	}
+	require.False(t, check())
+
+	bus := &catalogTestBus{ch: make(chan events.Event, 2)}
+	var release []func()
+	stop := make(chan struct{})
+	shutdown := sync.OnceFunc(func() { close(stop) })
+	for _, mesh := range []string{"one", "two"} {
+		rs := memory.NewMemoryResourceStore(meshresource.ServiceProviderMetadataKind)
+		require.NoError(t, rs.Init(nil))
+		lw := &catalogTestLW{
+			listStarted:  make(chan struct{}),
+			allowList:    make(chan struct{}),
+			watchStarted: make(chan struct{}),
+			watcher:      watch.NewRaceFreeFake(),
+		}
+		informer := controller.NewInformerWithOptions(lw, bus, rs, keyFunc, controller.Options{})
+		d.informers[mesh] = Informers{informer}
+		unblock := sync.OnceFunc(func() { close(lw.allowList) })
+		release = append(release, unblock)
+		t.Cleanup(func() {
+			shutdown()
+			unblock()
+			require.Eventually(t, informer.IsStopped, 5*time.Second, time.Millisecond)
+		})
+	}
+	require.NoError(t, d.Start(nil, stop))
+	require.False(t, check())
+	release[0]()
+	require.Eventually(t, d.informers["one"][0].HasSynced, 5*time.Second, time.Millisecond)
+	require.False(t, check())
+	release[1]()
+	require.Eventually(t, check, 5*time.Second, time.Millisecond)
+	shutdown()
+	require.False(t, check())
+	require.False(t, d.informers["one"][0].HasSynced())
+}
+
+func TestDiscoveryWithoutInformers(t *testing.T) {
+	for _, informers := range []map[string]Informers{nil, {"mock": {}}} {
+		d := &discoveryComponent{informers: informers}
+		stop := make(chan struct{})
+		require.NoError(t, d.Start(nil, stop))
+		ready, err := d.IsReady(context.Background())
+		require.NoError(t, err)
+		require.True(t, ready)
+		close(stop)
+	}
 }
 
 func TestDiscoveryInformerCleanupReleasesBlockedList(t *testing.T) {
