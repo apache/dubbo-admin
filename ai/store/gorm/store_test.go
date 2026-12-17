@@ -297,6 +297,82 @@ func TestGormStore_MigratesAndAdoptsLegacySessions(t *testing.T) {
 	}
 }
 
+func TestGormStore_DeleteExpiredPageCleansUnadoptedSessions(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "legacy-expiry.db")), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AutoMigrate(&legacySessionModel{}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	old := now.Add(-48 * time.Hour)
+	// Both expired rows have NULL ownership and the same cursor timestamp.
+	if err := db.Create(&[]legacySessionModel{
+		{ID: "old-a", CreatedAt: old, UpdatedAt: old, Status: "active"},
+		{ID: "old-b", CreatedAt: old, UpdatedAt: old, Status: "active"},
+		{ID: "recent", CreatedAt: now, UpdatedAt: now, Status: "active"},
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	s, err := gormstore.NewGormStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	access := testutils.TestAccess()
+	if err := s.Create(ctx, access, testutils.TestSession("owned", now)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(ctx, access, "owned"); err != nil {
+		t.Fatal(err)
+	}
+
+	var cursor conversationstore.CleanupCursor
+	for _, id := range []string{"old-a", "old-b", "owned"} {
+		deleted, next, err := s.DeleteExpiredPage(ctx, security.SystemAccessContext(), now, cursor, 1)
+		if err != nil || deleted != 1 || !next.Valid || next.ID != id {
+			t.Fatalf("cleanup page for %s = %d, %+v, %v", id, deleted, next, err)
+		}
+		cursor = next
+	}
+	var live int64
+	if err := db.Model(&gormstore.SessionModel{}).Where("id = ? AND tenant_id IS NULL AND owner_id IS NULL AND status = ?", "recent", conversationstore.SessionStatusActive).Count(&live).Error; err != nil || live != 1 {
+		t.Fatalf("unexpired unowned sessions = %d, %v", live, err)
+	}
+	var usage gormstore.TenantUsageModel
+	if err := db.First(&usage, "tenant_id = ?", "").Error; err != nil || usage.SessionCount != 1 {
+		t.Fatalf("unowned usage = %+v, %v", usage, err)
+	}
+}
+
+func TestGormStore_DeleteExpiredWithIncompleteOwnership(t *testing.T) {
+	s := newSQLiteStore(t, filepath.Join(t.TempDir(), "partial-expiry.db"))
+	now := time.Now()
+	old := now.Add(-48 * time.Hour)
+	rows := []gormstore.SessionModel{
+		{ID: "empty"},
+		{ID: "no-tenant", OwnerID: "owner"},
+		{ID: "no-owner", TenantID: "tenant"},
+		{ID: "blank-owner", TenantID: "tenant", OwnerID: " "},
+	}
+	for i := range rows {
+		rows[i].CreatedAt, rows[i].UpdatedAt = old, old
+		rows[i].Status = conversationstore.SessionStatusActive
+	}
+	if err := s.DB().Create(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := s.DeleteExpired(context.Background(), security.SystemAccessContext(), now)
+	if err != nil || deleted != len(rows) {
+		t.Fatalf("DeleteExpired() = %d, %v, want %d", deleted, err, len(rows))
+	}
+}
+
 func TestGormStore_AdoptLegacySessionsMigratesTenantUsage(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy-usage.db")
 	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
@@ -656,6 +732,12 @@ func TestGormStore_MigrateBackfillPreservesActivityAndCountsBytes(t *testing.T) 
 	if err := db.Create(&interaction).Error; err != nil {
 		t.Fatal(err)
 	}
+	payload := []byte("abc\x00def")
+	interaction.ID, interaction.IdempotencyKey = "binary-reply", "other"
+	interaction.Result, interaction.ResultPayload = "", payload
+	if err := db.Create(&interaction).Error; err != nil {
+		t.Fatal(err)
+	}
 	store, err := gormstore.NewGormStore(db)
 	if err != nil {
 		t.Fatal(err)
@@ -672,7 +754,7 @@ func TestGormStore_MigrateBackfillPreservesActivityAndCountsBytes(t *testing.T) 
 	if !row.UpdatedAt.Equal(lastActivity) {
 		t.Fatalf("Migrate() rewrote UpdatedAt = %v, want %v", row.UpdatedAt, lastActivity)
 	}
-	wantBytes := int64(len([]byte(result)))
+	wantBytes := int64(len(result) + len(payload))
 	if row.StoredBytes != wantBytes {
 		t.Fatalf("StoredBytes = %d, want %d UTF-8 bytes", row.StoredBytes, wantBytes)
 	}
@@ -710,7 +792,125 @@ func TestGormStore_MigrateUsageBackfillRunsOnce(t *testing.T) {
 	}
 }
 
-func TestGormStore_RestartDropsLegacyActiveTurn(t *testing.T) {
+func TestGormStore_RollingMigrationPreservesActiveTurn(t *testing.T) {
+	ctx, a := context.Background(), testutils.TestAccess()
+	path := filepath.Join(t.TempDir(), "rolling.db")
+	writer := newSQLiteStore(t, path)
+	session := testutils.TestSession("rolling", time.Now())
+	if err := writer.Create(ctx, a, session); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := writer.BeginTurn(ctx, a, session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.AddHistoryToTurn(ctx, a, session.ID, turn, ai.NewUserTextMessage("hello")); err != nil {
+		t.Fatal(err)
+	}
+	replica := newSQLiteStore(t, path)
+	// An older turn with recent messages is also live.
+	if err := writer.DB().Model(&gormstore.TurnModel{}).Where("id = ?", turn).
+		UpdateColumn("created_at", time.Now().Add(-time.Hour)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := replica.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := replica.PrepareInteraction(ctx, a, session.ID, "other", "other", time.Minute); !errors.Is(err, conversationstore.ErrSessionBusy) {
+		t.Fatalf("prepare while original writer is active: %v", err)
+	}
+	if err := writer.AddHistoryToTurn(ctx, a, session.ID, turn, ai.NewModelTextMessage("answer")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.NextTurnForTurn(ctx, a, session.ID, turn); err != nil {
+		t.Fatal(err)
+	}
+	got, err := replica.AllMemory(ctx, a, session.ID)
+	if err != nil || len(got) != 2 || got[0].Text() != "hello" || got[1].Text() != "answer" {
+		t.Fatalf("history after rolling restart = %#v, %v", got, err)
+	}
+}
+
+func TestGormStore_IdleTurnReleasesQuota(t *testing.T) {
+	for _, path := range []string{"migration", "prepare", "begin"} {
+		t.Run(path, func(t *testing.T) {
+			ctx, a := context.Background(), testutils.TestAccess()
+			db := newSQLiteStore(t, ":memory:").DB()
+			quota := conversationstore.DefaultQuotaPolicy()
+			quota.MaxSessionBytes, quota.MaxTenantBytes = 90, 90
+			s, err := gormstore.NewGormStoreWithPolicy(db, quota)
+			if err != nil {
+				t.Fatal(err)
+			}
+			session := testutils.TestSession("idle", time.Now())
+			if err := s.Create(ctx, a, session); err != nil {
+				t.Fatal(err)
+			}
+			turn, err := s.BeginTurn(ctx, a, session.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg := ai.NewUserTextMessage("work in progress")
+			if err := s.AddHistoryToTurn(ctx, a, session.ID, turn, msg); err != nil {
+				t.Fatal(err)
+			}
+			expireStandaloneTurn(t, db, session.ID)
+			if path == "migration" {
+				if err := s.Migrate(ctx); err != nil {
+					t.Fatal(err)
+				}
+				var count int64
+				if err := db.Model(&gormstore.TurnModel{}).Where("id = ?", turn).Count(&count).Error; err != nil || count != 0 {
+					t.Fatalf("stale turn count = %d, %v", count, err)
+				}
+			}
+			var next uint64
+			if path == "prepare" {
+				p, err := s.PrepareInteraction(ctx, a, session.ID, "new", "new", time.Minute)
+				if err != nil {
+					t.Fatal(err)
+				}
+				next = p.TurnID
+			} else {
+				next, err = s.BeginTurn(ctx, a, session.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			var sessionRow gormstore.SessionModel
+			var usage gormstore.TenantUsageModel
+			if err := db.First(&sessionRow, "id = ?", session.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.First(&usage, "tenant_id = ?", a.Subject.TenantID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if sessionRow.StoredBytes != 0 || usage.StoredBytes != 0 {
+				t.Fatalf("leaked bytes: session=%d tenant=%d", sessionRow.StoredBytes, usage.StoredBytes)
+			}
+			if err := s.AddHistoryToTurn(ctx, a, session.ID, next, msg); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func expireStandaloneTurn(t *testing.T, db *gorm.DB, id string) {
+	t.Helper()
+	old := time.Now().Add(-time.Hour)
+	var turn gormstore.TurnModel
+	if err := db.First(&turn, "session_id = ? AND completed_at IS NULL", id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&turn).UpdateColumn("created_at", old).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&gormstore.MessageModel{}).Where("turn_id = ?", turn.ID).UpdateColumn("created_at", old).Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGormStore_RestartDropsIdleLegacyTurn(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "conversation.db")
 	ctx := context.Background()
 	access := testutils.TestAccess()
@@ -728,6 +928,7 @@ func TestGormStore_RestartDropsLegacyActiveTurn(t *testing.T) {
 	if err := first.AddHistory(ctx, access, session.ID, ai.NewModelTextMessage("answer")); err != nil {
 		t.Fatalf("second AddHistory() error = %v", err)
 	}
+	expireStandaloneTurn(t, first.DB(), session.ID)
 	if err := first.Close(); err != nil {
 		t.Fatalf("first Close() error = %v", err)
 	}
@@ -1042,4 +1243,106 @@ func TestGormStore_NoForeignKeysAndInvalidPayload(t *testing.T) {
 func containsMessageDecodeError(err error) bool {
 	return err != nil && len(err.Error()) >= len("failed to decode message") &&
 		err.Error()[:len("failed to decode message")] == "failed to decode message"
+}
+
+func TestGormStore_CleanupDefersUnreadableLedger(t *testing.T) {
+	s := newSQLiteStore(t, ":memory:")
+	ctx := context.Background()
+	owner, system := testutils.TestAccess(), security.SystemAccessContext()
+	now := time.Now().UTC()
+	expired := testutils.TestSession("expired", now.Add(-50*time.Hour))
+	if err := s.Create(ctx, owner, expired); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SaveMemory(ctx, owner, conversationstore.MemoryWrite{
+		Generation: 1, StateVersion: 1, ScopeType: "user", MemoryType: "preference",
+		FactKey: "response.language", Value: "Chinese",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var ledger gormstore.MemoryLedgerModel
+	if err := s.DB().First(&ledger).Error; err != nil {
+		t.Fatal(err)
+	}
+	setPayload := func(data []byte) {
+		t.Helper()
+		if err := s.DB().Model(&gormstore.MemoryLedgerModel{}).Where("id = ?", ledger.ID).UpdateColumn("payload", data).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	setPayload([]byte("{"))
+	// A deployment that still has to backfill counters must be able to
+	// start the sweeper without losing the damaged ledger's reservation.
+	if err := s.DB().Where("1 = 1").Delete(&gormstore.SchemaMigrationModel{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var usage gormstore.TenantUsageModel
+	if err := s.DB().First(&usage, "tenant_id = ?", owner.Subject.TenantID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if ledger.StoredBytes == 0 || usage.StoredBytes != ledger.StoredBytes {
+		t.Fatalf("reserved bytes after migration = %d, want %d", usage.StoredBytes, ledger.StoredBytes)
+	}
+	other := security.MustAccessContext(security.Subject{TenantID: "other", UserID: "second", AuthMethod: "test"})
+	healthy := testutils.TestSession("healthy", now)
+	healthy.TenantID, healthy.OwnerID = other.Subject.TenantID, other.Subject.UserID
+	if err := s.Create(ctx, other, healthy); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(ctx, other, healthy.ID); err != nil {
+		t.Fatal(err)
+	}
+	sweep := now.Add(time.Second)
+	n, cursor, err := s.DeleteExpiredPage(ctx, system, sweep, conversationstore.CleanupCursor{}, 1)
+	if err != nil || n != 0 || !cursor.Valid || cursor.ID != expired.ID {
+		t.Fatalf("deferred page = %d, %+v, %v", n, cursor, err)
+	}
+	// Even a caller that restarts from the first page can now make progress.
+	if n, err := s.DeleteExpired(ctx, system, sweep, 1); err != nil || n != 1 {
+		t.Fatalf("healthy tenant cleanup = %d, %v", n, err)
+	}
+	var row gormstore.SessionModel
+	if err := s.DB().First(&row, "id = ?", expired.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	retryAt := conversationstore.CleanupRetryAt(sweep, 1)
+	if row.Status != conversationstore.SessionStatusActive || row.CleanupAttempts != 1 ||
+		row.CleanupRetryAt == nil || !row.CleanupRetryAt.Equal(retryAt) || !row.UpdatedAt.Equal(expired.UpdatedAt) {
+		t.Fatalf("unexpected deferred session: %+v", row)
+	}
+	setPayload([]byte("null"))
+	if n, err := s.DeleteExpired(ctx, system, retryAt); err != nil || n != 0 {
+		t.Fatalf("null ledger accepted as an empty ledger = %d, %v", n, err)
+	}
+	retryAt = conversationstore.CleanupRetryAt(retryAt, 2)
+	setPayload(ledger.Payload)
+	if n, err := s.DeleteExpired(ctx, system, retryAt.Add(-time.Nanosecond)); err != nil || n != 0 {
+		t.Fatalf("early retry = %d, %v", n, err)
+	}
+	if n, err := s.DeleteExpired(ctx, system, retryAt); err != nil || n != 1 {
+		t.Fatalf("repaired session cleanup = %d, %v", n, err)
+	}
+}
+
+func TestGormStore_CleanupPropagatesLedgerReadFailure(t *testing.T) {
+	s := newSQLiteStore(t, ":memory:")
+	ctx, now := context.Background(), time.Now()
+	expired := testutils.TestSession("database-error", now.Add(-50*time.Hour))
+	if err := s.Create(ctx, testutils.TestAccess(), expired); err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("ledger query failed")
+	if err := s.DB().Callback().Query().Before("gorm:query").Register("test:ledger-read-failure", func(tx *gorm.DB) {
+		if tx.Statement.Table == "ai_memory_ledgers" {
+			tx.AddError(failure)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.DeleteExpired(ctx, security.SystemAccessContext(), now); !errors.Is(err, failure) || n != 0 {
+		t.Fatalf("cleanup masked a database failure: %d, %v", n, err)
+	}
 }
