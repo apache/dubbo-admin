@@ -63,6 +63,8 @@ type discoveryComponent struct {
 	leaderElection      *leader.LeaderElection
 	needsLeaderElection bool
 	subscribed          atomic.Bool
+	started             atomic.Bool
+	stop                <-chan struct{}
 }
 
 func (d *discoveryComponent) RequiredDependencies() []runtime.ComponentType {
@@ -150,6 +152,8 @@ func (d *discoveryComponent) Init(ctx runtime.BuilderContext) error {
 }
 
 func (d *discoveryComponent) Start(_ runtime.Runtime, ch <-chan struct{}) error {
+	d.stop = ch
+	d.started.Store(true)
 	if !d.needsLeaderElection {
 		return d.startBusinessLogic(ch)
 	}
@@ -182,6 +186,35 @@ func (d *discoveryComponent) Start(_ runtime.Runtime, ch <-chan struct{}) error 
 	)
 
 	return nil
+}
+
+// IsReady checks local sync on a leader or standalone instance. Followers
+// consume the shared store and require an unexpired lease held by a peer.
+func (d *discoveryComponent) IsReady(ctx context.Context) (bool, error) {
+	if !d.started.Load() {
+		return false, nil
+	}
+	select {
+	case <-d.stop:
+		return false, nil
+	default:
+	}
+	if d.needsLeaderElection && !d.leaderElection.IsLeader() {
+		valid, err := d.leaderElection.HasOtherLeader(ctx)
+		return valid && !d.leaderElection.IsLeader(), err
+	}
+	if !d.subscribed.Load() {
+		return false, nil
+	}
+	// Mock and platform-only configurations have no informers to wait for.
+	for _, informers := range d.informers {
+		for _, informer := range informers {
+			if !informer.HasSynced() {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
 }
 
 // startBusinessLogic starts subscribers and informers using the provided stopCh.

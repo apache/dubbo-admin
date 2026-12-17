@@ -221,6 +221,17 @@ func (le *LeaderElection) IsLeader() bool {
 	return le.isLeader.Load()
 }
 
+// HasOtherLeader checks the shared lease without acquiring or renewing it.
+// A stale lease left by this replica cannot qualify it as a ready follower.
+func (le *LeaderElection) HasOtherLeader(ctx context.Context) (bool, error) {
+	var count int64
+	err := le.db.WithContext(ctx).Model(&LeaderLease{}).
+		Where("component = ? AND holder_id <> ? AND holder_id <> '' AND expires_at > ?",
+			le.component, le.holderID, time.Now()).
+		Count(&count).Error
+	return count > 0, err
+}
+
 // RunLeaderElection runs the leader election loop
 // It blocks and runs onStartLeading/onStopLeading callbacks as leadership changes
 // This is designed to be run in a separate goroutine
