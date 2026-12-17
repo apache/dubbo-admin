@@ -199,6 +199,25 @@ describe('AiChatDrawer', () => {
     for (const value of ['17', '32', '49']) expect(wrapper.text()).toContain(value)
   })
 
+  it('rejects an array even when the server labels it as message_stop', async () => {
+    const service = historyService()
+    service.sendChatMessage.mockResolvedValueOnce(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('event: message_stop\ndata: []\n\n'))
+          controller.close()
+        }
+      })
+    )
+    const wrapper = mountConversation(service)
+    await send(wrapper)
+    expect(wrapper.findComponent(MessageListStub).props('messages')[1]).toMatchObject({
+      type: 'error',
+      content: DEFAULT_AI_CHAT_LABELS.parseStreamError
+    })
+    wrapper.unmount()
+  })
+
   it('retains the partial response and offers a retry when an SSE stream is truncated', async () => {
     const service = historyService()
     service.sendChatMessage.mockResolvedValueOnce(
@@ -237,6 +256,77 @@ describe('AiChatDrawer', () => {
     await flushPromises()
     expect(cancel).toHaveBeenCalledOnce()
     expect(stream.locked).toBe(false)
+  })
+
+  it('disables new chat and history until the response finishes', async () => {
+    const service = historyService()
+    let finish!: () => void
+    service.sendChatMessage.mockResolvedValueOnce(
+      new ReadableStream({
+        start(controller) {
+          finish = () => {
+            controller.enqueue(new TextEncoder().encode('event: message_stop\ndata: {}\n\n'))
+            controller.close()
+          }
+        }
+      })
+    )
+    const wrapper = mountConversation(service)
+    await send(wrapper)
+    const controls = wrapper
+      .findAll('button')
+      .filter((button) =>
+        [DEFAULT_AI_CHAT_LABELS.newChat, DEFAULT_AI_CHAT_LABELS.history].includes(
+          button.text().trim()
+        )
+      )
+    expect(controls).toHaveLength(2)
+    for (const control of controls) expect(control.element.disabled).toBe(true)
+    finish()
+    await flushPromises()
+    for (const control of controls) expect(control.element.disabled).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('shows update times in history and previews only the active conversation before deleting', async () => {
+    const service = historyService()
+    const earlier = '2025-01-02T12:00:00Z'
+    const later = '2025-01-05T12:00:00Z'
+    service.getSessions.mockResolvedValue([
+      { session_id: 'other', created_at: earlier },
+      { session_id: 'first', created_at: earlier, updated_at: later },
+      { created_at: later }
+    ])
+    const wrapper = mount(AiChatDrawer, {
+      props: { open: true, service },
+      global: {
+        stubs: {
+          'a-drawer': DrawerStub,
+          'a-modal': {
+            props: ['open', 'visible'],
+            template: '<section v-if="open || visible"><slot /></section>'
+          },
+          'a-button': { template: '<button><slot /></button>' },
+          'a-list': { template: '<ul><slot /></ul>' },
+          'a-list-item': { template: '<li><slot /></li>' },
+          MessageList: MessageListStub
+        }
+      }
+    })
+    await send(wrapper, 'First question')
+    await send(wrapper, 'Follow up')
+    await clickAction(wrapper, DEFAULT_AI_CHAT_LABELS.history)
+    const rows = wrapper.findAll('[data-session-id]')
+    expect(rows.map((row) => row.attributes('data-session-id'))).toEqual(['first', 'other'])
+    expect(rows[0].text()).toContain(new Date(later).toLocaleString())
+    expect(rows[1].text()).toContain(new Date(earlier).toLocaleString())
+    await wrapper.get('button[aria-label$="#first"]').trigger('click')
+    expect(wrapper.get('.preview').text()).toBe('First question')
+    await wrapper.get('[data-testid="cancel-action"]').trigger('click')
+    await wrapper.get('button[aria-label$="#other"]').trigger('click')
+    expect(wrapper.get('.preview').text()).toBe(DEFAULT_AI_CHAT_LABELS.session + ' #other')
+    expect(service.deleteSession).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 
   it('allows opening history before sending the first message', async () => {

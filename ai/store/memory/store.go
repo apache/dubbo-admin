@@ -1221,7 +1221,10 @@ func (m *MemoryStore) ChatHistory(ctx context.Context, access security.AccessCon
 	}
 	turns := make([]conversationstore.ChatTurn, 0, len(history.history))
 	for _, t := range history.history {
-		result := m.interactions[t.interactionID].Result
+		var result string
+		if interaction := m.interactions[t.interactionID]; interaction.Status == conversationstore.InteractionStatusCompleted {
+			result = interaction.Result
+		}
 		turns = append(turns, conversationstore.VisibleChatTurn(t.id, t.createdAt, t.messages(), t.interactionID, result))
 	}
 	return turns, nil

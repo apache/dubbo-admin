@@ -1645,6 +1645,9 @@ func (s *GormStore) ContextWindowForTurn(ctx context.Context, access security.Ac
 }
 
 func (s *GormStore) ChatHistory(ctx context.Context, access security.AccessContext, sessionID string) ([]conversationstore.ChatTurn, error) {
+	if err := s.checkContext(ctx); err != nil {
+		return nil, err
+	}
 	var history []conversationstore.ChatTurn
 	err := s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
 		session, err := s.findActiveSession(tx, access, sessionID, false)
@@ -1657,9 +1660,12 @@ func (s *GormStore) ChatHistory(ctx context.Context, access security.AccessConte
 			InteractionID string
 			Result        string
 		}
+		// Session access was checked above. A same-tenant admin may have authored the interaction.
 		if err := tx.Table("ai_turns AS t").
-			Select("t.id, t.created_at, t.interaction_id, i.result").
-			Joins("LEFT JOIN ai_interactions AS i ON i.id = t.interaction_id AND i.turn_id = t.id AND i.session_id = t.session_id AND i.tenant_id = ? AND i.owner_id = ? AND i.status = ?", session.TenantID, session.OwnerID, conversationstore.InteractionStatusCompleted).
+			Select("t.id, t.created_at, COALESCE(t.interaction_id, '') AS interaction_id, COALESCE(i.result, '') AS result").
+			Joins(`LEFT JOIN ai_interactions AS i ON i.id = t.interaction_id
+				AND i.turn_id = t.id AND i.session_id = t.session_id
+				AND i.tenant_id = ? AND i.status = ?`, session.TenantID, conversationstore.InteractionStatusCompleted).
 			Where("t.session_id = ? AND t.completed_at IS NOT NULL", sessionID).
 			Order("t.completed_at ASC, t.id ASC").Scan(&turns).Error; err != nil {
 			return err
@@ -1667,13 +1673,14 @@ func (s *GormStore) ChatHistory(ctx context.Context, access security.AccessConte
 		if len(turns) == 0 {
 			return nil
 		}
-		// Read a single batch rather than querying once per turn.
+		// For legacy rows without a role column value, VisibleChatTurn reads the role from the payload.
 		var messages []MessageModel
 		if err := tx.Model(&MessageModel{}).
 			Select("ai_messages.id, ai_messages.turn_id, ai_messages.payload").
 			Joins("JOIN ai_turns AS t ON t.id = ai_messages.turn_id").
 			Where("t.session_id = ? AND t.completed_at IS NOT NULL", sessionID).
-			Where("ai_messages.role = ? OR t.interaction_id IS NULL OR t.interaction_id = ''", string(ai.RoleUser)).
+			Where(`ai_messages.role = ? OR ai_messages.role IS NULL OR ai_messages.role = ''
+				OR t.interaction_id IS NULL OR t.interaction_id = ''`, string(ai.RoleUser)).
 			Order("ai_messages.turn_id ASC, ai_messages.sequence ASC").Find(&messages).Error; err != nil {
 			return err
 		}

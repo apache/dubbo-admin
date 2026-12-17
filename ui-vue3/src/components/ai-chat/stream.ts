@@ -80,7 +80,9 @@ export async function* readChatEvents(
         } catch {
           throw new InvalidChatStream()
         }
-        if (!payload || typeof payload !== 'object') throw new InvalidChatStream()
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+          throw new InvalidChatStream()
+        }
         const type = event || payload.type
         event = ''
         data = []

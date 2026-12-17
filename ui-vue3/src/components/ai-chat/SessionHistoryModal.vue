@@ -34,7 +34,7 @@
           >
             <div>
               <div class="font-medium">
-                {{ labels.session }} #{{ session.session_id ? session.session_id.slice(-8) : '' }}
+                {{ labels.session }} #{{ session.session_id?.slice(-8) }}
               </div>
               <div v-if="session.message_count != null" class="text-gray-500 text-sm">
                 {{
@@ -46,11 +46,11 @@
             </div>
             <div class="flex items-center gap-3">
               <div class="text-gray-500 text-sm">
-                {{ new Date(session.created_at).toLocaleString() }}
+                {{ new Date(session.updated_at || session.created_at).toLocaleString() }}
               </div>
               <DeleteButton
                 icon-only
-                :label="labels.deleteConversation + ' #' + session.session_id.slice(-8)"
+                :label="labels.deleteConversation + ' #' + (session.session_id?.slice(-8) ?? '')"
                 @click.stop="deleteSession(session.session_id)"
               />
             </div>

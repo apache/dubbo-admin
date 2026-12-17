@@ -71,6 +71,7 @@ defineProps<{
   preview?: string
   confirmText: string
   cancelText: string
+  // Memory toggles use the power icon and a non-destructive confirmation.
   neutral?: boolean
 }>()
 const emit = defineEmits<{ (e: 'cancel'): void; (e: 'confirm'): void }>()

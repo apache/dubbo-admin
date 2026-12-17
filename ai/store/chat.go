@@ -54,7 +54,7 @@ func VisibleChatTurn(id uint64, created time.Time, messages []*ai.Message, inter
 func chatText(m *ai.Message) string {
 	var text strings.Builder
 	for _, part := range m.Content {
-		if part.IsText() {
+		if part != nil && part.IsText() {
 			text.WriteString(part.Text)
 		}
 	}

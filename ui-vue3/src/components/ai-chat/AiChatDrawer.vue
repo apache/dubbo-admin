@@ -545,8 +545,9 @@ async function sendMessage(options: SendOptions = {}) {
 const removal = ref<{ id: string; clearing: boolean; preview: string }>()
 
 function requestRemoval(id: string, clearing = false) {
-  if (isLoading.value || removal.value) return
-  const question = clearing && messages.value.find((item) => item.role === 'user')?.content
+  if (!id || isLoading.value || removal.value) return
+  const question =
+    id === currentSessionId.value && messages.value.find((item) => item.role === 'user')?.content
   removal.value = {
     id,
     clearing,
@@ -583,7 +584,12 @@ async function handleViewHistory() {
   try {
     const list = await props.service.getSessions()
     if (lifetime.signal.aborted) return
-    sessions.value = [...list].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
+    sessions.value = list
+      .filter((session) => session?.session_id)
+      .sort(
+        (a, b) =>
+          Date.parse(b.updated_at || b.created_at) - Date.parse(a.updated_at || a.created_at)
+      )
     historyModalVisible.value = true
   } catch {
     if (!lifetime.signal.aborted) message.error(resolvedLabels.value.loadSessionFailed)

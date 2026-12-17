@@ -77,68 +77,37 @@ paths:
               sessionID: session_test
       responses:
         "200":
-          description: 流式响应
+          description: |-
+            文本通过 content_block_delta 事件中的 delta.text 分段返回，message_stop 表示流结束。
+            message_delta 包含停止原因和用量。仅当回答生成后保存失败时，才会像下例一样返回
+            final.degraded 和 final.degradation_reason。此时应保留已收到的回答并提示用户检查历史记录。
           content:
             text/event-stream:
               schema:
                 type: string
-                format: binary
-              example: >
-                event: start
-
-                data:
-                {"session_id":"sess_20240118143022_abcd1234","status":"processing"}
-
-
+              example: |+
                 event: message_start
-
-                data:
-                {"type":"message_start","message":{"id":"msg_sess_123_1642512185000","role":"assistant","type":"message","session_id":"sess_123"}}
-
+                data: {"type":"message_start","message":{"id":"msg_123","role":"assistant","type":"message","content":[]}}
 
                 event: content_block_start
-
-                data:
-                {"type":"content_block_start","index":0,"content_block":{"type":"text"}}
-
+                data: {"type":"content_block_start","index":0,"content_block":{"type":"text"}}
 
                 event: content_block_delta
-
-                data:
-                {"type":"content_block_delta","index":0,"delta":{"text":"正在分析"}}
-
+                data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"我是"}}
 
                 event: content_block_delta
-
-                data:
-                {"type":"content_block_delta","index":0,"delta":{"text":"服务调用链路..."}}
-
+                data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" Dubbo Admin 助手。"}}
 
                 event: content_block_stop
-
                 data: {"type":"content_block_stop","index":0}
 
-
                 event: message_delta
-
-                data:
-                {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"inputTokens":12,"outputTokens":8,"totalTokens":20}}
-
+                data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"inputTokens":12,"outputTokens":8,"totalTokens":20},"final":{"degraded":true,"degradation_reason":"PERSISTENCE_UNAVAILABLE"}}
 
                 event: message_stop
-
                 data: {"type":"message_stop"}
 
-
-                event: done
-
-                data: {"status":"completed"}
           headers:
-            X-Session-ID:
-              description: 会话ID，用于后续对话
-              schema:
-                type: string
-                example: sess_20240118143022_abcd1234
             X-Interaction-ID:
               description: Stable interaction ID reused by idempotent retries
               schema:
@@ -259,6 +228,13 @@ paths:
                     type: object
                     properties:
                       session_id: { type: string }
+                      tenant_id: { type: string }
+                      owner_id: { type: string }
+                      version: { type: integer, minimum: 0 }
+                      created_at: { type: string, format: date-time }
+                      updated_at: { type: string, format: date-time }
+                      expires_at: { type: string, format: date-time, nullable: true }
+                      status: { type: string }
                       message_count: { type: integer }
                       messages:
                         type: array

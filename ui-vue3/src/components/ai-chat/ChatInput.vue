@@ -23,6 +23,7 @@
         style="
           background-image: linear-gradient(97deg, rgb(242, 249, 254) 0%, rgb(247, 243, 255) 100%);
         "
+        :disabled="isLoading"
         @click="handleNewChat"
       >
         <PlusOutlined />
@@ -34,6 +35,7 @@
         style="
           background-image: linear-gradient(97deg, rgb(242, 249, 254) 0%, rgb(247, 243, 255) 100%);
         "
+        :disabled="isLoading"
         @click="handleViewHistory"
       >
         <ClockCircleOutlined />
