@@ -74,8 +74,8 @@ func NewNacosServiceListerWatcher(cfg *discoverycfg.Config, namingClient nacosna
 	}
 }
 
-// SetRevisionMetadataEnabled is called before discovery starts.
-func (lw *NacosServiceListerWatcher) SetRevisionMetadataEnabled(enabled bool) {
+// SetAvailabilityMetadataEnabled is called before discovery starts.
+func (lw *NacosServiceListerWatcher) SetAvailabilityMetadataEnabled(enabled bool) {
 	lw.resolveMetadata = enabled && lw.configClient != nil
 }
 

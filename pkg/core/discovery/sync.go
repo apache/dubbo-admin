@@ -141,6 +141,9 @@ func (s *trackedNormalization) healthy(mesh string) bool {
 }
 
 func (d *discoveryComponent) trackNormalization(sub events.Subscriber) events.Subscriber {
+	if !d.mcpEnabled {
+		return sub
+	}
 	tracked := &trackedNormalization{Subscriber: sub, failures: make(map[string]string)}
 	d.normalizations = append(d.normalizations, tracked)
 	return tracked

@@ -40,6 +40,9 @@ func nacosRPCInstance(service *meshresource.NacosServiceResource, instance *mesh
 }
 
 func (n *NacosServiceEventSubscriber) reconcileNacosMetadata(service *meshresource.NacosServiceResource) error {
+	if !n.CollectAvailability {
+		return nil
+	}
 	next := make(map[string]*meshresource.RPCInstanceMetadataResource)
 	prefix := service.Name + "@"
 	if strings.HasPrefix(service.Name, "providers:") {
@@ -63,6 +66,9 @@ func (n *NacosServiceEventSubscriber) reconcileNacosMetadata(service *meshresour
 }
 
 func (n *NacosServiceEventSubscriber) deleteNacosMetadata(service *meshresource.NacosServiceResource) error {
+	if !n.CollectAvailability {
+		return nil
+	}
 	prefix := service.Name + "@"
 	if strings.HasPrefix(service.Name, "providers:") {
 		prefix = "interface:" + service.Name + ":"

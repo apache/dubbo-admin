@@ -101,6 +101,8 @@ func TestNormalizedInterfaceRegistrationsHaveEquivalentEvidence(t *testing.T) {
 	nacosRouter, zkRouter := newRegistrationRouter(t), newRegistrationRouter(t)
 	nacosSubscriber := subscriber.NewNacosServiceEventSubscriber(registrationEmitter{}, nacosRouter)
 	zkSubscriber := subscriber.NewZKMetadataEventSubscriber(registrationEmitter{}, zkRouter)
+	nacosSubscriber.CollectAvailability = true
+	zkSubscriber.CollectAvailability = true
 	nacos := meshresource.NewNacosServiceResourceWithAttributes("providers:"+name+":v1:orders", mesh)
 	nacos.Spec.Instances = []*meshproto.NacosInstance{{
 		Ip: "10.0.0.1", Port: 50051, Healthy: true, Enabled: true, Weight: 1,
@@ -144,6 +146,8 @@ func TestNormalizedApplicationRegistrationsHaveEquivalentEvidence(t *testing.T) 
 	nacosRouter, zkRouter := newRegistrationRouter(t), newRegistrationRouter(t)
 	nacosSubscriber := subscriber.NewNacosServiceEventSubscriber(registrationEmitter{}, nacosRouter)
 	zkSubscriber := subscriber.NewZKMetadataEventSubscriber(registrationEmitter{}, zkRouter)
+	nacosSubscriber.CollectAvailability = true
+	zkSubscriber.CollectAvailability = true
 	metadata := `{"services":{"orders/` + name + `:v1:tri":{}}}`
 	revision, err := meshresource.ParseRPCInstanceMetadata(mesh, "orders", "rev-1", metadata)
 	require.NoError(t, err)

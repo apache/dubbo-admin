@@ -29,6 +29,7 @@ import (
 
 	discoverycfg "github.com/apache/dubbo-admin/pkg/config/discovery"
 	"github.com/apache/dubbo-admin/pkg/core/clients"
+	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
 	"github.com/apache/dubbo-admin/pkg/discovery/zk/zkwatcher"
 )
@@ -97,6 +98,17 @@ func NewListerWatcherWithAddress(
 		newResourceFunc:      newResourceFunc,
 		newResListFunc:       newResListFunc,
 	}, nil
+}
+
+// Interface registrations live alongside /dubbo/metadata. Only the MCP
+// availability index needs the broader watch.
+func (lw *ListerWatcher[T]) SetAvailabilityMetadataEnabled(enabled bool) {
+	if lw.rk == meshresource.ZKMetadataKind {
+		lw.basePath = "/dubbo/metadata"
+		if enabled {
+			lw.basePath = "/dubbo"
+		}
+	}
 }
 
 func (lw *ListerWatcher[T]) List(_ metav1.ListOptions) (k8sruntime.Object, error) {

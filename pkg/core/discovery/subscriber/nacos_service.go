@@ -38,8 +38,9 @@ import (
 )
 
 type NacosServiceEventSubscriber struct {
-	emitter     events.Emitter
-	storeRouter store.Router
+	CollectAvailability bool
+	emitter             events.Emitter
+	storeRouter         store.Router
 }
 
 func NewNacosServiceEventSubscriber(eventEmitter events.Emitter, storeRouter store.Router) *NacosServiceEventSubscriber {

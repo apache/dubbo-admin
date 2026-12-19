@@ -84,7 +84,7 @@ func (f *Factory) NewListWatchers(config *discoverycfg.Config) ([]controller.Res
 		meshresource.ZKMetadataKind,
 		toUpsertZKMetadataResource,
 		toDeleteZKMetadataResource,
-		"/dubbo",
+		"/dubbo/metadata",
 		config,
 	)
 	if err != nil {

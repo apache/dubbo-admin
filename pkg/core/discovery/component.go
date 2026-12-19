@@ -226,8 +226,8 @@ func (d *discoveryComponent) initInformers(cfg *discovery.Config, storeRouter st
 	}
 	var informers = make([]controller.Informer, len(lwList))
 	for i, lw := range lwList {
-		if revisions, ok := lw.(interface{ SetRevisionMetadataEnabled(bool) }); ok {
-			revisions.SetRevisionMetadataEnabled(d.mcpEnabled)
+		if metadata, ok := lw.(interface{ SetAvailabilityMetadataEnabled(bool) }); ok {
+			metadata.SetAvailabilityMetadataEnabled(d.mcpEnabled)
 		}
 		resourceStore, err := storeRouter.ResourceKindRoute(lw.ResourceKind())
 		if err != nil {
@@ -351,6 +351,7 @@ func (d *discoveryComponent) initSubscribes(storeRouter store.Router, emitter ev
 	})
 	if hasNacosDiscovery {
 		nacosServiceSub := subscriber.NewNacosServiceEventSubscriber(emitter, storeRouter)
+		nacosServiceSub.CollectAvailability = d.mcpEnabled
 		d.subscribers = append(d.subscribers, d.trackNormalization(nacosServiceSub))
 	}
 	// if there is a zk discovery, a ZKMetadataEventSubscriber and ZKConfigEventSubscriber is needed
@@ -359,6 +360,7 @@ func (d *discoveryComponent) initSubscribes(storeRouter store.Router, emitter ev
 	})
 	if hasZkDiscovery {
 		zkMetadataSub := subscriber.NewZKMetadataEventSubscriber(emitter, storeRouter)
+		zkMetadataSub.CollectAvailability = d.mcpEnabled
 		zkConfigSub := subscriber.NewZKConfigEventSubscriber(emitter, storeRouter)
 		d.subscribers = append(d.subscribers, d.trackNormalization(zkMetadataSub), zkConfigSub)
 	}

@@ -150,13 +150,13 @@ func TestNacosRevisionFailureDoesNotBlockNaming(t *testing.T) {
 	config := &revisionLookup{broken: true}
 	lw := NewNacosServiceListerWatcher(&discovery.Config{ID: "mesh"}, naming, config)
 	lw.resultChan = make(chan watch.Event, 1)
-	lw.SetRevisionMetadataEnabled(false)
+	lw.SetAvailabilityMetadataEnabled(false)
 	disabled, err := lw.List(metav1.ListOptions{})
 	require.NoError(t, err)
 	require.Len(t, disabled.(*meshresource.NacosServiceResourceList).Items, 2)
 	require.Zero(t, config.calls)
 
-	lw.SetRevisionMetadataEnabled(true)
+	lw.SetAvailabilityMetadataEnabled(true)
 	list, err := lw.List(metav1.ListOptions{})
 	require.NoError(t, err)
 	items := list.(*meshresource.NacosServiceResourceList).Items

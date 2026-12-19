@@ -451,3 +451,60 @@ func eventKeys(es []events.Event, typ cache.DeltaType) []string {
 	}
 	return keys
 }
+
+func TestAvailabilityMetadataRequiresMCP(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
+			d := newDiscoveryComponent().(*discoveryComponent)
+			d.configs = []*discoverycfg.Config{{Type: discoverycfg.Nacos2}, {Type: discoverycfg.Zookeeper}}
+			d.mcpEnabled = enabled
+			router := catalogTestRouter{}
+			kinds := []coremodel.ResourceKind{
+				meshresource.InstanceKind, meshresource.RuntimeInstanceKind, meshresource.ApplicationKind,
+				meshresource.ServiceKind, meshresource.ServiceProviderMetadataKind, meshresource.RPCInstanceKind,
+				meshresource.LifecycleEventKind,
+			}
+			// With MCP off, even looking up the availability store is an error.
+			if enabled {
+				kinds = append(kinds, meshresource.RPCInstanceMetadataKind)
+			}
+			for _, kind := range kinds {
+				st := memory.NewMemoryResourceStore(kind)
+				require.NoError(t, st.Init(nil))
+				router[kind] = st
+			}
+			require.NoError(t, d.initSubscribes(router, emitterFunc(func(events.Event) {}), nil))
+			subs := make(map[coremodel.ResourceKind]events.Subscriber)
+			for _, sub := range d.subscribers {
+				subs[sub.ResourceKind()] = sub
+			}
+			nacos, zk := subs[meshresource.NacosServiceKind], subs[meshresource.ZKMetadataKind]
+			require.Equal(t, !enabled, nacos.AsyncEnabled())
+			require.Equal(t, !enabled, zk.AsyncEnabled())
+
+			registration := meshresource.NewNacosServiceResourceWithAttributes("providers:com.example.OrderService:v1:", "mesh")
+			registration.Spec.Instances = []*meshproto.NacosInstance{{Ip: "127.0.0.1", Port: 20880, Healthy: true, Enabled: true, Weight: 1}}
+			app := meshresource.NewNacosServiceResourceWithAttributes("orders", "mesh")
+			app.Spec.Instances = registration.Spec.Instances
+			for _, service := range []*meshresource.NacosServiceResource{registration, app} {
+				require.NoError(t, nacos.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, service)))
+			}
+			require.Len(t, router[meshresource.RPCInstanceKind].List(), 1)
+			revision := meshresource.NewZKMetadataResourceWithAttributes("/dubbo/metadata/orders/r1", "zk")
+			revision.Spec.NodePath = revision.Name
+			revision.Spec.NodeData = `{"services":{"/com.example.OrderService::tri":{}}}`
+			require.NoError(t, zk.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, revision)))
+			if enabled {
+				require.Len(t, router[meshresource.RPCInstanceMetadataKind].List(), 2)
+			}
+			require.NoError(t, zk.ProcessEvent(events.NewResourceChangedEvent(cache.Deleted, revision, nil)))
+			for _, service := range []*meshresource.NacosServiceResource{registration, app} {
+				require.NoError(t, nacos.ProcessEvent(events.NewResourceChangedEvent(cache.Deleted, service, nil)))
+			}
+			require.Empty(t, router[meshresource.RPCInstanceKind].List())
+			if enabled {
+				require.Empty(t, router[meshresource.RPCInstanceMetadataKind].List())
+			}
+		})
+	}
+}

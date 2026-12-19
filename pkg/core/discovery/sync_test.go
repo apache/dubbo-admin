@@ -62,6 +62,7 @@ func TestSyncStateWaitsForNormalizationAndRecoversAfterReconciliation(t *testing
 	var failed atomic.Bool
 	failed.Store(true)
 	d := newDiscoveryComponent().(*discoveryComponent)
+	d.mcpEnabled = true
 	normalization := d.trackNormalization(normalizationStub{process: func(events.Event) error {
 		if failed.Load() {
 			close(entered)

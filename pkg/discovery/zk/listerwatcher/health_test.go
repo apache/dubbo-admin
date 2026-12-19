@@ -160,6 +160,18 @@ func newTestListerWatcher(conn *fakeConnection) *ListerWatcher[coremodel.Resourc
 	}
 }
 
+func TestAvailabilityWatchOnlyExpandsMetadataPath(t *testing.T) {
+	lw := newTestListerWatcher(newFakeConnection())
+	lw.SetAvailabilityMetadataEnabled(false)
+	require.Equal(t, "/dubbo/metadata", lw.basePath)
+	lw.SetAvailabilityMetadataEnabled(true)
+	require.Equal(t, "/dubbo", lw.basePath)
+
+	lw.rk, lw.basePath = meshresource.ZKConfigKind, "/dubbo/config"
+	lw.SetAvailabilityMetadataEnabled(true)
+	require.Equal(t, "/dubbo/config", lw.basePath)
+}
+
 func receive[T any](t *testing.T, ch <-chan T) T {
 	t.Helper()
 	select {

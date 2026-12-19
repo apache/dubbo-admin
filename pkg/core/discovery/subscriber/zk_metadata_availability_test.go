@@ -75,6 +75,7 @@ func TestZKApplicationRevisionNormalizesAndRemovesMetadata(t *testing.T) {
 	router := newZKMetadataStoreRouter(t, meshresource.RPCInstanceMetadataKind)
 	st := router[meshresource.RPCInstanceMetadataKind]
 	subscriber := NewZKMetadataEventSubscriber(&zkMetadataEmitter{}, router)
+	subscriber.CollectAvailability = true
 	resource := zkMetadataEventResource("mesh-1", "/dubbo/metadata/orders/rev-2",
 		`{"services":{"/com.example.OrderService::tri":{"port":50051}}}`)
 	require.NoError(t, subscriber.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, resource)))
@@ -93,6 +94,7 @@ func TestZKApplicationRevisionNormalizesAndRemovesMetadata(t *testing.T) {
 func TestZKMetadataDirectoriesDoNotFailDiscovery(t *testing.T) {
 	emitter := &zkMetadataEmitter{}
 	subscriber := NewZKMetadataEventSubscriber(emitter, zkMetadataStoreRouter{})
+	subscriber.CollectAvailability = true
 	for _, tt := range []struct {
 		path string
 		data string

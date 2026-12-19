@@ -38,8 +38,9 @@ import (
 )
 
 type ZKMetadataEventSubscriber struct {
-	emitter     events.Emitter
-	storeRouter store.Router
+	CollectAvailability bool
+	emitter             events.Emitter
+	storeRouter         store.Router
 }
 
 func NewZKMetadataEventSubscriber(eventEmitter events.Emitter, storeRouter store.Router) *ZKMetadataEventSubscriber {
@@ -98,6 +99,9 @@ func (z *ZKMetadataEventSubscriber) ProcessEvent(event events.Event) error {
 func (z *ZKMetadataEventSubscriber) processUpsert(metadataRes, previous *meshresource.ZKMetadataResource) error {
 	paths := strings.Split(metadataRes.Spec.NodePath, constants.PathSeparator)
 	if len(paths) == 5 && paths[1] == "dubbo" && paths[3] == "providers" {
+		if !z.CollectAvailability {
+			return nil
+		}
 		resource := zkInterfaceRegistration(metadataRes.Mesh, metadataRes.Spec.NodePath)
 		if resource == nil {
 			return fmt.Errorf("invalid zk provider registration %q", metadataRes.Spec.NodePath)
@@ -121,6 +125,9 @@ func (z *ZKMetadataEventSubscriber) processUpsert(metadataRes, previous *meshres
 	case constants.ConsumerSide:
 		return processMetadataUpsert[*meshresource.ServiceConsumerMetadataResource](
 			meshresource.ToServiceConsumerMetadataByRawData(metadataRes.Mesh, metadataRes.Spec.NodeData), z.storeRouter, z.emitter)
+	}
+	if !z.CollectAvailability {
+		return nil
 	}
 	if app, revision, ok := applicationMetadataPath(metadataRes.Spec.NodePath); ok {
 		resource, err := meshresource.ParseRPCInstanceMetadata(metadataRes.Mesh, app, revision, metadataRes.Spec.NodeData)
@@ -211,9 +218,6 @@ func (z *ZKMetadataEventSubscriber) processDelete(resource *meshresource.ZKMetad
 		return nil
 	}
 	path := resource.Spec.NodePath
-	if registration := zkInterfaceRegistration(resource.Mesh, path); registration != nil {
-		return z.deleteMetadata(registration)
-	}
 	if serviceMetadataSide(strings.Split(path, constants.PathSeparator)) == constants.ProviderSide {
 		// The relist tombstone contains the previous definition. It supplies both
 		// version and group even when the znode path omits one of them.
@@ -221,6 +225,12 @@ func (z *ZKMetadataEventSubscriber) processDelete(resource *meshresource.ZKMetad
 			return z.deleteMetadata(definition)
 		}
 		return nil
+	}
+	if !z.CollectAvailability {
+		return nil
+	}
+	if registration := zkInterfaceRegistration(resource.Mesh, path); registration != nil {
+		return z.deleteMetadata(registration)
 	}
 	if app, revision, ok := applicationMetadataPath(path); ok {
 		return z.deleteMetadata(meshresource.NewRPCInstanceMetadataResourceWithAttributes(app+"@"+revision, resource.Mesh))
