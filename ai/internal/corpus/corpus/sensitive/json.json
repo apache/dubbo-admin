@@ -42,6 +42,18 @@
     "secrets": ["corpus-secret-json-7"]
   },
   {
+    "name": "pass-object-value",
+    "kind": "json",
+    "input": "{\"pass\":{\"value\":\"corpus-secret-pass-container\"}}",
+    "secrets": ["corpus-secret-pass-container"]
+  },
+  {
+    "name": "pwd-array-value",
+    "kind": "json",
+    "input": "{\"pwd\":[\"corpus-secret-pwd-container\"]}",
+    "secrets": ["corpus-secret-pwd-container"]
+  },
+  {
     "name": "mixed-text",
     "input": "Error: cannot load config\n{\"password\":{\"nested\":\"corpus-secret-json-8\"}}",
     "secrets": ["corpus-secret-json-8"]

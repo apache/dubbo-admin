@@ -39,7 +39,7 @@ import (
 
 func newSQLiteStore(t *testing.T, path string, limits ...int) *gormstore.GormStore {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+	db, err := gormstore.Open("sqlite", path, nil)
 	if err != nil {
 		t.Fatalf("gorm.Open() error = %v", err)
 	}
