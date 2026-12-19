@@ -57,6 +57,7 @@ type Informers []controller.Informer
 
 type discoveryComponent struct {
 	configs             []*discovery.Config
+	mcpEnabled          bool
 	informers           map[string]Informers
 	watched             map[string][]*watchedInformer
 	normalizations      []*trackedNormalization
@@ -110,6 +111,7 @@ func (d *discoveryComponent) Init(ctx runtime.BuilderContext) error {
 		return bizerror.NewAssertionError("store.Router", reflect.TypeOf(storeComponent).Name())
 	}
 	d.configs = ctx.Config().Discovery
+	d.mcpEnabled = ctx.Config().MCP != nil && ctx.Config().MCP.Enabled
 	for _, cfg := range d.configs {
 		informers, err := d.initInformers(cfg, storeRouter, eventBus)
 		if err != nil {
@@ -224,6 +226,9 @@ func (d *discoveryComponent) initInformers(cfg *discovery.Config, storeRouter st
 	}
 	var informers = make([]controller.Informer, len(lwList))
 	for i, lw := range lwList {
+		if revisions, ok := lw.(interface{ SetRevisionMetadataEnabled(bool) }); ok {
+			revisions.SetRevisionMetadataEnabled(d.mcpEnabled)
+		}
 		resourceStore, err := storeRouter.ResourceKindRoute(lw.ResourceKind())
 		if err != nil {
 			return nil, fmt.Errorf("cannot find store for resource kind %s", lw.ResourceKind())

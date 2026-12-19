@@ -18,14 +18,20 @@
 package listerwatcher
 
 import (
+	"errors"
 	"testing"
 
+	"github.com/nacos-group/nacos-sdk-go/v2/clients/config_client"
 	"github.com/nacos-group/nacos-sdk-go/v2/clients/naming_client"
 	"github.com/nacos-group/nacos-sdk-go/v2/model"
 	"github.com/nacos-group/nacos-sdk-go/v2/vo"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/watch"
 
+	"github.com/apache/dubbo-admin/pkg/common/constants"
 	"github.com/apache/dubbo-admin/pkg/config/discovery"
+	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 )
 
 type groupProbe struct {
@@ -72,4 +78,103 @@ func TestPlatformNacosGroups(t *testing.T) {
 	if len(lw.toNacosServiceResource("orders", instances).Spec.Instances) != 2 {
 		t.Fatal("changed existing discovery")
 	}
+}
+
+type groupedNaming struct {
+	groupProbe
+	services map[string][]model.Instance
+	sub      *vo.SubscribeParam
+}
+
+func (n *groupedNaming) GetAllServicesInfo(p vo.GetAllServiceInfoParam) (model.ServiceList, error) {
+	return model.ServiceList{Doms: []string{"orders", "users"}}, nil
+}
+
+func (n *groupedNaming) GetService(p vo.GetServiceParam) (model.Service, error) {
+	group := p.GroupName
+	if group == "" {
+		group = "DEFAULT_GROUP"
+	}
+	return model.Service{Hosts: n.services[group+"/"+p.ServiceName]}, nil
+}
+
+func (n *groupedNaming) Subscribe(p *vo.SubscribeParam) error {
+	n.sub = p
+	return nil
+}
+
+func TestNacosPollPreservesCustomGroup(t *testing.T) {
+	for _, others := range [][]model.Instance{nil, {{Ip: "10.0.0.2"}}} {
+		cfg := &discovery.Config{ID: "local", Properties: discovery.Properties{PlatformNacos: &discovery.PlatformNacos{Group: "ORDERS"}}}
+		naming := &groupedNaming{services: map[string][]model.Instance{
+			"ORDERS/orders": {{Ip: "10.0.0.1"}}, "DEFAULT_GROUP/orders": others,
+		}}
+		lw := NewNacosServiceListerWatcher(cfg, naming, nil)
+		lw.resultChan = make(chan watch.Event, 1)
+		require.NoError(t, lw.processNacosService("orders"))
+		require.NoError(t, lw.processNacosService("orders"))
+		require.Len(t, lw.resultChan, 1)
+		instances := (<-lw.resultChan).Object.(*meshresource.NacosServiceResource).Spec.Instances
+		require.Len(t, instances, 1)
+		require.Equal(t, "10.0.0.1", instances[0].Ip)
+	}
+}
+
+type revisionLookup struct {
+	config_client.IConfigClient
+	calls  int
+	broken bool
+}
+
+func (c *revisionLookup) GetConfig(p vo.ConfigParam) (string, error) {
+	c.calls++
+	if c.broken {
+		switch p.Group {
+		case "broken":
+			return "", errors.New("config unavailable")
+		case "invalid":
+			return "{", nil
+		}
+	}
+	return `{"services":{"com.example.OrderService:tri":{}}}`, nil
+}
+
+func TestNacosRevisionFailureDoesNotBlockNaming(t *testing.T) {
+	instance := func(rev string) model.Instance {
+		return model.Instance{Ip: "10.0.0.1", Metadata: map[string]string{constants.MetadataRevisionKey: rev}}
+	}
+	naming := &groupedNaming{services: map[string][]model.Instance{
+		"DEFAULT_GROUP/orders": {instance("broken"), instance("working"), instance("invalid")},
+		"DEFAULT_GROUP/users":  {instance("ok")},
+	}}
+	config := &revisionLookup{broken: true}
+	lw := NewNacosServiceListerWatcher(&discovery.Config{ID: "mesh"}, naming, config)
+	lw.resultChan = make(chan watch.Event, 1)
+	lw.SetRevisionMetadataEnabled(false)
+	disabled, err := lw.List(metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, disabled.(*meshresource.NacosServiceResourceList).Items, 2)
+	require.Zero(t, config.calls)
+
+	lw.SetRevisionMetadataEnabled(true)
+	list, err := lw.List(metav1.ListOptions{})
+	require.NoError(t, err)
+	items := list.(*meshresource.NacosServiceResourceList).Items
+	require.Len(t, items, 2)
+	require.Len(t, items[0].Spec.Instances, 3)
+	require.Len(t, items[0].Spec.Revisions, 1)
+	require.Equal(t, "working", items[0].Spec.Revisions[0].Revision)
+	require.Len(t, items[1].Spec.Revisions, 1)
+
+	require.NoError(t, lw.processNacosService("orders"))
+	naming.sub.SubscribeCallback(naming.services["DEFAULT_GROUP/orders"], nil)
+	require.Len(t, lw.resultChan, 1)
+	require.Len(t, (<-lw.resultChan).Object.(*meshresource.NacosServiceResource).Spec.Revisions, 1)
+	require.NoError(t, lw.processNacosService("orders"))
+	require.Len(t, lw.resultChan, 1)
+	require.Len(t, (<-lw.resultChan).Object.(*meshresource.NacosServiceResource).Spec.Instances, 3)
+	config.broken = false
+	require.NoError(t, lw.processNacosService("orders"))
+	require.Len(t, lw.resultChan, 1)
+	require.Len(t, (<-lw.resultChan).Object.(*meshresource.NacosServiceResource).Spec.Revisions, 3)
 }

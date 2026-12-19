@@ -19,6 +19,7 @@ package listerwatcher
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -45,9 +46,10 @@ import (
 )
 
 type NacosServiceListerWatcher struct {
-	cfg          *discoverycfg.Config
-	namingClient nacosnamingclient.INamingClient
-	configClient nacosconfigclient.IConfigClient
+	cfg             *discoverycfg.Config
+	namingClient    nacosnamingclient.INamingClient
+	configClient    nacosconfigclient.IConfigClient
+	resolveMetadata bool
 	// watchingServices is used to record the services that are currently being watched
 	// key -> nacos service name, value -> true if it is watched in current list turn
 	watchingServices   map[string]bool
@@ -72,6 +74,21 @@ func NewNacosServiceListerWatcher(cfg *discoverycfg.Config, namingClient nacosna
 	}
 }
 
+// SetRevisionMetadataEnabled is called before discovery starts.
+func (lw *NacosServiceListerWatcher) SetRevisionMetadataEnabled(enabled bool) {
+	lw.resolveMetadata = enabled && lw.configClient != nil
+}
+
+func (lw *NacosServiceListerWatcher) getService(name string) (*meshresource.NacosServiceResource, error) {
+	service, err := lw.namingClient.GetService(nacosvo.GetServiceParam{
+		GroupName: lw.group(), ServiceName: name,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return lw.toNacosServiceResource(name, service.Hosts), nil
+}
+
 func (lw *NacosServiceListerWatcher) group() string {
 	if p := lw.cfg.Properties.PlatformNacos; p != nil {
 		return p.Group
@@ -87,15 +104,9 @@ func (lw *NacosServiceListerWatcher) List(_ metav1.ListOptions) (k8sruntime.Obje
 	nacosServiceList := meshresource.NewNacosServiceResourceListWithItems()
 	resList := make([]*meshresource.NacosServiceResource, 0)
 	for _, serviceName := range serviceNames {
-		service, err := lw.namingClient.GetService(nacosvo.GetServiceParam{GroupName: lw.group(),
-			ServiceName: serviceName,
-		})
+		resource, err := lw.getService(serviceName)
 		if err != nil {
 			logger.Errorf("get instances of service %s failed in nacos %s, cause: %v", serviceName, lw.nacosAddress(), err)
-			return nil, err
-		}
-		resource := lw.toNacosServiceResource(serviceName, service.Hosts)
-		if err := lw.resolveRevisions(resource); err != nil {
 			return nil, err
 		}
 		resList = append(resList, resource)
@@ -189,12 +200,8 @@ func (lw *NacosServiceListerWatcher) fetchAndProcessService() error {
 func (lw *NacosServiceListerWatcher) processNacosService(serviceName string) error {
 	if _, exists := lw.watchingServices[serviceName]; exists {
 		lw.watchingServices[serviceName] = true
-		service, err := lw.namingClient.GetService(nacosvo.GetServiceParam{ServiceName: serviceName})
+		resource, err := lw.getService(serviceName)
 		if err != nil {
-			return err
-		}
-		resource := lw.toNacosServiceResource(serviceName, service.Hosts)
-		if err := lw.resolveRevisions(resource); err != nil {
 			return err
 		}
 		lw.resultChan <- watch.Event{Type: watch.Modified, Object: resource}
@@ -237,10 +244,6 @@ func (lw *NacosServiceListerWatcher) subscribeService(serviceName string) error 
 				return
 			}
 			resource := lw.toNacosServiceResource(serviceName, instances)
-			if err := lw.resolveRevisions(resource); err != nil {
-				lw.reportServiceHealth(serviceName, err)
-				return
-			}
 			lw.resultChan <- watch.Event{
 				Type:   watch.Modified,
 				Object: resource,
@@ -297,6 +300,13 @@ func (lw *NacosServiceListerWatcher) toNacosServiceResource(serviceName string, 
 		ServiceKey: serviceName,
 		Instances:  nacosInstances,
 	}
+	// Naming remains authoritative for instances. A missing revision makes
+	// protocol evidence incomplete and is retried on the next poll.
+	if lw.resolveMetadata {
+		if err := lw.resolveRevisions(resource); err != nil {
+			logger.Warnf("incomplete Nacos metadata for %s in mesh %s: %v", serviceName, lw.mesh(), err)
+		}
+	}
 	return resource
 }
 
@@ -327,23 +337,26 @@ func (lw *NacosServiceListerWatcher) resolveRevisions(resource *meshresource.Nac
 			applications[app][revision] = struct{}{}
 		}
 	}
+	var failures []error
 	for app, appRevisions := range applications {
 		for revision := range appRevisions {
 			content, err := lw.configClient.GetConfig(nacosvo.ConfigParam{DataId: app, Group: revision})
 			if err != nil {
-				return fmt.Errorf("fetch metadata for %s revision %s: %w", app, revision, err)
+				failures = append(failures, fmt.Errorf("fetch metadata for %s revision %s: %w", app, revision, err))
+				continue
 			}
 			if content == "" {
 				continue
 			}
 			metadata, err := meshresource.ParseRPCInstanceMetadata(resource.Mesh, app, revision, content)
 			if err != nil {
-				return err
+				failures = append(failures, fmt.Errorf("parse metadata for %s revision %s: %w", app, revision, err))
+				continue
 			}
 			resource.Spec.Revisions = append(resource.Spec.Revisions, metadata.Spec)
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 func (lw *NacosServiceListerWatcher) ResourceKind() coremodel.ResourceKind {
