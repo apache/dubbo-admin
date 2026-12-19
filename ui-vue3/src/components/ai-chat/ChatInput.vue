@@ -17,13 +17,14 @@
 
 <template>
   <div class="w-full mt-2">
-    <div class="w-full flex flex-row gap-2" v-show="messages.length > 0 || showHistory">
+    <div class="w-full flex flex-row gap-2" v-if="messages && (messages.length > 0 || showHistory)">
       <a-button
         class="flex items-center"
         style="
           background-image: linear-gradient(97deg, rgb(242, 249, 254) 0%, rgb(247, 243, 255) 100%);
         "
-        :disabled="isLoading"
+        data-testid="new-chat"
+        :disabled="!messages.length || isLoading"
         @click="handleNewChat"
       >
         <PlusOutlined />
@@ -35,6 +36,7 @@
         style="
           background-image: linear-gradient(97deg, rgb(242, 249, 254) 0%, rgb(247, 243, 255) 100%);
         "
+        data-testid="chat-history"
         :disabled="isLoading"
         @click="handleViewHistory"
       >
@@ -146,6 +148,8 @@ const clearHistory = () => {
 
 // 处理键盘事件
 const handleKeyDown = (event: KeyboardEvent) => {
+  // Enter can also be the user's confirmation of an IME candidate.
+  if (event.isComposing || event.keyCode === 229) return
   if (event.key === 'Enter' && !event.shiftKey && !validateInput()) {
     event.preventDefault()
     return

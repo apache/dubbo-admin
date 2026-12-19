@@ -39,7 +39,12 @@ import { aiService } from '@/api/service/ai'
 import { type AIChatRequestContext, type MatchContext } from '@/api/service/aiMemory'
 import { chatErrorKey } from './ai-chat/errors'
 import MemoryMatchSelector from './ai-memory/MemoryMatchSelector.vue'
-import { AiChatDrawer, type AIChatLabels, type ChatSuggestion } from './ai-chat'
+import {
+  AiChatDrawer,
+  DEFAULT_AI_CHAT_LABELS,
+  type AIChatLabels,
+  type ChatSuggestion
+} from './ai-chat'
 
 const props = withDefaults(
   defineProps<{
@@ -62,48 +67,9 @@ const formatError = (error: unknown) => {
 }
 const matchContext = ref<MatchContext>({})
 
-const labels = computed<Partial<AIChatLabels>>(() => ({
-  title: 'Dubbo Admin AI',
-  welcomeMessage:
-    '我是Dubbo Admin的AI小助手，你可以问我任何关于kubernetes的问题，我尽量给你提供最准确的答案。',
-  welcomeTagline: '✨ 奇思妙想和创新的火花',
-  inputTokens: '输入 Tokens',
-  outputTokens: '输出 Tokens',
-  totalTokens: '总 Tokens',
-  newChat: '新对话',
-  history: '对话历史',
-  clearHistory: t('aiChat.clearHistory'),
-  clearHistoryConfirm: t('aiChat.clearHistoryConfirm'),
-  deleteConversation: t('aiChat.deleteConversation'),
-  cancel: t('aiChat.cancel'),
-  placeholder: '输入你的问题，Shift + Enter 换行',
-  thinking: '正在思考...',
-  errorTitle: '出现错误',
-  retry: '重试',
-  historyTitle: '对话历史',
-  emptyHistory: '暂无对话历史',
-  session: '会话',
-  messageCount: '消息数',
-  newSession: '新会话',
-  delete: '删除',
-  createSessionFailed: '创建会话失败',
-  createSessionUnavailable: '无法创建会话，请稍后再试',
-  sessionDeleted: '会话已删除',
-  deleteSessionFailed: '删除会话失败',
-  noRetryMessage: '没有可重试的消息',
-  waitForResponse: '请等待当前消息处理完成',
-  messageTooLarge: '消息不能超过 8 MiB，请缩短内容或拆分后发送。',
-  unknownStreamError: '处理消息时发生未知错误',
-  parseStreamError: '解析服务器响应时发生错误',
-  requestFailed: '发送消息失败，请稍后重试',
-  networkError: '网络连接失败，请检查网络后重试',
-  serverError: '服务器响应错误，请稍后重试',
-  persistenceDegraded: '回答已生成，但保存过程中发生异常。请核对历史记录后继续。',
-  processingError: '抱歉，处理消息时发生错误，请稍后再试。',
-  historyCleared: t('aiChat.historyCleared'),
-  newChatCreated: '已创建新对话',
-  loadSessionFailed: '加载会话失败'
-}))
+const labels = computed<Partial<AIChatLabels>>(() =>
+  Object.fromEntries(Object.keys(DEFAULT_AI_CHAT_LABELS).map((key) => [key, t('aiChat.' + key)]))
+)
 
 const suggestions: ChatSuggestion[] = [
   {

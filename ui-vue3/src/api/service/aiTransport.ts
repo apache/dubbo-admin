@@ -48,7 +48,10 @@ aiClient.interceptors.response.use(undefined, async (error) => {
     !config._aiAuthRetried
   ) {
     config._aiAuthRetried = true
-    await accessTokenManager.refresh()
+    const { signal } = config
+    if (signal?.aborted) throw new axios.CanceledError()
+    await waitForRefresh(accessTokenManager, signal instanceof AbortSignal ? signal : undefined)
+    if (signal?.aborted) throw new axios.CanceledError()
     return aiClient.request(config)
   }
   return Promise.reject(error)

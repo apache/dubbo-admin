@@ -43,10 +43,10 @@ export interface ChatResponse {
  * Backend-specific URLs, headers, and payload formats belong in an adapter.
  */
 export interface ChatService<TContext = unknown> {
-  createSession(): Promise<string>
-  getSessions?(): Promise<Session[]>
-  getSessionInfo?(sessionId: string): Promise<ChatResponse>
-  deleteSession?(sessionId: string): Promise<void>
+  createSession(signal?: AbortSignal): Promise<string>
+  getSessions?(signal?: AbortSignal): Promise<Session[]>
+  getSessionInfo?(sessionId: string, signal?: AbortSignal): Promise<ChatResponse>
+  deleteSession?(sessionId: string, signal?: AbortSignal): Promise<void>
   sendChatMessage(
     message: string,
     sessionId?: string,

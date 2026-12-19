@@ -310,7 +310,7 @@ watch(localDrawerOpen, async (newVal) => {
 // 创建新会话
 async function createNewSession() {
   try {
-    const sessionId = await props.service.createSession()
+    const sessionId = await props.service.createSession(lifetime.signal)
     if (lifetime.signal.aborted) return ''
     currentSessionId.value = sessionId
     messages.value = []
@@ -342,7 +342,7 @@ async function deleteSession(sessionId: string, clearing = false) {
   if (isLoading.value || lifetime.signal.aborted || !props.service.deleteSession) return
   isLoading.value = true
   try {
-    await props.service.deleteSession(sessionId)
+    await props.service.deleteSession(sessionId, lifetime.signal)
     if (lifetime.signal.aborted) return
     sessions.value = sessions.value.filter((item) => item.session_id !== sessionId)
     drafts.delete(sessionId)
@@ -601,7 +601,7 @@ async function handleViewHistory() {
   if (isLoading.value || !supportsHistory.value || !props.service.getSessions) return
   isLoading.value = true
   try {
-    const list = await props.service.getSessions()
+    const list = await props.service.getSessions(lifetime.signal)
     if (lifetime.signal.aborted) return
     sessions.value = list
       .filter((session) => session?.session_id)
@@ -647,7 +647,7 @@ async function loadSession(sessionId: string) {
   if (isLoading.value || !props.service.getSessionInfo) return
   isLoading.value = true
   try {
-    const { data } = await props.service.getSessionInfo(sessionId)
+    const { data } = await props.service.getSessionInfo(sessionId, lifetime.signal)
     if (lifetime.signal.aborted) return
     if (data?.session_id !== sessionId || !Array.isArray(data.messages)) {
       message.error(resolvedLabels.value.loadSessionFailed)

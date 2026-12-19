@@ -56,6 +56,53 @@ describe('authenticated AI transport', () => {
     expect(seen).toEqual(['1', '1'])
   })
 
+  it('cancels session requests during renewal without interrupting another caller', async () => {
+    accessTokenManager.setEnabled(true)
+    let finish!: () => void
+    const renewal = new Promise<void>((resolve) => {
+      finish = resolve
+    })
+    const refresh = vi.spyOn(accessTokenManager, 'refresh').mockReturnValue(renewal)
+    let renewed = false
+    const seen: string[] = []
+    aiClient.defaults.adapter = async (config) => {
+      seen.push(config.method + ' ' + config.url)
+      if (!renewed) {
+        const response = respond(config, 401, {}, { 'www-authenticate': 'Bearer' })
+        throw new AxiosError('Unauthorized', AxiosError.ERR_BAD_REQUEST, config, null, response)
+      }
+      return respond(config, 200, { data: { sessions: [] } })
+    }
+
+    const drawer = new AbortController()
+    const canceled = vi.fn()
+    const pending = [
+      aiService.createSession(drawer.signal),
+      aiService.getSessions!(drawer.signal),
+      aiService.getSessionInfo!('old', drawer.signal),
+      aiService.deleteSession!('old', drawer.signal)
+    ].map((request) => request.catch(canceled))
+    const other = aiService.getSessions!()
+    try {
+      await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(5))
+      drawer.abort()
+      await vi.waitFor(() => expect(canceled).toHaveBeenCalledTimes(4))
+    } finally {
+      renewed = true
+      finish()
+    }
+    await Promise.all(pending)
+    await expect(other).resolves.toEqual([])
+    expect(seen).toEqual([
+      'post /sessions',
+      'get /sessions',
+      'get /sessions/old',
+      'delete /sessions/old',
+      'get /sessions',
+      'get /sessions'
+    ])
+  })
+
   it('renews the cookie once and retries a challenged Memory request', async () => {
     accessTokenManager.setEnabled(true)
     const refresh = vi.spyOn(accessTokenManager, 'refresh').mockResolvedValue(undefined)
