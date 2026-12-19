@@ -16,35 +16,54 @@
 -->
 <template>
   <div class="__container_layout_bread">
-    <a-breadcrumb>
-      <a-breadcrumb-item v-for="r in routes">{{ $t(r.name) }}</a-breadcrumb-item>
-      <a-breadcrumb-item v-if="pathId">{{ pathId }}</a-breadcrumb-item>
+    <a-breadcrumb class="da-breadcrumb">
+      <a-breadcrumb-item v-for="r in routes" :key="r.name">{{ $t(r.name) }}</a-breadcrumb-item>
+      <a-breadcrumb-item v-if="entityLabel" class="da-breadcrumb-entity">
+        <span class="da-mono">{{ entityLabel }}</span>
+      </a-breadcrumb-item>
     </a-breadcrumb>
   </div>
 </template>
 
 <script setup lang="ts">
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute } from 'vue-router'
 import { computed } from 'vue'
 
 const route = useRoute()
-const router = useRouter()
 
-let pathId = computed(() => {
-  return route.params?.pathId ? route.params.pathId : ''
+const entityLabel = computed(() => {
+  const val = route.params?.pathId || route.params?.name || route.params?.ruleName
+  if (!val || val === '_tmp') return ''
+  return Array.isArray(val) ? val[0] : String(val)
 })
+
 const routes = computed(() => {
-  return route.matched.slice(1).map((x, idx) => {
-    return {
-      name: <string>x.name
-      // handle: router.push(x)
-    }
-  })
+  return route.matched.slice(1).map((x) => ({
+    name: x.name as string
+  }))
 })
 </script>
 <style lang="less" scoped>
 .__container_layout_bread {
-  padding-left: 20px;
-  padding-top: 10px;
+  padding: 12px 20px 0;
+  flex-shrink: 0;
+
+  .da-breadcrumb {
+    font-size: 12.5px;
+
+    :deep(.ant-breadcrumb-link) {
+      color: var(--da-text-muted);
+    }
+
+    :deep(li:last-child .ant-breadcrumb-link) {
+      color: var(--da-text-primary);
+      font-weight: 500;
+    }
+
+    :deep(.ant-breadcrumb-separator) {
+      color: var(--da-text-faint);
+      margin-inline: 6px;
+    }
+  }
 }
 </style>

@@ -164,10 +164,15 @@ const words: I18nType = {
     formView: '表单视图'
   },
   loginDomain: {
+    title: '登录 Dubbo Admin',
+    subtitle: 'Apache Dubbo 服务治理控制台',
     username: '用户名',
     password: '密码',
     login: '登录',
-    authFail: '认证失败'
+    authFail: '认证失败',
+    orContinueWith: '或使用第三方登录',
+    showPassword: '显示密码',
+    hidePassword: '隐藏密码'
   },
   dynamicConfigDomain: {
     addConfig: '增加配置',
@@ -726,7 +731,10 @@ const words: I18nType = {
 
   searchDomain: {
     total: '共计',
-    unit: '条'
+    unit: '条',
+    customColumns: '列设置',
+    minOneColumn: '至少保留一列显示',
+    search: '查询'
   },
   messageDomain: {
     success: {
@@ -745,6 +753,13 @@ const words: I18nType = {
     empty: '暂无版本记录',
     view: '查看',
     diffCurrent: '对比当前',
+    diffPrevious: '对比上一版',
+    compareTarget: '对比基准',
+    layoutSideBySide: '并排',
+    layoutInline: '内联',
+    formatYaml: 'YAML',
+    formatJson: 'JSON',
+    previousVersion: '上一版本',
     rollback: '回滚',
     rollbackConfirmTitle: '确认回滚',
     rollbackDeletedWarning: '当前规则已删除，回滚会重新创建该规则',
@@ -771,7 +786,59 @@ const words: I18nType = {
     reload: '重新加载',
     cancel: '取消'
   },
+  routingRuleIndex: '列表',
+  addRoutingRule: '新增条件路由',
+  updateRoutingRule: '编辑条件路由',
+  tagRuleIndex: '列表',
+  addTagRule: '新增标签路由',
+  updateTagRule: '编辑标签路由',
+  dynamicConfigIndex: '列表',
   backHome: '回到首页',
+  goBack: '返回上一页',
+  headerDocs: '使用文档',
+  topologyDomain: {
+    zoomIn: '放大',
+    zoomOut: '缩小',
+    fitView: '适应画布',
+    selectedNode: '已选中',
+    clickNodeHint: '点击节点查看详情',
+    appDetailTitle: '应用详情',
+    serviceDetailTitle: '服务详情',
+    requestFailed: '请求失败',
+    noDetailData: '暂无详情数据',
+    fields: {
+      appName: '应用名',
+      appTypes: '应用类型',
+      deployClusters: '部署集群',
+      dubboPorts: 'Dubbo 端口',
+      dubboVersions: 'Dubbo 版本',
+      images: '应用镜像',
+      registerClusters: '注册集群',
+      registerModes: '注册模式',
+      rpcProtocols: 'RPC 协议',
+      serialProtocols: '序列化协议',
+      workloads: '工作负载',
+      language: '开发语言',
+      methods: '方法列表',
+      serviceName: '服务名',
+      version: '版本',
+      group: '分组'
+    }
+  },
+  detailDomain: {
+    basicInfo: '基础信息',
+    runtimeInfo: '运行时信息',
+    healthProbes: '健康探针',
+    metadataList: '部署与集群信息',
+    notFoundInstance: '实例不存在或已下线',
+    enabled: '开启',
+    disabled: '关闭',
+    startupProbe: '启动探针 (Startup)',
+    readinessProbe: '就绪探针 (Readiness)',
+    livenessProbe: '存活探针 (Liveness)',
+    probeType: '类型',
+    probePort: '端口'
+  },
   noPageTip: '抱歉，你访问的页面不存在',
   globalSearchTip: '搜索ip，应用，实例，服务',
 

@@ -15,12 +15,10 @@
   ~ limitations under the License.
 -->
 <template>
-  <div ref="pageElement" class="grafana-page">
-    <!--    <div class="option">-->
-    <!--      <a-button class="btn" @click="refresh"> refresh </a-button>-->
-    <!--      <a-button class="btn" @click="newPageForGrafana"> grafana </a-button>-->
-    <!--    </div>-->
-    <a-alert v-if="grafana.error" type="warning" show-icon :message="grafana.error" />
+  <div ref="pageElement" class="grafana-page da-panel">
+    <div v-if="grafana.error" class="grafana-state-box">
+      <a-alert type="warning" show-icon :message="grafana.error" />
+    </div>
     <a-spin v-else class="spin" :spinning="!grafana.showIframe">
       <div class="grafana-frame-container" :style="{ height: `${frameHeight}px` }">
         <iframe
@@ -50,7 +48,7 @@ if (!grafana) {
 }
 
 const pageElement = ref<HTMLElement | null>(null)
-const frameHeight = ref(0)
+const frameHeight = ref(520)
 const dashboardUrl = computed(() => embedDashboardUrl(grafana.url || ''))
 let resizeObserver: ResizeObserver | undefined
 
@@ -61,22 +59,27 @@ function updateFrameHeight() {
   const boundary = page.closest('#layout-tab-body, .layout-content')
   if (!container || !boundary) return
 
-  const bottomPadding = boundary.id === 'layout-tab-body' ? 20 : 24
-  frameHeight.value = Math.max(
-    0,
-    Math.floor(
-      boundary.getBoundingClientRect().bottom -
-        container.getBoundingClientRect().top -
-        bottomPadding
-    )
+  const boundaryPaddingBottom =
+    parseFloat(window.getComputedStyle(boundary).paddingBottom) ||
+    (boundary.id === 'layout-tab-body' ? 24 : 20)
+  const pageBorderBottom = parseFloat(window.getComputedStyle(page).borderBottomWidth) || 1
+  const available = Math.floor(
+    boundary.getBoundingClientRect().bottom -
+      container.getBoundingClientRect().top -
+      boundaryPaddingBottom -
+      pageBorderBottom
   )
+  frameHeight.value = Math.max(420, available)
 }
 
 onMounted(async () => {
   const boundary = pageElement.value?.closest('#layout-tab-body, .layout-content')
-  if (boundary) {
+  if (typeof ResizeObserver !== 'undefined') {
     resizeObserver = new ResizeObserver(updateFrameHeight)
-    resizeObserver.observe(boundary)
+    if (boundary) resizeObserver.observe(boundary)
+    if (pageElement.value?.parentElement && pageElement.value.parentElement !== boundary) {
+      resizeObserver.observe(pageElement.value.parentElement)
+    }
   }
   window.addEventListener('resize', updateFrameHeight)
   updateFrameHeight()
@@ -107,7 +110,15 @@ onUnmounted(() => {
 })
 </script>
 <style lang="less" scoped>
-.grafana-page,
+.grafana-page {
+  width: 100%;
+  background: var(--da-bg-surface);
+}
+
+.grafana-state-box {
+  padding: 20px;
+}
+
 .grafana-frame-container,
 .grafana-frame-container iframe {
   width: 100%;
@@ -115,10 +126,13 @@ onUnmounted(() => {
 
 .grafana-frame-container {
   overflow: hidden;
+  min-height: 420px;
+  background: var(--da-bg-subtle);
 }
 
 .grafana-frame-container iframe {
   display: block;
   height: 100%;
+  border: none;
 }
 </style>

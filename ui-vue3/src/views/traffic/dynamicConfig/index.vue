@@ -18,46 +18,54 @@
   <div class="__container_traffic_config_index">
     <search-table :search-domain="searchDomain">
       <template #customOperation>
-        <a-button type="primary" @click="addDynamicConfig">新增动态配置</a-button>
+        <a-button type="primary" @click="addDynamicConfig">
+          {{ $t('add') }} {{ $t('dynamicConfig') }}
+        </a-button>
       </template>
       <template #bodyCell="{ text, column, record }">
         <template v-if="column.dataIndex === 'ruleName'">
           <span
-            class="config-link"
+            class="da-entity-link da-mono"
             @click="router.push(`/traffic/dynamicConfig/formview/${record.ruleName}/0`)"
           >
-            <b>
-              <Icon style="margin-bottom: -2px" icon="material-symbols:attach-file-rounded"></Icon>
-              {{ text }}
-            </b>
+            {{ text }}
           </span>
         </template>
-        <template v-if="column.dataIndex === 'ruleGranularity'">
-          {{ text ? '服务' : '应用' }}
+        <template v-else-if="column.dataIndex === 'ruleGranularity'">
+          <span class="da-meta-tag">
+            {{ text ? $t('routingRuleDomain.service') : $t('routingRuleDomain.application') }}
+          </span>
         </template>
-        <template v-if="column.dataIndex === 'enabled'">
-          {{ text ? '启用' : '禁用' }}
+        <template v-else-if="column.dataIndex === 'createTime'">
+          <span class="da-tabular">{{ text }}</span>
         </template>
-        <template v-if="column.dataIndex === 'operation'">
-          <a-button
-            type="link"
-            @click="router.push(`/traffic/dynamicConfig/formview/${record.ruleName}/0`)"
-            >查看</a-button
-          >
-          <a-button
-            type="link"
-            @click="router.push(`/traffic/dynamicConfig/formview/${record.ruleName}/1`)"
-          >
-            修改
-          </a-button>
-          <a-popconfirm
-            title="确认删除该动态配置？"
-            ok-text="Yes"
-            cancel-text="No"
-            @confirm="delDynamicConfig(record)"
-          >
-            <a-button type="link">删除</a-button>
-          </a-popconfirm>
+        <template v-else-if="column.dataIndex === 'enabled'">
+          <span class="da-status-badge" :class="text ? 'is-active' : 'is-inactive'">
+            {{ text ? $t('flowControlDomain.enabled') : $t('flowControlDomain.disabled') }}
+          </span>
+        </template>
+        <template v-else-if="column.dataIndex === 'operation'">
+          <a-space :size="4">
+            <a-button
+              type="link"
+              size="small"
+              @click="router.push(`/traffic/dynamicConfig/formview/${record.ruleName}/0`)"
+              >{{ $t('view') }}</a-button
+            >
+            <a-button
+              type="link"
+              size="small"
+              @click="router.push(`/traffic/dynamicConfig/formview/${record.ruleName}/1`)"
+            >
+              {{ $t('edit') }}
+            </a-button>
+            <a-popconfirm
+              :title="$t('warnDeleteDynamicConfig')"
+              @confirm="delDynamicConfig(record)"
+            >
+              <a-button type="link" size="small" danger>{{ $t('delete') }}</a-button>
+            </a-popconfirm>
+          </a-space>
         </template>
       </template>
     </search-table>
@@ -72,7 +80,6 @@ import { SearchDomain, sortString } from '@/utils/SearchUtil'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
 import { useRouter } from 'vue-router'
 import { PRIMARY_COLOR } from '@/base/constants'
-import { Icon } from '@iconify/vue'
 import { message } from 'ant-design-vue'
 
 const router = useRouter()

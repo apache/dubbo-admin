@@ -15,17 +15,14 @@
   ~ limitations under the License.
 -->
 <script setup lang="ts">
-import { RouterView, useRouter } from 'vue-router'
+import { RouterView } from 'vue-router'
 import enUS from 'ant-design-vue/es/locale/en_US'
 import zhCN from 'ant-design-vue/es/locale/zh_CN'
-import { provide, reactive, watch } from 'vue'
+import { provide, reactive, watch, watchEffect } from 'vue'
 import dayjs from 'dayjs'
-import { QuestionCircleOutlined } from '@ant-design/icons-vue'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
-import { PRIMARY_COLOR } from '@/base/constants'
+import { PRIMARY_COLOR, PRIMARY_COLOR_R } from '@/base/constants'
 import { i18n, localeConfig } from '@/base/i18n'
-import devTool from '@/utils/DevToolUtil'
-import { getAuthState } from '@/utils/AuthUtil'
 
 dayjs.locale('en')
 
@@ -36,18 +33,14 @@ watch(i18nConfig, (val) => {
 
 provide(PROVIDE_INJECT_KEY.LOCALE, i18nConfig)
 
-/**
- * this function is showing some tips about our Q&A
- * TODO
- */
-function globalQuestion() {
-  // devTool.todo('show Q&A tips')
-  window.open('https://cn.dubbo.apache.org/zh-cn/overview/mannual/admin/')
-}
+watchEffect(() => {
+  if (typeof document !== 'undefined') {
+    document.documentElement.style.setProperty('--da-primary', PRIMARY_COLOR.value)
+    document.documentElement.style.setProperty('--da-primary-contrast', PRIMARY_COLOR_R.value)
+  }
+})
 
 const localeGlobal = reactive(i18n.global.locale)
-
-const router = useRouter()
 </script>
 
 <template>
@@ -55,84 +48,50 @@ const router = useRouter()
     :locale="localeGlobal === 'en' ? enUS : zhCN"
     :theme="{
       token: {
-        colorPrimary: PRIMARY_COLOR
+        colorPrimary: PRIMARY_COLOR,
+        colorLink: PRIMARY_COLOR,
+        colorBgLayout: '#f5f7fa',
+        colorBorderSecondary: '#eef0f4',
+        colorTextHeading: '#0f172a',
+        borderRadius: 6
       }
     }"
   >
     <RouterView />
-
-    <a-float-button type="primary" class="__global_float_button_question" @click="globalQuestion">
-      <template #icon>
-        <QuestionCircleOutlined />
-      </template>
-    </a-float-button>
   </a-config-provider>
 </template>
 
 <style lang="less">
-.__global_float_button_question {
-  right: 24px;
-}
-
-#nprogress .bar {
-  background: #000000 !important;
-}
-
-//If you want to show multiple cards, I think you maybe need this style to beautify
-._detail {
-  box-shadow: 8px 8px 4px rgba(162, 162, 162, 0.19);
-}
-
-//Display a sub-card in a card to display the data
+// Display a sub-card in a card to display the data
 .description-item-card {
   :deep(.ant-card-body) {
-    padding: 10px;
+    padding: 10px 14px;
   }
 
-  width: 80%;
-  margin-left: 20px;
-  border: 1px dashed rgba(162, 162, 162, 0.19);
+  width: 100%;
+  border: 1px solid var(--da-border-subtle);
+  border-radius: var(--da-radius-md);
+  background: var(--da-bg-subtle);
 }
 
-//Display description fields or interactive text in a card
+// Display description fields or interactive text in a card
 .description-item-content {
+  margin-bottom: 0;
+
   &.no-card {
-    padding-left: 20px;
+    padding-left: 0;
   }
 
-  &.with-card:hover {
-    color: v-bind('PRIMARY_COLOR');
-  }
-}
+  &.with-card {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    transition: color var(--da-duration-fast) ease;
 
-//The monitoring tab styles are highly uniform
-.__container_tabDemo3 {
-  .option {
-    padding-left: 16px;
-
-    .btn {
-      margin-right: 10px;
+    &:hover {
+      color: var(--da-primary);
     }
-  }
-
-  :deep(.spin) {
-    margin-top: 30px;
-  }
-}
-
-//Global style for clickable links in tables
-.app-link {
-  display: inline-block;
-  max-width: 100%;
-  padding: 4px 10px 4px 4px;
-  border-radius: 4px;
-  color: v-bind('PRIMARY_COLOR');
-  cursor: pointer;
-  word-wrap: break-word;
-  word-break: break-all;
-
-  &:hover {
-    background: rgba(133, 131, 131, 0.13);
   }
 }
 </style>

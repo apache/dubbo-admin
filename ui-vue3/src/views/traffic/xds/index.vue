@@ -830,14 +830,16 @@ onMounted(refresh)
 
 <style scoped>
 .capabilities {
-  margin-bottom: 16px;
+  margin-bottom: 14px;
+  border-color: var(--da-border-subtle);
+  border-radius: var(--da-radius-lg);
 }
 .capabilities p {
   margin: 6px 0;
 }
 .receipt {
   overflow-wrap: anywhere;
-  border-top: 1px solid #eceff4;
+  border-top: 1px solid var(--da-border-subtle);
   padding: 12px 0;
 }
 .receipt summary {
@@ -845,7 +847,7 @@ onMounted(refresh)
   margin-bottom: 8px;
 }
 .managed {
-  padding: 24px;
+  padding: 4px 0;
 }
 header,
 .actions {
@@ -853,50 +855,68 @@ header,
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  margin-bottom: 18px;
+  margin-bottom: 16px;
 }
-h2,
+h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--da-text-primary);
+}
 h3 {
   margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--da-text-primary);
 }
 .workspace {
   display: grid;
-  grid-template-columns: minmax(185px, 23%) minmax(0, 1fr);
-  gap: 18px;
+  grid-template-columns: minmax(210px, 24%) minmax(0, 1fr);
+  gap: 16px;
 }
 aside {
   align-self: start;
-  border: 1px solid #e9edf2;
-  border-radius: 8px;
-  background: white;
-  padding: 12px;
+  border: 1px solid var(--da-border-subtle);
+  border-radius: var(--da-radius-lg);
+  background: var(--da-bg-surface);
+  padding: 10px;
 }
 aside h3 {
-  margin: 8px;
+  padding: 6px 10px 10px;
+  border-bottom: 1px solid var(--da-border-subtle);
+  margin-bottom: 6px;
 }
 aside button {
   display: grid;
+  gap: 2px;
   text-align: left;
   background: transparent;
   cursor: pointer;
   border: 0;
-  border-radius: 6px;
-  padding: 12px;
+  border-radius: var(--da-radius-sm);
+  padding: 10px 12px;
   width: 100%;
+  color: var(--da-text-default);
   overflow-wrap: anywhere;
+  transition:
+    background-color var(--da-duration-fast) ease,
+    color var(--da-duration-fast) ease;
+}
+aside button:hover:not(.active) {
+  background: var(--da-bg-hover);
 }
 aside button.active {
-  background: #e9f3ff;
-  color: #1464bb;
+  background: var(--da-primary-soft);
+  color: var(--da-primary);
 }
 aside span,
 .muted {
-  color: #64748b;
-  font-size: 13px;
+  color: var(--da-text-muted);
+  font-size: 12.5px;
 }
 .content {
   display: grid;
-  gap: 16px;
+  gap: 14px;
   min-width: 0;
   grid-template-columns: minmax(0, 1fr);
 }
@@ -918,14 +938,19 @@ aside span,
   gap: 12px;
 }
 pre {
-  background: #f5f7fa;
+  background: var(--da-bg-subtle);
+  border: 1px solid var(--da-border-subtle);
+  border-radius: var(--da-radius-md);
+  font-family: var(--da-font-mono);
+  font-size: 12.5px;
   padding: 12px;
   overflow: auto;
   max-height: 360px;
 }
 summary {
   cursor: pointer;
-  color: #1464bb;
+  color: var(--da-primary);
+  font-weight: 500;
 }
 @media (max-width: 900px) {
   .workspace,

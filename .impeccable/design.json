@@ -1,0 +1,279 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-19T16:35:00+08:00",
+  "title": "Design System: Dubbo Admin Console",
+  "extensions": {
+    "colorMeta": {
+      "dubbo-teal": {
+        "role": "primary",
+        "displayName": "Dubbo Teal",
+        "canonical": "#17b392",
+        "tonalRamp": [
+          "#062e25",
+          "#0a4f40",
+          "#0f705b",
+          "#139176",
+          "#17b392",
+          "#4cc7ad",
+          "#93dfce",
+          "#e6f7f3"
+        ]
+      },
+      "canvas-mist": {
+        "role": "neutral",
+        "displayName": "Canvas Mist",
+        "canonical": "#f5f7fa",
+        "tonalRamp": [
+          "#0f172a",
+          "#1e293b",
+          "#334155",
+          "#475569",
+          "#64748b",
+          "#94a3b8",
+          "#cbd5e1",
+          "#f5f7fa"
+        ]
+      },
+      "pure-surface": {
+        "role": "neutral",
+        "displayName": "Pure Surface",
+        "canonical": "#ffffff",
+        "tonalRamp": [
+          "#1f2937",
+          "#374151",
+          "#4b5563",
+          "#6b7280",
+          "#9ca3af",
+          "#d1d5db",
+          "#f3f4f6",
+          "#ffffff"
+        ]
+      },
+      "subtle-chrome": {
+        "role": "neutral",
+        "displayName": "Subtle Chrome",
+        "canonical": "#fafbfc",
+        "tonalRamp": [
+          "#1f2937",
+          "#334155",
+          "#475569",
+          "#64748b",
+          "#94a3b8",
+          "#cbd5e1",
+          "#eef0f4",
+          "#fafbfc"
+        ]
+      },
+      "ink-primary": {
+        "role": "neutral",
+        "displayName": "Ink Primary",
+        "canonical": "#0f172a",
+        "tonalRamp": [
+          "#020617",
+          "#0f172a",
+          "#1e293b",
+          "#334155",
+          "#475569",
+          "#64748b",
+          "#94a3b8",
+          "#e2e8f0"
+        ]
+      },
+      "status-success": {
+        "role": "semantic",
+        "displayName": "Status Success",
+        "canonical": "#16a34a",
+        "tonalRamp": [
+          "#052e16",
+          "#14532d",
+          "#166534",
+          "#15803d",
+          "#16a34a",
+          "#4ade80",
+          "#bbf7d0",
+          "#f0fdf4"
+        ]
+      },
+      "status-warning": {
+        "role": "semantic",
+        "displayName": "Status Warning",
+        "canonical": "#d97706",
+        "tonalRamp": [
+          "#451a03",
+          "#78350f",
+          "#92400e",
+          "#b45309",
+          "#d97706",
+          "#fbbf24",
+          "#fde68a",
+          "#fffbeb"
+        ]
+      },
+      "status-danger": {
+        "role": "semantic",
+        "displayName": "Status Danger",
+        "canonical": "#dc2626",
+        "tonalRamp": [
+          "#450a0a",
+          "#7f1d1d",
+          "#991b1b",
+          "#b91c1c",
+          "#dc2626",
+          "#f87171",
+          "#fecaca",
+          "#fef2f2"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "display": { "displayName": "Display", "purpose": "Cluster Overview KPI figures only." },
+      "headline": { "displayName": "Headline", "purpose": "Login heading and top-level workbench titles." },
+      "title": { "displayName": "Title", "purpose": "Panel headers, tab entity headers, and section headings." },
+      "body": { "displayName": "Body", "purpose": "Table cells, forms, and operational copy." },
+      "label": { "displayName": "Label", "purpose": "Form labels, table column headers, and key-value keys." },
+      "mono": { "displayName": "Monospace", "purpose": "Interfaces, IPs, ports, rule names, versions, and YAML/JSON." }
+    },
+    "shadows": [
+      {
+        "name": "hover-lift",
+        "value": "0 4px 12px rgba(15, 23, 42, 0.06)",
+        "purpose": "Subtle hover feedback on clickable KPI cards."
+      },
+      {
+        "name": "overlay-elevation",
+        "value": "0 8px 24px rgba(15, 23, 42, 0.09)",
+        "purpose": "Floating surfaces including Login card, popovers, dropdowns, and modals."
+      }
+    ],
+    "motion": [
+      {
+        "name": "duration-fast",
+        "value": "150ms",
+        "purpose": "Default hover, focus, active, and page-fade transitions."
+      },
+      {
+        "name": "ease-control",
+        "value": "cubic-bezier(0.22, 1, 0.36, 1)",
+        "purpose": "Crisp deceleration for micro-transitions."
+      }
+    ],
+    "breakpoints": [
+      { "name": "tablet", "value": "768px" },
+      { "name": "header-compact", "value": "900px" },
+      { "name": "diff-inline", "value": "960px" },
+      { "name": "overview-stack", "value": "1024px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Primary action button for creating rules, invoking methods, or submitting changes.",
+      "html": "<button class=\"ds-btn-primary\" type=\"button\">Create Rule</button>",
+      "css": ".ds-btn-primary { background: var(--da-primary, #17b392); color: #ffffff; border: 1px solid var(--da-primary, #17b392); border-radius: 6px; padding: 6px 14px; font-size: 13.5px; font-weight: 500; cursor: pointer; transition: filter 150ms ease, box-shadow 150ms ease; } .ds-btn-primary:hover { filter: brightness(0.95); } .ds-btn-primary:focus-visible { outline: 2px solid var(--da-primary, #17b392); outline-offset: 2px; }"
+    },
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Secondary action button for version history, reset, cancel, and toolbar controls.",
+      "html": "<button class=\"ds-btn-secondary\" type=\"button\">Version History</button>",
+      "css": ".ds-btn-secondary { background: #ffffff; color: #1f2937; border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px 14px; font-size: 13.5px; font-weight: 500; cursor: pointer; transition: border-color 150ms ease, color 150ms ease, background-color 150ms ease; } .ds-btn-secondary:hover { border-color: color-mix(in srgb, var(--da-primary, #17b392) 30%, #ffffff); color: var(--da-primary, #17b392); background: color-mix(in srgb, var(--da-primary, #17b392) 10%, #ffffff); } .ds-btn-secondary:focus-visible { outline: 2px solid var(--da-primary, #17b392); outline-offset: 2px; }"
+    },
+    {
+      "name": "Structured Detail Panel",
+      "kind": "card",
+      "refersTo": "panel-card",
+      "description": "Flat bordered panel with a Subtle Chrome header and two-column key-value metadata grid.",
+      "html": "<div class=\"ds-panel\"><div class=\"ds-panel-header\"><span class=\"ds-panel-title\">Basic Information</span><span class=\"ds-meta-tag\">v3</span></div><div class=\"ds-kv-row\"><span class=\"ds-kv-key\">Rule Name</span><span class=\"ds-kv-val\">shop-detail.condition-router</span></div></div>",
+      "css": ".ds-panel { background: #ffffff; border: 1px solid #eef0f4; border-radius: 10px; overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; } .ds-panel-header { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; background: #fafbfc; border-bottom: 1px solid #eef0f4; } .ds-panel-title { font-size: 14px; font-weight: 600; color: #0f172a; } .ds-meta-tag { padding: 1px 8px; border-radius: 5px; background: #f1f5f9; border: 1px solid #e2e8f0; color: #475569; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; } .ds-kv-row { display: grid; grid-template-columns: 140px 1fr; } .ds-kv-key { padding: 10px 14px; background: #fafbfc; border-right: 1px solid #eef0f4; color: #64748b; font-size: 12.5px; font-weight: 500; } .ds-kv-val { padding: 10px 14px; color: #1f2937; font-size: 13px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }"
+    },
+    {
+      "name": "Entity Link",
+      "kind": "custom",
+      "refersTo": "nav-item-active",
+      "description": "Primary clickable identifier inside data tables without decorative icons.",
+      "html": "<a class=\"ds-entity-link\" href=\"#\">org.apache.dubbo.samples.OrderService</a>",
+      "css": ".ds-entity-link { display: inline-flex; align-items: center; padding: 2px 6px; border-radius: 6px; color: var(--da-primary, #17b392); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; font-weight: 500; text-decoration: none; transition: background-color 150ms ease; } .ds-entity-link:hover { background: color-mix(in srgb, var(--da-primary, #17b392) 10%, #ffffff); text-decoration: underline; text-underline-offset: 3px; }"
+    },
+    {
+      "name": "Status Badge",
+      "kind": "chip",
+      "refersTo": "status-badge-active",
+      "description": "Soft semantic status pill with a 6px leading dot for enabled, disabled, warning, or error states.",
+      "html": "<span class=\"ds-status-active\">Enabled</span>",
+      "css": ".ds-status-active { display: inline-flex; align-items: center; gap: 6px; padding: 1px 9px; border-radius: 999px; background: #f0fdf4; border: 1px solid #bbf7d0; color: #16a34a; font-size: 12px; font-weight: 500; line-height: 20px; } .ds-status-active::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: #16a34a; }"
+    },
+    {
+      "name": "Metadata Chip",
+      "kind": "chip",
+      "refersTo": "meta-chip",
+      "description": "Restrained neutral Slate capsule for clusters, scopes, versions, and instance labels.",
+      "html": "<span class=\"ds-meta-chip\">nacos-prod</span>",
+      "css": ".ds-meta-chip { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 5px; background: #f1f5f9; border: 1px solid #e2e8f0; color: #475569; font-size: 12px; font-weight: 500; line-height: 20px; }"
+    },
+    {
+      "name": "Search Input",
+      "kind": "input",
+      "refersTo": "input-field",
+      "description": "Clean bordered search input used inside SearchTable toolbars and trace lookup bars.",
+      "html": "<input class=\"ds-input\" type=\"text\" placeholder=\"Search service or rule...\" />",
+      "css": ".ds-input { width: 240px; padding: 6px 11px; border: 1px solid #e2e8f0; border-radius: 6px; background: #ffffff; color: #1f2937; font-size: 13.5px; transition: border-color 150ms ease, box-shadow 150ms ease; } .ds-input::placeholder { color: #94a3b8; } .ds-input:hover { border-color: #cbd5e1; } .ds-input:focus { outline: none; border-color: var(--da-primary, #17b392); box-shadow: 0 0 0 2px color-mix(in srgb, var(--da-primary, #17b392) 15%, transparent); }"
+    },
+    {
+      "name": "Segmented Diff Toggle",
+      "kind": "nav",
+      "refersTo": "nav-item-active",
+      "description": "Compact pill switcher for Version Diff format, layout, and compare target controls.",
+      "html": "<div class=\"ds-seg\"><button class=\"ds-seg-btn active\" type=\"button\">YAML</button><button class=\"ds-seg-btn\" type=\"button\">JSON</button></div>",
+      "css": ".ds-seg { display: inline-flex; padding: 2px; border-radius: 6px; background: #f1f5f9; gap: 2px; } .ds-seg-btn { border: none; border-radius: 4px; background: transparent; color: #475569; font-size: 12px; font-weight: 500; padding: 3px 10px; cursor: pointer; transition: background-color 150ms ease, color 150ms ease; } .ds-seg-btn:hover:not(.active) { color: #0f172a; } .ds-seg-btn.active { background: #ffffff; color: var(--da-primary, #17b392); font-weight: 600; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08); }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Precision Control Plane",
+    "overview": "Dubbo Admin Console is a high-density operational interface built for engineers who inspect live microservice fleets and ship sensitive traffic rules under pressure. Its aesthetic philosophy is refined and restrained: quiet Slate neutral layers establish clear spatial hierarchy while the dynamic Dubbo Teal primary accent signals primary actions, active navigation, and live selection without competing against cluster telemetry or YAML diffs.\n\nEvery screen adheres to Operate-mode discipline. Surfaces stay flat at rest, delineated by crisp hairline borders rather than heavy drop shadows. Identifiers, IP addresses, service interfaces, and rule versions are typeset in crisp monospace with tabular numerals so columns align down the eye-line. Motion is fast and functional (150ms) to confirm state transitions without delaying operator flow.",
+    "keyCharacteristics": [
+      "Three-tier light neutral canvas (Canvas Mist -> Pure Surface -> Subtle Chrome) paired with a single dynamic brand accent (Dubbo Teal, user-customizable via --da-primary).",
+      "Flat-by-default containers framed by 1px hairlines (#eef0f4) with soft shadows reserved strictly for overlays, popovers, and hover lift.",
+      "Monospace + tabular-numeral precision for all operational identifiers, IPs, ports, timestamps, version numbers, and metrics.",
+      "Shared workbench anatomy across Cluster Overview, Resource Details, Service Debug, Traffic Governance, and Version Diff views."
+    ],
+    "rules": [
+      {
+        "name": "The One-Accent Restraint Rule",
+        "body": "The primary accent (--da-primary) never appears as solid-filled decoration on cluster tags, labels, or inactive badges. Metadata tags use neutral Hover Slate; high-saturation accent stays reserved for primary CTAs, active selection, and entity links.",
+        "section": "colors"
+      },
+      {
+        "name": "The Live-Token Rule",
+        "body": "Never hardcode link blues (#0a90d5) or static accent hexes in components; always bind to var(--da-primary) or var(--da-primary-soft) so custom user themes propagate everywhere without seams.",
+        "section": "colors"
+      },
+      {
+        "name": "The Tabular Telemetry Rule",
+        "body": "Every numeric column (instance counts, QPS, RT, totals, ports, percentages, timestamps) must use font-variant-numeric: tabular-nums (.da-tabular) so values scan vertically without jitter.",
+        "section": "typography"
+      },
+      {
+        "name": "The Flat-By-Default Rule",
+        "body": "Static panels, detail cards, and nested sub-sections never carry drop shadows or hard-offset shadows (8px 8px 4px is explicitly prohibited). Elevation appears only for floating overlays or transient hover feedback.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do use CSS tokens from ui-vue3/src/styles/tokens.less (--da-primary, --da-bg-subtle, --da-border-subtle, --da-text-secondary) for all new and updated views.",
+      "Do wrap list, detail, topology, editor, and observability surfaces in .da-panel with #fafbfc headers/footers and 1px hairlines.",
+      "Do render operational identifiers, IPs, ports, rule names, and versions in .da-mono and numeric metrics/timestamps in .da-tabular.",
+      "Do provide both English (en.ts) and Simplified Chinese (zh.ts) i18n keys for every user-facing label, tooltip, and empty state.",
+      "Do keep transitions at 150ms and honor prefers-reduced-motion."
+    ],
+    "donts": [
+      "Don't use hard-offset or heavy block shadows (._detail 8px 8px 4px) or nest dashed cards inside cards.",
+      "Don't hardcode #0a90d5, #fafafa, or Element Plus variables (--el-*) anywhere in Vue components.",
+      "Don't place paperclip icons (attach-file-rounded) or bold <b> wrappers on table navigation links.",
+      "Don't apply full-saturation :color=\"PRIMARY_COLOR\" tags to clusters, labels, or non-interactive metadata lists.",
+      "Don't use floating corner buttons that overlap table pagination or sticky action footers."
+    ]
+  }
+}

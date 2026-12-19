@@ -15,30 +15,19 @@
   ~ limitations under the License.
 -->
 <template>
-  <!--      example like blow-->
-  <div class="__container_ServiceTabHeaderSlot">
-    <span class="header-desc">{{ $t('serviceDomain.name') }}: {{ route.params?.pathId }}</span>
-    <!-- <a-select
-      v-model:value="versionGroupSelect.versionGroupValue"
-      :bordered="false"
-      style="width: 80%"
-    >
-      <a-select-option v-for="(item, index) in versionGroupSelect.versionGroupArr" :value="item" :key="index">
-        {{ item }}
-      </a-select-option>
-    </a-select> -->
-  </div>
+  <TabHeaderTitle icon="ApiOutlined" :tooltip="$t('service')" :title="serviceName" copyable>
+    <span v-if="serviceGroup" class="da-meta-tag">{{ serviceGroup }}</span>
+    <span v-if="serviceVersion" class="da-meta-tag da-mono">{{ serviceVersion }}</span>
+  </TabHeaderTitle>
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
 import { useRoute } from 'vue-router'
+import TabHeaderTitle from '@/components/TabHeaderTitle.vue'
+
 const route = useRoute()
+const serviceName = computed(() => String(route.params?.pathId || ''))
+const serviceGroup = computed(() => String(route.params?.group || ''))
+const serviceVersion = computed(() => String(route.params?.version || ''))
 </script>
-<style lang="less" scoped>
-.__container_ServiceTabHeaderSlot {
-  .header-desc {
-    line-height: 30px;
-    vertical-align: center;
-  }
-}
-</style>

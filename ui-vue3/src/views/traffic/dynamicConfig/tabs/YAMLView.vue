@@ -16,62 +16,46 @@
 -->
 
 <template>
-  <a-card>
+  <div class="da-panel dynamic-yaml-panel">
+    <div class="da-editor-pane-header">
+      <a-space :size="8">
+        <span class="da-editor-lang-badge">YAML</span>
+        <span
+          v-if="!viewData.isAdd && latestRecordedVersionNo !== undefined"
+          class="da-meta-tag da-mono"
+        >
+          {{
+            $t('ruleVersionDomain.latestRecordedVersionBadge', {
+              versionNo: latestRecordedVersionNo
+            })
+          }}
+        </span>
+      </a-space>
+      <a-space v-if="!viewData.isAdd" :size="8">
+        <a-button size="small" @click="isHistoryOpen = true">
+          {{ $t('flowControlDomain.versionRecords') }}
+        </a-button>
+      </a-space>
+    </div>
+
     <a-spin :spinning="loading">
-      <a-flex style="width: 100%">
-        <a-col :span="isDrawerOpened ? 24 - sliderSpan : 24" class="left">
-          <a-flex vertical align="end">
-            <a-row style="width: 100%" justify="end">
-              <a-col v-if="!viewData.isAdd">
-                <a-space>
-                  <a-tag v-if="latestRecordedVersionNo !== undefined">
-                    {{
-                      $t('ruleVersionDomain.latestRecordedVersionBadge', {
-                        versionNo: latestRecordedVersionNo
-                      })
-                    }}
-                  </a-tag>
-                  <a-button type="text" style="color: #0a90d5" @click="isHistoryOpen = true">
-                    {{ $t('flowControlDomain.versionRecords') }}
-                  </a-button>
-                </a-space>
-              </a-col>
-            </a-row>
-
-            <div class="editorBox">
-              <MonacoEditor
-                v-model:modelValue="YAMLValue"
-                @change="changeEditor"
-                theme="vs-dark"
-                height="calc(100vh - 450px)"
-                language="yaml"
-                :readonly="!isEdit"
-              />
-            </div>
-          </a-flex>
-        </a-col>
-
-        <a-col :span="isDrawerOpened ? sliderSpan : 0" class="right">
-          <a-card v-if="isDrawerOpened" class="sliderBox">
-            <a-card v-for="i in 2" :key="i">
-              <p>修改时间: 2024/3/20 15:20:31</p>
-              <p>版本号: xo842xqpx834</p>
-
-              <a-flex justify="flex-end">
-                <a-button type="text" style="color: #0a90d5">查看</a-button>
-                <a-button type="text" style="color: #0a90d5">回滚</a-button>
-              </a-flex>
-            </a-card>
-          </a-card>
-        </a-col>
-      </a-flex>
+      <div class="editorBox">
+        <MonacoEditor
+          v-model:modelValue="YAMLValue"
+          @change="changeEditor"
+          theme="vs-dark"
+          height="520px"
+          language="yaml"
+          :readonly="!isEdit"
+        />
+      </div>
     </a-spin>
-  </a-card>
 
-  <a-flex v-if="isEdit" style="margin-top: 30px">
-    <a-button type="primary" @click="saveConfig">保存</a-button>
-    <a-button style="margin-left: 30px" @click="resetConfig">重置</a-button>
-  </a-flex>
+    <div v-if="isEdit" class="da-action-footer">
+      <a-button type="primary" :loading="loading" @click="saveConfig">{{ $t('submit') }}</a-button>
+      <a-button @click="resetConfig">{{ $t('reset') }}</a-button>
+    </div>
+  </div>
 
   <RuleHistoryPanel
     v-if="!viewData.isAdd"
@@ -197,22 +181,7 @@ function changeEditor(val: string) {
 
 <style scoped lang="less">
 .editorBox {
-  border-radius: 0.3rem;
   overflow: hidden;
   width: 100%;
-}
-
-.sliderBox {
-  margin-left: 5px;
-  max-height: 530px;
-  overflow: auto;
-}
-
-&:deep(.left.ant-col) {
-  transition: all 0.5s ease;
-}
-
-&:deep(.right.ant-col) {
-  transition: all 0.5s ease;
 }
 </style>

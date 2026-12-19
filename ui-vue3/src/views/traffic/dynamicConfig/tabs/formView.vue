@@ -61,14 +61,14 @@
             :labelStyle="{ fontWeight: 'bold' }"
           >
             <a-space>
-              <a-tag v-if="latestRecordedVersionNo !== undefined">
+              <a-tag v-if="latestRecordedVersionNo !== undefined" class="da-mono">
                 {{
                   $t('ruleVersionDomain.latestRecordedVersionBadge', {
                     versionNo: latestRecordedVersionNo
                   })
                 }}
               </a-tag>
-              <a-button type="text" style="color: #0a90d5" @click="isHistoryOpen = true">
+              <a-button size="small" @click="isHistoryOpen = true">
                 {{ $t('flowControlDomain.versionRecords') }}
               </a-button>
             </a-space>
@@ -94,21 +94,21 @@
               >删除
             </a-button>
             配置【{{ index + 1 }}】
-            <div class="desc-config" :style="{ color: PRIMARY_COLOR }">
+            <div class="desc-config">
               对于{{ formViewData?.basicInfo?.scope === 'application' ? '应用' : '服务' }}的{{
                 config.side === 'provider' ? '提供者' : '消费者'
               }}，将满足
-              <a-tag v-for="item in descMatchesComputed(config)" :key="item" :color="PRIMARY_COLOR">
+              <span v-for="item in descMatchesComputed(config)" :key="item" class="da-rule-chip">
                 {{ item }}
-              </a-tag>
+              </span>
               的实例，配置
-              <a-tag
+              <span
                 v-for="item in descParametersComputed(config)"
                 :key="item"
-                :color="PRIMARY_COLOR"
+                class="da-meta-tag da-mono"
               >
                 {{ item }}
-              </a-tag>
+              </span>
             </div>
           </template>
 
@@ -146,7 +146,7 @@
                   @click="config.hasMatch = true"
                   type="dashed"
                 >
-                  <Icon style="margin-bottom: -2px; font-size: 16px" icon="si:add-fill"></Icon>
+                  <PlusOutlined />
                   {{ $t('dynamicConfigDomain.addMatches') }}
                 </a-button>
                 <a-card v-else style="display: block; margin-top: 10px; width: 60vw">
@@ -170,10 +170,7 @@
                         style="margin-left: 10px; padding: 5px"
                         danger
                       >
-                        <Icon
-                          style="font-size: 20px; margin-bottom: -2px"
-                          icon="mynaui:minus-solid"
-                        ></Icon>
+                        <MinusOutlined />
                       </a-button>
                     </a-input-group>
                   </a-form-item>
@@ -253,10 +250,7 @@
                           style="margin-left: 10px; padding: 5px"
                           danger
                         >
-                          <Icon
-                            style="font-size: 20px; margin-bottom: -2px"
-                            icon="mynaui:minus-solid"
-                          ></Icon>
+                          <MinusOutlined />
                         </a-button>
                         <a-button
                           v-if="isEdit"
@@ -264,10 +258,7 @@
                           style="margin-left: 10px; padding: 5px"
                           type="primary"
                         >
-                          <Icon
-                            style="font-size: 20px; margin-bottom: -2px"
-                            icon="mynaui:plus-solid"
-                          ></Icon>
+                          <PlusOutlined />
                         </a-button>
                       </a-input-group>
                     </a-form-item>
@@ -363,10 +354,7 @@
                           style="margin-left: 10px; padding: 5px"
                           danger
                         >
-                          <Icon
-                            style="font-size: 20px; margin-bottom: -2px"
-                            icon="mynaui:minus-solid"
-                          ></Icon>
+                          <MinusOutlined />
                         </a-button>
                         <a-button
                           v-if="isEdit"
@@ -376,10 +364,7 @@
                           style="margin-left: 10px; padding: 5px"
                           type="primary"
                         >
-                          <Icon
-                            style="font-size: 20px; margin-bottom: -2px"
-                            icon="mynaui:plus-solid"
-                          ></Icon>
+                          <PlusOutlined />
                         </a-button>
                       </a-input-group>
                     </a-form-item>
@@ -396,14 +381,14 @@
       >{{ $t('dynamicConfigDomain.addConfig') }}
     </a-button>
 
-    <a-card class="footer">
-      <a-flex v-if="isEdit">
-        <a-button type="primary" @click="saveConfig">{{ $t('dynamicConfigDomain.save') }}</a-button>
-        <a-button style="margin-left: 30px" @click="resetConfig">{{
-          $t('dynamicConfigDomain.reset')
+    <div v-if="isEdit" class="da-panel footer-panel">
+      <div class="da-action-footer">
+        <a-button type="primary" :loading="loading" @click="saveConfig">{{
+          $t('submit')
         }}</a-button>
-      </a-flex>
-    </a-card>
+        <a-button @click="resetConfig">{{ $t('reset') }}</a-button>
+      </div>
+    </div>
 
     <RuleHistoryPanel
       v-if="!formViewData.isAdd"
@@ -427,7 +412,7 @@ import {
   saveConfiguratorDetail
 } from '@/api/service/traffic'
 import gsap from 'gsap'
-import { Icon } from '@iconify/vue'
+import { MinusOutlined, PlusOutlined } from '@ant-design/icons-vue'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
 import { ConfigModel, ViewDataModel } from '@/views/traffic/dynamicConfig/model/ConfigModel'
 import RuleHistoryPanel from '../../_shared/RuleHistoryPanel.vue'
@@ -631,9 +616,20 @@ async function saveConfig() {
   }
 
   .dynamic-config-card {
+    border: 1px solid var(--da-border-subtle);
+    border-radius: var(--da-radius-lg);
+    margin-bottom: 14px;
+    overflow: hidden;
+
+    :deep(.ant-card-head) {
+      background: var(--da-bg-subtle);
+      border-bottom: 1px solid var(--da-border-subtle);
+    }
+
     :deep(.ant-descriptions-item-label) {
       width: 120px;
       text-align: right;
+      color: var(--da-text-secondary);
     }
 
     &:deep(.ant-card-head-title) {
@@ -643,24 +639,29 @@ async function saveConfig() {
     .desc-config {
       max-width: 60vw;
       display: inline-flex;
+      align-items: center;
       font-weight: normal;
-      font-size: 12px;
-      line-height: 20px;
+      font-size: 12.5px;
+      color: var(--da-text-secondary);
+      line-height: 22px;
       flex-wrap: wrap;
-      row-gap: 2px;
+      gap: 6px;
+      margin-left: 10px;
     }
-
-    margin-bottom: 20px;
 
     .description-item-content {
       &.no-card {
-        padding-left: 20px;
+        padding-left: 0;
       }
 
       &.with-card:hover {
-        color: v-bind('PRIMARY_COLOR');
+        color: var(--da-primary);
       }
     }
+  }
+
+  .footer-panel {
+    margin-top: 8px;
   }
 }
 </style>

@@ -16,65 +16,82 @@
 -->
 
 <template>
-  <a-card>
-    <a-flex style="width: 100%">
-      <a-col :span="isDrawerOpened ? 24 - sliderSpan : 24" class="left">
-        <a-flex vertical align="end">
-          <!--          <a-button type="text" style="color: #0a90d5" @click="isDrawerOpened = !isDrawerOpened">-->
-          <!--            {{ $t('flowControlDomain.versionRecords') }}-->
-          <!--            <DoubleLeftOutlined v-if="!isDrawerOpened" />-->
-          <!--            <DoubleRightOutlined v-else />-->
-          <!--          </a-button>-->
+  <div class="da-panel yaml-view-panel">
+    <div class="da-editor-pane-header">
+      <a-space :size="8">
+        <span class="da-editor-lang-badge">YAML</span>
+        <span v-if="latestRecordedVersionNo !== undefined" class="da-meta-tag da-mono">
+          {{
+            $t('ruleVersionDomain.latestRecordedVersionBadge', {
+              versionNo: latestRecordedVersionNo
+            })
+          }}
+        </span>
+      </a-space>
+      <a-space :size="8">
+        <a-button size="small" @click="copyYaml">
+          <template #icon><CopyOutlined /></template>
+          {{ $t('copy') }}
+        </a-button>
+        <a-button size="small" @click="isHistoryOpen = true">
+          {{ $t('flowControlDomain.versionRecords') }}
+        </a-button>
+      </a-space>
+    </div>
 
-          <div class="editorBox">
-            <MonacoEditor
-              v-model:modelValue="YAMLValue"
-              theme="vs-dark"
-              :height="500"
-              language="yaml"
-              :readonly="isReadonly"
-            />
-          </div>
-        </a-flex>
-      </a-col>
-      <a-col :span="isDrawerOpened ? sliderSpan : 0" class="right">
-        <a-card v-if="isDrawerOpened" class="sliderBox">
-          <a-card v-for="i in 2" :key="i">
-            <p>修改时间: 2024/3/20 15:20:31</p>
-            <p>版本号: xo842xqpx834</p>
-            <a-flex justify="flex-end">
-              <a-button type="text" style="color: #0a90d5">查看</a-button>
-              <a-button type="text" style="color: #0a90d5">回滚</a-button>
-            </a-flex>
-          </a-card>
-        </a-card>
-      </a-col>
-    </a-flex>
-  </a-card>
+    <MonacoEditor
+      v-model:modelValue="YAMLValue"
+      theme="vs-dark"
+      :height="520"
+      language="yaml"
+      :readonly="isReadonly"
+    />
+
+    <RuleHistoryPanel
+      v-model:open="isHistoryOpen"
+      :title="ruleName"
+      kind="condition-rule"
+      :rule-name="ruleName"
+      @latest-recorded-version-no-change="latestRecordedVersionNo = $event"
+      @rollback-success="getRoutingRuleDetail"
+    />
+  </div>
 </template>
 
 <script setup lang="ts">
-import MonacoEditor from '@/components/editor/MonacoEditor.vue'
-import { onMounted, ref } from 'vue'
-import { getConditionRuleDetailAPI } from '@/api/service/traffic'
+import { computed, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
+import { useI18n } from 'vue-i18n'
+import { message } from 'ant-design-vue'
+import { CopyOutlined } from '@ant-design/icons-vue'
 import yaml from 'js-yaml'
+import MonacoEditor from '@/components/editor/MonacoEditor.vue'
+import { getConditionRuleDetailAPI } from '@/api/service/traffic'
 import { HTTP_STATUS } from '@/base/http/constants'
+import { copyText } from '@/utils/clipboard'
+import RuleHistoryPanel from '../../_shared/RuleHistoryPanel.vue'
 
 const route = useRoute()
+const { t } = useI18n()
+const ruleName = computed(() => String(route.params?.ruleName || ''))
 const isReadonly = ref(true)
-
-const isDrawerOpened = ref(false)
-
-const sliderSpan = ref(8)
-
+const isHistoryOpen = ref(false)
+const latestRecordedVersionNo = ref<number | undefined>(undefined)
 const YAMLValue = ref('')
 
-// Get condition routing details
 async function getRoutingRuleDetail() {
-  let res = await getConditionRuleDetailAPI(<string>route.params?.ruleName)
+  let res = await getConditionRuleDetailAPI(ruleName.value)
   if (res?.code === HTTP_STATUS.SUCCESS && res.data) {
     YAMLValue.value = yaml.dump(res?.data)
+  }
+}
+
+async function copyYaml() {
+  try {
+    await copyText(YAMLValue.value)
+    message.success(t('copySuccessfully'))
+  } catch {
+    message.error(t('overviewDomain.copyFailed'))
   }
 }
 
@@ -82,25 +99,3 @@ onMounted(() => {
   getRoutingRuleDetail()
 })
 </script>
-
-<style scoped lang="less">
-.editorBox {
-  border-radius: 0.3rem;
-  overflow: hidden;
-  width: 100%;
-}
-
-.sliderBox {
-  margin-left: 5px;
-  max-height: 530px;
-  overflow: auto;
-}
-
-&:deep(.left.ant-col) {
-  transition: all 0.5s ease;
-}
-
-&:deep(.right.ant-col) {
-  transition: all 0.5s ease;
-}
-</style>

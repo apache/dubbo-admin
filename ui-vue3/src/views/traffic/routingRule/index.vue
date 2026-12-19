@@ -24,45 +24,49 @@
       </template>
       <template #bodyCell="{ text, column, record }">
         <template v-if="column.dataIndex === 'ruleName'">
-          <span class="rule-link" @click="router.push(`formview/${record[column.key]}`)">
-            <b>
-              <Icon style="margin-bottom: -2px" icon="material-symbols:attach-file-rounded"></Icon>
-              {{ text }}
-            </b>
+          <span
+            class="da-entity-link da-mono"
+            @click="router.push(`formview/${record[column.key]}`)"
+          >
+            {{ text }}
           </span>
         </template>
-        <template v-if="column.dataIndex === 'ruleGranularity'">
-          {{
-            record.scope === 'service'
-              ? t('routingRuleDomain.service')
-              : t('routingRuleDomain.application')
-          }}
+        <template v-else-if="column.dataIndex === 'ruleGranularity'">
+          <span class="da-meta-tag">
+            {{
+              record.scope === 'service'
+                ? t('routingRuleDomain.service')
+                : t('routingRuleDomain.application')
+            }}
+          </span>
         </template>
-        <template v-if="column.dataIndex === 'enabled'">
-          {{ text ? t('flowControlDomain.enabled') : t('flowControlDomain.disabled') }}
+        <template v-else-if="column.dataIndex === 'enabled'">
+          <span class="da-status-badge" :class="text ? 'is-active' : 'is-inactive'">
+            {{ text ? t('flowControlDomain.enabled') : t('flowControlDomain.disabled') }}
+          </span>
         </template>
-        <!-- 时间 -->
-        <template v-if="column.dataIndex === 'createTime'">
-          {{ formattedDate(record.createTime) }}
+        <template v-else-if="column.dataIndex === 'createTime'">
+          <span class="da-tabular">{{ formattedDate(record.createTime) }}</span>
         </template>
-        <template v-if="column.dataIndex === 'operation'">
-          <a-button type="link" @click="router.push(`formview/${record.ruleName}`)">
-            {{ t('view') }}
-          </a-button>
-          <a-button
-            type="link"
-            @click="router.push(`/traffic/updateRoutingRule/updateByFormView/${record.ruleName}`)"
-          >
-            {{ t('edit') }}
-          </a-button>
-          <a-popconfirm
-            :title="t('routingRuleDomain.warnDeleteRouteRule')"
-            ok-text="Yes"
-            cancel-text="No"
-            @confirm="confirm(record.ruleName)"
-          >
-            <a-button type="link"> {{ t('delete') }}</a-button>
-          </a-popconfirm>
+        <template v-else-if="column.dataIndex === 'operation'">
+          <a-space :size="4">
+            <a-button type="link" size="small" @click="router.push(`formview/${record.ruleName}`)">
+              {{ t('view') }}
+            </a-button>
+            <a-button
+              type="link"
+              size="small"
+              @click="router.push(`/traffic/updateRoutingRule/updateByFormView/${record.ruleName}`)"
+            >
+              {{ t('edit') }}
+            </a-button>
+            <a-popconfirm
+              :title="t('routingRuleDomain.warnDeleteRouteRule')"
+              @confirm="confirm(record.ruleName)"
+            >
+              <a-button type="link" size="small" danger>{{ t('delete') }}</a-button>
+            </a-popconfirm>
+          </a-space>
         </template>
       </template>
     </search-table>
@@ -78,7 +82,6 @@ import SearchTable from '@/components/SearchTable.vue'
 import { SearchDomain, sortString } from '@/utils/SearchUtil'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
 import router from '@/router'
-import { Icon } from '@iconify/vue'
 import { PRIMARY_COLOR } from '@/base/constants'
 import { formattedDate } from '@/utils/DateUtil'
 import { HTTP_STATUS } from '@/base/http/constants'
