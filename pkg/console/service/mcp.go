@@ -127,10 +127,7 @@ func ValidateMCPServer(ctx consolectx.Context, mesh, serverID string) (*model.MC
 		return invalidMCPValidationResult("InvalidArgument", "server draft is required", ""), nil
 	}
 	prepared := proto.Clone(server.Spec.Draft).(*meshproto.MCPServerSnapshot)
-	if toolID, err := prepareMCPDraft(ctx, mesh, prepared); err != nil {
-		return mcpValidationResult(err, toolID)
-	}
-	result, _, err := validateMCPProtocolEvidence(ctx, mesh, prepared.Tools)
+	result, _, err := validateMCPDraft(ctx, mesh, prepared)
 	return result, err
 }
 
@@ -222,11 +219,8 @@ func PublishMCPServer(ctx consolectx.Context, mesh, serverID string, req *model.
 	var validation *model.MCPValidationResult
 	var evidence availability.Snapshot
 	server, err := repo.Publish(mesh, serverID, req.ExpectedResourceVersion, func(snapshot *meshproto.MCPServerSnapshot) error {
-		if _, err := prepareMCPDraft(ctx, mesh, snapshot); err != nil {
-			return err
-		}
 		var err error
-		validation, evidence, err = validateMCPProtocolEvidence(ctx, mesh, snapshot.Tools)
+		validation, evidence, err = validateMCPDraft(ctx, mesh, snapshot)
 		if err != nil {
 			return err
 		}
@@ -246,11 +240,32 @@ func PublishMCPServer(ctx consolectx.Context, mesh, serverID string, req *model.
 	return &model.MCPPublishResult{MCPServerResource: server, Warnings: validation.Warnings}, nil
 }
 
-func validateMCPProtocolEvidence(ctx consolectx.Context, mesh string, tools []*meshproto.MCPToolBinding) (*model.MCPValidationResult, availability.Snapshot, error) {
+func validateMCPDraft(ctx consolectx.Context, mesh string, draft *meshproto.MCPServerSnapshot) (*model.MCPValidationResult, availability.Snapshot, error) {
+	if strings.TrimSpace(draft.Description) == "" {
+		return invalidMCPValidationResult("InvalidArgument", "server draft description is required", ""), availability.Snapshot{}, nil
+	}
+	return validateMCPTools(ctx, mesh, draft.Tools)
+}
+
+func validateMCPTools(ctx consolectx.Context, mesh string, tools []*meshproto.MCPToolBinding) (*model.MCPValidationResult, availability.Snapshot, error) {
 	source, _ := ctx.(availability.SyncStateSource)
-	evidence, err := availability.ReadSnapshot(ctx.ResourceManager(), source, mesh)
+	evidence, err := availability.ReadSnapshot(ctx.ResourceManager(), source, mesh, tools...)
 	if err != nil {
 		return nil, evidence, err
+	}
+	if evidence.Unstable {
+		return nil, evidence, bizerror.New(bizerror.DiscoveryError, "discovery changed during validation, retry the request")
+	}
+	if toolID, err := bindMCPTools(mesh, tools, evidence.Providers); err != nil {
+		result, err := mcpValidationResult(err, toolID)
+		return result, evidence, err
+	}
+	if err := business.ValidateToolIdentity(&meshproto.MCPServerSnapshot{Tools: tools}); err != nil {
+		var toolID string
+		if len(tools) == 1 {
+			toolID = tools[0].ToolId
+		}
+		return invalidMCPValidationResult("InvalidArgument", err.Error(), toolID), evidence, nil
 	}
 	validationErrors := make([]model.MCPValidationIssue, 0)
 	warnings := make([]model.MCPValidationIssue, 0)
@@ -310,6 +325,10 @@ func resolveMCPTools(ctx consolectx.Context, mesh string, tools ...*meshproto.MC
 	if err != nil {
 		return "", err
 	}
+	return bindMCPTools(mesh, tools, metadata)
+}
+
+func bindMCPTools(mesh string, tools []*meshproto.MCPToolBinding, metadata []*meshresource.ServiceProviderMetadataResource) (string, error) {
 	for _, tool := range tools {
 		if tool == nil || tool.Operation == nil {
 			return tool.GetToolId(), bizerror.New(bizerror.InvalidArgument, "tool operation is required")
@@ -364,13 +383,7 @@ func ValidateMCPTool(ctx consolectx.Context, mesh, serverID, toolID string) (*mo
 	if err != nil {
 		return nil, err
 	}
-	if _, err := resolveMCPTools(ctx, mesh, tool); err != nil {
-		return mcpValidationResult(err, toolID)
-	}
-	if err := business.ValidateToolIdentity(&meshproto.MCPServerSnapshot{Tools: []*meshproto.MCPToolBinding{tool}}); err != nil {
-		return mcpValidationResult(bizerror.New(bizerror.InvalidArgument, err.Error()), toolID)
-	}
-	result, _, err := validateMCPProtocolEvidence(ctx, mesh, []*meshproto.MCPToolBinding{tool})
+	result, _, err := validateMCPTools(ctx, mesh, []*meshproto.MCPToolBinding{tool})
 	return result, err
 }
 

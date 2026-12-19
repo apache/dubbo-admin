@@ -20,35 +20,47 @@ package availability
 import (
 	"strings"
 
+	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
 	"github.com/apache/dubbo-admin/pkg/core/manager"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	"github.com/apache/dubbo-admin/pkg/core/store/index"
+	"github.com/apache/dubbo-admin/pkg/mcp/repository"
 )
 
 type SyncStateSource interface {
 	DiscoverySyncState(string) SyncState
 }
 
-// ReadSnapshot reads unified Resources between two synchronization checks. A
-// concurrent discovery update cannot turn a mixed snapshot into confirmed evidence.
-func ReadSnapshot(resources manager.ResourceManager, source SyncStateSource, mesh string) (Snapshot, error) {
-	snapshot := Snapshot{}
-	if source != nil {
-		snapshot.Sync = source.DiscoverySyncState(mesh)
-	}
+// ReadSnapshot brackets the tool definitions and protocol evidence with the
+// same discovery checks. Retry one overlapping update, never an RPC.
+func ReadSnapshot(resources manager.ResourceManager, source SyncStateSource, mesh string, tools ...*meshproto.MCPToolBinding) (Snapshot, error) {
 	conditions := []index.IndexCondition{{IndexName: index.ByMeshIndex, Value: mesh, Operator: index.Equals}}
+	var snapshot Snapshot
 	var err error
-	snapshot.Instances, err = manager.ListByIndexes[*meshresource.RPCInstanceResource](resources, meshresource.RPCInstanceKind, conditions)
-	if err != nil {
-		return Snapshot{}, err
+	for range 2 {
+		if source != nil {
+			snapshot.Sync = source.DiscoverySyncState(mesh)
+		}
+		snapshot.Providers, err = repository.ListToolProviders(resources, mesh, tools)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		snapshot.Instances, err = manager.ListByIndexes[*meshresource.RPCInstanceResource](resources, meshresource.RPCInstanceKind, conditions)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		snapshot.Metadata, err = manager.ListByIndexes[*meshresource.RPCInstanceMetadataResource](resources, meshresource.RPCInstanceMetadataKind, conditions)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		if source == nil || source.DiscoverySyncState(mesh) == snapshot.Sync {
+			return snapshot, nil
+		}
 	}
-	snapshot.Metadata, err = manager.ListByIndexes[*meshresource.RPCInstanceMetadataResource](resources, meshresource.RPCInstanceMetadataKind, conditions)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	if source != nil && source.DiscoverySyncState(mesh) != snapshot.Sync {
-		snapshot.Sync = SyncState{}
-	}
+	// A mixed read cannot establish a new contract or an availability transition.
+	snapshot.Sync = SyncState{}
+	snapshot.Providers = nil
+	snapshot.Unstable = true
 	return snapshot, nil
 }
 

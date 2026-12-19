@@ -70,6 +70,7 @@ type Snapshot struct {
 	Metadata   []*meshresource.RPCInstanceMetadataResource
 	Sync       SyncState
 	Now        time.Time
+	Unstable   bool
 }
 
 // IndexSource shares one continuous view of discovery across HTTP handlers.
@@ -146,9 +147,10 @@ func (i *LiveServiceIndex) refresh(mesh string, snapshot Snapshot) map[string]Re
 		for _, protocol := range []string{"dubbo", "tri"} {
 			key := resultKey(identity, protocol)
 			previous := i.items[key]
-			// A delayed handler must not restart the clock established by
-			// a newer discovery snapshot. An empty sync state is unknown.
-			if snapshot.Sync != (SyncState{}) && snapshot.Sync.Generation < previous.generation {
+			// Preserve confirmed downtime on a mixed or outdated read.
+			// A stable observation of a discovery outage still resets it.
+			if (snapshot.Unstable && previous.State != "") ||
+				(snapshot.Sync != (SyncState{}) && snapshot.Sync.Generation < previous.generation) {
 				next[key] = previous
 				continue
 			}
@@ -183,6 +185,8 @@ func (i *LiveServiceIndex) ToolStates(mesh string, tools []*meshproto.MCPToolBin
 			})
 		}
 	}
+	// Only update published identities, even for a mesh-wide provider lookup.
+	snapshot.Providers = nil
 	results := i.refresh(mesh, snapshot)
 	states := make(map[string]Result, len(tools))
 	for _, tool := range tools {

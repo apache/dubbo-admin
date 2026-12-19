@@ -685,6 +685,16 @@ func TestInactiveToolsShareGraceAndRejectCachedCalls(t *testing.T) {
 		require.Contains(t, missing.Body.String(), "unknown tool")
 		require.Equal(t, float64(-32602), decodeJSON(t, missing)["error"].(map[string]any)["code"])
 	}
+	// Overlapping discovery events in the mesh must not give this
+	// continuously inactive tool another grace period on either handler.
+	providers := ctx.stores[meshresource.ServiceProviderMetadataKind]
+	ctx.stores[meshresource.ServiceProviderMetadataKind] = changingMetadataStore{
+		ResourceStore: providers, afterRead: func() { ctx.syncState.Generation += 2 },
+	}
+	require.Empty(t, listedToolNames(t, a, key))
+	ctx.stores[meshresource.ServiceProviderMetadataKind] = providers
+	require.Empty(t, listedToolNames(t, b, key))
+	require.Contains(t, postMCP(t, b, key, callEcho).Body.String(), "not-executed")
 	require.Zero(t, invoker.count())
 	require.NoError(t, instances.Add(instance))
 	require.Equal(t, []string{"echo"}, listedToolNames(t, b, key))
@@ -820,6 +830,20 @@ func TestOlderDiscoveryReadCannotClearNewerConflict(t *testing.T) {
 	require.Error(t, err)
 	require.NotErrorIs(t, err, business.ErrNoProviderDefinition)
 	state.Generation = 6
-	_, err = second.compileTool(server, tool, []*meshresource.ServiceProviderMetadataResource{original}, state)
+	metadata := []*meshresource.ServiceProviderMetadataResource{original}
+	current, err := second.compileTool(server, tool, metadata, state)
 	require.NoError(t, err)
+
+	// An older handler may reuse an identical healthy binding, but not
+	// after a newer handler observes the loss of its last definition.
+	state.Generation = 4
+	older, err := first.compileTool(server, tool, metadata, state)
+	require.NoError(t, err)
+	require.Same(t, current, older)
+	state.Generation = 8
+	_, err = second.compileTool(server, tool, nil, state)
+	require.ErrorIs(t, err, business.ErrNoProviderDefinition)
+	state.Generation = 6
+	_, err = first.compileTool(server, tool, metadata, state)
+	require.ErrorIs(t, err, business.ErrNoProviderDefinition)
 }

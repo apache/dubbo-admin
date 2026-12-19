@@ -326,14 +326,18 @@ func TestMCPCredentialViewDoesNotExposeSecretHash(t *testing.T) {
 
 type countingMetadataStore struct {
 	store.ResourceStore
-	reads int
-	rows  int
+	reads     int
+	rows      int
+	afterRead func()
 }
 
 func (s *countingMetadataStore) ListByIndexes(conditions []index.IndexCondition) ([]coremodel.Resource, error) {
 	s.reads++
 	items, err := s.ResourceStore.ListByIndexes(conditions)
 	s.rows += len(items)
+	if s.afterRead != nil {
+		s.afterRead()
+	}
 	return items, err
 }
 
@@ -421,6 +425,41 @@ func TestMCPDraftDistinguishesOmittedAndEmptyBindings(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "arg0", saved.Spec.Draft.Tools[0].Parameters[0].Alias)
 	require.Nil(t, tool.Parameters, "the submitted draft must not be modified")
+}
+
+func TestMCPPublishRequiresConsistentDiscovery(t *testing.T) {
+	ctx, server := newMCPServiceTestContext(t, false)
+	ctx.syncState = &discovery.SyncState{InitialSyncComplete: true, Healthy: true}
+	providers := ctx.stores[meshresource.ServiceProviderMetadataKind]
+	reader := &countingMetadataStore{ResourceStore: providers}
+	ctx.stores[meshresource.ServiceProviderMetadataKind] = reader
+	req := &model.MCPPublishReq{ExpectedResourceVersion: server.ResourceVersion}
+
+	// The old provider only supports tri. Once it disappears, the method
+	// definition disappears too. Neither view permits a dubbo publication.
+	reader.afterRead = func() {
+		reader.afterRead = nil
+		require.NoError(t, providers.Delete(providers.List()[0]))
+		instances := ctx.stores[meshresource.RPCInstanceKind]
+		require.NoError(t, instances.Delete(instances.List()[0]))
+		ctx.syncState.Generation += 2
+	}
+	_, err := PublishMCPServer(ctx, server.Mesh, server.Name, req)
+	require.ErrorContains(t, err, "no provider definition")
+	require.Equal(t, 2, reader.reads)
+
+	// Continuous changes must not cause unbounded reads or replace the release.
+	reader.reads = 0
+	reader.afterRead = func() { ctx.syncState.Generation += 2 }
+	_, err = PublishMCPServer(ctx, server.Mesh, server.Name, req)
+	var failure bizerror.Error
+	require.ErrorAs(t, err, &failure)
+	require.Equal(t, bizerror.DiscoveryError, failure.Code())
+	require.Equal(t, 2, reader.reads)
+	stored, err := GetMCPServerInMesh(ctx, server.Mesh, server.Name)
+	require.NoError(t, err)
+	require.Equal(t, server.ResourceVersion, stored.ResourceVersion)
+	require.Equal(t, int64(7), stored.Spec.Published.Revision)
 }
 
 func TestMCPPublishReportsFreshWarnings(t *testing.T) {

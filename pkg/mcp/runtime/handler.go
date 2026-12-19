@@ -106,6 +106,7 @@ type ToolCache struct {
 type toolEntry struct {
 	mu         sync.Mutex
 	generation uint64
+	digest     string
 	compiled   *compiledTool
 }
 
@@ -136,12 +137,11 @@ type cacheKey struct {
 }
 
 type compiledTool struct {
-	conflict       error
-	revision       int64
-	metadataDigest string
-	published      *meshproto.MCPToolBinding
-	contract       *business.ResolvedContract
-	callable       bool
+	conflict  error
+	revision  int64
+	published *meshproto.MCPToolBinding
+	contract  *business.ResolvedContract
+	callable  bool
 }
 
 func NewHandler(ctx Context, cfg *app.MCPConfig, options Options) *Handler {
@@ -312,20 +312,9 @@ func (h *Handler) buildServer(resource *v1alpha1.MCPServerResource) (*mcp.Server
 		return nil, errors.New("published MCP snapshot is missing")
 	}
 	source, _ := h.ctx.(availability.SyncStateSource)
-	resources := h.ctx.ResourceManager()
-	snapshot, err := availability.ReadSnapshot(resources, source, mesh)
+	snapshot, err := availability.ReadSnapshot(h.ctx.ResourceManager(), source, mesh, published.Snapshot.Tools...)
 	if err != nil {
 		return nil, err
-	}
-	metadata, err := repository.ListToolProviders(resources, mesh, published.Snapshot.Tools)
-	if err != nil {
-		return nil, err
-	}
-	// Only a stable view of the instance and definition resources can
-	// establish contract recovery. Ignore definitions read across an update.
-	if source != nil && source.DiscoverySyncState(mesh) != snapshot.Sync {
-		snapshot.Sync = availability.SyncState{}
-		metadata = nil
 	}
 	snapshot.Now = h.now()
 	states := h.availability.ToolStates(mesh, published.Snapshot.Tools, snapshot)
@@ -346,11 +335,11 @@ func (h *Handler) buildServer(resource *v1alpha1.MCPServerResource) (*mcp.Server
 			continue
 		}
 		identity := state.Identity
-		compiled, err := h.compileTool(resource, publishedTool, metadata, snapshot.Sync)
+		compiled, err := h.compileTool(resource, publishedTool, snapshot.Providers, snapshot.Sync)
 		if err != nil {
 			// Missing evidence can be temporary. A concrete contract conflict
 			// cannot be cleared just because the registry becomes unhealthy.
-			if !errors.Is(err, business.ErrNoProviderDefinition) || state.State == availability.Active {
+			if !errors.Is(err, business.ErrNoProviderDefinition) || (state.State == availability.Active && !snapshot.Unstable) {
 				hidden[publishedTool.ToolName] = operation.Protocol
 				logger.Sugar().Warnw("MCP tool disabled after contract validation",
 					"mesh", mesh, "server_id", serverID, "tool_id", publishedTool.ToolId, "error", err)
@@ -485,24 +474,26 @@ func (h *Handler) compileTool(server *v1alpha1.MCPServerResource, published *mes
 	cached := entry.compiled
 	sameBinding := cached != nil && cached.revision == revision && proto.Equal(cached.published, published)
 	if sameBinding {
-		if syncState.Generation < entry.generation {
-			if cached.conflict != nil {
-				return nil, cached.conflict
-			}
-			return nil, business.ErrNoProviderDefinition
-		}
-		entry.generation = syncState.Generation
-		if cached.conflict != nil && (!syncState.Healthy || !syncState.InitialSyncComplete) {
+		older := syncState.Generation < entry.generation
+		entry.generation = max(entry.generation, syncState.Generation)
+		if cached.conflict != nil && (older || !syncState.Healthy || !syncState.InitialSyncComplete) {
 			return nil, cached.conflict
 		}
-		if cached.metadataDigest == digest {
+		// Unrelated events can advance discovery without changing this tool.
+		if entry.digest == digest {
 			return cached, cached.conflict
+		}
+		if older {
+			return nil, business.ErrNoProviderDefinition
 		}
 	}
 	contract, err := business.ResolvePublishedOperation(mesh, published, metadata)
 	if errors.Is(err, business.ErrNoProviderDefinition) {
-		if sameBinding && cached.conflict != nil {
-			return nil, cached.conflict
+		if sameBinding {
+			if cached.conflict != nil {
+				return nil, cached.conflict
+			}
+			entry.digest = "" // A delayed read must not restore a removed definition.
 		}
 		return nil, err
 	}
@@ -510,7 +501,7 @@ func (h *Handler) compileTool(server *v1alpha1.MCPServerResource, published *mes
 		err = errors.New("published input contract drifted")
 	}
 	compiled := &compiledTool{
-		revision: revision, metadataDigest: digest,
+		revision:  revision,
 		published: proto.Clone(published).(*meshproto.MCPToolBinding), conflict: err,
 	}
 	if err == nil {
@@ -524,6 +515,7 @@ func (h *Handler) compileTool(server *v1alpha1.MCPServerResource, published *mes
 	}
 	if cached == nil || revision >= cached.revision {
 		entry.compiled = compiled
+		entry.digest = digest
 		entry.generation = syncState.Generation
 	}
 	return compiled, err
