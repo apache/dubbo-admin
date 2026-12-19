@@ -38,7 +38,9 @@ import (
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
 	"github.com/apache/dubbo-admin/pkg/core/store"
+	"github.com/apache/dubbo-admin/pkg/core/store/index"
 	"github.com/apache/dubbo-admin/pkg/core/versioning"
+	"github.com/apache/dubbo-admin/pkg/mcp/availability"
 	"github.com/apache/dubbo-admin/pkg/store/memory"
 )
 
@@ -59,11 +61,15 @@ func (r mcpServiceTestRouter) ResourceKindRoute(kind coremodel.ResourceKind) (st
 }
 
 type mcpServiceTestContext struct {
+	stores          map[coremodel.ResourceKind]store.ResourceStore
 	resourceManager manager.ResourceManager
 	syncState       *discovery.SyncState
+	live            *availability.LiveServiceIndex
 }
 
 var _ consolectx.Context = (*mcpServiceTestContext)(nil)
+
+func (c *mcpServiceTestContext) MCPAvailability() *availability.LiveServiceIndex { return c.live }
 
 func (c *mcpServiceTestContext) ResourceManager() manager.ResourceManager {
 	return c.resourceManager
@@ -117,7 +123,11 @@ func newMCPServiceTestContext(t *testing.T, unavailable bool) (*mcpServiceTestCo
 	provider.Spec = &meshproto.ServiceProviderMetadata{
 		ServiceName:     "com.example.OrderService",
 		ProviderAppName: "orders-app",
-		Methods:         []*meshproto.Method{{Name: "run", ReturnType: "void"}},
+		Methods: []*meshproto.Method{
+			{Name: "run", ReturnType: "void"},
+			{Name: "getOrder", ParameterTypes: []string{"java.lang.String"}, ReturnType: "void"},
+			{Name: "getMember", ParameterTypes: []string{"java.lang.String"}, ReturnType: "void"},
+		},
 	}
 	require.NoError(t, stores[meshresource.ServiceProviderMetadataKind].Add(provider))
 
@@ -160,7 +170,7 @@ func newMCPServiceTestContext(t *testing.T, unavailable bool) (*mcpServiceTestCo
 		},
 	}
 	require.NoError(t, stores[meshresource.MCPServerKind].Add(server))
-	return &mcpServiceTestContext{resourceManager: resources}, server
+	return &mcpServiceTestContext{resourceManager: resources, stores: stores}, server
 }
 
 func TestCreateMCPServerValidatesNameBeforeStorage(t *testing.T) {
@@ -238,13 +248,16 @@ func TestMCPProtocolValidation(t *testing.T) {
 
 	t.Run("unavailable provider is a warning and remains publishable", func(t *testing.T) {
 		ctx, server := newMCPServiceTestContext(t, true)
-
+		ctx.live = availability.NewLiveServiceIndex(0)
+		id := availability.Identity{Mesh: server.Mesh, ServiceName: "com.example.OrderService"}
 		validation, err := ValidateMCPServer(ctx, "mesh-1", "server-1")
 		require.NoError(t, err)
 		require.True(t, validation.Valid)
 		require.Empty(t, validation.Errors)
 		require.Len(t, validation.Warnings, 1)
 		require.Equal(t, "NoAvailableProvider", validation.Warnings[0].Code)
+		_, found := ctx.live.Get(id, "dubbo")
+		require.False(t, found, "validation must not change the live index")
 
 		published, err := PublishMCPServer(ctx, "mesh-1", "server-1", &model.MCPPublishReq{
 			ExpectedResourceVersion: server.ResourceVersion,
@@ -252,6 +265,26 @@ func TestMCPProtocolValidation(t *testing.T) {
 		require.NoError(t, err)
 		require.NotEqual(t, server.ResourceVersion, published.ResourceVersion)
 		require.Equal(t, int64(8), published.Spec.Published.Revision)
+		require.Equal(t, validation.Warnings, published.Warnings)
+		state, found := ctx.live.Get(id, "dubbo")
+		require.True(t, found)
+		require.False(t, state.InactiveSince.IsZero())
+	})
+
+	t.Run("missing revision metadata leaves protocol evidence incomplete", func(t *testing.T) {
+		ctx, server := newMCPServiceTestContext(t, false)
+		metadata := ctx.stores[meshresource.RPCInstanceMetadataKind]
+		require.NoError(t, metadata.Delete(metadata.List()[0]))
+		validation, err := ValidateMCPServer(ctx, server.Mesh, server.Name)
+		require.NoError(t, err)
+		require.True(t, validation.Valid)
+		require.Len(t, validation.Warnings, 1)
+		require.Equal(t, "ProtocolEvidenceIncomplete", validation.Warnings[0].Code)
+		published, err := PublishMCPServer(ctx, server.Mesh, server.Name, &model.MCPPublishReq{
+			ExpectedResourceVersion: server.ResourceVersion,
+		})
+		require.NoError(t, err)
+		require.Equal(t, validation.Warnings, published.Warnings)
 	})
 
 	t.Run("initial synchronization and discovery outage are warnings", func(t *testing.T) {
@@ -266,10 +299,11 @@ func TestMCPProtocolValidation(t *testing.T) {
 			require.True(t, validation.Valid)
 			require.Equal(t, "DiscoveryIncomplete", validation.Warnings[0].Code)
 
-			_, err = PublishMCPServer(ctx, "mesh-1", "server-1", &model.MCPPublishReq{
+			published, err := PublishMCPServer(ctx, "mesh-1", "server-1", &model.MCPPublishReq{
 				ExpectedResourceVersion: server.ResourceVersion,
 			})
 			require.NoError(t, err)
+			require.Equal(t, validation.Warnings, published.Warnings)
 		}
 	})
 }
@@ -287,4 +321,146 @@ func TestMCPCredentialViewDoesNotExposeSecretHash(t *testing.T) {
 	require.NotContains(t, string(data), "sha256:sensitive")
 	require.NotContains(t, string(data), "secretHash")
 	require.Contains(t, string(data), `"resourceVersion":"3"`)
+}
+
+type countingMetadataStore struct {
+	store.ResourceStore
+	reads int
+}
+
+func (s *countingMetadataStore) ListByIndexes(conditions []index.IndexCondition) ([]coremodel.Resource, error) {
+	s.reads++
+	return s.ResourceStore.ListByIndexes(conditions)
+}
+
+func orderTool(method, alias string) *meshproto.MCPToolBinding {
+	tool := &meshproto.MCPToolBinding{
+		ToolName: "query_order", Description: "Look up an order",
+		Operation: &meshproto.MCPOperation{ServiceName: "com.example.OrderService", MethodName: method, Protocol: "tri", ParameterTypes: []string{"java.lang.String"}},
+	}
+	if alias != "" {
+		tool.Parameters = []*meshproto.MCPParameterBinding{{Position: 0, Alias: alias, Description: "Lookup ID"}}
+	}
+	return tool
+}
+
+func TestMCPToolBindingsSurviveFirstPublishAndRebind(t *testing.T) {
+	ctx, server := newMCPServiceTestContext(t, true)
+	updated, tool, err := CreateMCPTool(ctx, server.Mesh, server.Name, &model.MCPToolReq{
+		ExpectedResourceVersion: server.ResourceVersion, Tool: orderTool("getOrder", "orderId"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, "orderId", tool.Parameters[0].Alias)
+	require.Equal(t, "Lookup ID", tool.Parameters[0].Description)
+
+	counts := &countingMetadataStore{ResourceStore: ctx.stores[meshresource.ServiceProviderMetadataKind]}
+	ctx.stores[meshresource.ServiceProviderMetadataKind] = counts
+	validation, err := ValidateMCPServer(ctx, server.Mesh, server.Name)
+	require.NoError(t, err)
+	require.True(t, validation.Valid)
+	require.Equal(t, 1, counts.reads)
+	published, err := PublishMCPServer(ctx, server.Mesh, server.Name, &model.MCPPublishReq{ExpectedResourceVersion: updated.ResourceVersion})
+	require.NoError(t, err)
+	require.Equal(t, 2, counts.reads)
+	props := published.Spec.Published.Snapshot.Tools[1].InputSchema.AsMap()["properties"].(map[string]any)
+	require.Contains(t, props, "orderId")
+	require.Equal(t, "Lookup ID", props["orderId"].(map[string]any)["description"])
+	require.NotContains(t, props, "arg0")
+
+	updated, rebound, err := UpdateMCPTool(ctx, server.Mesh, server.Name, tool.ToolId, &model.MCPToolReq{
+		ExpectedResourceVersion: published.ResourceVersion, Tool: orderTool("getMember", "userId"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, tool.ToolId, rebound.ToolId)
+	require.Equal(t, "userId", rebound.Parameters[0].Alias)
+	require.Equal(t, "orderId", updated.Spec.Published.Snapshot.Tools[1].Parameters[0].Alias)
+	_, defaulted, err := UpdateMCPTool(ctx, server.Mesh, server.Name, tool.ToolId, &model.MCPToolReq{
+		ExpectedResourceVersion: updated.ResourceVersion, Tool: orderTool("getOrder", ""),
+	})
+	require.NoError(t, err)
+	require.Equal(t, "arg0", defaulted.Parameters[0].Alias)
+}
+
+func TestMCPInvalidBindingsLeaveDraftIntact(t *testing.T) {
+	ctx, server := newMCPServiceTestContext(t, true)
+	for _, bindings := range [][]*meshproto.MCPParameterBinding{
+		{}, {{Position: 1, Alias: "wrongPosition"}}, {{Alias: " "}}, {{Alias: "a"}, {Alias: "b"}},
+	} {
+		tool := orderTool("getOrder", "")
+		tool.Parameters = bindings
+		_, _, err := CreateMCPTool(ctx, server.Mesh, server.Name, &model.MCPToolReq{ExpectedResourceVersion: server.ResourceVersion, Tool: tool})
+		require.Error(t, err)
+	}
+	stored, err := GetMCPServerInMesh(ctx, server.Mesh, server.Name)
+	require.NoError(t, err)
+	require.Equal(t, server.ResourceVersion, stored.ResourceVersion)
+	require.Len(t, stored.Spec.Draft.Tools, 1)
+}
+
+func TestMCPDraftDistinguishesOmittedAndEmptyBindings(t *testing.T) {
+	ctx, server := newMCPServiceTestContext(t, false)
+	tool := orderTool("getOrder", "")
+	tool.ToolId = server.Spec.Draft.Tools[0].ToolId
+	tool.Parameters = []*meshproto.MCPParameterBinding{}
+	draft := &meshproto.MCPServerSnapshot{Description: "Orders", Tools: []*meshproto.MCPToolBinding{tool}}
+	_, err := CreateMCPServer(ctx, &model.MCPServerCreateReq{Mesh: server.Mesh, Name: "orders", Draft: draft})
+	require.ErrorContains(t, err, "parameter binding count")
+	req := &model.MCPDraftReq{ExpectedResourceVersion: server.ResourceVersion, Draft: draft}
+	_, err = ReplaceMCPDraft(ctx, server.Mesh, server.Name, req)
+	require.ErrorContains(t, err, "parameter binding count")
+	tool.Parameters = nil
+	saved, err := ReplaceMCPDraft(ctx, server.Mesh, server.Name, req)
+	require.NoError(t, err)
+	require.Equal(t, "arg0", saved.Spec.Draft.Tools[0].Parameters[0].Alias)
+	require.Nil(t, tool.Parameters, "the submitted draft must not be modified")
+}
+
+func TestMCPPublishReportsFreshWarnings(t *testing.T) {
+	ctx, server := newMCPServiceTestContext(t, false)
+	draft := server.Spec.Draft
+	draft.Tools[0].Operation.Protocol = "tri"
+	current, err := ReplaceMCPDraft(ctx, server.Mesh, server.Name, &model.MCPDraftReq{ExpectedResourceVersion: server.ResourceVersion, Draft: draft})
+	require.NoError(t, err)
+	valid, err := ValidateMCPServer(ctx, server.Mesh, server.Name)
+	require.NoError(t, err)
+	require.True(t, valid.Valid)
+	require.Empty(t, valid.Warnings)
+	instances := ctx.stores[meshresource.RPCInstanceKind]
+	instance := instances.List()[0].(*meshresource.RPCInstanceResource)
+	require.NoError(t, instances.Delete(instance))
+	published, err := PublishMCPServer(ctx, server.Mesh, server.Name, &model.MCPPublishReq{ExpectedResourceVersion: current.ResourceVersion})
+	require.NoError(t, err)
+	payload, err := json.Marshal(model.NewSuccessResp(published))
+	require.NoError(t, err)
+	var response struct {
+		Data struct {
+			Warnings []model.MCPValidationIssue
+			Metadata struct{ ResourceVersion string }
+			Spec     struct{ Published struct{ Revision int64 } }
+		}
+	}
+	require.NoError(t, json.Unmarshal(payload, &response))
+	require.Equal(t, published.ResourceVersion, response.Data.Metadata.ResourceVersion)
+	require.Equal(t, int64(8), response.Data.Spec.Published.Revision)
+	require.Len(t, response.Data.Warnings, 1)
+	warning := response.Data.Warnings[0]
+	require.Equal(t, "NoAvailableProvider", warning.Code)
+	require.NotEmpty(t, warning.Message)
+	require.Equal(t, draft.Tools[0].ToolId, warning.ToolID)
+	stored, err := GetMCPServerInMesh(ctx, server.Mesh, server.Name)
+	require.NoError(t, err)
+	data, err := json.Marshal(stored)
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "warnings")
+}
+
+func TestMCPServerValidationIdentifiesBrokenTool(t *testing.T) {
+	ctx, server := newMCPServiceTestContext(t, true)
+	providers := ctx.stores[meshresource.ServiceProviderMetadataKind]
+	require.NoError(t, providers.Delete(providers.List()[0]))
+	validation, err := ValidateMCPServer(ctx, server.Mesh, server.Name)
+	require.NoError(t, err)
+	require.False(t, validation.Valid)
+	require.Len(t, validation.Errors, 1)
+	require.Equal(t, server.Spec.Draft.Tools[0].ToolId, validation.Errors[0].ToolID)
 }

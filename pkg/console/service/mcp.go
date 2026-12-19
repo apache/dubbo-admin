@@ -31,7 +31,6 @@ import (
 	"github.com/apache/dubbo-admin/pkg/console/model"
 	"github.com/apache/dubbo-admin/pkg/core/manager"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
-	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
 	"github.com/apache/dubbo-admin/pkg/core/store/index"
 	"github.com/apache/dubbo-admin/pkg/mcp/availability"
 	"github.com/apache/dubbo-admin/pkg/mcp/business"
@@ -66,6 +65,22 @@ func DeleteMCPServer(ctx consolectx.Context, mesh, serverID, expectedVersion str
 	return repo.Delete(mesh, serverID, expectedVersion)
 }
 
+// proto.Clone collapses an explicit [] into nil. Only omitted bindings
+// should generate default aliases, so keep empty input for validation.
+func preserveEmptyBindings(clone, input *meshproto.MCPToolBinding) {
+	if input.GetParameters() != nil && clone.Parameters == nil {
+		clone.Parameters = []*meshproto.MCPParameterBinding{}
+	}
+}
+
+func cloneMCPDraftInput(input *meshproto.MCPServerSnapshot) *meshproto.MCPServerSnapshot {
+	draft := proto.Clone(input).(*meshproto.MCPServerSnapshot)
+	for i, tool := range input.Tools {
+		preserveEmptyBindings(draft.Tools[i], tool)
+	}
+	return draft
+}
+
 func CreateMCPServer(ctx consolectx.Context, req *model.MCPServerCreateReq) (*meshresource.MCPServerResource, error) {
 	if req == nil || strings.TrimSpace(req.Mesh) == "" || strings.TrimSpace(req.Name) == "" {
 		return nil, bizerror.New(bizerror.InvalidArgument, "mesh and name are required")
@@ -77,42 +92,38 @@ func CreateMCPServer(ctx consolectx.Context, req *model.MCPServerCreateReq) (*me
 	if draft == nil {
 		draft = &meshproto.MCPServerSnapshot{}
 	}
-	draft = proto.Clone(draft).(*meshproto.MCPServerSnapshot)
+	draft = cloneMCPDraftInput(draft)
 	for _, tool := range draft.Tools {
 		if tool != nil && strings.TrimSpace(tool.ToolId) == "" {
 			tool.ToolId = business.NewToolID()
 		}
 	}
-	prepared, err := prepareMCPDraft(ctx, req.Mesh, draft)
+	if _, err := prepareMCPDraft(ctx, req.Mesh, draft); err != nil {
+		return nil, err
+	}
+	repo, err := repository.NewServers(ctx.ResourceManager())
 	if err != nil {
 		return nil, err
 	}
-	server := meshresource.NewMCPServerResourceWithAttributes(req.Name, req.Mesh)
-	server.Spec.Draft = prepared
-	if err := ctx.ResourceManager().Add(server); err != nil {
-		return nil, err
-	}
-	return server, nil
+	return repo.Create(req.Mesh, req.Name, draft)
 }
 
 func ReplaceMCPDraft(ctx consolectx.Context, mesh, serverID string, req *model.MCPDraftReq) (*meshresource.MCPServerResource, error) {
 	if req == nil || req.Draft == nil || strings.TrimSpace(req.ExpectedResourceVersion) == "" {
 		return nil, bizerror.New(bizerror.InvalidArgument, "draft and expectedResourceVersion are required")
 	}
-	prepared, err := prepareMCPDraft(ctx, mesh, req.Draft)
+	if err := requireMCPMesh(mesh); err != nil {
+		return nil, err
+	}
+	draft := cloneMCPDraftInput(req.Draft)
+	if _, err := prepareMCPDraft(ctx, mesh, draft); err != nil {
+		return nil, err
+	}
+	repo, err := repository.NewServers(ctx.ResourceManager())
 	if err != nil {
 		return nil, err
 	}
-	server, err := GetMCPServerInMesh(ctx, mesh, serverID)
-	if err != nil {
-		return nil, err
-	}
-	updated := server.DeepCopyObject().(*meshresource.MCPServerResource)
-	updated.Spec.Draft = prepared
-	if err := compareAndSwapMCPServer(ctx, updated, req.ExpectedResourceVersion); err != nil {
-		return nil, err
-	}
-	return updated, nil
+	return repo.UpdateDraft(mesh, serverID, req.ExpectedResourceVersion, draft)
 }
 
 func ValidateMCPServer(ctx consolectx.Context, mesh, serverID string) (*model.MCPValidationResult, error) {
@@ -123,48 +134,23 @@ func ValidateMCPServer(ctx consolectx.Context, mesh, serverID string) (*model.MC
 	if server.Spec == nil || server.Spec.Draft == nil {
 		return invalidMCPValidationResult("InvalidArgument", "server draft is required", ""), nil
 	}
-	prepared, err := prepareMCPDraft(ctx, mesh, server.Spec.Draft)
-	if err != nil {
-		return mcpValidationResult(err, "")
+	prepared := proto.Clone(server.Spec.Draft).(*meshproto.MCPServerSnapshot)
+	if toolID, err := prepareMCPDraft(ctx, mesh, prepared); err != nil {
+		return mcpValidationResult(err, toolID)
 	}
-	errors, warnings, err := validateMCPProtocolEvidence(ctx, mesh, prepared)
-	if err != nil {
-		return nil, err
-	}
-	return mcpValidationIssues(errors, warnings), nil
+	result, _, err := validateMCPProtocolEvidence(ctx, mesh, prepared.Tools)
+	return result, err
 }
 
 func CreateMCPTool(ctx consolectx.Context, mesh, serverID string, req *model.MCPToolReq) (*meshresource.MCPServerResource, *meshproto.MCPToolBinding, error) {
-	if req == nil || req.Tool == nil || strings.TrimSpace(req.ExpectedResourceVersion) == "" {
-		return nil, nil, bizerror.New(bizerror.InvalidArgument, "tool and expectedResourceVersion are required")
-	}
-	server, err := GetMCPServerInMesh(ctx, mesh, serverID)
-	if err != nil {
-		return nil, nil, err
-	}
-	if server.Spec == nil || server.Spec.Draft == nil {
-		return nil, nil, bizerror.New(bizerror.InvalidArgument, "server draft is required")
-	}
-	tool := proto.Clone(req.Tool).(*meshproto.MCPToolBinding)
-	tool.ToolId = business.NewToolID()
-	tool.Parameters = nil
-	if err := resolveMCPTool(ctx, mesh, tool); err != nil {
-		return nil, nil, err
-	}
-	draft := proto.Clone(server.Spec.Draft).(*meshproto.MCPServerSnapshot)
-	draft.Tools = append(draft.Tools, tool)
-	if err := business.ValidateToolIdentity(draft); err != nil {
-		return nil, nil, bizerror.New(bizerror.InvalidArgument, err.Error())
-	}
-	updated := server.DeepCopyObject().(*meshresource.MCPServerResource)
-	updated.Spec.Draft = draft
-	if err := compareAndSwapMCPServer(ctx, updated, req.ExpectedResourceVersion); err != nil {
-		return nil, nil, err
-	}
-	return updated, tool, nil
+	return saveMCPTool(ctx, mesh, serverID, nil, req)
 }
 
 func UpdateMCPTool(ctx consolectx.Context, mesh, serverID, toolID string, req *model.MCPToolReq) (*meshresource.MCPServerResource, *meshproto.MCPToolBinding, error) {
+	return saveMCPTool(ctx, mesh, serverID, &toolID, req)
+}
+
+func saveMCPTool(ctx consolectx.Context, mesh, serverID string, targetID *string, req *model.MCPToolReq) (*meshresource.MCPServerResource, *meshproto.MCPToolBinding, error) {
 	if req == nil || req.Tool == nil || strings.TrimSpace(req.ExpectedResourceVersion) == "" {
 		return nil, nil, bizerror.New(bizerror.InvalidArgument, "tool and expectedResourceVersion are required")
 	}
@@ -175,26 +161,28 @@ func UpdateMCPTool(ctx consolectx.Context, mesh, serverID, toolID string, req *m
 	if server.Spec == nil || server.Spec.Draft == nil {
 		return nil, nil, bizerror.New(bizerror.InvalidArgument, "server draft is required")
 	}
-	index := business.FindToolIndex(server.Spec.Draft, toolID)
-	if index < 0 {
-		return nil, nil, bizerror.New(bizerror.NotFoundError, fmt.Sprintf("MCP tool %q not found", toolID))
+	draft := proto.Clone(server.Spec.Draft).(*meshproto.MCPServerSnapshot)
+	tool := business.CloneTool(req.Tool)
+	preserveEmptyBindings(tool, req.Tool)
+	if targetID == nil {
+		tool.ToolId = business.NewToolID()
+		draft.Tools = append(draft.Tools, tool)
+	} else {
+		pos := business.FindToolIndex(draft, *targetID)
+		if pos < 0 {
+			return nil, nil, bizerror.New(bizerror.NotFoundError, fmt.Sprintf("MCP tool %q not found", *targetID))
+		}
+		tool.ToolId = *targetID
+		draft.Tools[pos] = tool
 	}
-	tool := proto.Clone(req.Tool).(*meshproto.MCPToolBinding)
-	tool.ToolId = toolID
-	if !proto.Equal(server.Spec.Draft.Tools[index].Operation, tool.Operation) {
-		tool.Parameters = nil
-	}
-	if err := resolveMCPTool(ctx, mesh, tool); err != nil {
+	if _, err := resolveMCPTools(ctx, mesh, tool); err != nil {
 		return nil, nil, err
 	}
-	draft := proto.Clone(server.Spec.Draft).(*meshproto.MCPServerSnapshot)
-	draft.Tools[index] = tool
 	if err := business.ValidateToolIdentity(draft); err != nil {
 		return nil, nil, bizerror.New(bizerror.InvalidArgument, err.Error())
 	}
-	updated := server.DeepCopyObject().(*meshresource.MCPServerResource)
-	updated.Spec.Draft = draft
-	if err := compareAndSwapMCPServer(ctx, updated, req.ExpectedResourceVersion); err != nil {
+	updated, err := saveMCPDraft(ctx, server, req.ExpectedResourceVersion, draft)
+	if err != nil {
 		return nil, nil, err
 	}
 	return updated, tool, nil
@@ -217,59 +205,65 @@ func DeleteMCPTool(ctx consolectx.Context, mesh, serverID, toolID, expectedVersi
 	}
 	draft := proto.Clone(server.Spec.Draft).(*meshproto.MCPServerSnapshot)
 	draft.Tools = append(draft.Tools[:toolIndex], draft.Tools[toolIndex+1:]...)
-	updated := server.DeepCopyObject().(*meshresource.MCPServerResource)
-	updated.Spec.Draft = draft
-	if err := compareAndSwapMCPServer(ctx, updated, expectedVersion); err != nil {
-		return nil, err
-	}
-	return updated, nil
+	return saveMCPDraft(ctx, server, expectedVersion, draft)
 }
 
-func PublishMCPServer(ctx consolectx.Context, mesh, serverID string, req *model.MCPPublishReq) (*meshresource.MCPServerResource, error) {
+func saveMCPDraft(ctx consolectx.Context, server *meshresource.MCPServerResource, expectedVersion string, draft *meshproto.MCPServerSnapshot) (*meshresource.MCPServerResource, error) {
+	repo, err := repository.NewServers(ctx.ResourceManager())
+	if err != nil {
+		return nil, err
+	}
+	return repo.SaveDraft(server, expectedVersion, draft)
+}
+
+func PublishMCPServer(ctx consolectx.Context, mesh, serverID string, req *model.MCPPublishReq) (*model.MCPPublishResult, error) {
 	if req == nil || strings.TrimSpace(req.ExpectedResourceVersion) == "" {
 		return nil, bizerror.New(bizerror.InvalidArgument, "expectedResourceVersion is required")
 	}
-	server, err := GetMCPServerInMesh(ctx, mesh, serverID)
+	if err := requireMCPMesh(mesh); err != nil {
+		return nil, err
+	}
+	repo, err := repository.NewServers(ctx.ResourceManager())
 	if err != nil {
 		return nil, err
 	}
-	if server.Spec == nil || server.Spec.Draft == nil {
-		return nil, bizerror.New(bizerror.InvalidArgument, "server draft is required")
-	}
-	prepared, err := prepareMCPDraft(ctx, mesh, server.Spec.Draft)
+	var validation *model.MCPValidationResult
+	var evidence availability.Snapshot
+	server, err := repo.Publish(mesh, serverID, req.ExpectedResourceVersion, func(snapshot *meshproto.MCPServerSnapshot) error {
+		if _, err := prepareMCPDraft(ctx, mesh, snapshot); err != nil {
+			return err
+		}
+		var err error
+		validation, evidence, err = validateMCPProtocolEvidence(ctx, mesh, snapshot.Tools)
+		if err != nil {
+			return err
+		}
+		if !validation.Valid {
+			return bizerror.New(bizerror.InvalidArgument, validation.Errors[0].Message)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	errors, _, err := validateMCPProtocolEvidence(ctx, mesh, prepared)
-	if err != nil {
-		return nil, err
+	// Only a successful publish can introduce new bindings to the live index.
+	// Do not overwrite newer discovery evidence during a concurrent refresh.
+	if live, ok := ctx.(availability.IndexSource); ok && live.MCPAvailability() != nil && live.DiscoverySyncState(mesh) == evidence.Sync {
+		live.MCPAvailability().ToolStates(mesh, server.Spec.Published.Snapshot.Tools, evidence)
 	}
-	if len(errors) > 0 {
-		return nil, bizerror.New(bizerror.InvalidArgument, errors[0].Message)
-	}
-	updated := server.DeepCopyObject().(*meshresource.MCPServerResource)
-	if updated.Spec.Published == nil {
-		updated.Spec.Published = &meshproto.MCPPublishedSnapshot{}
-	}
-	updated.Spec.Published.Revision++
-	updated.Spec.Published.PublishedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	updated.Spec.Published.Snapshot = prepared
-	if err := compareAndSwapMCPServer(ctx, updated, req.ExpectedResourceVersion); err != nil {
-		return nil, err
-	}
-	return updated, nil
+	return &model.MCPPublishResult{MCPServerResource: server, Warnings: validation.Warnings}, nil
 }
 
-func validateMCPProtocolEvidence(ctx consolectx.Context, mesh string, snapshot *meshproto.MCPServerSnapshot) ([]model.MCPValidationIssue, []model.MCPValidationIssue, error) {
-	validationErrors := make([]model.MCPValidationIssue, 0)
-	warnings := make([]model.MCPValidationIssue, 0)
+func validateMCPProtocolEvidence(ctx consolectx.Context, mesh string, tools []*meshproto.MCPToolBinding) (*model.MCPValidationResult, availability.Snapshot, error) {
 	source, _ := ctx.(availability.SyncStateSource)
 	evidence, err := availability.ReadSnapshot(ctx.ResourceManager(), source, mesh)
 	if err != nil {
-		return nil, nil, err
+		return nil, evidence, err
 	}
+	validationErrors := make([]model.MCPValidationIssue, 0)
+	warnings := make([]model.MCPValidationIssue, 0)
 	syncState := evidence.Sync
-	for _, tool := range snapshot.Tools {
+	for _, tool := range tools {
 		if tool == nil || tool.Operation == nil {
 			continue
 		}
@@ -296,7 +290,7 @@ func validateMCPProtocolEvidence(ctx consolectx.Context, mesh string, snapshot *
 			})
 			continue
 		}
-		if !result.Evidence.Available {
+		if result.Evidence.Complete && !result.Evidence.Available {
 			warnings = append(warnings, model.MCPValidationIssue{
 				Code: "NoAvailableProvider",
 				Message: fmt.Sprintf("service %s has no available provider; protocol compatibility cannot be confirmed",
@@ -314,65 +308,54 @@ func validateMCPProtocolEvidence(ctx consolectx.Context, mesh string, snapshot *
 			})
 		}
 	}
-	return validationErrors, warnings, nil
+	return mcpValidationIssues(validationErrors, warnings), evidence, nil
 }
 
-func compareAndSwapMCPServer(ctx consolectx.Context, updated *meshresource.MCPServerResource, expectedVersion string) error {
-	return compareAndSwapResource(ctx, updated, expectedVersion)
-}
-
-func compareAndSwapResource(ctx consolectx.Context, updated coremodel.Resource, expectedVersion string) error {
-	conditional, ok := ctx.ResourceManager().(manager.ConditionalResourceManager)
-	if !ok {
-		return fmt.Errorf("resource manager does not support conditional mutations")
-	}
-	return conditional.CompareAndSwap(updated, expectedVersion)
-}
-
-func resolveMCPTool(ctx consolectx.Context, mesh string, tool *meshproto.MCPToolBinding) error {
-	if tool == nil || tool.Operation == nil {
-		return bizerror.New(bizerror.InvalidArgument, "tool operation is required")
+// Resolve a private copy against one metadata snapshot per operation. Return
+// the failing tool ID so whole-server validation can locate the same error.
+func resolveMCPTools(ctx consolectx.Context, mesh string, tools ...*meshproto.MCPToolBinding) (string, error) {
+	if len(tools) == 0 {
+		return "", nil
 	}
 	metadata, err := manager.ListByIndexes[*meshresource.ServiceProviderMetadataResource](
 		ctx.ResourceManager(), meshresource.ServiceProviderMetadataKind,
 		[]index.IndexCondition{{IndexName: index.ByMeshIndex, Value: mesh, Operator: index.Equals}},
 	)
 	if err != nil {
-		return err
+		return "", err
 	}
-	contract, err := business.ResolveOperation(mesh, tool.Operation, tool.Parameters, metadata)
-	if err != nil {
-		return bizerror.New(bizerror.InvalidArgument, err.Error())
+	for _, tool := range tools {
+		if tool == nil || tool.Operation == nil {
+			return tool.GetToolId(), bizerror.New(bizerror.InvalidArgument, "tool operation is required")
+		}
+		if strings.TrimSpace(tool.ToolId) == "" {
+			return "", bizerror.New(bizerror.InvalidArgument, "toolId is required for existing draft tools")
+		}
+		contract, err := business.ResolveOperation(mesh, tool.Operation, tool.Parameters, metadata)
+		if err != nil {
+			return tool.ToolId, bizerror.New(bizerror.InvalidArgument, err.Error())
+		}
+		tool.Parameters = contract.Parameters
+		tool.InputSchema = contract.InputSchema
+		tool.InputFingerprint = contract.InputFingerprint
+		tool.OutputFingerprint = contract.OutputFingerprint
+		tool.RelatedTypes = contract.RelatedTypes
+		tool.ReturnType = contract.ReturnType
 	}
-	tool.Parameters = contract.Parameters
-	tool.InputSchema = contract.InputSchema
-	tool.InputFingerprint = contract.InputFingerprint
-	tool.OutputFingerprint = contract.OutputFingerprint
-	tool.RelatedTypes = contract.RelatedTypes
-	tool.ReturnType = contract.ReturnType
-	return nil
+	return "", nil
 }
 
-func prepareMCPDraft(ctx consolectx.Context, mesh string, draft *meshproto.MCPServerSnapshot) (*meshproto.MCPServerSnapshot, error) {
-	if draft == nil {
-		return nil, bizerror.New(bizerror.InvalidArgument, "server draft is required")
-	}
+func prepareMCPDraft(ctx consolectx.Context, mesh string, draft *meshproto.MCPServerSnapshot) (string, error) {
 	if strings.TrimSpace(draft.Description) == "" {
-		return nil, bizerror.New(bizerror.InvalidArgument, "server draft description is required")
+		return "", bizerror.New(bizerror.InvalidArgument, "server draft description is required")
 	}
-	prepared := proto.Clone(draft).(*meshproto.MCPServerSnapshot)
-	for _, tool := range prepared.Tools {
-		if tool != nil && strings.TrimSpace(tool.ToolId) == "" {
-			return nil, bizerror.New(bizerror.InvalidArgument, "toolId is required for existing draft tools")
-		}
-		if err := resolveMCPTool(ctx, mesh, tool); err != nil {
-			return nil, err
-		}
+	if toolID, err := resolveMCPTools(ctx, mesh, draft.Tools...); err != nil {
+		return toolID, err
 	}
-	if err := business.ValidateToolIdentity(prepared); err != nil {
-		return nil, bizerror.New(bizerror.InvalidArgument, err.Error())
+	if err := business.ValidateToolIdentity(draft); err != nil {
+		return "", bizerror.New(bizerror.InvalidArgument, err.Error())
 	}
-	return prepared, nil
+	return "", nil
 }
 
 func GetMCPTool(ctx consolectx.Context, mesh, serverID, toolID string) (*meshproto.MCPToolBinding, error) {
@@ -395,25 +378,14 @@ func ValidateMCPTool(ctx consolectx.Context, mesh, serverID, toolID string) (*mo
 	if err != nil {
 		return nil, err
 	}
-	if err := resolveMCPTool(ctx, mesh, tool); err != nil {
+	if _, err := resolveMCPTools(ctx, mesh, tool); err != nil {
 		return mcpValidationResult(err, toolID)
 	}
 	if err := business.ValidateToolIdentity(&meshproto.MCPServerSnapshot{Tools: []*meshproto.MCPToolBinding{tool}}); err != nil {
 		return mcpValidationResult(bizerror.New(bizerror.InvalidArgument, err.Error()), toolID)
 	}
-	validationErrors, warnings, err := validateMCPProtocolEvidence(
-		ctx, mesh, &meshproto.MCPServerSnapshot{Tools: []*meshproto.MCPToolBinding{tool}},
-	)
-	if err != nil {
-		return nil, err
-	}
-	for i := range validationErrors {
-		validationErrors[i].ToolID = toolID
-	}
-	for i := range warnings {
-		warnings[i].ToolID = toolID
-	}
-	return mcpValidationIssues(validationErrors, warnings), nil
+	result, _, err := validateMCPProtocolEvidence(ctx, mesh, []*meshproto.MCPToolBinding{tool})
+	return result, err
 }
 
 func mcpValidationResult(err error, toolID string) (*model.MCPValidationResult, error) {

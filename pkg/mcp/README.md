@@ -1,4 +1,4 @@
-# Business MCP authentication
+# Business MCP servers
 
 Set `mcp.enabled: true` to enable the Console APIs under `/api/v1/mcp/servers`
 and the business endpoint `POST /mcp/{mesh}/{serverId}`. Both are disabled by
@@ -6,7 +6,10 @@ default. Console operations require a Console login and registry permissions.
 Server names must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`.
 
 For API key access, create a credential for the published server and send it
-as `Authorization: Bearer <key>`. No OAuth settings are needed.
+as `Authorization: Bearer <key>`. No OAuth settings are needed. Save the key
+when you create it. The next request after revocation will fail authentication.
+If the server changes while a key is being created, the Console may return
+HTTP 409. Reload the server and verify its identity before requesting a new key.
 
 ## OAuth access
 
@@ -28,7 +31,8 @@ For mesh `orders` and server `catalog`, request an access token for
 `https://admin.example.com/mcp/orders/catalog`. The signed JWT must include
 that exact URL in `aud`, a nonempty `sub`, and all scopes required by the
 published snapshot in `scope` or `scp`. The resource check applies even when
-the server requires no scopes.
+the server requires no scopes. For this example, clients can discover the issuer
+at `https://admin.example.com/.well-known/oauth-protected-resource/mcp/orders/catalog`.
 
 If upgrading from a configuration with a shared `mcp.oauthAudience`, add
 `mcp.publicBaseURL` and configure the issuer to issue resource-specific tokens.
@@ -46,3 +50,60 @@ the next OAuth request after five seconds retries it. API keys remain usable.
 
 Public discovery metadata describes the requested URL and issuer regardless
 of publication state. It omits server-specific scopes.
+
+## Publishing a draft
+
+When creating a tool or changing its method, supply one parameter binding per
+argument. `position` is zero-based. Each alias must be unique. For example,
+`{"position":0,"alias":"orderId","description":"Order to retrieve"}` exposes
+`orderId` in the published input schema. Omit `parameters` to generate `arg0`,
+`arg1` and so on.
+
+Send `POST /api/v1/mcp/servers/{serverId}/publish?mesh={mesh}` with a JSON body
+of `{"expectedResourceVersion":"<current metadata.resourceVersion>"}`. Copy
+the version from the latest server response unchanged. Publication rechecks
+the draft against current provider and discovery metadata, even after a
+successful validation. A stale version returns HTTP 409. A version conflict
+or an invalid draft leaves the previous publication intact.
+
+A successful response includes the server and a `data.warnings` array. This
+example shows the relevant fields when the last provider went offline after
+validation.
+
+```json
+{
+  "data": {
+    "metadata": { "resourceVersion": "<new resource version>" },
+    "spec": { "published": { "revision": 8 } },
+    "warnings": [
+      {
+        "code": "NoAvailableProvider",
+        "message": "service com.example.OrderService has no available provider; protocol compatibility cannot be confirmed",
+        "toolId": "00000000-0000-0000-0000-000000000001"
+      }
+    ]
+  }
+}
+```
+
+Warnings apply only to this response. The array is empty (`[]`) when there
+are none. `DiscoveryIncomplete` means discovery is still synchronizing or
+unhealthy. `ProtocolEvidenceIncomplete` means some protocol information is
+missing. With MCP enabled, Nacos retries missing or malformed revision
+metadata on subsequent polls while retaining the Naming instances. If
+available providers are confirmed to support only other protocols, publication
+fails.
+
+## Runtime availability
+
+Handlers in one Admin process share the time at which discovery first
+confirmed a service and protocol were inactive. Admin checks for discovery
+changes every second and on requests. After continuous inactivity exceeds
+`mcp.inactiveGraceSeconds` (default 60), `tools/list` hides the affected tools.
+A call using a cached name returns `not-executed` without dispatching an RPC.
+An unrecognized name still returns `unknown tool`.
+
+Uncertain discovery resets the inactivity timer. A confirmed input contract
+conflict keeps the affected tool hidden until compatibility is verified again
+or a new binding is published. A return-type change alone logs a warning and
+keeps the tool available.

@@ -17,7 +17,10 @@
 
 package model
 
-import meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
+import (
+	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
+	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
+)
 
 type MCPServerCreateReq struct {
 	Mesh  string                       `json:"mesh" binding:"required"`
@@ -37,6 +40,13 @@ type MCPToolReq struct {
 
 type MCPPublishReq struct {
 	ExpectedResourceVersion string `json:"expectedResourceVersion" binding:"required"`
+}
+
+// MCPPublishResult keeps the Server fields at their existing JSON paths.
+// Warnings describe this publication only and are never persisted.
+type MCPPublishResult struct {
+	*meshresource.MCPServerResource
+	Warnings []MCPValidationIssue `json:"warnings"`
 }
 
 type MCPValidationIssue struct {
