@@ -21,8 +21,11 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 
+	"github.com/google/uuid"
+	"k8s.io/apimachinery/pkg/types"
 	. "k8s.io/client-go/tools/cache"
 
 	"github.com/apache/dubbo-admin/pkg/core/resource/model"
@@ -48,6 +51,93 @@ type ResourceStore interface {
 type ManagedResourceStore interface {
 	runtime.Lifecycle
 	ResourceStore
+}
+
+// VersionedResource is implemented by resources that opt into optimistic
+// concurrency. Existing resources keep their current store semantics.
+type VersionedResource interface {
+	model.Resource
+	SetUID(types.UID)
+	SetResourceVersion(string)
+	SupportsConditionalMutations() bool
+}
+
+// ConditionalResourceStore is an optional store capability for resources that
+// require atomic compare-and-swap mutations.
+type ConditionalResourceStore interface {
+	CompareAndSwap(obj model.Resource, expectedVersion string) error
+	CompareAndDelete(obj model.Resource, expectedVersion string) error
+}
+
+// CascadingResourceStore removes a versioned parent and its indexed dependent
+// resources as one store mutation. Both stores must use the same backend.
+type CascadingResourceStore interface {
+	CompareAndDeleteWithDependents(obj model.Resource, expectedVersion string, dependents ResourceStore, conditions []index.IndexCondition) error
+}
+
+// DependentResourceStore checks the observed parent version atomically with
+// child creation. A replacement with the same key cannot inherit a pending write.
+type DependentResourceStore interface {
+	AddWithParent(parent model.Resource, parentStore ResourceStore, child model.Resource) error
+}
+
+func IsVersionedResourceKind(kind model.ResourceKind) bool {
+	newResource, err := model.ResourceSchemaRegistry().NewResourceFunc(kind)
+	if err != nil {
+		return false
+	}
+	_, ok := newResource().(VersionedResource)
+	return ok
+}
+
+func PrepareInitialVersion(resource model.Resource) error {
+	versioned, ok := resource.(VersionedResource)
+	if !ok {
+		return nil
+	}
+	if resource.ResourceMeta().ResourceVersion != "" {
+		return &PreconditionError{Reason: "resourceVersion must be empty when creating a resource"}
+	}
+	SetVersion(versioned, types.UID(uuid.NewString()), 1)
+	return nil
+}
+
+// SetVersion includes the creation UID so a reused key and revision cannot
+// match an old token. Existing UID-less rows keep their numeric versions.
+func SetVersion(resource VersionedResource, uid types.UID, revision uint64) {
+	token := strconv.FormatUint(revision, 10)
+	if uid != "" {
+		token = string(uid) + "." + token
+	}
+	resource.SetUID(uid)
+	resource.SetResourceVersion(token)
+}
+
+// CopyVersion returns the committed metadata to the caller only after a write succeeds.
+func CopyVersion(dst VersionedResource, src model.Resource) {
+	meta := src.ResourceMeta()
+	dst.SetUID(meta.UID)
+	dst.SetResourceVersion(meta.ResourceVersion)
+}
+
+// CheckVersion verifies the opaque token and returns the current revision.
+func CheckVersion(current model.Resource, expectedVersion string) (uint64, error) {
+	if _, ok := current.(VersionedResource); !ok {
+		return 0, &PreconditionError{Reason: "resource does not support conditional mutations"}
+	}
+	meta := current.ResourceMeta()
+	if meta.ResourceVersion != expectedVersion {
+		return 0, ErrorResourceConflict(current.ResourceKind().ToString(), meta.Name, current.ResourceMesh())
+	}
+	revision := expectedVersion
+	if meta.UID != "" {
+		revision = strings.TrimPrefix(revision, string(meta.UID)+".")
+	}
+	n, err := strconv.ParseUint(revision, 10, 64)
+	if err != nil || n == 0 || n == ^uint64(0) {
+		return 0, &PreconditionError{Reason: "invalid resourceVersion"}
+	}
+	return n, nil
 }
 
 type ResourceConflictError struct {

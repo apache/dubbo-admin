@@ -24,6 +24,7 @@ import (
 	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
 	"github.com/apache/dubbo-admin/pkg/console/handler"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
+	mcpruntime "github.com/apache/dubbo-admin/pkg/mcp/runtime"
 )
 
 func InitRouter(r *gin.Engine, ctx consolectx.Context) error {
@@ -52,6 +53,7 @@ func InitRouter(r *gin.Engine, ctx consolectx.Context) error {
 		auth.GET("/userinfo", authHandler.UserInfo)
 	}
 
+	registerMCPRoutes(r, protected, ctx)
 	// Additional identity providers may authenticate subjects that have no
 	// access to the traditional registry. Keep that authority explicit.
 	protected.GET("/meshes", handler.ListMeshes(ctx))
@@ -210,4 +212,33 @@ func InitRouter(r *gin.Engine, ctx consolectx.Context) error {
 	protected.GET("/overview", handler.ClusterOverview(ctx))
 	protected.GET("/metadata", handler.AdminMetadata(ctx))
 	return nil
+}
+
+func registerMCPRoutes(r *gin.Engine, protected *gin.RouterGroup, ctx consolectx.Context) {
+	cfg := ctx.Config()
+	if cfg.MCP == nil || !cfg.MCP.Enabled {
+		return
+	}
+	// Published tools authenticate with Server credentials or OAuth. Only
+	// management operations inherit the Console session and registry rules.
+	mcpruntime.RegisterRoutes(r, mcpruntime.NewHandler(ctx, cfg.MCP, mcpruntime.Options{}))
+
+	mcp := protected.Group("/mcp/servers")
+	mcp.POST("", handler.CreateMCPServer(ctx))
+	mcp.Use(handler.TraditionalAccess(cfg), handler.RequireMCPMesh())
+	mcp.GET("", handler.ListMCPServers(ctx))
+	mcp.GET("/:serverId", handler.GetMCPServer(ctx))
+	mcp.DELETE("/:serverId", handler.DeleteMCPServer(ctx))
+	mcp.PUT("/:serverId/draft", handler.ReplaceMCPDraft(ctx))
+	mcp.POST("/:serverId/validate", handler.ValidateMCPServer(ctx))
+	mcp.POST("/:serverId/publish", handler.PublishMCPServer(ctx))
+	mcp.GET("/:serverId/tools", handler.ListMCPTools(ctx))
+	mcp.POST("/:serverId/tools", handler.CreateMCPTool(ctx))
+	mcp.GET("/:serverId/tools/:toolId", handler.GetMCPTool(ctx))
+	mcp.PUT("/:serverId/tools/:toolId", handler.UpdateMCPTool(ctx))
+	mcp.DELETE("/:serverId/tools/:toolId", handler.DeleteMCPTool(ctx))
+	mcp.POST("/:serverId/tools/:toolId/validate", handler.ValidateMCPTool(ctx))
+	mcp.GET("/:serverId/credentials", handler.ListMCPCredentials(ctx))
+	mcp.POST("/:serverId/credentials", handler.CreateMCPCredential(ctx))
+	mcp.DELETE("/:serverId/credentials/:credentialId", handler.RevokeMCPCredential(ctx))
 }

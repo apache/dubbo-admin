@@ -25,6 +25,7 @@ import (
 	"sync"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
@@ -48,6 +49,9 @@ type GormStore struct {
 }
 
 var _ store.ManagedResourceStore = &GormStore{}
+var _ store.ConditionalResourceStore = &GormStore{}
+var _ store.CascadingResourceStore = &GormStore{}
+var _ store.DependentResourceStore = &GormStore{}
 
 // NewGormStore creates a new GORM store for the specified resource kind
 func NewGormStore(kind model.ResourceKind, address string, pool *ConnectionPool) *GormStore {
@@ -64,8 +68,13 @@ func NewGormStore(kind model.ResourceKind, address string, pool *ConnectionPool)
 func (gs *GormStore) Init(_ runtime.BuilderContext) error {
 	// Perform table migration
 	db := gs.pool.GetDB()
-	// Use Scopes to set the table name dynamically for migration
-	if err := db.Scopes(TableScope(gs.kind.ToString())).AutoMigrate(&ResourceModel{}); err != nil {
+	// Use Scopes to set the table name dynamically for migration. Only resource
+	// kinds that opt into conditional writes receive the version column.
+	migrationModel := any(&ResourceModel{})
+	if store.IsVersionedResourceKind(gs.kind) {
+		migrationModel = &VersionedResourceModel{}
+	}
+	if err := db.Scopes(TableScope(gs.kind.ToString())).AutoMigrate(migrationModel); err != nil {
 		return fmt.Errorf("failed to migrate schema for %s: %w", gs.kind.ToString(), err)
 	}
 
@@ -125,6 +134,13 @@ func (gs *GormStore) Add(obj interface{}) error {
 	if resource.ResourceKind() != gs.kind {
 		return fmt.Errorf("resource kind mismatch: expected %s, got %s", gs.kind, resource.ResourceKind())
 	}
+	if versioned, ok := resource.(store.VersionedResource); ok {
+		candidate := versioned.DeepCopyObject().(store.VersionedResource)
+		if err := store.PrepareInitialVersion(candidate); err != nil {
+			return err
+		}
+		resource = candidate
+	}
 
 	var count int64
 	db := gs.pool.GetDB()
@@ -147,8 +163,12 @@ func (gs *GormStore) Add(obj interface{}) error {
 		return err
 	}
 
-	return db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Scopes(TableScope(gs.kind.ToString())).Create(m).Error; err != nil {
+	err = db.Transaction(func(tx *gorm.DB) error {
+		modelToCreate := any(m)
+		if _, ok := resource.(store.VersionedResource); ok {
+			modelToCreate = &VersionedResourceModel{ResourceModel: *m, Version: 1}
+		}
+		if err := tx.Scopes(TableScope(gs.kind.ToString())).Create(modelToCreate).Error; err != nil {
 			return err
 		}
 		if err := gs.persistIndexEntriesTx(tx, resource, nil); err != nil {
@@ -156,6 +176,40 @@ func (gs *GormStore) Add(obj interface{}) error {
 		}
 		return nil
 	})
+	if err == nil {
+		if versioned, ok := obj.(store.VersionedResource); ok {
+			store.CopyVersion(versioned, resource)
+		}
+	}
+	return err
+}
+
+func (gs *GormStore) AddWithParent(parent model.Resource, parentStore store.ResourceStore, child model.Resource) error {
+	serverStore, ok := parentStore.(*GormStore)
+	if !ok || serverStore.pool != gs.pool || child.ResourceKind() != gs.kind || parent.ResourceKind() != serverStore.kind {
+		return &store.PreconditionError{Reason: "parent and dependent must share a Gorm connection pool"}
+	}
+	candidate := child.DeepCopyObject().(model.Resource)
+	if err := store.PrepareInitialVersion(candidate); err != nil {
+		return err
+	}
+	m, err := FromResource(candidate)
+	if err != nil {
+		return err
+	}
+	err = gs.pool.GetDB().Transaction(func(tx *gorm.DB) error {
+		if _, _, err := serverStore.lockVersion(tx, parent, parent.ResourceMeta().ResourceVersion); err != nil {
+			return err
+		}
+		if err := tx.Scopes(TableScope(gs.kind.ToString())).Create(&VersionedResourceModel{ResourceModel: *m, Version: 1}).Error; err != nil {
+			return err
+		}
+		return gs.persistIndexEntriesTx(tx, candidate, nil)
+	})
+	if err == nil {
+		store.CopyVersion(child.(store.VersionedResource), candidate)
+	}
+	return err
 }
 
 // Update modifies an existing resource in the database
@@ -167,6 +221,9 @@ func (gs *GormStore) Update(obj interface{}) error {
 
 	if resource.ResourceKind() != gs.kind {
 		return fmt.Errorf("resource kind mismatch: expected %s, got %s", gs.kind, resource.ResourceKind())
+	}
+	if _, ok := resource.(store.VersionedResource); ok {
+		return &store.PreconditionError{Reason: "versioned resources require CompareAndSwap"}
 	}
 
 	// Get old resource for index update
@@ -222,6 +279,9 @@ func (gs *GormStore) Delete(obj interface{}) error {
 	if !ok {
 		return bizerror.NewAssertionError("Resource", reflect.TypeOf(obj).Name())
 	}
+	if _, ok := resource.(store.VersionedResource); ok {
+		return &store.PreconditionError{Reason: "versioned resources require CompareAndDelete"}
+	}
 
 	db := gs.pool.GetDB()
 	return db.Transaction(func(tx *gorm.DB) error {
@@ -246,16 +306,155 @@ func (gs *GormStore) Delete(obj interface{}) error {
 	})
 }
 
+// Serialize a mutation with credential creation and verify the full token
+// against the locked row. The numeric column alone resets on recreation.
+func (gs *GormStore) lockVersion(tx *gorm.DB, obj model.Resource, expected string) (*VersionedResourceModel, model.Resource, error) {
+	if obj.ResourceKind() != gs.kind {
+		return nil, nil, fmt.Errorf("resource kind mismatch: expected %s, got %s", gs.kind, obj.ResourceKind())
+	}
+	if _, ok := obj.(store.VersionedResource); !ok {
+		return nil, nil, &store.PreconditionError{Reason: "resource does not support conditional mutations"}
+	}
+	var row VersionedResourceModel
+	err := tx.Scopes(TableScope(gs.kind.ToString())).Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("resource_key = ?", obj.ResourceKey()).First(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil, store.ErrorResourceNotFound(obj.ResourceKind().ToString(), obj.ResourceMeta().Name, obj.ResourceMesh())
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	current, err := row.ToResourceWithVersion(row.Version)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := store.CheckVersion(current, expected); err != nil {
+		return nil, nil, err
+	}
+	return &row, current, nil
+}
+
+func (gs *GormStore) CompareAndSwap(obj model.Resource, expectedVersion string) error {
+	var candidate store.VersionedResource
+	err := gs.pool.GetDB().Transaction(func(tx *gorm.DB) error {
+		row, current, err := gs.lockVersion(tx, obj, expectedVersion)
+		if err != nil {
+			return err
+		}
+		candidate = obj.DeepCopyObject().(store.VersionedResource)
+		store.SetVersion(candidate, current.ResourceMeta().UID, row.Version+1)
+		updated, err := FromResource(candidate)
+		if err != nil {
+			return err
+		}
+		result := tx.Scopes(TableScope(gs.kind.ToString())).Model(&VersionedResourceModel{}).
+			Where("id = ? AND version = ?", row.ID, row.Version).
+			Updates(map[string]interface{}{
+				"name":    updated.Name,
+				"mesh":    updated.Mesh,
+				"data":    updated.Data,
+				"version": row.Version + 1,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return store.ErrorResourceConflict(obj.ResourceKind().ToString(), obj.ResourceMeta().Name, obj.ResourceMesh())
+		}
+		if err := gs.persistIndexEntriesTx(tx, candidate, current); err != nil {
+			return fmt.Errorf("failed to persist index entries for %s: %w", candidate.ResourceKey(), err)
+		}
+		return nil
+	})
+	if err == nil {
+		store.CopyVersion(obj.(store.VersionedResource), candidate)
+	}
+	return err
+}
+
+func (gs *GormStore) deleteVersion(tx *gorm.DB, row *VersionedResourceModel) error {
+	result := tx.Scopes(TableScope(gs.kind.ToString())).
+		Where("id = ? AND version = ?", row.ID, row.Version).Delete(&VersionedResourceModel{})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return store.ErrorResourceConflict(row.ResourceKind, row.Name, row.Mesh)
+	}
+	return tx.Where("resource_kind = ? AND resource_key = ?", gs.kind.ToString(), row.ResourceKey).Delete(&ResourceIndexModel{}).Error
+}
+
+func (gs *GormStore) CompareAndDelete(obj model.Resource, expectedVersion string) error {
+	return gs.pool.GetDB().Transaction(func(tx *gorm.DB) error {
+		row, _, err := gs.lockVersion(tx, obj, expectedVersion)
+		if err != nil {
+			return err
+		}
+		return gs.deleteVersion(tx, row)
+	})
+}
+
+func (gs *GormStore) CompareAndDeleteWithDependents(obj model.Resource, expectedVersion string, dependents store.ResourceStore, conditions []index.IndexCondition) error {
+	childStore, ok := dependents.(*GormStore)
+	if !ok || childStore.pool != gs.pool || childStore == gs || obj.ResourceKind() != gs.kind {
+		return &store.PreconditionError{Reason: "parent and dependent must use distinct Gorm stores sharing one connection pool"}
+	}
+	if len(conditions) != 2 || conditions[0].IndexName != index.ByMeshIndex || conditions[0].Value != obj.ResourceMesh() || conditions[1].IndexName != index.ByMCPCredentialServerID || conditions[1].Value != obj.ResourceMeta().Name {
+		return &store.PreconditionError{Reason: "dependent query must be scoped to server mesh and ID"}
+	}
+	return gs.pool.GetDB().Transaction(func(tx *gorm.DB) error {
+		row, _, err := gs.lockVersion(tx, obj, expectedVersion)
+		if err != nil {
+			return err
+		}
+		var children []VersionedResourceModel
+		keysQuery := tx.Model(&ResourceIndexModel{}).Select("resource_key").Where(
+			"resource_kind = ? AND index_name = ? AND index_value = ?", childStore.kind.ToString(), index.ByMCPCredentialServerID, obj.ResourceMeta().Name)
+		if err := tx.Scopes(TableScope(childStore.kind.ToString())).Where("mesh = ? AND resource_key IN (?)", obj.ResourceMesh(), keysQuery).
+			Find(&children).Error; err != nil {
+			return err
+		}
+		if len(children) > 0 {
+			keys := make([]string, len(children))
+			for i := range children {
+				keys[i] = children[i].ResourceKey
+			}
+			if err := tx.Scopes(TableScope(childStore.kind.ToString())).Where("resource_key IN ?", keys).Delete(&VersionedResourceModel{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("resource_kind = ? AND resource_key IN ?", childStore.kind.ToString(), keys).Delete(&ResourceIndexModel{}).Error; err != nil {
+				return err
+			}
+		}
+		return gs.deleteVersion(tx, row)
+	})
+}
+
 // List returns all resources of the configured kind from the database
 func (gs *GormStore) List() []interface{} {
-	var models []ResourceModel
 	db := gs.pool.GetDB()
+	result := make([]interface{}, 0)
+	if store.IsVersionedResourceKind(gs.kind) {
+		var models []VersionedResourceModel
+		if err := db.Scopes(TableScope(gs.kind.ToString())).Model(&VersionedResourceModel{}).Find(&models).Error; err != nil {
+			logger.Errorf("failed to list resources: %v", err)
+			return result
+		}
+		for _, m := range models {
+			resource, err := m.ResourceModel.ToResourceWithVersion(m.Version)
+			if err != nil {
+				logger.Errorf("failed to deserialize resource: %v", err)
+				continue
+			}
+			result = append(result, resource)
+		}
+		return result
+	}
+	var models []ResourceModel
 	if err := db.Scopes(TableScope(gs.kind.ToString())).Model(&ResourceModel{}).Find(&models).Error; err != nil {
 		logger.Errorf("failed to list resources: %v", err)
-		return []interface{}{}
+		return result
 	}
-
-	result := make([]interface{}, 0, len(models))
 	for _, m := range models {
 		resource, err := m.ToResource()
 		if err != nil {
@@ -289,6 +488,23 @@ func (gs *GormStore) Get(obj interface{}) (item interface{}, exists bool, err er
 
 // GetByKey retrieves a resource by its unique key
 func (gs *GormStore) GetByKey(key string) (item interface{}, exists bool, err error) {
+	if store.IsVersionedResourceKind(gs.kind) {
+		var m VersionedResourceModel
+		result := gs.pool.GetDB().Scopes(TableScope(gs.kind.ToString())).
+			Where("resource_key = ?", key).
+			First(&m)
+		if result.Error != nil {
+			if errors.Is(result.Error, gorm.ErrRecordNotFound) {
+				return nil, false, nil
+			}
+			return nil, false, result.Error
+		}
+		resource, err := m.ResourceModel.ToResourceWithVersion(m.Version)
+		if err != nil {
+			return nil, false, err
+		}
+		return resource, true, nil
+	}
 	var m ResourceModel
 	db := gs.pool.GetDB()
 	result := db.Scopes(TableScope(gs.kind.ToString())).
@@ -312,6 +528,9 @@ func (gs *GormStore) GetByKey(key string) (item interface{}, exists bool, err er
 
 // Replace atomically replaces all resources in the database with the provided list
 func (gs *GormStore) Replace(list []interface{}, _ string) error {
+	if store.IsVersionedResourceKind(gs.kind) {
+		return &store.PreconditionError{Reason: "versioned resources require conditional mutations"}
+	}
 	db := gs.pool.GetDB()
 	return db.Transaction(func(tx *gorm.DB) error {
 		// Delete all existing records for this resource kind
@@ -502,16 +721,34 @@ func (gs *GormStore) GetByKeys(keys []string) ([]model.Resource, error) {
 		return []model.Resource{}, nil
 	}
 
-	var models []ResourceModel
 	db := gs.pool.GetDB()
-	err := db.Scopes(TableScope(gs.kind.ToString())).Model(&ResourceModel{}).
-		Where("resource_key IN ?", keys).
-		Find(&models).Error
-	if err != nil {
+	resources := make([]model.Resource, 0, len(keys))
+	if store.IsVersionedResourceKind(gs.kind) {
+		var models []VersionedResourceModel
+		if err := db.Scopes(TableScope(gs.kind.ToString())).Model(&VersionedResourceModel{}).
+			Where("resource_key IN ?", keys).Find(&models).Error; err != nil {
+			return nil, err
+		}
+		byKey := make(map[string]model.Resource, len(models))
+		for _, m := range models {
+			resource, err := m.ResourceModel.ToResourceWithVersion(m.Version)
+			if err != nil {
+				return nil, err
+			}
+			byKey[m.ResourceKey] = resource
+		}
+		for _, key := range keys {
+			if resource, ok := byKey[key]; ok {
+				resources = append(resources, resource)
+			}
+		}
+		return resources, nil
+	}
+	var models []ResourceModel
+	if err := db.Scopes(TableScope(gs.kind.ToString())).Model(&ResourceModel{}).
+		Where("resource_key IN ?", keys).Find(&models).Error; err != nil {
 		return nil, err
 	}
-
-	resources := make([]model.Resource, 0, len(models))
 	for _, m := range models {
 		resource, err := m.ToResource()
 		if err != nil {
@@ -519,7 +756,6 @@ func (gs *GormStore) GetByKeys(keys []string) ([]model.Resource, error) {
 		}
 		resources = append(resources, resource)
 	}
-
 	return resources, nil
 }
 
