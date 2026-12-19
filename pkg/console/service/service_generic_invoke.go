@@ -278,6 +278,14 @@ func ceilTimeoutToMillisecond(timeout time.Duration) time.Duration {
 	return timeout
 }
 
+func isGoProvider(parameters map[string]string) bool {
+	if language := strings.ToLower(parameters["language"]); language != "" {
+		return language == "go" || language == "golang"
+	}
+	release := strings.ToLower(parameters["release"])
+	return strings.HasPrefix(release, "dubbo-golang-") || strings.HasPrefix(release, "dubbo-go-")
+}
+
 func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvokeReq) (*model.ServiceGenericInvokeResp, error) {
 	instanceRes, err := getGenericInvokeInstance(ctx, req.Mesh, req.InstanceName)
 	if err != nil {
@@ -382,11 +390,7 @@ func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvoke
 	}
 	var decodedArgs []any
 	if !idl {
-		language := strings.ToLower(provider.Parameters["language"])
-		release := strings.ToLower(provider.Parameters["release"])
-		goProvider := language == "go" || language == "golang" ||
-			(language == "" && (strings.HasPrefix(release, "dubbo-golang-") || strings.HasPrefix(release, "dubbo-go-")))
-		decodedArgs, err = decodeProviderArgs(providerMethodDetail(resolvedMethod, provider), req.Args, goProvider)
+		decodedArgs, err = decodeProviderArgs(providerMethodDetail(resolvedMethod, provider), req.Args, isGoProvider(provider.Parameters))
 		if err != nil {
 			return nil, fmt.Errorf(
 				"%w: %w", bizerror.New(bizerror.InvalidArgument, "invalid generic invoke arguments"), err,

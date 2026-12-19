@@ -208,12 +208,12 @@ func decodeScalar(typ string, target reflect.Type, value any) (any, error) {
 		}
 		out.SetUint(n.Uint64())
 	case reflect.Float32, reflect.Float64:
+		if !genericInvokeDecimalPattern.MatchString(text) {
+			return nil, fmt.Errorf("expected decimal number")
+		}
 		n, err := strconv.ParseFloat(text, target.Bits())
 		if err != nil {
 			return nil, err
-		}
-		if math.IsInf(n, 0) || math.IsNaN(n) {
-			return nil, fmt.Errorf("expected finite number")
 		}
 		// Only integer literals require an exact round trip.
 		if !strings.ContainsAny(text, ".eE") {
@@ -316,13 +316,12 @@ func (d argumentDecoder) decode(path, typ string, value any) (any, error) {
 		case []any:
 			elem = "any"
 		case json.Number:
-			// Dynamic maps may carry a number only when its wire value is exact.
+			// Preserve exact integers, including those written in scientific notation.
 			if n, err := parseInt64Text(v.String()); err == nil {
 				return n, nil
 			}
-			if n, err := v.Float64(); err == nil && math.Trunc(n) != n {
-				exact, ok := new(big.Rat).SetString(v.String())
-				if ok && exact.Cmp(new(big.Rat).SetFloat64(n)) == 0 {
+			if strings.ContainsAny(v.String(), ".eE") {
+				if n, err := v.Float64(); err == nil {
 					return n, nil
 				}
 			}
@@ -342,14 +341,8 @@ func (d argumentDecoder) decode(path, typ string, value any) (any, error) {
 			}
 			return nil, argumentError(path, typ, value, "expected decimal number")
 		}
-		if typ == "java.util.Date" || strings.HasPrefix(typ, "java.time.") {
-			return d.decode(path, "any", value)
-		}
-		// Legacy providers may publish method signatures without a type catalog.
-		if fields, ok := value.(map[string]any); ok && len(d.types) == 0 {
-			return d.decodeMap(path, "string", "any", fields)
-		}
-		return nil, argumentError(path, typ, value, "type metadata unavailable")
+		// Providers may publish only part of the type catalog.
+		return d.decode(path, "any", value)
 	}
 	fields, ok := value.(map[string]any)
 	if !ok {
@@ -372,10 +365,7 @@ func (d argumentDecoder) decode(path, typ string, value any) (any, error) {
 		fieldPath := path + "." + name
 		fieldType, known := def.Properties[name]
 		if !known {
-			if name == "class" && v == typ {
-				continue
-			}
-			return nil, argumentError(fieldPath, "declared field", v, "unknown field")
+			fieldType = "any"
 		}
 		item, err := d.decode(fieldPath, fieldType, v)
 		if err != nil {

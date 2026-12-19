@@ -75,6 +75,8 @@ func TestGenericInvokeScalars(t *testing.T) {
 		{[]string{"long[]", "[]int64", "[1]int64"}, `["9223372036854775807"]`, []int64{math.MaxInt64}},
 		{[]string{"java.lang.Long[]"}, `[null, 2]`, []any{nil, int64(2)}},
 		{[]string{"java.util.Map"}, `{"count":9.223372036854775807e18,"fraction":0.5}`, map[string]any{"count": int64(math.MaxInt64), "fraction": 0.5}},
+		{[]string{"java.util.Map", "java.lang.Object"}, `{"price":0.1}`, map[string]any{"price": 0.1}},
+		{[]string{"", "Unknown", "java.lang.Number"}, "42", int64(42)},
 		{[]string{"map[int32][]int64"}, `{"1":[2]}`, map[any]any{int32(1): []int64{2}}},
 	} {
 		for _, typ := range tc.types {
@@ -95,6 +97,15 @@ func TestGenericInvokeScalars(t *testing.T) {
 	decoded, err := hessian.NewDecoder(encoder.Buffer()).Decode()
 	require.NoError(t, err)
 	require.Equal(t, "123456789012345678901234567890", decoded.(*javabig.Integer).String())
+}
+
+func TestIsGoProvider(t *testing.T) {
+	require.True(t, isGoProvider(map[string]string{"language": "Go"}))
+	require.True(t, isGoProvider(map[string]string{"language": "golang"}))
+	require.True(t, isGoProvider(map[string]string{"release": "dubbo-go-3.0"}))
+	require.True(t, isGoProvider(map[string]string{"release": "Dubbo-Golang-3.0"}))
+	require.False(t, isGoProvider(map[string]string{"language": "java", "release": "dubbo-go-3.0"}))
+	require.False(t, isGoProvider(nil))
 }
 
 func TestGenericInvokeGoUintBounds(t *testing.T) {
@@ -128,7 +139,8 @@ func TestGenericInvokeRejectsUnsafeValues(t *testing.T) {
 		{"java.lang.String", "42", "got number"},
 		{"[]int16", "[32768]", "arg0[0]: expected int16"},
 		{"[2]int32", "[]", "got 0 elements"},
-		{"Unknown", "42", "metadata unavailable"},
+		{"double", `"0x1p-2"`, "decimal"},
+		{"java.lang.Object", "1e309", "numeric type metadata required"},
 		{"java.util.Map", `{"x":[9223372036854775808]}`, `arg0["x"][0]`},
 		{"map[int32]string", `{"1":"a","01":"b"}`, "duplicate converted map key"},
 	} {
@@ -137,6 +149,22 @@ func TestGenericInvokeRejectsUnsafeValues(t *testing.T) {
 			require.ErrorContains(t, err, tc.message)
 		})
 	}
+}
+
+func TestGenericInvokePartialMetadata(t *testing.T) {
+	detail := &model.ServiceMethodDetailResp{
+		ParameterTypes: []string{"User", "java.util.LinkedList", "java.util.concurrent.ConcurrentHashMap"},
+		Types:          []model.ServiceMethodTypeResp{{Type: "User", Properties: map[string]string{"id": "long"}}},
+	}
+	args, err := decodeProviderArgs(detail, []json.RawMessage{
+		json.RawMessage(`{"class":"Admin","id":"42","inherited":9223372036854775807}`),
+		json.RawMessage(`[3.14]`),
+		json.RawMessage(`{"price":19.99}`),
+	}, false)
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"class": "Admin", "id": int64(42), "inherited": int64(math.MaxInt64)}, args[0])
+	require.Equal(t, []any{3.14}, args[1])
+	require.Equal(t, map[string]any{"price": 19.99}, args[2])
 }
 
 func TestMissingRequiredFieldOrder(t *testing.T) {
