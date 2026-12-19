@@ -352,6 +352,90 @@ func TestGormStore_BackfillFailurePreservesIndices(t *testing.T) {
 	require.Equal(t, "old", obj.(*mockResource).Mesh)
 }
 
+func TestGormStore_MixedVersionLegacyBackfill(t *testing.T) {
+	checkLegacyBackfill(t, sqliteReplicas(t))
+}
+
+func checkLegacyBackfill(t *testing.T, open openReplica) {
+	current, legacy := open(), open()
+	require.NoError(t, current.Init(nil))
+	require.NoError(t, current.Replace([]interface{}{mockRow("key", "old")}, ""))
+
+	// Reproduce the two halves of the legacy Init around a committed new-version
+	// write. The old replica reads its snapshot outside the rebuild transaction.
+	db := legacy.pool.GetDB()
+	var snapshot []ResourceModel
+	require.NoError(t, db.Scopes(TableScope(legacy.kind.ToString())).Find(&snapshot).Error)
+	require.Len(t, snapshot, 1)
+	require.NoError(t, current.Update(mockRow("key", "new")))
+	requireIndexKeys(t, current, "mesh", "new", "key")
+
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("resource_kind = ?", legacy.kind.ToString()).Delete(&ResourceIndexModel{}).Error; err != nil {
+			return err
+		}
+		old := indexRow(snapshot[0].ResourceKey, snapshot[0].Mesh)
+		return tx.Create(&old).Error
+	}))
+	requireIndexKeys(t, current, "mesh", "old", "key")
+	requireIndexKeys(t, current, "mesh", "new")
+
+	// Start a fresh target replica after the last legacy transaction commits.
+	final := open()
+	require.NoError(t, final.Init(nil))
+	requireIndexKeys(t, current, "mesh", "old")
+	requireIndexKeys(t, current, "mesh", "new", "key")
+	require.Len(t, storedRows(t, final), 1)
+}
+
+func TestGormStore_MixedVersionIndexerSets(t *testing.T) {
+	checkMixedIndexers(t, sqliteReplicas(t))
+}
+
+func checkMixedIndexers(t *testing.T, open openReplica) {
+	old := open()
+	require.NoError(t, old.Init(nil))
+	first := mockRow("existing", "shared")
+	first.Meta.Name = "before"
+	require.NoError(t, old.Replace([]interface{}{first}, ""))
+
+	startTarget := func() *GormStore {
+		target := open()
+		require.NoError(t, target.AddIndexers(cache.Indexers{
+			"app": func(obj any) ([]string, error) {
+				return []string{obj.(model.Resource).ResourceMeta().Name}, nil
+			},
+		}))
+		require.NoError(t, target.Init(nil))
+		return target
+	}
+	reader := startTarget()
+	requireIndexKeys(t, reader, "app", "before", "existing")
+
+	// Even a resource-first writer cannot compute an index it doesn't know.
+	first.Meta.Name = "after"
+	require.NoError(t, old.Update(first))
+	added := mockRow("added", "shared")
+	added.Meta.Name = "after"
+	require.NoError(t, old.Add(added))
+	requireIndexKeys(t, reader, "mesh", "shared", "existing", "added")
+	requireIndexKeys(t, reader, "app", "before", "existing")
+	requireIndexKeys(t, reader, "app", "after")
+
+	startTarget()
+	requireIndexKeys(t, reader, "app", "before")
+	requireIndexKeys(t, reader, "app", "after", "existing", "added")
+	requireIndexKeys(t, reader, "mesh", "shared", "existing", "added")
+	require.Len(t, storedRows(t, reader), 4)
+}
+
+func requireIndexKeys(t *testing.T, gs *GormStore, name, value string, want ...string) {
+	t.Helper()
+	keys, err := gs.IndexKeys(name, value)
+	require.NoError(t, err)
+	require.ElementsMatch(t, want, keys)
+}
+
 func TestGormStore_StableOrderAndEscapedWildcards(t *testing.T) {
 	checkQueries(t, sqliteReplicas(t))
 }
@@ -419,6 +503,8 @@ func TestGormStore_Integration(t *testing.T) {
 				{"ReadsDuringInit", checkReadsDuringInit},
 				{"ConcurrentInit", checkConcurrentInit},
 				{"ConcurrentWrite", checkConcurrentWrite},
+				{"MixedVersionLegacyBackfill", checkLegacyBackfill},
+				{"MixedVersionIndexerSets", checkMixedIndexers},
 				{"Queries", checkQueries},
 			} {
 				t.Run(tc.name, func(t *testing.T) {

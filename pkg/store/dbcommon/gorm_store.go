@@ -76,7 +76,9 @@ func (gs *GormStore) Init(_ runtime.BuilderContext) error {
 	}
 
 	// Backfill resource_indices from existing ResourceModel rows so that
-	// ListByIndexes/HasPrefix work correctly after restarts or upgrades.
+	// ListByIndexes/HasPrefix work correctly after restarts or upgrades. An
+	// older release that rebuilds a whole kind does not use this lock protocol,
+	// so mixed-version writable upgrades must follow docs/gorm-store-ha-upgrade.md.
 	if err := gs.backfillIndices(); err != nil {
 		return fmt.Errorf("failed to backfill indices for %s: %w", gs.kind.ToString(), err)
 	}
