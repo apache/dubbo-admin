@@ -500,3 +500,30 @@ func TestConnectionPool_MultipleCloseIdempotent(t *testing.T) {
 	assert.True(t, pool.closed)
 	assert.Equal(t, 0, pool.refCount)
 }
+
+func TestGetOrCreatePool_ExplicitConfig(t *testing.T) {
+	for name, firstNil := range map[string]bool{"custom-first": false, "nil-first": true} {
+		t.Run(name, func(t *testing.T) {
+			cfg := DefaultConnectionPoolConfig()
+			cfg.MaxOpenConns = 23
+			open := func(limits *ConnectionPoolConfig) *ConnectionPool {
+				pool, err := GetOrCreatePool(sqlite.Open(":memory:"), storecfg.MySQL, t.Name(), limits)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, pool.Close()) })
+				return pool
+			}
+			var first *ConnectionPoolConfig
+			if !firstNil {
+				first = cfg
+			}
+			pool := open(first)
+			require.Same(t, pool, open(cfg))
+			require.Same(t, pool, open(nil))
+			require.Equal(t, 23, pool.Stats().MaxOpenConnections)
+			cfg.ConnMaxIdleTime++
+			_, err := GetOrCreatePool(sqlite.Open(":memory:"), storecfg.MySQL, t.Name(), cfg)
+			require.ErrorContains(t, err, "conflicting")
+			require.Equal(t, 3, pool.RefCount())
+		})
+	}
+}
