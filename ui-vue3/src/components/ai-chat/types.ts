@@ -51,7 +51,8 @@ export interface ChatService<TContext = unknown> {
     message: string,
     sessionId?: string,
     context?: TContext,
-    idempotencyKey?: string
+    idempotencyKey?: string,
+    signal?: AbortSignal
   ): Promise<ReadableStream<Uint8Array>>
 }
 

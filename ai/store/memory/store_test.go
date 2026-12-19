@@ -58,7 +58,7 @@ func TestMemoryStore_ChatHistoryExcludesUnfinishedResults(t *testing.T) {
 	interaction.Status = conversationstore.InteractionStatusFailed
 	s.interactions[p.InteractionID] = interaction
 	turns, err := s.ChatHistory(ctx, access, session.ID)
-	if err != nil || len(turns) != 1 || turns[0].Question != "question" || turns[0].Answer != "" {
+	if err != nil || len(turns) != 0 {
 		t.Fatalf("history = %#v, err = %v", turns, err)
 	}
 }

@@ -33,7 +33,7 @@ type ChatTurn struct {
 	Answer    string
 }
 
-func VisibleChatTurn(id uint64, created time.Time, messages []*ai.Message, interactionID, result string) ChatTurn {
+func VisibleChatTurn(id uint64, created time.Time, messages []*ai.Message, interactionID, result string) (ChatTurn, bool) {
 	turn := ChatTurn{ID: id, CreatedAt: created, Answer: result}
 	for _, m := range messages {
 		if m != nil && m.Role == ai.RoleUser {
@@ -48,7 +48,7 @@ func VisibleChatTurn(id uint64, created time.Time, messages []*ai.Message, inter
 			turn.Answer = chatText(last)
 		}
 	}
-	return turn
+	return turn, strings.TrimSpace(turn.Question) != "" && strings.TrimSpace(turn.Answer) != ""
 }
 
 func chatText(m *ai.Message) string {

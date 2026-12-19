@@ -33,7 +33,9 @@ describe('aiService.sendChatMessage', () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, body: stream })
     vi.stubGlobal('fetch', fetchMock)
 
-    await aiService.sendChatMessage('hello', 'session-1', context, 'request-1')
+    const { signal } = new AbortController()
+    await aiService.sendChatMessage('hello', 'session-1', context, 'request-1', signal)
+    expect(fetchMock.mock.calls[0][1].signal).toBe(signal)
 
     const request = fetchMock.mock.calls[0][1] as RequestInit
     // authenticatedFetch normalizes RequestInit.headers into a Headers instance.

@@ -485,7 +485,8 @@ async function sendMessage(options: SendOptions = {}) {
       userMessage.content,
       currentSessionId.value,
       context,
-      idempotencyKey
+      idempotencyKey,
+      lifetime.signal
     )
     if (lifetime.signal.aborted) {
       await stream.cancel()

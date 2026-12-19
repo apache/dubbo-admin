@@ -41,12 +41,39 @@ describe('authenticatedFetch', () => {
         new Response('', { status: 401, headers: { 'WWW-Authenticate': 'Bearer' } })
       )
       .mockResolvedValueOnce(new Response('', { status: 200 }))
-    const response = await authenticatedFetch('/api/v1/ai/test', {}, manager, fetcher)
+    const { signal } = new AbortController()
+    const response = await authenticatedFetch('/api/v1/ai/test', { signal }, manager, fetcher)
+    expect(fetcher.mock.calls[1][1].signal).toBe(signal)
     expect(response.status).toBe(200)
     expect(issue).toHaveBeenCalledTimes(1)
     expect(fetcher).toHaveBeenCalledTimes(2)
     expect(fetcher.mock.calls[1][1].credentials).toBe('same-origin')
     expect(new Headers(fetcher.mock.calls[1][1].headers).has('Authorization')).toBe(false)
+  })
+
+  it('does not retry a canceled chat after a shared authentication refresh', async () => {
+    const controller = new AbortController()
+    let finish!: () => void
+    const refresh = new Promise<void>((resolve) => {
+      finish = resolve
+    })
+    const issue = vi.fn(() => refresh)
+    const manager = new AccessTokenManager(issue)
+    manager.setEnabled(true)
+    const fetcher = vi
+      .fn()
+      .mockResolvedValue(
+        new Response('', { status: 401, headers: { 'WWW-Authenticate': 'Bearer' } })
+      )
+
+    const canceled = authenticatedFetch('/chat', { signal: controller.signal }, manager, fetcher)
+    const other = authenticatedFetch('/other', {}, manager, fetcher)
+    await vi.waitFor(() => expect(issue).toHaveBeenCalledOnce())
+    controller.abort()
+    await expect(canceled).rejects.toMatchObject({ name: 'AbortError' })
+    finish()
+    await other
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual(['/chat', '/other', '/other'])
   })
 
   it('does not refresh a 403', async () => {

@@ -244,6 +244,28 @@ describe('AiChatDrawer', () => {
     expect(service.sendChatMessage.mock.calls[1][3]).toBe(service.sendChatMessage.mock.calls[0][3])
   })
 
+  it('aborts a chat request before response headers arrive on unmount', async () => {
+    const service = historyService()
+    const aborted = vi.fn()
+    service.sendChatMessage.mockImplementationOnce(
+      (_message, _id, _context, _key, signal: AbortSignal) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            aborted()
+            reject(signal.reason)
+          })
+        })
+    )
+    const wrapper = mountConversation(service)
+    await send(wrapper)
+    expect(service.sendChatMessage).toHaveBeenCalledOnce()
+    expect(aborted).not.toHaveBeenCalled()
+    wrapper.unmount()
+    await flushPromises()
+    expect(aborted).toHaveBeenCalledOnce()
+    expect(wrapper.emitted('request-accepted')).toBeUndefined()
+  })
+
   it('cancels a pending reader when the authenticated drawer is unmounted', async () => {
     const service = historyService()
     const cancel = vi.fn()
@@ -531,7 +553,8 @@ describe('AiChatDrawer', () => {
       'inspect this resource',
       'session-1',
       context,
-      expect.stringMatching(/^[0-9a-f-]{36}$/)
+      expect.stringMatching(/^[0-9a-f-]{36}$/),
+      expect.any(AbortSignal)
     )
   })
 

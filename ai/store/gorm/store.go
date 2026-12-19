@@ -1667,6 +1667,7 @@ func (s *GormStore) ChatHistory(ctx context.Context, access security.AccessConte
 				AND i.turn_id = t.id AND i.session_id = t.session_id
 				AND i.tenant_id = ? AND i.status = ?`, session.TenantID, conversationstore.InteractionStatusCompleted).
 			Where("t.session_id = ? AND t.completed_at IS NOT NULL", sessionID).
+			Where("t.interaction_id IS NULL OR t.interaction_id = '' OR i.id IS NOT NULL").
 			Order("t.completed_at ASC, t.id ASC").Scan(&turns).Error; err != nil {
 			return err
 		}
@@ -1685,7 +1686,13 @@ func (s *GormStore) ChatHistory(ctx context.Context, access security.AccessConte
 			return err
 		}
 		groups := make(map[uint64][]*ai.Message, len(turns))
+		for _, t := range turns {
+			groups[t.ID] = nil
+		}
 		for _, row := range messages {
+			if _, visible := groups[row.TurnID]; !visible {
+				continue
+			}
 			msg, err := decodeMessage(row.ID, row.Payload)
 			if err != nil {
 				return err
@@ -1693,7 +1700,9 @@ func (s *GormStore) ChatHistory(ctx context.Context, access security.AccessConte
 			groups[row.TurnID] = append(groups[row.TurnID], msg)
 		}
 		for _, t := range turns {
-			history = append(history, conversationstore.VisibleChatTurn(t.ID, t.CreatedAt, groups[t.ID], t.InteractionID, t.Result))
+			if turn, ok := conversationstore.VisibleChatTurn(t.ID, t.CreatedAt, groups[t.ID], t.InteractionID, t.Result); ok {
+				history = append(history, turn)
+			}
 		}
 		return nil
 	})

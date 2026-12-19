@@ -1222,10 +1222,18 @@ func (m *MemoryStore) ChatHistory(ctx context.Context, access security.AccessCon
 	turns := make([]conversationstore.ChatTurn, 0, len(history.history))
 	for _, t := range history.history {
 		var result string
-		if interaction := m.interactions[t.interactionID]; interaction.Status == conversationstore.InteractionStatusCompleted {
+		if t.interactionID != "" {
+			interaction, ok := m.interactions[t.interactionID]
+			if !ok || interaction.Status != conversationstore.InteractionStatusCompleted ||
+				interaction.TenantID != m.sessions[sessionID].TenantID ||
+				interaction.SessionID != sessionID || interaction.TurnID != t.id {
+				continue
+			}
 			result = interaction.Result
 		}
-		turns = append(turns, conversationstore.VisibleChatTurn(t.id, t.createdAt, t.messages(), t.interactionID, result))
+		if turn, ok := conversationstore.VisibleChatTurn(t.id, t.createdAt, t.messages(), t.interactionID, result); ok {
+			turns = append(turns, turn)
+		}
 	}
 	return turns, nil
 }

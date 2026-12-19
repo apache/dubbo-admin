@@ -37,6 +37,11 @@ paths:
           description: 存储或自定义项目目录的选项能力不可用
   /ai/chat/stream:
     post:
+      security:
+        - bearerAuth: []
+        - aiCookie: []
+          adminSession: []
+          cookieMarker: []
       summary: 流式聊天
       deprecated: false
       description: >-
@@ -140,9 +145,13 @@ paths:
                 request_id: req_20240118143022_abcd12
                 timestamp: 1642512185
           headers: {}
-      security: []
   /ai/sessions:
     post:
+      security:
+        - bearerAuth: []
+        - aiCookie: []
+          adminSession: []
+          cookieMarker: []
       summary: 创建会话
       deprecated: false
       description: 创建新的聊天会话
@@ -180,7 +189,6 @@ paths:
                 request_id: req_20240118143022_abcd12
                 timestamp: 1642512185
           headers: {}
-      security: []
     get:
       summary: 列出会话
       deprecated: false
@@ -198,7 +206,6 @@ paths:
                 type: object
                 properties: {}
           headers: {}
-      security: []
   /ai/sessions/{sessionId}:
     get:
       summary: 获取会话信息
@@ -258,8 +265,12 @@ paths:
                 request_id: req_20240118143022_abcd12
                 timestamp: 1642512185
           headers: {}
-      security: []
     delete:
+      security:
+        - bearerAuth: []
+        - aiCookie: []
+          adminSession: []
+          cookieMarker: []
       summary: 删除会话
       deprecated: false
       description: 删除指定的会话及其所有历史记录
@@ -296,7 +307,6 @@ paths:
                 request_id: req_20240118143022_abcd12
                 timestamp: 1642512185
           headers: {}
-      security: []
   /ai/memories:
     get:
       summary: 当前用户的记忆列表
@@ -306,6 +316,11 @@ paths:
       responses:
         '200': {description: 'data 包含 generation、state_version、enabled、records 和 next_cursor'}
     post:
+      security:
+        - bearerAuth: []
+        - aiCookie: []
+          adminSession: []
+          cookieMarker: []
       summary: 显式确认创建记忆；相同身份和值重复保存幂等
       requestBody:
         required: true
@@ -322,6 +337,11 @@ paths:
     parameters:
       - {name: memoryId, in: path, required: true, schema: {type: string}}
     put:
+      security:
+        - bearerAuth: []
+        - aiCookie: []
+          adminSession: []
+          cookieMarker: []
       summary: 按版本更新记忆；不会隐式创建已删除的记录
       requestBody:
         required: true
@@ -333,6 +353,11 @@ paths:
         '400': {description: 'MEMORY_INVALID；version 必须大于 0'}
         '409': {description: 'MEMORY_VERSION_CONFLICT 或 MEMORY_DISABLED'}
     delete:
+      security:
+        - bearerAuth: []
+        - aiCookie: []
+          adminSession: []
+          cookieMarker: []
       summary: 删除单条记忆
       requestBody:
         required: true
@@ -345,6 +370,11 @@ paths:
         '409': {description: 'MEMORY_VERSION_CONFLICT'}
   /ai/memories/clear:
     post:
+      security:
+        - bearerAuth: []
+        - aiCookie: []
+          adminSession: []
+          cookieMarker: []
       summary: 原子清空当前用户记忆并递增 generation
       requestBody:
         required: true
@@ -360,6 +390,11 @@ paths:
       responses:
         '200': {description: 'data 包含 generation、state_version 和 enabled'}
     put:
+      security:
+        - bearerAuth: []
+        - aiCookie: []
+          adminSession: []
+          cookieMarker: []
       summary: 启用或禁用记忆；禁用保留记录但阻止注入和保存
       requestBody:
         required: true
@@ -401,7 +436,29 @@ components:
         state_version: {type: integer, minimum: 1}
         version: {type: integer, minimum: 1, description: 单条删除时必填}
         enabled: {type: boolean, description: 仅设置接口接受，且必须提供}
-  securitySchemes: {}
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    aiCookie:
+      type: apiKey
+      in: cookie
+      name: dubbo_ai
+      description: 与当前管理台登录会话绑定的 AI 令牌。
+    adminSession:
+      type: apiKey
+      in: cookie
+      name: session
+      description: 签发 AI 令牌时使用的管理台登录会话。
+    cookieMarker:
+      type: apiKey
+      in: header
+      name: X-AI-Cookie
+      description: 使用 Cookie 写入时必须传入值 "1"。如果请求包含 Sec-Fetch-Site，其值必须为 same-origin。
 servers:
   - url: /api/v1
-security: []
+security:
+  - bearerAuth: []
+  - aiCookie: []
+    adminSession: []

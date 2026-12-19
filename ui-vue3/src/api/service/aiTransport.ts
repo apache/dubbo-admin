@@ -54,6 +54,22 @@ aiClient.interceptors.response.use(undefined, async (error) => {
   return Promise.reject(error)
 })
 
+// Cancel just this caller's wait. Other requests may still need the same refresh.
+async function waitForRefresh(manager: AccessTokenManager, signal?: AbortSignal | null) {
+  if (!signal) return manager.refresh()
+  signal.throwIfAborted()
+  let onAbort: () => void
+  const canceled = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+  try {
+    await Promise.race([manager.refresh(), canceled])
+  } finally {
+    signal.removeEventListener('abort', onAbort!)
+  }
+}
+
 export async function authenticatedFetch(
   input: RequestInfo | URL,
   init: RequestInit = {},
@@ -63,13 +79,15 @@ export async function authenticatedFetch(
   const headers = new Headers(init.headers)
   headers.set('X-AI-Cookie', '1')
   const options: RequestInit = { ...init, headers, credentials: 'same-origin', mode: 'same-origin' }
+  options.signal?.throwIfAborted()
   const response = await fetcher(input, options)
   if (
     manager.isEnabled() &&
     response.status === 401 &&
     response.headers.get('WWW-Authenticate')?.toLowerCase().includes('bearer')
   ) {
-    await manager.refresh()
+    await waitForRefresh(manager, options.signal)
+    options.signal?.throwIfAborted()
     return fetcher(input, options)
   }
   return response

@@ -272,6 +272,48 @@ func RunStoreContractTests(t *testing.T, newStore func() conversationstore.Backe
 		}
 	})
 
+	t.Run("chat history excludes incomplete exchanges", func(t *testing.T) {
+		ctx := context.Background()
+		s := withAccess(newStore())
+		now := time.Now()
+		session := &conversationstore.Session{ID: "incomplete-chat", CreatedAt: now, UpdatedAt: now, Status: "active"}
+		if err := s.Create(ctx, session); err != nil {
+			t.Fatal(err)
+		}
+		question := ai.NewUserMessage(ai.NewTextPart("question"))
+		legacy := begin(t, s, ctx, session.ID)
+		if err := s.AddHistoryToTurn(ctx, session.ID, legacy, question); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.NextTurnForTurn(ctx, session.ID, legacy); err != nil {
+			t.Fatal(err)
+		}
+		failed, err := s.PrepareInteraction(ctx, contractAccess, session.ID, "failed", "hash", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.AddHistoryToTurn(ctx, session.ID, failed.TurnID, question); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.FailInteraction(ctx, contractAccess, session.ID, failed.InteractionID, failed.TurnID); err != nil {
+			t.Fatal(err)
+		}
+		running, err := s.PrepareInteraction(ctx, contractAccess, session.ID, "running", "hash", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.AddHistoryToTurn(ctx, session.ID, running.TurnID, question, ai.NewModelTextMessage("intermediate")); err != nil {
+			t.Fatal(err)
+		}
+		// A finalized turn can predate the final result of its interaction.
+		if err := s.NextTurnForTurn(ctx, session.ID, running.TurnID); err != nil {
+			t.Fatal(err)
+		}
+		if turns, err := s.ChatHistory(ctx, contractAccess, session.ID); err != nil || len(turns) != 0 {
+			t.Fatalf("history = %#v, err = %v", turns, err)
+		}
+	})
+
 	t.Run("chat history includes turns by same-tenant session admins", func(t *testing.T) {
 		ctx := context.Background()
 		s := withAccess(newStore())

@@ -53,7 +53,8 @@ export const aiService: ChatService<AIChatRequestContext> = {
     message: string,
     sessionId?: string,
     context?: AIChatRequestContext,
-    idempotencyKey?: string
+    idempotencyKey?: string,
+    signal?: AbortSignal
   ): Promise<ReadableStream<Uint8Array>> {
     if (!idempotencyKey) {
       throw new Error('An idempotency key is required for chat requests')
@@ -70,6 +71,7 @@ export const aiService: ChatService<AIChatRequestContext> = {
     const response = await authenticatedFetch(`${BASE_URL}/ai/chat/stream`, {
       method: 'POST',
       headers,
+      signal,
       body: JSON.stringify({
         message,
         sessionID: sessionId,

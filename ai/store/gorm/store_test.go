@@ -112,6 +112,42 @@ func TestGormStore_ChatHistoryWithLegacyMessageRoles(t *testing.T) {
 	}
 }
 
+func TestGormStore_ChatHistoryRequiresCompletedInteraction(t *testing.T) {
+	s := newSQLiteStore(t, filepath.Join(t.TempDir(), "incomplete.db"))
+	ctx := context.Background()
+	access := testutils.TestAccess()
+	session := testutils.TestSession("incomplete", time.Now())
+	if err := s.Create(ctx, access, session); err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.PrepareInteraction(ctx, access, session.ID, "request", "hash", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddHistoryToTurn(ctx, access, session.ID, p.TurnID, ai.NewUserMessage(ai.NewTextPart("question"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteInteraction(ctx, access, session.ID, p.InteractionID, p.TurnID, "private"); err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []string{conversationstore.InteractionStatusFailed, "missing"} {
+		t.Run(status, func(t *testing.T) {
+			q := s.DB().Model(&gormstore.InteractionModel{}).Where("id = ?", p.InteractionID)
+			if status == "missing" {
+				q = q.Delete(&gormstore.InteractionModel{})
+			} else {
+				q = q.UpdateColumn("status", status)
+			}
+			if q.Error != nil {
+				t.Fatal(q.Error)
+			}
+			if turns, err := s.ChatHistory(ctx, access, session.ID); err != nil || len(turns) != 0 {
+				t.Fatalf("history = %#v, err = %v", turns, err)
+			}
+		})
+	}
+}
+
 func TestGormStore_CompilationContract(t *testing.T) {
 	storetest.RunCompilationContractTests(t, func() conversationstore.BackendStore {
 		return newSQLiteStore(t, filepath.Join(t.TempDir(), "compilation.db"), 10)
