@@ -59,9 +59,15 @@ function updateFrameHeight() {
   const boundary = page.closest('#layout-tab-body, .layout-content')
   if (!container || !boundary) return
 
-  const bottomPadding = boundary.id === 'layout-tab-body' ? 14 : 18
+  const boundaryPaddingBottom =
+    parseFloat(window.getComputedStyle(boundary).paddingBottom) ||
+    (boundary.id === 'layout-tab-body' ? 24 : 20)
+  const pageBorderBottom = parseFloat(window.getComputedStyle(page).borderBottomWidth) || 1
   const available = Math.floor(
-    boundary.getBoundingClientRect().bottom - container.getBoundingClientRect().top - bottomPadding
+    boundary.getBoundingClientRect().bottom -
+      container.getBoundingClientRect().top -
+      boundaryPaddingBottom -
+      pageBorderBottom
   )
   frameHeight.value = Math.max(420, available)
 }

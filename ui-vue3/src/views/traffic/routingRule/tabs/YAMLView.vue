@@ -53,6 +53,7 @@
       kind="condition-rule"
       :rule-name="ruleName"
       @latest-recorded-version-no-change="latestRecordedVersionNo = $event"
+      @rollback-success="getRoutingRuleDetail"
     />
   </div>
 </template>

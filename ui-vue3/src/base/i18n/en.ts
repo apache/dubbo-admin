@@ -166,7 +166,9 @@ const words: I18nType = {
     password: 'Password',
     login: 'Sign in',
     authFail: 'Auth Fail',
-    orContinueWith: 'Or continue with'
+    orContinueWith: 'Or continue with',
+    showPassword: 'Show password',
+    hidePassword: 'Hide password'
   },
   destinationRuleDomain: {
     YAMLView: 'YAML view',

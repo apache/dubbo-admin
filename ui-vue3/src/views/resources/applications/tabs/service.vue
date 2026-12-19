@@ -34,7 +34,9 @@
     <search-table :search-domain="searchDomain">
       <template #bodyCell="{ column, text }">
         <template v-if="column.dataIndex === 'serviceName'">
-          <span class="da-entity-link da-mono" @click="viewDetail(text)">{{ text }}</span>
+          <button type="button" class="da-entity-link da-mono" @click="viewDetail(text)">
+            {{ text }}
+          </button>
         </template>
         <template v-else-if="column.dataIndex === 'version' || column.dataIndex === 'group'">
           <span v-if="text" class="da-meta-tag da-mono">{{ text }}</span>

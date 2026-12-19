@@ -58,12 +58,11 @@
                 :style="q.style"
                 :placeholder="$t('placeholder.' + (q.placeholder || 'typeDefault'))"
                 v-model:value="searchDomain.queryForm[q.param]"
-                @pressEnter="searchDomain.onSearch()"
               />
             </a-form-item>
           </template>
           <a-form-item class="search-submit">
-            <a-button type="primary" @click="searchDomain.onSearch()">
+            <a-button type="primary" html-type="submit">
               <template #icon>
                 <SearchOutlined />
               </template>

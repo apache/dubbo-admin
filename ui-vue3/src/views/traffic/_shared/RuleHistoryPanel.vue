@@ -39,6 +39,7 @@
       </div>
       <MonacoEditor
         v-model:modelValue="versionJson"
+        editor-id="rule-history-json-editor"
         language="json"
         theme="vs-dark"
         height="500px"
@@ -212,6 +213,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'update:open', value: boolean): void
   (e: 'latest-recorded-version-no-change', value: number | undefined): void
+  (e: 'rollback-success', versionNo?: number): void
 }>()
 
 const { t } = useI18n()
@@ -354,20 +356,32 @@ const loadVersionDiff = async (item: RuleVersion, against: 'current' | 'previous
       return
     }
     if (res?.code === HTTP_STATUS.SUCCESS) {
-      versionDiffLeft.value = formatRuleSpec(res.data.left.specJson)
-      versionDiffRight.value = formatRuleSpec(res.data.right.specJson)
-      versionDiffLeftLabel.value = versionDiffLabel(
-        against === 'previous'
-          ? t('ruleVersionDomain.previousVersion')
-          : t('ruleVersionDomain.targetVersion'),
-        res.data.left?.versionNo
-      )
-      versionDiffRightLabel.value = versionDiffLabel(
-        against === 'previous'
-          ? t('ruleVersionDomain.targetVersion')
-          : t('ruleVersionDomain.currentRule'),
-        res.data.right?.versionNo
-      )
+      if (against === 'previous') {
+        // Backend returns left=target, right=previous for against='previous';
+        // swap so diff reads chronologically from previous -> target.
+        versionDiffLeft.value = formatRuleSpec(res.data.right.specJson)
+        versionDiffRight.value = formatRuleSpec(res.data.left.specJson)
+        versionDiffLeftLabel.value = versionDiffLabel(
+          t('ruleVersionDomain.previousVersion'),
+          res.data.right?.versionNo
+        )
+        versionDiffRightLabel.value = versionDiffLabel(
+          t('ruleVersionDomain.targetVersion'),
+          res.data.left?.versionNo
+        )
+      } else {
+        versionDiffLeft.value = formatRuleSpec(res.data.left.specJson)
+        versionDiffRight.value = formatRuleSpec(res.data.right.specJson)
+        versionDiffLeftLabel.value = versionDiffLabel(
+          t('ruleVersionDomain.targetVersion'),
+          res.data.left?.versionNo
+        )
+        versionDiffRightLabel.value = versionDiffLabel(
+          t('ruleVersionDomain.currentRule'),
+          res.data.right?.versionNo
+        )
+      }
+      diffAgainst.value = against
       versionDiffOpen.value = true
     }
   } catch (e: any) {
@@ -379,13 +393,11 @@ const loadVersionDiff = async (item: RuleVersion, against: 'current' | 'previous
 
 const openVersionDiff = async (item: RuleVersion) => {
   activeDiffItem.value = item
-  diffAgainst.value = 'current'
   await loadVersionDiff(item, 'current')
 }
 
 const switchDiffAgainst = async (target: 'current' | 'previous') => {
   if (diffAgainst.value === target || !activeDiffItem.value) return
-  diffAgainst.value = target
   await loadVersionDiff(activeDiffItem.value, target)
 }
 
@@ -426,6 +438,7 @@ const handleRollbackConfirm = async () => {
           : t('ruleVersionDomain.rollbackSuccess')
       )
       rollbackConfirmOpen.value = false
+      emit('rollback-success', versionNo)
       await loadHistory()
     }
   } catch (e: any) {

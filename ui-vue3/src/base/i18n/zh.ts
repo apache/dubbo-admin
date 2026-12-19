@@ -170,7 +170,9 @@ const words: I18nType = {
     password: '密码',
     login: '登录',
     authFail: '认证失败',
-    orContinueWith: '或使用第三方登录'
+    orContinueWith: '或使用第三方登录',
+    showPassword: '显示密码',
+    hidePassword: '隐藏密码'
   },
   dynamicConfigDomain: {
     addConfig: '增加配置',

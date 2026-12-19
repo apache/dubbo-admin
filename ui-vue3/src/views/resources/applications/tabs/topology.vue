@@ -51,13 +51,14 @@
         >
           <a-descriptions-item v-for="item in detailEntries" :key="item.key">
             <template #label>{{ formatFieldLabel(item.key) }}</template>
-            <a
+            <button
               v-if="item.key === 'appName' && item.value"
+              type="button"
               class="da-entity-link da-mono"
-              @click.prevent="goToAppDetail(String(item.value))"
+              @click="goToAppDetail(String(item.value))"
             >
               {{ item.value }}
-            </a>
+            </button>
             <div v-else-if="Array.isArray(item.value)" class="drawer-tag-list">
               <span
                 v-for="(entry, idx) in item.value"

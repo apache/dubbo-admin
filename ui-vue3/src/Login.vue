@@ -172,7 +172,9 @@ function providerLogin(providerID: string) {
                   <button
                     type="button"
                     class="pw-toggle"
-                    :aria-label="showPassword ? 'Hide password' : 'Show password'"
+                    :aria-label="
+                      showPassword ? $t('loginDomain.hidePassword') : $t('loginDomain.showPassword')
+                    "
                     @click="showPassword = !showPassword"
                   >
                     <EyeOutlined v-if="showPassword" />

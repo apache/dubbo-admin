@@ -42,17 +42,17 @@
   --da-text-muted: #64748b;
   --da-text-faint: #94a3b8;
 
-  /* Semantic Status Tints */
-  --da-success: #16a34a;
+  /* Semantic Status Tints (WCAG AA >= 4.5:1 on tinted backgrounds) */
+  --da-success: #15803d;
   --da-success-bg: #f0fdf4;
   --da-success-border: #bbf7d0;
-  --da-warning: #d97706;
+  --da-warning: #b45309;
   --da-warning-bg: #fffbeb;
   --da-warning-border: #fde68a;
-  --da-danger: #dc2626;
+  --da-danger: #b91c1c;
   --da-danger-bg: #fef2f2;
   --da-danger-border: #fecaca;
-  --da-info: #2563eb;
+  --da-info: #1d4ed8;
   --da-info-bg: #eff6ff;
   --da-info-border: #bfdbfe;
 
@@ -194,9 +194,14 @@ body {
   max-width: 100%;
   padding: 2px 6px;
   margin: -2px -6px;
+  border: none;
   border-radius: var(--da-radius-sm);
+  background: transparent;
   color: var(--da-primary);
+  font-size: inherit;
   font-weight: 500;
+  line-height: inherit;
+  text-align: left;
   cursor: pointer;
   text-decoration: none;
   word-break: break-word;

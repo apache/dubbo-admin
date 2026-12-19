@@ -51,10 +51,7 @@
             >
               {{ $t('edit') }}
             </a-button>
-            <a-popconfirm
-              :title="$t('routingRuleDomain.warnDeleteRouteRule')"
-              @confirm="confirm(record.ruleName)"
-            >
+            <a-popconfirm :title="$t('warnDeleteTagRule')" @confirm="confirm(record.ruleName)">
               <a-button type="link" size="small" danger>{{ $t('delete') }}</a-button>
             </a-popconfirm>
           </a-space>
