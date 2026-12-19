@@ -374,10 +374,8 @@ func (h *AgentHandler) writeFeedback(sseHandler *sse.SSEHandler, feedback *schem
 	}
 }
 
-// MessageDelta finishes the stream and reports token usage. The observation's
-// Summary/FinalAnswer text was already streamed live by the observe stage
-// (react emitObservation), so this only emits the stop reason + usage — it must
-// NOT re-stream the text, or the client would receive the answer twice.
+// MessageDelta reports the stop reason, usage and any persistence warning.
+// The observation's text was already streamed live by emitObservation.
 func (h *AgentHandler) MessageDelta(sseHandler *sse.SSEHandler, output schema.Schema) {
 	stopReason := "end_turn"
 
@@ -426,7 +424,39 @@ func (h *AgentHandler) GetSession(c *gin.Context) {
 		h.writeSessionError(c, "Session not found", err, http.StatusNotFound)
 		return
 	}
-	c.JSON(http.StatusOK, NewSuccessResponse(toSessionInfo(sessionObj)))
+	info := toSessionInfo(sessionObj)
+	if h.interactionStore != nil {
+		turns, err := h.interactionStore.ChatHistory(c.Request.Context(), access, sessionID)
+		if err != nil {
+			h.writeSessionError(c, "Session not found", err, http.StatusNotFound)
+			return
+		}
+		messages := make([]chatMessage, 0, len(turns)*2)
+		for _, turn := range turns {
+			appendMessage := func(role, content string) {
+				if content == "" {
+					return
+				}
+				messages = append(messages, chatMessage{
+					ID:   fmt.Sprintf("%d-%s", turn.ID, role),
+					Role: role, Content: content, Timestamp: turn.CreatedAt.UnixMilli(),
+				})
+			}
+			appendMessage("user", turn.Question)
+			appendMessage("assistant", turn.Answer)
+		}
+		info["messages"] = messages
+		info["message_count"] = len(messages)
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, NewSuccessResponse(info))
+}
+
+type chatMessage struct {
+	ID        string `json:"id"`
+	Role      string `json:"role"`
+	Content   string `json:"content"`
+	Timestamp int64  `json:"timestamp"`
 }
 
 func (h *AgentHandler) ListSessions(c *gin.Context) {

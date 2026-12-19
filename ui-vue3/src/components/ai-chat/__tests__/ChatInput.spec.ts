@@ -58,4 +58,19 @@ describe('ChatInput request budget', () => {
     expect(warning).toHaveBeenCalled()
     expect(warning).toHaveBeenCalledWith(DEFAULT_AI_CHAT_LABELS.messageTooLarge)
   })
+
+  it('does not forward Enter while an IME is confirming a candidate', async () => {
+    const wrapper = mount(ChatInput, {
+      props: { messages: [], showHistory: false, isLoading: false, labels: DEFAULT_AI_CHAT_LABELS },
+      global: { stubs: { 'a-button': true } }
+    })
+    const field = wrapper.get('textarea')
+    await field.setValue('检查实例')
+    field.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true }))
+    field.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229 }))
+    expect(wrapper.emitted('keydown')).toBeUndefined()
+    await field.trigger('keydown', { key: 'Enter' })
+    expect(wrapper.emitted('keydown')).toHaveLength(1)
+    wrapper.unmount()
+  })
 })

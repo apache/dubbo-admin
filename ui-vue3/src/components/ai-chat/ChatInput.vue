@@ -17,12 +17,14 @@
 
 <template>
   <div class="w-full mt-2">
-    <div class="w-full flex flex-row gap-2" v-show="messages.length > 0">
+    <div class="w-full flex flex-row gap-2" v-if="messages && (messages.length > 0 || showHistory)">
       <a-button
         class="flex items-center"
         style="
           background-image: linear-gradient(97deg, rgb(242, 249, 254) 0%, rgb(247, 243, 255) 100%);
         "
+        data-testid="new-chat"
+        :disabled="!messages.length || isLoading"
         @click="handleNewChat"
       >
         <PlusOutlined />
@@ -34,21 +36,19 @@
         style="
           background-image: linear-gradient(97deg, rgb(242, 249, 254) 0%, rgb(247, 243, 255) 100%);
         "
+        data-testid="chat-history"
+        :disabled="isLoading"
         @click="handleViewHistory"
       >
         <ClockCircleOutlined />
         {{ labels.history }}
       </a-button>
-      <a-button
-        class="flex items-center"
-        style="
-          background-image: linear-gradient(97deg, rgb(242, 249, 254) 0%, rgb(247, 243, 255) 100%);
-        "
+      <DeleteButton
+        data-testid="clear-chat"
+        :disabled="!messages.length || isLoading"
+        :label="labels.clearHistory"
         @click="clearHistory"
-      >
-        <DeleteOutlined />
-        {{ labels.clearHistory }}
-      </a-button>
+      />
     </div>
     <div class="mt-2">
       <div class="relative">
@@ -84,13 +84,9 @@
 
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import {
-  ClockCircleOutlined,
-  DeleteOutlined,
-  PlusOutlined,
-  ArrowUpOutlined
-} from '@ant-design/icons-vue'
+import { ClockCircleOutlined, PlusOutlined, ArrowUpOutlined } from '@ant-design/icons-vue'
 import { message } from 'ant-design-vue'
+import DeleteButton from './DeleteButton.vue'
 import type { AIChatLabels, ChatMessage } from './types'
 
 // 定义props
@@ -152,6 +148,8 @@ const clearHistory = () => {
 
 // 处理键盘事件
 const handleKeyDown = (event: KeyboardEvent) => {
+  // Enter can also be the user's confirmation of an IME candidate.
+  if (event.isComposing || event.keyCode === 229) return
   if (event.key === 'Enter' && !event.shiftKey && !validateInput()) {
     event.preventDefault()
     return

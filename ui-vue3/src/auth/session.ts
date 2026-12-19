@@ -47,6 +47,6 @@ export async function loadAuthConfiguration(force = false): Promise<AuthConfigur
 
 export async function syncAuthenticatedPrincipal(): Promise<Principal> {
   const { data } = await getUserInfo()
-  updateAuthState(true, data.username)
+  updateAuthState(true, data.username, data.subject || data.username)
   return data
 }

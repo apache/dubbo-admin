@@ -23,6 +23,9 @@ import (
 	"strings"
 	"testing"
 
+	"dubbo-admin-ai/schema"
+
+	"github.com/firebase/genkit/go/ai"
 	"github.com/gin-gonic/gin"
 )
 
@@ -79,4 +82,22 @@ func TestStreamWriterRejectsCanceledContext(t *testing.T) {
 		}
 	})
 	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/stream", nil))
+}
+
+func TestDeltaReportsUsageAndSafePersistenceWarning(t *testing.T) {
+	response := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(response)
+	c.Request = httptest.NewRequest("GET", "/stream", nil)
+	w, err := NewStreamWriter(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observation := &schema.Observation{UsageInfo: &ai.GenerationUsage{TotalTokens: 23}, Degraded: true, DegradationReason: schema.DegradationReasonPersistenceUnavailable, Evidence: "internal evidence", FinalAnswer: "duplicate"}
+	if err := NewStreamHandler(w, "session").MessageDeltaWithUsage("end_turn", observation); err != nil {
+		t.Fatal(err)
+	}
+	body := response.Body.String()
+	if !strings.Contains(body, `"usage":{"totalTokens":23}`) || !strings.Contains(body, `"degradation_reason":"PERSISTENCE_UNAVAILABLE"`) || strings.Contains(body, "internal") || strings.Contains(body, "duplicate") {
+		t.Fatalf("unexpected delta %s", body)
+	}
 }

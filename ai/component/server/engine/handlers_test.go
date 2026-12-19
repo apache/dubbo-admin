@@ -37,6 +37,7 @@ import (
 	memorystore "dubbo-admin-ai/store/memory"
 	"dubbo-admin-ai/testutils"
 
+	"github.com/firebase/genkit/go/ai"
 	"github.com/gin-gonic/gin"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
@@ -584,5 +585,51 @@ func TestStreamChatMapsSessionLostDuringInteractionPreparation(t *testing.T) {
 	router.ServeHTTP(response, request)
 	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "RESOURCE_NOT_ACCESSIBLE") {
 		t.Fatalf("StreamChat() = %d %s, want 400 RESOURCE_NOT_ACCESSIBLE", response.Code, response.Body.String())
+	}
+}
+
+func TestGetSessionReturnsOnlyPublicMessages(t *testing.T) {
+	store := memorystore.NewMemoryStore(3)
+	manager := session.NewManager(store, nil)
+	router := gin.New()
+	handler := NewAgentHandler(&captureAgent{}, manager, store)
+	router.GET("/sessions/:sessionId", handler.GetSession)
+	ctx := testutils.ContextWithTestAccess(context.Background())
+	access := testutils.TestAccess()
+	sess, err := manager.CreateSession(ctx, access)
+	if err != nil {
+		t.Fatal(err)
+	}
+	load := func() []chatMessage {
+		t.Helper()
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/sessions/"+sess.ID, nil).WithContext(ctx))
+		var got struct {
+			Data struct {
+				Messages []chatMessage `json:"messages"`
+				Count    int           `json:"message_count"`
+			} `json:"data"`
+		}
+		if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &got) != nil || got.Data.Messages == nil || got.Data.Count != len(got.Data.Messages) || strings.Contains(response.Body.String(), "internal") {
+			t.Fatalf("unexpected response %d: %s", response.Code, response.Body.String())
+		}
+		return got.Data.Messages
+	}
+	if len(load()) != 0 {
+		t.Fatal("new session must be empty")
+	}
+	turn, err := store.BeginTurn(ctx, access, sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddHistoryToTurn(ctx, access, sess.ID, turn, ai.NewSystemMessage(ai.NewTextPart("internal")), ai.NewUserMessage(ai.NewTextPart("question")), ai.NewModelTextMessage("answer")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.NextTurnForTurn(ctx, access, sess.ID, turn); err != nil {
+		t.Fatal(err)
+	}
+	messages := load()
+	if len(messages) != 2 || messages[0].Content != "question" || messages[0].Role != "user" || messages[1].Role != "assistant" || messages[1].Content != "answer" || messages[0].ID == messages[1].ID || messages[0].Timestamp <= 0 {
+		t.Fatalf("messages = %#v", messages)
 	}
 }

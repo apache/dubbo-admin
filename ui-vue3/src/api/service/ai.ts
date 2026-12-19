@@ -26,26 +26,26 @@ const BASE_URL = '/api/v1'
 // AI 服务接口
 export const aiService: ChatService<AIChatRequestContext> = {
   // 创建新会话
-  async createSession(): Promise<string> {
-    const response = await aiClient.post('/sessions')
+  async createSession(signal?: AbortSignal): Promise<string> {
+    const response = await aiClient.post('/sessions', undefined, { signal })
     return response.data.data.session_id
   },
 
   // 获取会话列表
-  async getSessions(): Promise<Session[]> {
-    const response = await aiClient.get('/sessions')
+  async getSessions(signal?: AbortSignal): Promise<Session[]> {
+    const response = await aiClient.get('/sessions', { signal })
     return response.data.data.sessions || []
   },
 
   // 获取特定会话信息
-  async getSessionInfo(sessionId: string): Promise<ChatResponse> {
-    const response = await aiClient.get(`/sessions/${sessionId}`)
+  async getSessionInfo(sessionId: string, signal?: AbortSignal): Promise<ChatResponse> {
+    const response = await aiClient.get(`/sessions/${sessionId}`, { signal })
     return response.data
   },
 
   // 删除会话
-  async deleteSession(sessionId: string): Promise<void> {
-    await aiClient.delete(`/sessions/${sessionId}`)
+  async deleteSession(sessionId: string, signal?: AbortSignal): Promise<void> {
+    await aiClient.delete(`/sessions/${sessionId}`, { signal })
   },
 
   // 发送聊天消息（流式响应）
@@ -53,7 +53,8 @@ export const aiService: ChatService<AIChatRequestContext> = {
     message: string,
     sessionId?: string,
     context?: AIChatRequestContext,
-    idempotencyKey?: string
+    idempotencyKey?: string,
+    signal?: AbortSignal
   ): Promise<ReadableStream<Uint8Array>> {
     if (!idempotencyKey) {
       throw new Error('An idempotency key is required for chat requests')
@@ -70,6 +71,7 @@ export const aiService: ChatService<AIChatRequestContext> = {
     const response = await authenticatedFetch(`${BASE_URL}/ai/chat/stream`, {
       method: 'POST',
       headers,
+      signal,
       body: JSON.stringify({
         message,
         sessionID: sessionId,

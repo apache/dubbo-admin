@@ -1206,6 +1206,38 @@ func (m *MemoryStore) ContextWindowForTurn(ctx context.Context, access security.
 	return cloneTurnList(turns)
 }
 
+func (m *MemoryStore) ChatHistory(ctx context.Context, access security.AccessContext, sessionID string) ([]conversationstore.ChatTurn, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if err := m.validateSessionLocked(access, sessionID); err != nil {
+		return nil, err
+	}
+	history := m.history[sessionID]
+	if history == nil {
+		return nil, nil
+	}
+	turns := make([]conversationstore.ChatTurn, 0, len(history.history))
+	for _, t := range history.history {
+		var result string
+		if t.interactionID != "" {
+			interaction, ok := m.interactions[t.interactionID]
+			if !ok || interaction.Status != conversationstore.InteractionStatusCompleted ||
+				interaction.TenantID != m.sessions[sessionID].TenantID ||
+				interaction.SessionID != sessionID || interaction.TurnID != t.id {
+				continue
+			}
+			result = interaction.Result
+		}
+		if turn, ok := conversationstore.VisibleChatTurn(t.id, t.createdAt, t.messages(), t.interactionID, result); ok {
+			turns = append(turns, turn)
+		}
+	}
+	return turns, nil
+}
+
 func (m *MemoryStore) AllMemory(ctx context.Context, access security.AccessContext, sessionID string) ([]*ai.Message, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err

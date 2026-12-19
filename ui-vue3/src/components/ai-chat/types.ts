@@ -19,7 +19,7 @@ export interface Session {
   session_id: string
   created_at: string
   updated_at: string
-  message_count: number
+  message_count?: number
   status: string
 }
 
@@ -43,15 +43,16 @@ export interface ChatResponse {
  * Backend-specific URLs, headers, and payload formats belong in an adapter.
  */
 export interface ChatService<TContext = unknown> {
-  createSession(): Promise<string>
-  getSessions?(): Promise<Session[]>
-  getSessionInfo?(sessionId: string): Promise<ChatResponse>
-  deleteSession?(sessionId: string): Promise<void>
+  createSession(signal?: AbortSignal): Promise<string>
+  getSessions?(signal?: AbortSignal): Promise<Session[]>
+  getSessionInfo?(sessionId: string, signal?: AbortSignal): Promise<ChatResponse>
+  deleteSession?(sessionId: string, signal?: AbortSignal): Promise<void>
   sendChatMessage(
     message: string,
     sessionId?: string,
     context?: TContext,
-    idempotencyKey?: string
+    idempotencyKey?: string,
+    signal?: AbortSignal
   ): Promise<ReadableStream<Uint8Array>>
 }
 
@@ -72,6 +73,9 @@ export interface AIChatLabels {
   newChat: string
   history: string
   clearHistory: string
+  clearHistoryConfirm: string
+  deleteConversation: string
+  cancel: string
   placeholder: string
   thinking: string
   errorTitle: string
@@ -110,7 +114,11 @@ export const DEFAULT_AI_CHAT_LABELS: AIChatLabels = {
   totalTokens: 'Total tokens',
   newChat: 'New chat',
   history: 'History',
-  clearHistory: 'Clear history',
+  clearHistory: 'Clear current chat',
+  clearHistoryConfirm:
+    'All messages in this conversation will be deleted. This cannot be undone. Other conversations will be kept.',
+  deleteConversation: 'Delete conversation',
+  cancel: 'Cancel',
   placeholder: 'Ask a question. Press Shift + Enter for a new line.',
   thinking: 'Thinking...',
   errorTitle: 'Something went wrong',
@@ -136,7 +144,7 @@ export const DEFAULT_AI_CHAT_LABELS: AIChatLabels = {
   persistenceDegraded:
     'The answer was generated, but a storage error occurred. Check the conversation history before continuing.',
   processingError: 'Sorry, an error occurred while processing the message.',
-  historyCleared: 'History cleared',
+  historyCleared: 'Current conversation cleared',
   newChatCreated: 'New chat created',
   loadSessionFailed: 'Failed to load the session'
 }

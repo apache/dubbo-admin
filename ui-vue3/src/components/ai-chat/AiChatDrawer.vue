@@ -26,6 +26,7 @@
     <div class="flex w-full flex-col h-full">
       <!-- 使用消息列表组件 -->
       <MessageList
+        :key="currentSessionId"
         ref="messageListRef"
         :messages="messages"
         :is-ai-thinking="isAiThinking"
@@ -109,18 +110,40 @@
     :labels="resolvedLabels"
     @update:visible="handleHistoryModalVisibleUpdate"
     @load-session="loadSession"
-    @delete-session="deleteSession"
+    @delete-session="requestRemoval"
+  />
+  <ActionConfirm
+    :open="Boolean(removal)"
+    :busy="isLoading"
+    :title="removal?.clearing ? resolvedLabels.clearHistory : resolvedLabels.deleteConversation"
+    :description="resolvedLabels.clearHistoryConfirm"
+    :preview="removal?.preview"
+    :confirm-text="resolvedLabels.deleteConversation"
+    :cancel-text="resolvedLabels.cancel"
+    @cancel="removal = undefined"
+    @confirm="confirmRemoval"
   />
 </template>
 
 <script setup lang="ts">
-import { computed, ref, shallowRef, watch, onMounted, nextTick } from 'vue'
+import {
+  computed,
+  ref,
+  shallowRef,
+  watch,
+  onMounted,
+  onBeforeUnmount,
+  nextTick,
+  provide
+} from 'vue'
 import { message } from 'ant-design-vue'
+import { InvalidChatStream, readChatEvents, type TokenUsage } from './stream'
 import MarkdownIt from 'markdown-it'
 import hljs from 'highlight.js'
 import 'highlight.js/styles/github.css' // 使用 GitHub 风格的代码高亮主题
 import MessageList from './MessageList.vue'
 import ChatInput from './ChatInput.vue'
+import ActionConfirm from './ActionConfirm.vue'
 import SessionHistoryModal from './SessionHistoryModal.vue'
 import { generateIdempotencyKey } from '@/utils/IdempotencyUtil'
 import {
@@ -202,13 +225,21 @@ const messages = ref<ChatMessage[]>([])
 const isLoading = ref(false)
 const isAiThinking = ref(false) // AI是否正在思考（用于显示思考中的动画）
 const currentSessionId = ref('')
+// Only inactive drafts live here. The drawer is scoped to the signed-in user.
+const drafts = new Map<string, string>()
+let nextMessageId = 0
 const sessions = ref<Session[]>([])
 const historyModalVisible = ref(false)
 
 const lastUserMessage = ref<string>('') // 保存最后一次用户消息用于重试
 const lastRequestContext = shallowRef<unknown>()
 const lastIdempotencyKey = ref('')
-const usageInfo = ref<any>(null) // 保存使用情况信息
+const usageInfo = ref<TokenUsage | null>(null)
+const lifetime = new AbortController()
+
+onBeforeUnmount(() => {
+  lifetime.abort()
+})
 
 // Clear retry state whenever the active conversation changes. Otherwise a stale
 // message, context snapshot, or idempotency key could be replayed into a
@@ -224,7 +255,10 @@ const messageListRef = ref<InstanceType<typeof MessageList> | null>(null)
 const chatInputRef = ref<InstanceType<typeof ChatInput> | null>(null)
 
 // 节流滚动函数，避免频繁滚动影响性能
-let scrollTimeout: any | null = null
+let scrollTimeout: ReturnType<typeof setTimeout> | null = null
+onBeforeUnmount(() => {
+  if (scrollTimeout) clearTimeout(scrollTimeout)
+})
 const throttledScrollToBottom = () => {
   if (scrollTimeout) return
   scrollTimeout = setTimeout(async () => {
@@ -257,7 +291,7 @@ const scrollToBottom = async () => {
 // 添加错误消息气泡
 const addErrorMessage = (errorText: string) => {
   const errorMessage: ChatMessage = {
-    id: Date.now().toString(),
+    id: 'local-' + ++nextMessageId,
     content: errorText,
     role: 'assistant',
     timestamp: Date.now(),
@@ -276,55 +310,50 @@ watch(localDrawerOpen, async (newVal) => {
 // 创建新会话
 async function createNewSession() {
   try {
-    const sessionId = await props.service.createSession()
+    const sessionId = await props.service.createSession(lifetime.signal)
+    if (lifetime.signal.aborted) return ''
     currentSessionId.value = sessionId
     messages.value = []
     return sessionId
-  } catch (error) {
-    message.error(resolvedLabels.value.createSessionFailed)
-    console.error(resolvedLabels.value.createSessionFailed, error)
+  } catch {
+    if (!lifetime.signal.aborted) message.error(resolvedLabels.value.createSessionFailed)
     return ''
   }
 }
 
-// 获取会话列表
-async function fetchSessions() {
-  if (!props.service.getSessions) return
-  try {
-    sessions.value = await props.service.getSessions()
-  } catch (error) {
-    console.error('获取会话列表失败:', error)
+function switchSession(sessionId: string, transcript: ChatMessage[]) {
+  const input = chatInputRef.value
+  if (input) {
+    if (input.inputMessage) drafts.set(currentSessionId.value, input.inputMessage)
+    input.inputMessage = drafts.get(sessionId) ?? ''
+    drafts.delete(sessionId)
   }
+  currentSessionId.value = sessionId
+  messages.value = transcript
+  resetRequest()
 }
 
-// 获取特定会话信息
-async function fetchSessionInfo(sessionId: string) {
-  if (!props.service.getSessionInfo) return null
-  try {
-    const response = await props.service.getSessionInfo(sessionId)
-    return response.data
-  } catch (error) {
-    console.error('获取会话信息失败:', error)
-    return null
-  }
+function forgetSession() {
+  if (chatInputRef.value) chatInputRef.value.inputMessage = ''
+  switchSession('', [])
 }
 
-// 删除会话
-async function deleteSession(sessionId: string) {
-  if (isLoading.value) return
-  if (!props.service.deleteSession) return
+async function deleteSession(sessionId: string, clearing = false) {
+  if (isLoading.value || lifetime.signal.aborted || !props.service.deleteSession) return
+  isLoading.value = true
   try {
-    await props.service.deleteSession(sessionId)
-    if (currentSessionId.value === sessionId) {
-      currentSessionId.value = ''
-      messages.value = []
-      resetRequest()
-    }
-    await fetchSessions()
-    message.success(resolvedLabels.value.sessionDeleted)
-  } catch (error) {
-    message.error(resolvedLabels.value.deleteSessionFailed)
-    console.error(resolvedLabels.value.deleteSessionFailed, error)
+    await props.service.deleteSession(sessionId, lifetime.signal)
+    if (lifetime.signal.aborted) return
+    sessions.value = sessions.value.filter((item) => item.session_id !== sessionId)
+    drafts.delete(sessionId)
+    if (currentSessionId.value === sessionId) forgetSession()
+    message.success(
+      clearing ? resolvedLabels.value.historyCleared : resolvedLabels.value.sessionDeleted
+    )
+  } catch {
+    if (!lifetime.signal.aborted) message.error(resolvedLabels.value.deleteSessionFailed)
+  } finally {
+    isLoading.value = false
   }
 }
 
@@ -403,6 +432,7 @@ async function sendMessage(options: SendOptions = {}) {
   // 如果没有当前会话ID，先创建一个新会话
   if (!currentSessionId.value) {
     const sessionId = await createNewSession()
+    if (lifetime.signal.aborted) return
     if (!sessionId) {
       addErrorMessage(resolvedLabels.value.createSessionUnavailable)
       isLoading.value = false
@@ -414,7 +444,7 @@ async function sendMessage(options: SendOptions = {}) {
   if (isRetry) {
     const existing = [...messages.value].reverse().find((item) => item.role === 'user')
     userMessage = existing || {
-      id: Date.now().toString(),
+      id: 'local-' + ++nextMessageId,
       content: inputMsg,
       role: 'user',
       timestamp: Date.now()
@@ -423,7 +453,7 @@ async function sendMessage(options: SendOptions = {}) {
     if (!existing) messages.value.push(userMessage)
   } else {
     userMessage = {
-      id: Date.now().toString(),
+      id: 'local-' + ++nextMessageId,
       content: inputMsg,
       role: 'user',
       timestamp: Date.now()
@@ -432,7 +462,7 @@ async function sendMessage(options: SendOptions = {}) {
   }
 
   const aiMessage: ChatMessage = {
-    id: (Date.now() + 1).toString(),
+    id: 'local-' + ++nextMessageId,
     content: '',
     role: 'assistant',
     timestamp: Date.now() + 1
@@ -449,220 +479,61 @@ async function sendMessage(options: SendOptions = {}) {
   await scrollToBottom()
 
   try {
+    if (lifetime.signal.aborted) return
     // 发送消息并获取流式响应
     const stream = await props.service.sendChatMessage(
       userMessage.content,
       currentSessionId.value,
       context,
-      idempotencyKey
+      idempotencyKey,
+      lifetime.signal
     )
+    if (lifetime.signal.aborted) {
+      await stream.cancel()
+      return
+    }
     emit('request-accepted', context)
     // Clear only after the request is accepted; rejected sends keep the draft.
-    if (!isRetry && chatInputRef.value) {
+    if (chatInputRef.value?.inputMessage === inputMsg) {
       chatInputRef.value.inputMessage = ''
     }
 
-    // 处理SSE流
-    const reader = stream.getReader()
-    if (!reader) throw new Error('无法读取响应流')
-
-    const decoder = new TextDecoder()
-    let partialChunk = ''
-    let hasError = false
-
-    // eslint-disable-next-line no-constant-condition
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-
-      // 解码并处理数据
-      const chunk = decoder.decode(value, { stream: true })
-      partialChunk += chunk
-
-      // 处理可能的多行数据
-      let lines = partialChunk.split('\n')
-
-      // 如果最后一行不完整，保存到partialChunk中
-      if (!chunk.endsWith('\n')) {
-        partialChunk = lines.pop() || ''
-      } else {
-        partialChunk = ''
-      }
-
-      // 处理每一对事件和数据
-      for (let i = 0; i < lines.length - 1; i++) {
-        const line = lines[i]
-        const nextLine = lines[i + 1]
-
-        if (line.trim() === '') continue
-        console.log('[ line ] >', line)
-
-        // 解析事件类型和数据
-        if (line.startsWith('event: ')) {
-          const eventType = line.substring(7).trim()
-          console.log('[ eventType ] >', eventType)
-
-          // 确保下一行是数据行
-          if (!nextLine || !nextLine.startsWith('data: ')) continue
-
-          // 跳过已处理的数据行
-          i++
-
-          const dataStr = nextLine.substring(6)
-
-          // 跳过空数据行
-          if (!dataStr.trim()) continue
-
-          try {
-            const data = JSON.parse(dataStr)
-
-            // 根据事件类型处理数据
-            switch (eventType) {
-              case 'message_start':
-                console.log('开始新的消息')
-                aiMessage.content = ''
-                // isAiThinking.value = true // 已在函数开始时设置
-                break
-
-              case 'content_block_start':
-                console.log('开始新的内容块', data.index)
-                // 如果是新的内容块且已有内容，添加适当的间距
-                if (aiMessage.content && data.index > 0) {
-                  aiMessage.content += '\n\n'
-                }
-                break
-
-              case 'content_block_delta':
-                if (data.delta?.type === 'text_delta' && data.delta?.text) {
-                  const textContent = data.delta.text
-                  console.log('内容块 delta', data.index, textContent)
-                  // 过滤掉可能包含的元数据或token信息
-                  const isMetadata =
-                    textContent.includes('"inputCharacters"') ||
-                    textContent.includes('"outputTokens"') ||
-                    textContent.includes('"usage"') ||
-                    textContent.includes('"totalTokens"') ||
-                    textContent.includes('"evidence"') ||
-                    textContent.includes('"final_answer"') ||
-                    textContent.includes('"summary"') ||
-                    textContent.includes('"heartbeat"') ||
-                    textContent.includes('"stop_reason"') ||
-                    textContent.includes('"inputTokens"') ||
-                    textContent.includes('"outputCharacters"')
-
-                  if (!isMetadata) {
-                    // 将新文本添加到消息内容中
-                    aiMessage.content += textContent
-                    // 直接更新最后一条消息，避免创建新数组
-                    const lastIndex = messages.value.length - 1
-                    if (lastIndex >= 0) {
-                      messages.value[lastIndex] = { ...aiMessage }
-                    }
-                    // 实时滚动到底部（节流）
-                    throttledScrollToBottom()
-                  }
-                }
-                break
-
-              case 'content_block_stop': {
-                console.log('内容块结束')
-                // 在内容块结束时添加水平分隔线
-                if (aiMessage.content.trim()) {
-                  aiMessage.content += '\n\n---\n\n'
-                }
-                // 创建新的消息数组以触发响应式更新
-                const updatedBlockMessages = [...messages.value]
-                // 更新最后一条消息
-                updatedBlockMessages[updatedBlockMessages.length - 1] = { ...aiMessage }
-                // 更新消息列表
-                messages.value = updatedBlockMessages
-                break
-              }
-
-              case 'message_delta':
-                // 处理消息更新，比如处理建议的动作等
-                if (data.delta?.suggested_actions) {
-                  console.log('收到建议动作:', data.delta.suggested_actions)
-                }
-                console.log('lg', data)
-
-                // 如果包含final字段，说明是最终的元数据，不需要显示
-                if (data.final) {
-                  console.log('收到最终元数据:', data.final)
-                  // 保存使用情况信息
-                  if (data.final.usage) {
-                    usageInfo.value = data.final.usage
-                  }
-                  if (data.final.degradation_reason === 'PERSISTENCE_UNAVAILABLE') {
-                    message.warning(resolvedLabels.value.persistenceDegraded)
-                  }
-                  // 不处理final数据，避免显示在聊天界面
-                }
-                break
-
-              case 'message_stop':
-                console.log('消息结束')
-                // 标记AI不再思考
-                isAiThinking.value = false
-                break
-
-              case 'error':
-                hasError = true
-                isAiThinking.value = false
-                console.error('SSE 流错误:', data)
-
-                // 如果已经有内容，保留内容并添加单独的错误消息
-                if (aiMessage.content.trim()) {
-                  // 更新最后一条AI消息，保持原有内容
-                  const lastIndex = messages.value.length - 1
-                  if (lastIndex >= 0) {
-                    messages.value[lastIndex] = { ...aiMessage }
-                  }
-
-                  // 添加单独的错误消息气泡
-                  const errorMsg =
-                    data.error?.message || data.message || resolvedLabels.value.unknownStreamError
-                  addErrorMessage(errorMsg)
-                } else {
-                  // 如果没有内容，移除AI消息并添加纯错误消息
-                  messages.value.pop()
-                  const errorMsg =
-                    data.error?.message || data.message || resolvedLabels.value.unknownStreamError
-                  addErrorMessage(errorMsg)
-                }
-                break
-
-              default:
-                console.log(`收到事件: ${eventType}`, data)
-            }
-          } catch (e) {
-            console.error(`解析 ${eventType} 事件数据失败:`, e, dataStr)
-            // 如果解析失败，检查是否是错误事件
-            if (eventType === 'error') {
-              hasError = true
-              isAiThinking.value = false
-              messages.value.pop()
-              addErrorMessage(resolvedLabels.value.parseStreamError)
-            }
+    for await (const event of readChatEvents(stream, lifetime.signal)) {
+      if (lifetime.signal.aborted) return
+      switch (event.type) {
+        case 'content_block_start':
+          if (aiMessage.content) aiMessage.content += '\n\n'
+          break
+        case 'content_block_delta':
+          if (event.delta?.type !== 'text_delta' || typeof event.delta.text !== 'string') break
+          aiMessage.content += event.delta.text
+          messages.value[messages.value.length - 1] = { ...aiMessage }
+          throttledScrollToBottom()
+          break
+        case 'message_delta':
+          usageInfo.value = event.usage ?? event.final?.usage ?? usageInfo.value
+          if (event.final?.degradation_reason === 'PERSISTENCE_UNAVAILABLE') {
+            message.warning(resolvedLabels.value.persistenceDegraded)
           }
-        }
+          break
+        case 'error':
+          throw new Error(
+            event.error?.message || event.message || resolvedLabels.value.unknownStreamError
+          )
       }
-    }
-
-    // 如果处理过程中出现错误，添加错误提示
-    if (hasError && !aiMessage.content) {
-      aiMessage.content = resolvedLabels.value.processingError
     }
   } catch (error: any) {
-    console.error('发送消息失败:', error)
-
+    if (lifetime.signal.aborted) return
     // 处理错误响应
-    const formattedError = props.formatError?.(error)
+    const formattedError =
+      error instanceof InvalidChatStream
+        ? resolvedLabels.value.parseStreamError
+        : props.formatError?.(error)
     let errorMessage = formattedError || resolvedLabels.value.requestFailed
-    if (!formattedError && error.response?.data) {
+    if (!formattedError && error?.response?.data) {
       // JSON 格式的错误响应，直接使用 message 字段
       errorMessage = error.response.data.message || error.response.data.error || errorMessage
-    } else if (!formattedError && error.message) {
+    } else if (!formattedError && typeof error?.message === 'string') {
       // 普通的 Error 对象
       if (error.message.includes('Failed to fetch') || error.message.includes('NetworkError')) {
         errorMessage = resolvedLabels.value.networkError
@@ -673,56 +544,77 @@ async function sendMessage(options: SendOptions = {}) {
       }
     }
 
-    // 检查是否有部分内容需要保留
-    if (aiMessage.content.trim()) {
-      // 如果有内容，保留AI消息并添加单独的错误消息
-      const lastIndex = messages.value.length - 1
-      if (lastIndex >= 0) {
-        messages.value[lastIndex] = { ...aiMessage }
-      }
-      // 添加单独的错误消息气泡
-      addErrorMessage(errorMessage)
-    } else {
-      // 如果没有内容，移除AI消息并添加纯错误消息
-      messages.value.pop()
-      addErrorMessage(errorMessage)
-    }
+    // Keep unfinished text in the retryable error, never in a completed assistant message.
+    messages.value.pop()
+    const partial = aiMessage.content
+    addErrorMessage(partial.trim() ? errorMessage + '\n\n' + partial : errorMessage)
   } finally {
     isLoading.value = false
     isAiThinking.value = false
   }
 }
 
-// 清空历史消息
-function clearHistory() {
-  messages.value = []
-  usageInfo.value = null
-  resetRetryState()
-  message.success(resolvedLabels.value.historyCleared)
-}
+provide(
+  'aiChatDeleteDialog',
+  computed(() =>
+    Boolean(props.service.deleteSession && (currentSessionId.value || historyModalVisible.value))
+  )
+)
 
-// 处理新对话按钮点击
-async function handleNewChat() {
-  if (isLoading.value) return
-  isLoading.value = true
-  try {
-    // 创建新对话
-    const session = await createNewSession()
-    if (!session) return
-    resetRequest()
-    // 清空使用情况信息
-    usageInfo.value = null
-    message.success(resolvedLabels.value.newChatCreated)
-  } finally {
-    isLoading.value = false
+const removal = ref<{ id: string; clearing: boolean; preview: string }>()
+
+function requestRemoval(id: string, clearing = false) {
+  if (!id || isLoading.value || removal.value) return
+  const question =
+    id === currentSessionId.value && messages.value.find((item) => item.role === 'user')?.content
+  removal.value = {
+    id,
+    clearing,
+    preview: question || resolvedLabels.value.session + ' #' + id.slice(-8)
   }
 }
 
-// 处理对话历史按钮点击
+function clearHistory() {
+  if (isLoading.value || !messages.value.length) return
+  if (!currentSessionId.value || !props.service.deleteSession) {
+    forgetSession()
+    return
+  }
+  requestRemoval(currentSessionId.value, true)
+}
+
+async function confirmRemoval() {
+  const target = removal.value
+  if (!target || isLoading.value) return
+  await deleteSession(target.id, target.clearing)
+  removal.value = undefined
+}
+
+// Allocate a server session only on the first send.
+function handleNewChat() {
+  if (isLoading.value) return
+  switchSession('', [])
+  chatInputRef.value?.focus()
+}
+
 async function handleViewHistory() {
-  if (!supportsHistory.value) return
-  await fetchSessions()
-  historyModalVisible.value = true
+  if (isLoading.value || !supportsHistory.value || !props.service.getSessions) return
+  isLoading.value = true
+  try {
+    const list = await props.service.getSessions(lifetime.signal)
+    if (lifetime.signal.aborted) return
+    sessions.value = list
+      .filter((session) => session?.session_id)
+      .sort(
+        (a, b) =>
+          Date.parse(b.updated_at || b.created_at) - Date.parse(a.updated_at || a.created_at)
+      )
+    historyModalVisible.value = true
+  } catch {
+    if (!lifetime.signal.aborted) message.error(resolvedLabels.value.loadSessionFailed)
+  } finally {
+    isLoading.value = false
+  }
 }
 
 // 处理键盘事件
@@ -751,29 +643,28 @@ onMounted(() => {
   scrollToBottom()
 })
 
-// 加载选定的会话
 async function loadSession(sessionId: string) {
-  if (isLoading.value) return
+  if (isLoading.value || !props.service.getSessionInfo) return
+  isLoading.value = true
   try {
-    isLoading.value = true
-    const sessionInfo = await fetchSessionInfo(sessionId)
-    if (sessionInfo) {
-      currentSessionId.value = sessionId
-      resetRequest()
-      messages.value = sessionInfo.messages || []
-      historyModalVisible.value = false
-      // 加载会话后滚动到底部
-      await scrollToBottom()
+    const { data } = await props.service.getSessionInfo(sessionId, lifetime.signal)
+    if (lifetime.signal.aborted) return
+    if (data?.session_id !== sessionId || !Array.isArray(data.messages)) {
+      message.error(resolvedLabels.value.loadSessionFailed)
+      return
     }
-  } catch (error) {
-    console.error('加载会话失败:', error)
-    message.error(resolvedLabels.value.loadSessionFailed)
+    switchSession(sessionId, data.messages)
+    historyModalVisible.value = false
+    await scrollToBottom()
+  } catch {
+    if (!lifetime.signal.aborted) message.error(resolvedLabels.value.loadSessionFailed)
   } finally {
     isLoading.value = false
   }
 }
 
 function resetRequest() {
+  usageInfo.value = null
   resetRetryState()
   emit('session-changed')
 }

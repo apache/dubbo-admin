@@ -16,8 +16,13 @@
  */
 
 import Cookies from 'js-cookie'
-// Format time
-export function updateAuthState(state: boolean, username: string) {
+import { ref } from 'vue'
+
+// Assigned by the verified userinfo response, never hydrated from a stale cookie.
+export const authenticatedSubject = ref('')
+
+export function updateAuthState(state: boolean, username: string, subject = username) {
+  authenticatedSubject.value = state ? subject : ''
   const authState = { state: state, userinfo: { username } }
   Cookies.set('auth-state', JSON.stringify(authState))
 }
@@ -26,5 +31,6 @@ export function getAuthState() {
 }
 
 export function removeAuthState() {
+  authenticatedSubject.value = ''
   Cookies.remove('auth-state')
 }
