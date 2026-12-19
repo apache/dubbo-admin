@@ -39,8 +39,8 @@ const words: I18nType = {
     explicitSource: 'Explicitly saved by you',
     noExpiry: 'No expiry',
     expired: 'Expired',
-    noProject: 'No project selected',
-    noTask: 'No task selected',
+    noProject: 'No project',
+    noTask: 'No task',
     cancel: 'Cancel',
     save: 'Confirm and save',
     confirm: 'Confirm memory change',
@@ -61,13 +61,14 @@ const words: I18nType = {
     retryRefresh: 'Refresh the latest version',
     discardDraft: 'Discard draft',
     recordMissing: 'This memory was deleted. Discard the draft or close this editor.',
+    deleteMemory: 'Delete this memory',
     deleteHint:
-      'Delete this memory? It will stop being used as an active memory. Independent chat statements and earlier replies remain.',
+      'Future conversations will no longer use this memory. Existing messages and replies will be kept.',
     clearHint:
-      'Clear all your memories? This removes every saved memory, including records on other pages. Chat history remains.',
+      'All saved memories across all pages will be permanently deleted. Messages and replies will be kept.',
     disableHint:
-      'Disable memory? Records remain saved. Matching injection and new saves will be disabled.',
-    enableHint: 'Enable memory? Valid saved records may be used in future matching conversations.',
+      'Saved memories will be kept. You cannot use, add or edit them while memory is disabled.',
+    enableHint: 'Matching memories will be available in future conversations.',
     disabledHint:
       'Memory is disabled. Saved records remain available for viewing, deletion and clearing.',
     categories: {
@@ -99,6 +100,47 @@ const words: I18nType = {
     }
   },
   aiChat: {
+    clearHistory: 'Clear current chat',
+    clearHistoryConfirm:
+      'All messages in this conversation will be deleted. This cannot be undone. Other conversations will be kept.',
+    deleteConversation: 'Delete conversation',
+    cancel: 'Cancel',
+    historyCleared: 'Current conversation cleared',
+    title: 'Dubbo Admin AI',
+    welcomeMessage: 'What would you like to troubleshoot?',
+    welcomeTagline: 'Describe the problem or choose an example below.',
+    placeholder: 'Ask a question or paste an error log…',
+    inputTokens: 'Input tokens',
+    outputTokens: 'Output tokens',
+    totalTokens: 'Total tokens',
+    newChat: 'New chat',
+    history: 'History',
+    thinking: 'Thinking...',
+    errorTitle: 'Something went wrong',
+    retry: 'Retry',
+    historyTitle: 'Conversation history',
+    emptyHistory: 'No conversation history',
+    session: 'Session',
+    messageCount: 'Messages',
+    newSession: 'New session',
+    delete: 'Delete',
+    createSessionFailed: 'Failed to create a session',
+    createSessionUnavailable: 'Unable to create a session. Please try again later.',
+    sessionDeleted: 'Session deleted',
+    deleteSessionFailed: 'Failed to delete the session',
+    noRetryMessage: 'There is no message to retry',
+    waitForResponse: 'Wait for the current response to finish',
+    messageTooLarge: 'The message exceeds the 8 MiB limit. Shorten or split it before sending.',
+    unknownStreamError: 'An unknown error occurred while processing the response',
+    parseStreamError: 'The response was interrupted or incomplete. Please retry.',
+    requestFailed: 'Failed to send the message. Please try again later.',
+    networkError: 'Network connection failed. Check your connection and retry.',
+    serverError: 'The server returned an error. Please try again later.',
+    persistenceDegraded:
+      'The answer was generated, but a storage error occurred. Check the conversation history before continuing.',
+    processingError: 'Sorry, an error occurred while processing the message.',
+    newChatCreated: 'New chat created',
+    loadSessionFailed: 'Failed to load the session',
     errors: {
       SESSION_BUSY: 'This session is already processing another request. Please wait.',
       INTERACTION_IN_PROGRESS:
@@ -111,6 +153,68 @@ const words: I18nType = {
       RESOURCE_NOT_ACCESSIBLE: 'This conversation is no longer available to your account.',
       SERVER_ERROR: 'The AI service returned an error. Please try again later.',
       NETWORK_ERROR: 'Network connection failed. Check your connection and retry.'
+    },
+    close: 'Close',
+    questions: 'Quick questions',
+    moreQuestions: 'More ideas',
+    followUp: 'Follow up',
+    checklist: 'Checklist',
+    resetChecklist: 'Reset checklist',
+    code: 'Code',
+    copyCode: 'Copy code',
+    usage: 'Token usage',
+    copy: 'Copy answer',
+    copied: 'Copied',
+    copyFailed: 'Could not copy. Select the answer to copy it manually.',
+    send: 'Send',
+    shortcut: 'Enter to send · Shift + Enter for newline',
+    followUps: {
+      verify: {
+        title: 'Verify this',
+        content: 'How can I verify this? Which metrics and results should I look for?'
+      },
+      logs: {
+        title: 'Which logs?',
+        content: 'Which logs and fields should I provide to help narrow this down?'
+      },
+      example: {
+        title: 'Show an example',
+        content: 'Show a concrete Dubbo example based on this answer and explain the key details.'
+      }
+    },
+    suggestions: {
+      distribution: {
+        title: 'Load balancing',
+        content: 'What should I check when requests are unevenly distributed across instances?'
+      },
+      retry: {
+        title: 'Duplicate calls',
+        content: 'One order triggered two calls. How can I tell if a retry caused it?'
+      },
+      rollout: {
+        title: 'Canary release',
+        content: 'How do I check that only canary users reach the new version?'
+      },
+      pool: {
+        title: 'Thread pools',
+        content: 'The provider thread pool is full. Are calls slow or is concurrency too high?'
+      },
+      timeout: {
+        title: 'RPC timeouts',
+        content: 'How do I tell if one provider instance is causing timeouts?'
+      },
+      discovery: {
+        title: 'Service discovery',
+        content: 'A provider is registered. Why can’t the consumer find it?'
+      },
+      routing: {
+        title: 'Traffic routing',
+        content: 'How can I check if a tag routing rule is taking effect?'
+      },
+      config: {
+        title: 'Configuration',
+        content: 'Which timeout takes precedence, the method or service setting?'
+      }
     }
   },
   loginDomain: {

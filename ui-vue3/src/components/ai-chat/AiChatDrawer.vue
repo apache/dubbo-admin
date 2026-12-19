@@ -17,14 +17,57 @@
 <template>
   <a-drawer
     v-model:open="localDrawerOpen"
-    class="custom-class"
-    :title="resolvedLabels.title"
+    :aria-label="resolvedLabels.title"
     placement="right"
-    :width="drawerWidth"
+    :closable="false"
+    :width="typeof drawerWidth === 'number' ? 'min(100vw, ' + drawerWidth + 'px)' : drawerWidth"
+    :body-style="{ padding: 0, overflow: 'hidden' }"
   >
-    <!-- Prompt Messages Container - Modify the height according to your need -->
-    <div class="flex w-full flex-col h-full">
-      <!-- 使用消息列表组件 -->
+    <section class="chat-shell">
+      <header class="chat-header">
+        <h2><ChatMark />{{ resolvedLabels.title }}</h2>
+        <button
+          v-if="supportsHistory"
+          type="button"
+          class="history"
+          data-testid="chat-history"
+          :title="resolvedLabels.history"
+          :aria-label="resolvedLabels.history"
+          :disabled="isLoading"
+          @click="handleViewHistory"
+        >
+          <HistoryOutlined /><span class="action-text">{{ resolvedLabels.history }}</span>
+        </button>
+        <button
+          type="button"
+          class="new-chat"
+          data-testid="new-chat"
+          :disabled="!messages.length || isLoading"
+          :title="resolvedLabels.newChat"
+          :aria-label="resolvedLabels.newChat"
+          @click="handleNewChat"
+        >
+          <PlusOutlined /><span class="action-text">{{ resolvedLabels.newChat }}</span>
+        </button>
+        <span class="divider" aria-hidden="true" />
+        <DeleteButton
+          v-if="messages.length"
+          icon-only
+          data-testid="clear-chat"
+          :label="resolvedLabels.clearHistory"
+          :disabled="isLoading"
+          @click="clearHistory"
+        />
+        <button
+          type="button"
+          class="close"
+          :aria-label="resolvedLabels.close"
+          :title="resolvedLabels.close"
+          @click="localDrawerOpen = false"
+        >
+          <CloseOutlined />
+        </button>
+      </header>
       <MessageList
         ref="messageListRef"
         :messages="messages"
@@ -34,74 +77,51 @@
         :md="md"
         :labels="resolvedLabels"
         :suggestions="suggestions"
+        :follow-ups="followUps"
+        :draft="chatInputRef?.inputMessage"
         @retry-last-message="retryLastMessage"
         @suggestion-click="handleSuggestionClick"
       />
-
-      <!-- Usage Information -->
-      <div v-if="usageInfo" class="w-full mb-2 p-3 bg-gray-50 rounded-lg border border-gray-200">
-        <div class="flex items-center justify-between">
-          <div class="grid grid-cols-4 gap-x-6 gap-y-1 text-xs text-gray-600">
-            <!-- Token 信息 -->
-            <span class="flex items-center gap-1">
-              <span class="w-2 h-2 bg-blue-400 rounded-full"></span>
-              {{ resolvedLabels.inputTokens }}: {{ usageInfo?.inputTokens?.toLocaleString() || 0 }}
-            </span>
-            <span class="flex items-center gap-1">
-              <span class="w-2 h-2 bg-green-400 rounded-full"></span>
-              {{ resolvedLabels.outputTokens }}:
-              {{ usageInfo?.outputTokens?.toLocaleString() || 0 }}
-            </span>
-            <!-- 字符信息 -->
-            <!-- <span class="flex items-center gap-1">
-              <span class="w-2 h-2 bg-cyan-400 rounded-full"></span>
-              输入字符: {{ usageInfo?.inputCharacters?.toLocaleString() || 0 }}
-            </span>
-            <span class="flex items-center gap-1">
-              <span class="w-2 h-2 bg-orange-400 rounded-full"></span>
-              输出字符: {{ usageInfo?.outputCharacters?.toLocaleString() || 0 }}
-            </span> -->
-            <!-- 总计 -->
-            <span class="flex items-center gap-1 font-medium">
-              <span class="w-2 h-2 bg-purple-400 rounded-full"></span>
-              {{ resolvedLabels.totalTokens }}: {{ usageInfo?.totalTokens?.toLocaleString() || 0 }}
-            </span>
-          </div>
-          <button
-            @click="usageInfo = null"
-            class="text-gray-400 hover:text-gray-600 transition-colors ml-4"
+      <footer class="chat-footer">
+        <ChatInput
+          ref="chatInputRef"
+          :is-loading="isLoading"
+          :labels="resolvedLabels"
+          @send-message="sendMessage"
+          @keydown="handleKeyDown"
+        >
+          <slot name="context" />
+        </ChatInput>
+        <div class="composer-hint" :class="{ 'has-usage': usageInfo }">
+          <span>{{ resolvedLabels.shortcut }}</span>
+          <details
+            v-if="usageInfo"
+            class="usage"
+            ref="usagePanel"
+            @toggle="usageOpen = !!usagePanel?.open"
+            @keydown.esc="closeUsage"
           >
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M6 18L18 6M6 6l12 12"
-              ></path>
-            </svg>
-          </button>
+            <summary :title="resolvedLabels.usage">
+              <PieChartOutlined />
+              {{ resolvedLabels.totalTokens }} {{ (usageInfo.totalTokens ?? 0).toLocaleString() }}
+              <DownOutlined class="caret" />
+            </summary>
+            <div class="usage-panel">
+              <strong>{{ resolvedLabels.usage }}</strong>
+              <span
+                >{{ resolvedLabels.inputTokens }}
+                <b>{{ (usageInfo.inputTokens ?? 0).toLocaleString() }}</b></span
+              >
+              <span
+                >{{ resolvedLabels.outputTokens }}
+                <b>{{ (usageInfo.outputTokens ?? 0).toLocaleString() }}</b></span
+              >
+            </div>
+          </details>
         </div>
-      </div>
-
-      <slot name="context" />
-
-      <!-- 使用输入区域组件 -->
-      <ChatInput
-        ref="chatInputRef"
-        :messages="messages"
-        :is-loading="isLoading"
-        :labels="resolvedLabels"
-        :show-history="supportsHistory"
-        @send-message="sendMessage"
-        @handle-new-chat="handleNewChat"
-        @handle-view-history="handleViewHistory"
-        @clear-history="clearHistory"
-        @keydown="handleKeyDown"
-      />
-    </div>
+      </footer>
+    </section>
   </a-drawer>
-
-  <!-- 使用会话历史模态框组件 -->
   <SessionHistoryModal
     v-if="supportsHistory"
     :visible="historyModalVisible"
@@ -122,6 +142,15 @@ import 'highlight.js/styles/github.css' // 使用 GitHub 风格的代码高亮�
 import MessageList from './MessageList.vue'
 import ChatInput from './ChatInput.vue'
 import SessionHistoryModal from './SessionHistoryModal.vue'
+import ChatMark from './ChatMark.vue'
+import DeleteButton from './DeleteButton.vue'
+import {
+  CloseOutlined,
+  HistoryOutlined,
+  PlusOutlined,
+  DownOutlined,
+  PieChartOutlined
+} from '@ant-design/icons-vue'
 import { generateIdempotencyKey } from '@/utils/IdempotencyUtil'
 import {
   DEFAULT_AI_CHAT_LABELS,
@@ -168,6 +197,7 @@ const props = withDefaults(
     formatError?: (error: unknown) => string | undefined
     labels?: Partial<AIChatLabels>
     suggestions?: ChatSuggestion[]
+    followUps?: ChatSuggestion[]
     drawerWidth?: string | number
   }>(),
   {
@@ -176,6 +206,7 @@ const props = withDefaults(
     formatError: undefined,
     labels: () => ({}),
     suggestions: () => [],
+    followUps: () => [],
     drawerWidth: 600
   }
 )
@@ -733,12 +764,42 @@ function handleKeyDown(event: KeyboardEvent) {
   }
 }
 
+const usagePanel = ref<HTMLDetailsElement>()
+const usageOpen = ref(false)
+watch([usagePanel, usageOpen], ([panel, open], _, onCleanup) => {
+  if (!panel || !open) return
+  // Selecting text inside the panel can blur the summary without moving focus.
+  const closeOutside = (event: Event) => {
+    if (event.target instanceof Node && !panel.contains(event.target)) panel.open = false
+  }
+  document.addEventListener('pointerdown', closeOutside, true)
+  document.addEventListener('focusin', closeOutside, true)
+  onCleanup(() => {
+    document.removeEventListener('pointerdown', closeOutside, true)
+    document.removeEventListener('focusin', closeOutside, true)
+  })
+})
+
+function closeUsage(event: KeyboardEvent) {
+  if (!usagePanel.value?.open) return
+  event.stopPropagation()
+  usagePanel.value.open = false
+}
+
 // 处理建议问题的点击
 function handleSuggestionClick(suggestion: string) {
-  if (chatInputRef.value) {
-    chatInputRef.value.inputMessage = suggestion
-    nextTick(() => chatInputRef.value?.focus())
+  const input = chatInputRef.value
+  if (!input || isLoading.value) return
+  // Replace an untouched example, but keep text the user has written.
+  const draft = input.inputMessage.trimEnd()
+  const replace =
+    !draft.trim() ||
+    [...props.suggestions, ...props.followUps].some((item) => item.content === draft)
+  if (replace) input.inputMessage = suggestion
+  else if (!draft.split('\n').some((line) => line.trim() === suggestion)) {
+    input.inputMessage = draft + '\n' + suggestion
   }
+  nextTick(() => input.focus())
 }
 
 // 处理会话历史模态框可见性更新
@@ -779,282 +840,246 @@ function resetRequest() {
 }
 </script>
 
-<style>
-/* 聊天区域滚动条样式优化 */
-.flex-1.space-y-6.overflow-y-auto {
-  /* Webkit浏览器滚动条样式 */
-  &::-webkit-scrollbar {
-    width: 6px;
-    height: 6px;
+<style scoped lang="less">
+.chat-shell {
+  --gutter: 24px;
+  --ink: #142d3c;
+  --muted: #5f7182;
+  --line: #e2e9ec;
+  --accent: #067961;
+  --primary: #07886e;
+  --tint: #e6f7f2;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  color: var(--ink);
+  background: white;
+  container-type: inline-size;
+  :deep(button),
+  :deep(summary) {
+    cursor: pointer;
+    transition:
+      color 0.16s,
+      background-color 0.16s,
+      border-color 0.16s,
+      box-shadow 0.16s;
+    &:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    &:disabled {
+      cursor: not-allowed;
+    }
   }
-
-  &::-webkit-scrollbar-track {
-    background: #f1f1f1;
-    border-radius: 10px;
-  }
-
-  &::-webkit-scrollbar-thumb {
-    background: #c1c1c1;
-    border-radius: 10px;
-  }
-
-  &::-webkit-scrollbar-thumb:hover {
-    background: #a8a8a8;
-  }
-
-  /* Firefox浏览器滚动条样式 */
-  scrollbar-width: thin;
-  scrollbar-color: #c1c1c1 #f1f1f1;
 }
-
-/* 消息内容区域滚动条样式 */
-.markdown-body {
-  font-family:
-    -apple-system,
-    BlinkMacSystemFont,
-    Segoe UI,
-    Helvetica,
-    Arial,
-    sans-serif;
-  font-size: 14px;
-  line-height: 1.6;
-  word-wrap: break-word;
-  width: 100%;
-  max-width: 100%;
-  overflow-x: auto;
-  color: #24292e;
-
-  /* Webkit浏览器滚动条样式 */
-  &::-webkit-scrollbar {
-    width: 6px;
-    height: 6px;
+.chat-header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  min-height: 68px;
+  padding: 12px 14px 12px var(--gutter);
+  gap: 6px;
+  border-bottom: 1px solid var(--line);
+  h2 {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+    font-size: 17px;
+    font-weight: 650;
+    line-height: 1.2;
+    letter-spacing: -0.4px;
+    color: var(--ink);
+    svg {
+      width: 33px;
+      flex: none;
+    }
   }
-
-  &::-webkit-scrollbar-track {
-    background: #f6f8fa;
-    border-radius: 10px;
+  button:where(:not(.remove-action)) {
+    display: inline-flex;
+    justify-content: center;
+    align-items: center;
+    height: 36px;
+    min-width: 34px;
+    gap: 7px;
+    padding: 0 7px;
+    font-size: 13px;
+    font-weight: 500;
+    color: #536677;
+    border-radius: 11px;
+    background: transparent;
+    .anticon {
+      font-size: 16px;
+    }
+    &:not(:disabled):hover {
+      background-color: #f0f5f6;
+      color: var(--ink);
+    }
+    &:disabled {
+      opacity: 0.5;
+    }
+    &:not(:disabled):active {
+      box-shadow: inset 0 2px 4px #162b421c;
+    }
   }
-
-  &::-webkit-scrollbar-thumb {
-    background: #c1c1c1;
-    border-radius: 10px;
+  .history {
+    border: 1px solid #dfe7e9;
+    padding: 0 12px;
+    margin-right: 3px;
+    color: #384f5c;
   }
-
-  &::-webkit-scrollbar-thumb:hover {
-    background: #a8a8a8;
+  .new-chat {
+    color: white;
+    background: var(--primary);
+    box-shadow:
+      0 2px 4px #02766320,
+      inset 0 1px #ffffff26;
+    padding: 0 14px;
+    .anticon {
+      font-size: 14px;
+    }
+    &:not(:disabled):hover {
+      background-color: #056d59;
+      color: white;
+    }
   }
-
-  /* Firefox浏览器滚动条样式 */
-  scrollbar-width: thin;
-  scrollbar-color: #c1c1c1 #f6f8fa;
+  .divider {
+    height: 20px;
+    width: 1px;
+    background: var(--line);
+    margin: 0 4px 0 8px;
+  }
 }
-
-/* 代码块滚动条样式 */
-.markdown-body .code-block,
-.markdown-body pre {
-  /* Webkit浏览器滚动条样式 */
-  &::-webkit-scrollbar {
-    width: 6px;
-    height: 6px;
-  }
-
-  &::-webkit-scrollbar-track {
-    background: #f6f8fa;
-    border-radius: 10px;
-  }
-
-  &::-webkit-scrollbar-thumb {
-    background: #c1c1c1;
-    border-radius: 10px;
-  }
-
-  &::-webkit-scrollbar-thumb:hover {
-    background: #a8a8a8;
-  }
-
-  /* Firefox浏览器滚动条样式 */
-  scrollbar-width: thin;
-  scrollbar-color: #c1c1c1 #f6f8fa;
+.chat-footer {
+  padding: 0 var(--gutter) max(12px, env(safe-area-inset-bottom));
+  flex: none;
 }
-
-.markdown-body > *:first-child {
-  margin-top: 0 !important;
+.composer-hint {
+  display: flex;
+  min-height: 24px;
+  margin: 8px 4px 0;
+  font-size: 12px;
+  align-items: center;
+  color: var(--muted);
+  &:not(.has-usage) {
+    justify-content: center;
+  }
 }
-
-.markdown-body > *:last-child {
-  margin-bottom: 0 !important;
-}
-
-.markdown-body > p:first-of-type {
+.usage {
   position: relative;
-  padding-left: 1.5em;
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  summary {
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    border-radius: 6px;
+    padding: 2px 4px;
+    &::-webkit-details-marker {
+      display: none;
+    }
+    &:hover {
+      color: var(--accent);
+    }
+    .caret {
+      font-size: 10px;
+      transform: rotate(180deg);
+    }
+  }
+  &[open] .caret {
+    transform: none;
+  }
 }
-
-.markdown-body > p:first-of-type::before {
-  content: '💡';
+.usage-panel {
   position: absolute;
-  left: 0;
-  top: 0;
+  bottom: calc(100% + 6px);
+  right: 0;
+  z-index: 2;
+  width: 178px;
+  border-radius: 12px;
+  box-shadow: 0 4px 22px #1737471a;
+  background: white;
+  border: 1px solid var(--line);
+  padding: 12px 16px;
+  strong,
+  b {
+    color: var(--ink);
+    font-weight: 600;
+  }
+  span {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 6px;
+  }
 }
-
-.markdown-body .code-block {
-  margin: 0;
-  padding: 16px;
-  overflow: auto;
-  font-size: 85%;
-  line-height: 1.45;
-  background-color: #f6f8fa;
-  border-radius: 6px;
+@container (max-width: 510px) {
+  .chat-header,
+  .chat-footer {
+    --gutter: 14px;
+  }
+  .chat-header {
+    min-height: 60px;
+    gap: 3px;
+    padding-right: 8px;
+    h2 {
+      font-size: 15px;
+      gap: 7px;
+      svg {
+        width: 28px;
+      }
+    }
+    .new-chat {
+      padding: 0 9px;
+    }
+    .history {
+      padding: 0;
+      border: none;
+    }
+    .history .action-text,
+    .divider {
+      display: none;
+    }
+  }
+  .composer-hint.has-usage > span {
+    display: none;
+  }
 }
-
-.markdown-body .hljs {
-  background: transparent;
-  padding: 0;
+@container (max-width: 390px) {
+  .chat-header .action-text {
+    display: none;
+  }
+  .chat-header h2 svg {
+    width: 24px;
+  }
+  .chat-header .new-chat {
+    margin: 0 2px;
+  }
 }
-
-.markdown-body a {
-  color: #0366d6;
-  text-decoration: none;
+@container (max-width: 355px) {
+  .chat-header {
+    --gutter: 10px;
+    gap: 1px;
+    padding-right: 5px;
+    h2 {
+      gap: 5px;
+      font-size: 14px;
+    }
+  }
 }
-
-.markdown-body a:hover {
-  text-decoration: underline;
-}
-
-.markdown-body hr {
-  height: 1px;
-  padding: 0;
-  margin: 1.5em 0;
-  background-color: #e1e4e8;
-  border: 0;
-}
-
-.markdown-body blockquote {
-  padding: 0 1em;
-  color: #6a737d;
-  border-left: 0.25em solid #dfe2e5;
-  margin: 0 0 16px 0;
-}
-
-.markdown-body ul,
-.markdown-body ol {
-  padding-left: 2em;
-  margin-top: 0;
-  margin-bottom: 16px;
-}
-
-.markdown-body img {
-  max-width: 100%;
-  box-sizing: content-box;
-  background-color: #fff;
-  border-radius: 3px;
-}
-
-.markdown-body pre {
-  background-color: #f6f8fa;
-  border-radius: 6px;
-  padding: 16px;
-  overflow-x: auto;
-  white-space: pre-wrap;
-  word-wrap: break-word;
-}
-
-.markdown-body code {
-  background-color: rgba(175, 184, 193, 0.2);
-  border-radius: 6px;
-  padding: 0.2em 0.4em;
-  font-family:
-    ui-monospace,
-    SFMono-Regular,
-    SF Mono,
-    Menlo,
-    Consolas,
-    Liberation Mono,
-    monospace;
-}
-
-.markdown-body pre code {
-  background-color: transparent;
-  padding: 0;
-}
-
-.markdown-body h1,
-.markdown-body h2,
-.markdown-body h3,
-.markdown-body h4,
-.markdown-body h5,
-.markdown-body h6 {
-  margin-top: 24px;
-  margin-bottom: 16px;
-  font-weight: 600;
-  line-height: 1.25;
-}
-
-.markdown-body h1 {
-  font-size: 2em;
-}
-
-.markdown-body h2 {
-  font-size: 1.5em;
-}
-
-.markdown-body h3 {
-  font-size: 1.25em;
-}
-
-.markdown-body h4 {
-  font-size: 1em;
-}
-
-.markdown-body ul,
-.markdown-body ol {
-  padding-left: 2em;
-  margin-top: 0;
-  margin-bottom: 16px;
-}
-
-.markdown-body blockquote {
-  padding: 0 1em;
-  color: #57606a;
-  border-left: 0.25em solid #d0d7de;
-  margin: 0 0 16px;
-}
-
-.markdown-body table {
-  display: block;
-  width: 100%;
-  width: max-content;
-  max-width: 100%;
-  overflow: auto;
-  margin-top: 0;
-  margin-bottom: 16px;
-  border-spacing: 0;
-  border-collapse: collapse;
-}
-
-.markdown-body table th,
-.markdown-body table td {
-  padding: 6px 13px;
-  border: 1px solid #d0d7de;
-}
-
-.markdown-body table tr {
-  background-color: #ffffff;
-  border-top: 1px solid #d0d7de;
-}
-
-.markdown-body table tr:nth-child(2n) {
-  background-color: #f6f8fa;
-}
-
-.markdown-body img {
-  max-width: 100%;
-  box-sizing: content-box;
-  background-color: #ffffff;
-}
-
-.markdown-body p {
-  margin-top: 0;
-  margin-bottom: 16px;
+@media (max-height: 640px) {
+  .chat-header {
+    min-height: 48px;
+    padding-block: 6px;
+  }
+  .chat-footer {
+    padding-bottom: 8px;
+  }
+  .composer-hint:not(.has-usage) {
+    display: none;
+  }
 }
 </style>

@@ -16,105 +16,273 @@
 -->
 
 <template>
-  <div
-    :class="{
-      'flex items-start': message.role === 'assistant' && message.type !== 'error',
-      'flex flex-row-reverse items-start': message.role === 'user',
-      'flex justify-center': message.type === 'error'
-    }"
-  >
-    <img
-      v-if="message.role === 'assistant' && message.type !== 'error'"
-      class="mr-2 h-8 w-8 rounded-full"
-      src="https://dummyimage.com/128x128/fde3cf/f56a00&text=AI"
-    />
-    <img
-      v-else-if="message.role === 'user'"
-      class="ml-2 h-8 w-8 rounded-full"
-      src="https://dummyimage.com/128x128/87d068/ffffff&text=U"
-    />
-
-    <div
-      :class="{
-        'flex flex-col rounded-xl bg-[#0000000f] text-[#000000e0] p-4 max-w-[480px] break-words':
-          message.role === 'assistant' && message.type !== 'error',
-        'flex h-fit rounded-xl bg-[#0000000f] text-[#000000e0] p-4 max-w-[480px] break-words':
-          message.role === 'user',
-        'flex flex-col rounded-xl bg-red-50 border border-red-200 text-red-800 p-4 min-w-[480px] max-w-[480px] break-words':
-          message.type === 'error'
-      }"
-    >
-      <template v-if="message.role === 'assistant'">
-        <template
-          v-if="message === messages[messages.length - 1] && isAiThinking && !message.content"
-        >
-          <div class="flex items-center text-gray-400 text-sm">
-            <LoadingOutlined class="mr-2" />
-            <span class="animate-pulse">{{ labels.thinking }}</span>
-          </div>
-        </template>
-        <template v-else-if="message.type === 'error'">
-          <div class="flex flex-col">
-            <div class="flex items-center text-red-500 text-sm mb-2">
-              <span class="mr-2">❌</span>
-              <span class="font-medium">{{ labels.errorTitle }}</span>
-            </div>
-            <div class="text-red-600 text-sm mb-3 whitespace-pre-wrap">{{ message.content }}</div>
-            <div v-if="canRetry" class="flex justify-end">
-              <a-button
-                size="small"
-                type="primary"
-                @click="retryLastMessage"
-                :loading="isLoading"
-                class="flex items-center"
-              >
-                <RedoOutlined v-if="!isLoading" class="mr-1" />
-                {{ labels.retry }}
-              </a-button>
-            </div>
-          </div>
-        </template>
-
-        <div v-else-if="message.content" class="markdown-body">
-          <div v-html="md.render(message.content)"></div>
-          <div
-            v-if="message === messages[messages.length - 1] && isAiThinking"
-            class="flex items-center text-gray-400 text-xs mt-2"
-          >
-            <LoadingOutlined class="mr-1" />
-            <span class="animate-pulse">{{ labels.thinking }}</span>
-          </div>
-        </div>
-      </template>
+  <div v-if="message.role === 'user'" class="question-bubble">{{ message.content }}</div>
+  <div v-else-if="message.type === 'error'" class="failure" role="alert">
+    <strong><ExclamationCircleOutlined /> {{ labels.errorTitle }}</strong>
+    <p>{{ message.content }}</p>
+    <a-button v-if="canRetry" size="small" @click="emit('retryLastMessage')" :loading="isLoading">
+      <RedoOutlined v-if="!isLoading" />{{ labels.retry }}
+    </a-button>
+  </div>
+  <article v-else-if="message.content || streaming" class="answer">
+    <div class="byline">
+      <ChatMark />{{ labels.title }}
+      <CopyButton v-if="!streaming" :text="message.content" :label="labels.copy" :labels="labels" />
+    </div>
+    <div v-if="message.content" class="markdown-body">
+      <div v-if="streaming" class="prose" v-html="md.render(message.content)" />
       <template v-else>
-        <p class="whitespace-pre-wrap">{{ message.content }}</p>
+        <template v-for="(block, index) in blocks" :key="index">
+          <AnswerChecklist
+            v-if="block.type === 'checklist'"
+            :items="block.items"
+            :labels="labels"
+          />
+          <section v-else-if="block.type === 'code'" class="snippet">
+            <div class="snippet-title">
+              <CodeOutlined />{{ block.language || labels.code }}
+              <CopyButton :text="block.source" :label="labels.copyCode" :labels="labels" />
+            </div>
+            <div class="prose" v-html="block.html" />
+          </section>
+          <div v-else class="prose" v-html="block.html" />
+        </template>
       </template>
     </div>
-  </div>
+    <div v-if="streaming" class="progress" role="status">
+      <span v-if="!message.content">{{ labels.thinking }}</span>
+      <i /><i /><i />
+    </div>
+  </article>
 </template>
 
 <script setup lang="ts">
-import { LoadingOutlined, RedoOutlined } from '@ant-design/icons-vue'
+import { computed } from 'vue'
+import { CodeOutlined, ExclamationCircleOutlined, RedoOutlined } from '@ant-design/icons-vue'
+import CopyButton from './CopyButton.vue'
+import AnswerChecklist from './AnswerChecklist.vue'
+import { answerBlocks } from './answerBlocks'
+import type MarkdownIt from 'markdown-it'
 import type { AIChatLabels, ChatMessage } from './types'
+import ChatMark from './ChatMark.vue'
 
-// 定义props
-defineProps<{
+const props = defineProps<{
   message: ChatMessage
-  isAiThinking: boolean
+  streaming: boolean
   isLoading: boolean
-  messages: ChatMessage[]
   canRetry: boolean
-  md: any
+  md: MarkdownIt
   labels: AIChatLabels
 }>()
-
-// 定义emits
-const emit = defineEmits<{
-  (e: 'retryLastMessage'): void
-}>()
-
-// 重试上一条消息
-const retryLastMessage = () => {
-  emit('retryLastMessage')
-}
+const emit = defineEmits<{ (e: 'retryLastMessage'): void }>()
+const blocks = computed(() => answerBlocks(props.md, props.message.content))
 </script>
+
+<style scoped lang="less">
+.question-bubble,
+.failure,
+.answer {
+  overflow-wrap: anywhere;
+  font-size: 15px;
+  line-height: 1.8;
+  color: var(--ink);
+}
+.question-bubble {
+  align-self: flex-end;
+  max-width: 86%;
+  border-radius: 16px 16px 4px 16px;
+  padding: 10px 16px;
+  background: #e2f7f0;
+  white-space: pre-wrap;
+}
+.failure {
+  border-radius: 12px;
+  padding: 14px 16px;
+  color: #a63731;
+  background: #fff4f2;
+  font-size: 14px;
+  p {
+    margin: 4px 0 8px;
+    white-space: pre-wrap;
+  }
+}
+.byline {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  font-size: 14px;
+  font-weight: 600;
+  margin-bottom: 12px;
+  > svg {
+    width: 26px;
+  }
+}
+.snippet {
+  margin: 14px 0;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  overflow: hidden;
+  min-width: 0;
+  .snippet-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px 7px 14px;
+    color: #445b6b;
+    background: #f0f4f7;
+    font-size: 13px;
+    font-weight: 600;
+    .anticon {
+      font-size: 16px;
+    }
+    .copy-action {
+      background-color: white;
+      flex: none;
+    }
+  }
+  .prose :deep(pre code) {
+    border: none;
+    border-radius: 0;
+    overflow-x: auto;
+  }
+}
+.progress {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 13px;
+  color: var(--muted);
+  min-height: 20px;
+  span {
+    margin-right: 3px;
+  }
+  i {
+    border-radius: 50%;
+    width: 5px;
+    height: 5px;
+    background: #11aa87;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .progress i {
+    animation: pulse-dot 1.2s infinite ease-in-out;
+    &:nth-last-child(2) {
+      animation-delay: 0.15s;
+    }
+    &:last-child {
+      animation-delay: 0.3s;
+    }
+  }
+}
+@keyframes pulse-dot {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+.prose {
+  :deep(p),
+  :deep(ul),
+  :deep(ol),
+  :deep(pre),
+  :deep(blockquote),
+  :deep(table) {
+    margin: 12px 0;
+  }
+  :deep(ul),
+  :deep(ol) {
+    padding-left: 1.6em;
+  }
+  :deep(ol) {
+    list-style: decimal;
+  }
+  :deep(ul) {
+    list-style: disc;
+  }
+  :deep(li) {
+    margin: 6px 0;
+    padding-left: 3px;
+  }
+  :deep(li::marker) {
+    color: var(--accent);
+    font-weight: 600;
+  }
+  :deep(h1),
+  :deep(h2),
+  :deep(h3),
+  :deep(h4) {
+    margin: 20px 0 8px;
+    font-weight: 650;
+    font-size: 16px;
+    color: var(--ink);
+  }
+}
+.markdown-body {
+  :deep(strong) {
+    font-weight: 600;
+  }
+  :deep(a) {
+    color: var(--accent);
+    text-decoration: underline;
+  }
+  :deep(pre),
+  :deep(table) {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+  :deep(th),
+  :deep(td) {
+    border: 1px solid var(--line);
+    padding: 6px 10px;
+  }
+  :deep(th) {
+    background: #f3f7f9;
+  }
+  :deep(blockquote) {
+    border-left: 3px solid #8bd1bf;
+    padding-left: 14px;
+    color: var(--muted);
+  }
+  :deep(code) {
+    font-size: 0.9em;
+    background: #eff4f5;
+    border-radius: 5px;
+    padding: 0.15em 0.35em;
+  }
+  :deep(pre code) {
+    display: block;
+    font-size: 13px;
+    line-height: 1.65;
+    background: #f6f8fa;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 14px;
+  }
+  :deep(img) {
+    max-width: 100%;
+  }
+  :deep(hr) {
+    border-color: var(--line);
+    margin: 16px 0;
+  }
+}
+.prose,
+.markdown-body {
+  > :deep(:first-child) {
+    margin-top: 0;
+  }
+  > :deep(:last-child) {
+    margin-bottom: 0;
+  }
+}
+@container (max-width: 510px) {
+  .question-bubble,
+  .answer {
+    font-size: 14px;
+  }
+}
+</style>
