@@ -17,53 +17,76 @@
 
 <template>
   <div class="memory-toolbar">
-    <a-space wrap>
-      <a-select
-        :value="modelValue.projectRef"
-        data-testid="chat-project"
-        :aria-label="t('aiMemory.project')"
-        :placeholder="t('aiMemory.noProject')"
-        allow-clear
-        :disabled="!available"
-        style="min-width: 150px"
-        @update:value="updateProject"
-      >
-        <a-select-option
-          v-for="project in options.projects"
-          :key="project.id"
-          :value="project.id"
-          >{{ project.id }}</a-select-option
-        >
-      </a-select>
-      <a-select
-        :value="modelValue.taskType"
-        data-testid="chat-task"
-        :aria-label="t('aiMemory.task')"
-        :placeholder="t('aiMemory.noTask')"
-        allow-clear
-        :disabled="!available"
-        style="min-width: 130px"
-        @update:value="updateTask"
-      >
-        <a-select-option v-for="task in options.task_types" :key="task" :value="task">{{
-          t(`aiMemory.tasks.${task}`)
-        }}</a-select-option>
-      </a-select>
-      <a-button data-testid="manage-memory" @click="panelOpen = true">{{
-        t('aiMemory.title')
-      }}</a-button>
-    </a-space>
-    <p class="text-xs text-gray-500 mt-1">{{ t('aiMemory.selectionHint') }}</p>
     <a-alert v-if="error" :message="error" type="warning" show-icon>
-      <template #action
-        ><a-button size="small" @click="load">{{ t('aiMemory.refresh') }}</a-button></template
-      >
+      <template #action>
+        <a-button size="small" @click="load">{{ t('aiMemory.refresh') }}</a-button>
+      </template>
     </a-alert>
+    <div class="context-row">
+      <div class="picker" :class="{ selected: modelValue.projectRef }">
+        <FolderOpenOutlined />
+        <a-select
+          :value="modelValue.projectRef"
+          data-testid="chat-project"
+          :aria-label="t('aiMemory.project')"
+          :placeholder="t('aiMemory.project')"
+          allow-clear
+          :disabled="!available"
+          :bordered="false"
+          @update:value="updateProject"
+        >
+          <a-select-option
+            v-for="project in options.projects"
+            :key="project.id"
+            :value="project.id"
+            >{{ project.id }}</a-select-option
+          >
+        </a-select>
+      </div>
+      <div class="picker" :class="{ selected: modelValue.taskType }">
+        <ProfileOutlined />
+        <a-select
+          :value="modelValue.taskType"
+          data-testid="chat-task"
+          :aria-label="t('aiMemory.task')"
+          :placeholder="t('aiMemory.task')"
+          allow-clear
+          :disabled="!available"
+          :bordered="false"
+          @update:value="updateTask"
+        >
+          <a-select-option v-for="task in options.task_types" :key="task" :value="task">{{
+            t(`aiMemory.tasks.${task}`)
+          }}</a-select-option>
+        </a-select>
+      </div>
+      <a-tooltip :title="t('aiMemory.selectionHint')" :trigger="['hover', 'focus', 'click']">
+        <button class="hint" type="button" :aria-label="t('aiMemory.selectionHint')">
+          <InfoCircleOutlined />
+        </button>
+      </a-tooltip>
+      <button
+        type="button"
+        class="manage"
+        data-testid="manage-memory"
+        :title="t('aiMemory.title')"
+        :aria-label="t('aiMemory.title')"
+        @click="panelOpen = true"
+      >
+        <BookOutlined /><span>{{ t('aiMemory.title') }}</span>
+      </button>
+    </div>
     <MemoryPanel :open="panelOpen" :options="options" @close="panelOpen = false" />
   </div>
 </template>
 <script setup lang="ts">
 import { ref, watch } from 'vue'
+import {
+  BookOutlined,
+  FolderOpenOutlined,
+  InfoCircleOutlined,
+  ProfileOutlined
+} from '@ant-design/icons-vue'
 import { useI18n } from 'vue-i18n'
 import {
   aiMemoryService,
@@ -123,9 +146,128 @@ async function load() {
   }
 }
 </script>
-<style scoped>
+<style scoped lang="less">
 .memory-toolbar {
-  padding: 8px 0;
-  border-top: 1px solid #e5e7eb;
+  flex: 1;
+  min-width: 0;
+  .ant-alert {
+    margin-bottom: 8px;
+    font-size: 12px;
+  }
+}
+.context-row {
+  display: flex;
+  align-items: center;
+  min-height: 36px;
+  gap: 7px;
+  color: #526676;
+}
+.picker,
+.manage {
+  border-radius: 10px;
+  background: #f3f6f8;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  &:hover {
+    color: var(--accent, #067961);
+    background-color: var(--tint, #e6f7f2);
+  }
+}
+.picker {
+  position: relative;
+  min-width: 0;
+  max-width: 33%;
+  transition: background-color 0.15s;
+  &.selected {
+    color: var(--accent, #067961);
+    background: var(--tint, #e6f7f2);
+  }
+  > .anticon {
+    position: absolute;
+    left: 10px;
+    font-size: 16px;
+    pointer-events: none;
+  }
+  :deep(.ant-select) {
+    color: inherit;
+    width: 100%;
+    min-width: 0;
+    font-size: 13px;
+    .ant-select-selector {
+      padding: 0 9px 0 32px;
+    }
+    .ant-select-selection-placeholder {
+      color: inherit;
+    }
+    .ant-select-arrow {
+      color: currentColor;
+      opacity: 0.75;
+      font-size: 11px;
+    }
+    .ant-select-clear {
+      background: #e6f7f2;
+    }
+  }
+  &:focus-within {
+    outline: 2px solid var(--accent, #067961);
+  }
+}
+.manage {
+  gap: 6px;
+  flex: none;
+  justify-content: center;
+  padding-inline: 10px;
+  font-size: 13px;
+  .anticon {
+    font-size: 16px;
+  }
+}
+.hint {
+  flex: none;
+  width: 22px;
+  height: 32px;
+  color: #718695;
+  &:hover {
+    color: var(--accent, #067961);
+  }
+}
+@container (max-width: 510px) {
+  .context-row {
+    gap: 4px;
+  }
+  .manage {
+    width: 34px;
+    padding: 0;
+    gap: 0;
+  }
+  .manage > span:last-child {
+    display: none;
+  }
+  .picker {
+    max-width: 40%;
+    > .anticon {
+      left: 7px;
+      font-size: 14px;
+    }
+    :deep(.ant-select) {
+      font-size: 12px;
+      .ant-select-selector {
+        padding: 0 6px 0 26px;
+      }
+      .ant-select-arrow,
+      .ant-select-clear {
+        inset-inline-end: 7px;
+      }
+    }
+  }
+}
+@container (max-width: 346px) {
+  .picker > .anticon {
+    display: none;
+  }
+  .picker :deep(.ant-select .ant-select-selector) {
+    padding-left: 7px;
+  }
 }
 </style>

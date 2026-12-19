@@ -16,109 +16,307 @@
 -->
 
 <template>
-  <div
-    class="flex-1 space-y-6 overflow-y-auto rounded-xl bg-white p-4 text-sm leading-6 text-slate-900 sm:text-base sm:leading-7"
-    ref="messagesScrollContainer"
-    style="height: calc(100vh - 200px); max-height: 90%"
-  >
-    <template v-if="messages.length === 0">
-      <div class="flex flex-col items-center justify-center h-full gap-4">
-        <h1 class="text-2xl font-bold">{{ labels.title }}</h1>
-        <p class="text-gray-500">
-          {{ labels.welcomeMessage }}
-        </p>
-        <p class="text-lg text-amber-300 font-medium">{{ labels.welcomeTagline }}</p>
-        <div class="grid grid-cols-2 gap-4 w-full max-w-2xl mt-4">
-          <SuggestionCard
-            v-for="(suggestion, index) in suggestions"
-            :key="index"
-            :suggestion="suggestion"
-            @click="handleSuggestionClick"
-          />
-        </div>
+  <div class="chat-scroll" ref="messagesScrollContainer" @scroll="trackScroll">
+    <div v-if="!messages.length" class="welcome">
+      <WelcomeIllustration class="illustration" />
+      <h3>{{ labels.welcomeMessage }}</h3>
+      <p>{{ labels.welcomeTagline }}</p>
+      <div v-if="suggestions.length" class="question-tools">
+        <strong>{{ labels.questions }}</strong>
+        <button
+          v-if="suggestions.length > pageSize"
+          type="button"
+          class="next-questions"
+          @click="nextQuestions"
+        >
+          <SyncOutlined />{{ labels.moreQuestions }}
+        </button>
       </div>
-    </template>
-
-    <template v-else>
+      <div v-if="suggestions.length" class="questions" aria-live="polite">
+        <SuggestionCard
+          v-for="suggestion in visibleQuestions"
+          :key="suggestion.title"
+          :suggestion="suggestion"
+          :selected="draft === suggestion.content"
+          :disabled="isLoading"
+          @click="emit('suggestionClick', $event)"
+        />
+      </div>
+    </div>
+    <div v-else class="transcript" role="log" :aria-label="labels.title" :aria-busy="isAiThinking">
       <MessageItem
-        v-for="msg in messages"
+        v-for="(msg, index) in messages"
         :key="msg.id"
         :message="msg"
-        :is-ai-thinking="isAiThinking"
+        :streaming="isAiThinking && index === messages.length - 1"
         :is-loading="isLoading"
-        :messages="messages"
         :labels="labels"
-        :can-retry="canRetry(msg)"
-        @retry-last-message="retryLastMessage"
+        :can-retry="
+          index === messages.length - 1 && msg.type === 'error' && Boolean(lastUserMessage)
+        "
+        @retry-last-message="emit('retryLastMessage')"
         :md="md"
       />
-    </template>
+      <div v-if="canFollowUp" class="follow-ups" role="group" :aria-label="labels.followUp">
+        <span>{{ labels.followUp }}</span>
+        <button
+          v-for="item in followUps"
+          :key="item.title"
+          type="button"
+          :title="item.content"
+          :class="{ selected: item.content === draft }"
+          @click="emit('suggestionClick', item.content)"
+        >
+          <template v-if="typeof item.icon === 'string'">{{ item.icon }}</template>
+          <component v-else :is="item.icon" />
+          {{ item.title }}
+        </button>
+      </div>
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, watch, nextTick } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { SyncOutlined } from '@ant-design/icons-vue'
+import type MarkdownIt from 'markdown-it'
 import type { AIChatLabels, ChatMessage, ChatSuggestion } from './types'
 import MessageItem from './MessageItem.vue'
 import SuggestionCard from './SuggestionCard.vue'
+import WelcomeIllustration from './WelcomeIllustration.vue'
 
-// 定义props
 const props = defineProps<{
   messages: ChatMessage[]
   isAiThinking: boolean
   isLoading: boolean
   lastUserMessage: string
-  md: any
+  md: MarkdownIt
   labels: AIChatLabels
   suggestions: ChatSuggestion[]
+  followUps?: ChatSuggestion[]
+  draft?: string
 }>()
 
-// 定义emits
 const emit = defineEmits<{
   (e: 'retryLastMessage'): void
   (e: 'suggestionClick', suggestion: string): void
 }>()
 
-// Only the trailing error can be retried. Requiring retry state as well keeps
-// historical error bubbles inert after a Session switch clears that state.
-const canRetry = (message: ChatMessage) =>
-  message === props.messages[props.messages.length - 1] &&
-  message.type === 'error' &&
-  Boolean(props.lastUserMessage)
-
-// 消息滚动容器的引用
-const messagesScrollContainer = ref<HTMLElement | null>(null)
-
-// 滚动到底部的函数
-const scrollToBottom = async () => {
-  await nextTick() // 确保 DOM 更新完成
-  if (messagesScrollContainer.value) {
-    messagesScrollContainer.value.scrollTo({
-      top: messagesScrollContainer.value.scrollHeight,
-      behavior: 'smooth'
-    })
-  }
+const pageSize = 4
+const offset = ref(0)
+const visibleQuestions = computed(() =>
+  props.suggestions.slice(offset.value, offset.value + pageSize)
+)
+function nextQuestions() {
+  offset.value = offset.value + pageSize < props.suggestions.length ? offset.value + pageSize : 0
 }
-
-// 监听消息列表变化，自动滚动到底部
 watch(
-  () => props.messages,
-  scrollToBottom,
-  { deep: true } // 深度监听，捕获消息内容的变化
+  () => props.suggestions,
+  () => {
+    offset.value = 0
+  }
 )
 
-// 重试上一条消息
-const retryLastMessage = () => {
-  emit('retryLastMessage')
-}
-
-// 处理建议问题的点击
-const handleSuggestionClick = (suggestion: string) => {
-  emit('suggestionClick', suggestion)
-}
-
-// 定义暴露给父组件的方法
-defineExpose({
-  scrollToBottom
+const canFollowUp = computed(() => {
+  const last = props.messages[props.messages.length - 1]
+  return (
+    !!props.followUps?.length &&
+    !props.isLoading &&
+    !props.isAiThinking &&
+    last?.role === 'assistant' &&
+    (!last.type || last.type === 'normal') &&
+    !!last.content.trim()
+  )
 })
+
+const messagesScrollContainer = ref<HTMLElement | null>(null)
+let followLatest = true
+function trackScroll() {
+  const el = messagesScrollContainer.value
+  if (el) followLatest = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+}
+function scrollToBottom() {
+  const el = messagesScrollContainer.value
+  if (!el || !props.messages.length || !followLatest) return
+  el.scrollTop = el.scrollHeight
+}
+watch(() => [props.isAiThinking, props.isLoading], scrollToBottom, { flush: 'post' })
+// Resume following on submit or when loading a different conversation.
+// Streaming content updates must not pull a reader away from earlier messages.
+watch(
+  [
+    () => props.messages.length,
+    () => props.messages[0]?.id,
+    () => props.messages[props.messages.length - 1]?.id
+  ],
+  () => {
+    followLatest = true
+    scrollToBottom()
+  },
+  { flush: 'post' }
+)
+defineExpose({ scrollToBottom })
 </script>
+
+<style scoped lang="less">
+.chat-scroll {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  flex: 1;
+  min-height: 0;
+  padding: 24px var(--gutter);
+  scrollbar-width: thin;
+  scrollbar-color: #cfdbdf transparent;
+}
+.chat-scroll:has(.welcome) {
+  background: radial-gradient(ellipse 78% 56% at 50% 16%, #e8faf5, transparent 96%);
+}
+.welcome {
+  position: relative;
+  text-align: center;
+  margin: auto 0;
+  isolation: isolate;
+  &::before {
+    position: absolute;
+    content: '';
+    top: -46px;
+    inset-inline: 0;
+    height: 210px;
+    z-index: -1;
+    pointer-events: none;
+    background-image: radial-gradient(#95d4c7 1px, transparent 1px);
+    background-size: 15px 15px;
+    mask-image: radial-gradient(ellipse at center, transparent 12%, #0006 35%, transparent 72%);
+  }
+  .illustration {
+    display: block;
+    width: 178px;
+    margin: 0 auto 14px;
+  }
+  h3 {
+    margin: 0;
+    color: var(--ink);
+    font-size: 26px;
+    line-height: 1.4;
+    letter-spacing: -0.5px;
+    font-weight: 650;
+  }
+  p {
+    font-size: 14px;
+    color: var(--muted);
+    margin: 8px 0 0;
+  }
+}
+.question-tools,
+.next-questions,
+.follow-ups,
+.follow-ups button {
+  display: flex;
+  align-items: center;
+}
+.question-tools {
+  justify-content: space-between;
+  margin: 30px 0 10px;
+  strong {
+    font-size: 14px;
+    font-weight: 600;
+  }
+}
+.next-questions {
+  gap: 6px;
+  padding: 6px 10px;
+  margin-right: -6px;
+  font-size: 13px;
+  border-radius: 9px;
+  color: var(--muted);
+  &:hover {
+    background: var(--tint);
+    color: var(--accent);
+  }
+}
+.questions {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.transcript {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+.follow-ups {
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 13px;
+  > span {
+    margin-right: 4px;
+  }
+  button {
+    gap: 6px;
+    height: 34px;
+    border: 1px solid #dce8e9;
+    color: #365361;
+    padding-inline: 12px;
+    border-radius: 18px;
+    .anticon {
+      color: var(--accent);
+      font-size: 15px;
+    }
+    &:hover,
+    &.selected {
+      background: var(--tint);
+      border-color: #9edbcb;
+      color: var(--accent);
+    }
+  }
+}
+@container (max-width: 510px) {
+  .chat-scroll {
+    padding: 16px;
+  }
+  .welcome {
+    h3 {
+      font-size: 22px;
+    }
+    .illustration {
+      width: 126px;
+      margin-bottom: 8px;
+    }
+    p {
+      font-size: 13px;
+      margin-top: 6px;
+    }
+  }
+  .questions {
+    gap: 9px;
+    grid-template-columns: 1fr;
+  }
+  .question-tools {
+    margin: 15px 0 7px;
+  }
+  .follow-ups {
+    gap: 6px;
+    > span {
+      display: none;
+    }
+    button {
+      padding-inline: 9px;
+      font-size: 12px;
+      gap: 4px;
+    }
+  }
+}
+@media (max-height: 730px) {
+  .welcome .illustration {
+    width: 108px;
+    margin-bottom: 6px;
+  }
+  .question-tools {
+    margin-top: 12px;
+  }
+}
+</style>
