@@ -36,6 +36,7 @@ import (
 
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
+	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 	"github.com/apache/dubbo-admin/pkg/common/util/genericinvoke"
 	"github.com/apache/dubbo-admin/pkg/config/app"
 	"github.com/apache/dubbo-admin/pkg/config/discovery"
@@ -44,7 +45,6 @@ import (
 	"github.com/apache/dubbo-admin/pkg/core/logger"
 	"github.com/apache/dubbo-admin/pkg/core/manager"
 	"github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
-	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
 	"github.com/apache/dubbo-admin/pkg/core/store/index"
 	"github.com/apache/dubbo-admin/pkg/mcp/availability"
 	"github.com/apache/dubbo-admin/pkg/mcp/business"
@@ -247,25 +247,15 @@ func (h *Handler) authenticatedServer(r *http.Request, mesh, serverID string) (*
 }
 
 func (h *Handler) authenticateAPIKey(mesh, serverID, credentialID, secret string) (MCPPrincipal, error) {
-	credential, exists, err := manager.GetByKey[*v1alpha1.MCPCredentialResource](
-		h.ctx.ResourceManager(),
-		v1alpha1.MCPCredentialKind,
-		coremodel.BuildResourceKey(mesh, credentialID),
-	)
+	repo, err := repository.NewCredentials(h.ctx.ResourceManager())
 	if err != nil {
 		return MCPPrincipal{}, err
 	}
-	if !exists || credential.Mesh != mesh || credential.Name != credentialID || credential.Spec == nil ||
-		credential.Spec.ServerId != serverID ||
-		credential.Spec.Status != "active" ||
-		!repository.VerifySecretHash(credential.Spec.SecretHash, secret) {
-		return MCPPrincipal{}, errUnauthorized
-	}
-	if strings.TrimSpace(credential.Spec.ExpiresAt) != "" {
-		expiresAt, err := time.Parse(time.RFC3339, credential.Spec.ExpiresAt)
-		if err != nil || !h.now().Before(expiresAt) {
+	if _, err = repo.Authenticate(mesh, serverID, credentialID, secret, h.now()); err != nil {
+		if errors.Is(err, repository.ErrInvalidCredential) {
 			return MCPPrincipal{}, errUnauthorized
 		}
+		return MCPPrincipal{}, err
 	}
 	return MCPPrincipal{
 		Kind: "api-key", Subject: credentialID, Mesh: mesh, ServerID: serverID,
@@ -540,16 +530,15 @@ func metadataDigest(mesh string, operation *meshproto.MCPOperation, metadata []*
 }
 
 func (h *Handler) publishedServer(mesh, serverID string) (*v1alpha1.MCPServerResource, error) {
-	server, exists, err := manager.GetByKey[*v1alpha1.MCPServerResource](
-		h.ctx.ResourceManager(),
-		v1alpha1.MCPServerKind,
-		coremodel.BuildResourceKey(mesh, serverID),
-	)
+	server, err := repository.GetServer(h.ctx.ResourceManager(), mesh, serverID)
 	if err != nil {
+		var serviceErr bizerror.Error
+		if errors.As(err, &serviceErr) && serviceErr.Code() == bizerror.NotFoundError {
+			return nil, errUnauthorized
+		}
 		return nil, err
 	}
-	if !exists || server.Mesh != mesh || server.Name != serverID ||
-		server.Spec == nil || server.Spec.Published == nil || server.Spec.Published.Snapshot == nil {
+	if server.Spec == nil || server.Spec.Published == nil || server.Spec.Published.Snapshot == nil {
 		return nil, errUnauthorized
 	}
 	return server, nil

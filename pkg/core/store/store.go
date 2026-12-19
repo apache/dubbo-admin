@@ -75,8 +75,8 @@ type CascadingResourceStore interface {
 	CompareAndDeleteWithDependents(obj model.Resource, expectedVersion string, dependents ResourceStore, conditions []index.IndexCondition) error
 }
 
-// DependentResourceStore creates a child only while its parent exists. This
-// serializes credential creation with a server's cascading deletion.
+// DependentResourceStore checks the observed parent version atomically with
+// child creation. A replacement with the same key cannot inherit a pending write.
 type DependentResourceStore interface {
 	AddWithParent(parent model.Resource, parentStore ResourceStore, child model.Resource) error
 }

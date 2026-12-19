@@ -198,13 +198,7 @@ func (gs *GormStore) AddWithParent(parent model.Resource, parentStore store.Reso
 		return err
 	}
 	err = gs.pool.GetDB().Transaction(func(tx *gorm.DB) error {
-		var server VersionedResourceModel
-		err := tx.Scopes(TableScope(serverStore.kind.ToString())).Clauses(clause.Locking{Strength: "UPDATE"}).
-			Where("resource_key = ?", parent.ResourceKey()).First(&server).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return store.ErrorResourceNotFound(parent.ResourceKind().ToString(), parent.ResourceMeta().Name, parent.ResourceMesh())
-		}
-		if err != nil {
+		if _, _, err := serverStore.lockVersion(tx, parent, parent.ResourceMeta().ResourceVersion); err != nil {
 			return err
 		}
 		if err := tx.Scopes(TableScope(gs.kind.ToString())).Create(&VersionedResourceModel{ResourceModel: *m, Version: 1}).Error; err != nil {

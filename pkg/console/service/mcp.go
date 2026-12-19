@@ -18,15 +18,11 @@
 package service
 
 import (
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
 
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
@@ -39,31 +35,21 @@ import (
 	"github.com/apache/dubbo-admin/pkg/core/store/index"
 	"github.com/apache/dubbo-admin/pkg/mcp/availability"
 	"github.com/apache/dubbo-admin/pkg/mcp/business"
+	"github.com/apache/dubbo-admin/pkg/mcp/repository"
 )
 
 func ListMCPServers(ctx consolectx.Context, mesh string) ([]*meshresource.MCPServerResource, error) {
 	if err := requireMCPMesh(mesh); err != nil {
 		return nil, err
 	}
-	return manager.ListByIndexes[*meshresource.MCPServerResource](
-		ctx.ResourceManager(), meshresource.MCPServerKind,
-		[]index.IndexCondition{{IndexName: index.ByMeshIndex, Value: mesh, Operator: index.Equals}},
-	)
+	return repository.ListServers(ctx.ResourceManager(), mesh)
 }
 
 func GetMCPServerInMesh(ctx consolectx.Context, mesh, serverID string) (*meshresource.MCPServerResource, error) {
 	if err := requireMCPMesh(mesh); err != nil {
 		return nil, err
 	}
-	server, exists, err := manager.GetByKey[*meshresource.MCPServerResource](
-		ctx.ResourceManager(), meshresource.MCPServerKind, coremodel.BuildResourceKey(mesh, serverID))
-	if err != nil {
-		return nil, err
-	}
-	if !exists {
-		return nil, bizerror.New(bizerror.NotFoundError, fmt.Sprintf("MCP server %q not found", serverID))
-	}
-	return server, nil
+	return repository.GetServer(ctx.ResourceManager(), mesh, serverID)
 }
 
 func DeleteMCPServer(ctx consolectx.Context, mesh, serverID, expectedVersion string) error {
@@ -73,15 +59,11 @@ func DeleteMCPServer(ctx consolectx.Context, mesh, serverID, expectedVersion str
 	if _, err := GetMCPServerInMesh(ctx, mesh, serverID); err != nil {
 		return err
 	}
-	cascading, ok := ctx.ResourceManager().(manager.CascadingResourceManager)
-	if !ok {
-		return fmt.Errorf("resource manager does not support cascading deletion")
+	repo, err := repository.NewServers(ctx.ResourceManager())
+	if err != nil {
+		return err
 	}
-	server := meshresource.NewMCPServerResourceWithAttributes(serverID, mesh)
-	return cascading.CompareAndDeleteWithDependents(server, expectedVersion, meshresource.MCPCredentialKind, []index.IndexCondition{
-		{IndexName: index.ByMeshIndex, Value: mesh, Operator: index.Equals},
-		{IndexName: index.ByMCPCredentialServerID, Value: serverID, Operator: index.Equals},
-	})
+	return repo.Delete(mesh, serverID, expectedVersion)
 }
 
 func CreateMCPServer(ctx consolectx.Context, req *model.MCPServerCreateReq) (*meshresource.MCPServerResource, error) {
@@ -510,13 +492,11 @@ func ListMCPCredentials(ctx consolectx.Context, mesh, serverID string) ([]model.
 	if _, err := GetMCPServerInMesh(ctx, mesh, serverID); err != nil {
 		return nil, err
 	}
-	credentials, err := manager.ListByIndexes[*meshresource.MCPCredentialResource](
-		ctx.ResourceManager(), meshresource.MCPCredentialKind,
-		[]index.IndexCondition{
-			{IndexName: index.ByMeshIndex, Value: mesh, Operator: index.Equals},
-			{IndexName: index.ByMCPCredentialServerID, Value: serverID, Operator: index.Equals},
-		},
-	)
+	repo, err := repository.NewCredentials(ctx.ResourceManager())
+	if err != nil {
+		return nil, err
+	}
+	credentials, err := repo.List(mesh, serverID)
 	if err != nil {
 		return nil, err
 	}
@@ -533,7 +513,7 @@ func CreateMCPCredential(ctx consolectx.Context, mesh, serverID string, req *mod
 	if req == nil || strings.TrimSpace(req.DisplayName) == "" {
 		return nil, bizerror.New(bizerror.InvalidArgument, "displayName is required")
 	}
-	if _, err := GetMCPServerInMesh(ctx, mesh, serverID); err != nil {
+	if err := requireMCPMesh(mesh); err != nil {
 		return nil, err
 	}
 	var expiresAt time.Time
@@ -544,57 +524,27 @@ func CreateMCPCredential(ctx consolectx.Context, mesh, serverID string, req *mod
 		}
 		expiresAt = parsed
 	}
-	secretBytes := make([]byte, 32)
-	if _, err := rand.Read(secretBytes); err != nil {
-		return nil, fmt.Errorf("generate credential secret: %w", err)
-	}
-	credentialID := uuid.NewString()
-	secret := hex.EncodeToString(secretBytes)
-	digest := sha256.Sum256([]byte(secret))
-	credential := meshresource.NewMCPCredentialResourceWithAttributes(credentialID, mesh)
-	credential.Spec = &meshproto.MCPCredential{
-		ServerId:    serverID,
-		DisplayName: req.DisplayName,
-		SecretHash:  "sha256:" + hex.EncodeToString(digest[:]),
-		Status:      "active",
-		ExpiresAt:   formatMCPExpiration(expiresAt),
-		CreatedAt:   time.Now().UTC().Format(time.RFC3339Nano),
-	}
-	dependent, ok := ctx.ResourceManager().(manager.DependentResourceManager)
-	if !ok {
-		return nil, fmt.Errorf("resource manager does not support dependent creation")
-	}
-	if err := dependent.AddWithParent(meshresource.NewMCPServerResourceWithAttributes(serverID, mesh), credential); err != nil {
+	repo, err := repository.NewCredentials(ctx.ResourceManager())
+	if err != nil {
 		return nil, err
 	}
-	return &MCPCredentialToken{
-		Credential: credentialView(credential),
-		Token:      "mcp_" + credentialID + "." + secret,
-	}, nil
-}
-
-func formatMCPExpiration(expiresAt time.Time) string {
-	if expiresAt.IsZero() {
-		return ""
+	credential, token, err := repo.Create(mesh, serverID, req.DisplayName, expiresAt)
+	if err != nil {
+		return nil, err
 	}
-	return expiresAt.UTC().Format(time.RFC3339)
+	return &MCPCredentialToken{Credential: credentialView(credential), Token: token}, nil
 }
 
 func RevokeMCPCredential(ctx consolectx.Context, mesh, serverID, credentialID, expectedVersion string) (*model.MCPCredentialView, error) {
 	if strings.TrimSpace(expectedVersion) == "" {
 		return nil, bizerror.New(bizerror.InvalidArgument, "expectedResourceVersion is required")
 	}
-	credential, exists, err := manager.GetByKey[*meshresource.MCPCredentialResource](
-		ctx.ResourceManager(), meshresource.MCPCredentialKind, coremodel.BuildResourceKey(mesh, credentialID))
+	repo, err := repository.NewCredentials(ctx.ResourceManager())
 	if err != nil {
 		return nil, err
 	}
-	if !exists || credential.Spec == nil || credential.Spec.ServerId != serverID {
-		return nil, bizerror.New(bizerror.NotFoundError, fmt.Sprintf("MCP credential %q not found", credentialID))
-	}
-	updated := credential.DeepCopyObject().(*meshresource.MCPCredentialResource)
-	updated.Spec.Status = "revoked"
-	if err := compareAndSwapResource(ctx, updated, expectedVersion); err != nil {
+	updated, err := repo.Revoke(mesh, serverID, credentialID, expectedVersion)
+	if err != nil {
 		return nil, err
 	}
 	view := credentialView(updated)

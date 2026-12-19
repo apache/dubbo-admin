@@ -202,12 +202,10 @@ func CreateMCPCredential(ctx consolectx.Context) gin.HandlerFunc {
 			return
 		}
 		credential, err := service.CreateMCPCredential(ctx, c.Query("mesh"), c.Param("serverId"), req)
-		if err != nil {
-			util.HandleServiceError(c, err)
-			return
+		if err == nil {
+			auditMCPMutation(c, "credential.create", c.Query("mesh"), c.Param("serverId"))
 		}
-		auditMCPMutation(c, "credential.create", c.Query("mesh"), c.Param("serverId"))
-		c.JSON(http.StatusOK, model.NewSuccessResp(credential))
+		writeMCPResult(c, credential, err)
 	}
 }
 

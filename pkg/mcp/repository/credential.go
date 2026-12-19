@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -29,6 +30,7 @@ import (
 	"github.com/google/uuid"
 
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
+	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 	"github.com/apache/dubbo-admin/pkg/core/manager"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
@@ -60,6 +62,12 @@ func (r *Credentials) Create(mesh, serverID, displayName string, expiresAt time.
 	if !expiresAt.IsZero() && !expiresAt.After(time.Now()) {
 		return nil, "", fmt.Errorf("expiresAt must be a future expiration or zero for no expiration")
 	}
+	// Pass the exact version we read into the atomic parent check. Looking up
+	// a key-only parent at insert time could bind a request to a replacement.
+	server, err := GetServer(r.resources, mesh, serverID)
+	if err != nil {
+		return nil, "", err
+	}
 	secretBytes := make([]byte, 32)
 	if _, err := rand.Read(secretBytes); err != nil {
 		return nil, "", fmt.Errorf("generate credential secret: %w", err)
@@ -76,7 +84,6 @@ func (r *Credentials) Create(mesh, serverID, displayName string, expiresAt time.
 		ExpiresAt:   formatExpiration(expiresAt),
 		CreatedAt:   time.Now().UTC().Format(time.RFC3339Nano),
 	}
-	server := meshresource.NewMCPServerResourceWithAttributes(serverID, mesh)
 	if err := r.dependent.AddWithParent(server, credential); err != nil {
 		return nil, "", err
 	}
@@ -97,7 +104,7 @@ func (r *Credentials) Revoke(mesh, serverID, credentialID, expectedVersion strin
 		return nil, err
 	}
 	if !exists || credential.Spec == nil || credential.Spec.ServerId != serverID {
-		return nil, fmt.Errorf("MCP credential %q not found", credentialID)
+		return nil, bizerror.New(bizerror.NotFoundError, fmt.Sprintf("MCP credential %q not found", credentialID))
 	}
 	updated := credential.DeepCopyObject().(*meshresource.MCPCredentialResource)
 	updated.Spec.Status = "revoked"
@@ -107,6 +114,8 @@ func (r *Credentials) Revoke(mesh, serverID, credentialID, expectedVersion strin
 	return updated, nil
 }
 
+var ErrInvalidCredential = errors.New("invalid MCP credential")
+
 // Authenticate always reads the authoritative store, so a revoke made by
 // another replica takes effect on the next authentication attempt.
 func (r *Credentials) Authenticate(mesh, serverID, credentialID, secret string, now time.Time) (*meshresource.MCPCredentialResource, error) {
@@ -115,12 +124,13 @@ func (r *Credentials) Authenticate(mesh, serverID, credentialID, secret string, 
 	if err != nil {
 		return nil, err
 	}
-	if !exists || credential.Spec == nil {
-		return nil, fmt.Errorf("invalid MCP credential")
+	if !exists || credential.Mesh != mesh || credential.Name != credentialID || credential.Spec == nil {
+		return nil, ErrInvalidCredential
 	}
 	expiresAt, err := parseExpiration(credential.Spec.ExpiresAt)
-	if err != nil || credential.Spec.ServerId != serverID || credential.Spec.Status != "active" || (!expiresAt.IsZero() && !now.Before(expiresAt)) || !VerifySecretHash(credential.Spec.SecretHash, secret) {
-		return nil, fmt.Errorf("invalid MCP credential")
+	if err != nil || credential.Spec.ServerId != serverID || credential.Spec.Status != "active" ||
+		(!expiresAt.IsZero() && !now.Before(expiresAt)) || !VerifySecretHash(credential.Spec.SecretHash, secret) {
+		return nil, ErrInvalidCredential
 	}
 	return credential, nil
 }

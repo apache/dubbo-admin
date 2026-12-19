@@ -83,3 +83,24 @@ func TestVersionedResourcesRejectUnconditionalMutation(t *testing.T) {
 	require.Error(t, managed.Delete(resource))
 	require.Error(t, managed.Replace(nil, ""))
 }
+
+func TestAddWithParentRejectsRecreatedServer(t *testing.T) {
+	servers := NewMemoryResourceStore(meshresource.MCPServerKind)
+	require.NoError(t, servers.Init(nil))
+	children := NewMemoryResourceStore(meshresource.MCPCredentialKind)
+	require.NoError(t, children.Init(nil))
+	old := meshresource.NewMCPServerResourceWithAttributes("support", "demo")
+	require.NoError(t, servers.Add(old))
+	require.NoError(t, servers.(store.ConditionalResourceStore).CompareAndDelete(old, old.ResourceVersion))
+	current := meshresource.NewMCPServerResourceWithAttributes(old.Name, old.Mesh)
+	require.NoError(t, servers.Add(current))
+	require.NotEqual(t, old.UID, current.UID)
+	key := meshresource.NewMCPCredentialResourceWithAttributes("agent", old.Mesh)
+	key.Spec.ServerId = old.Name
+	dependent := children.(store.DependentResourceStore)
+	require.ErrorIs(t, dependent.AddWithParent(old, servers, key), store.ErrorResourceConflict("", "", ""))
+	_, exists, err := children.GetByKey(key.ResourceKey())
+	require.NoError(t, err)
+	require.False(t, exists)
+	require.NoError(t, dependent.AddWithParent(current, servers, key))
+}

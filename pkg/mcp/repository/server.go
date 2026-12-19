@@ -24,6 +24,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
+	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 	"github.com/apache/dubbo-admin/pkg/core/manager"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
@@ -66,14 +67,24 @@ func (r *Servers) Create(mesh, name string, draft *meshproto.MCPServerSnapshot) 
 	return server, nil
 }
 
+func ListServers(resources manager.ResourceManager, mesh string) ([]*meshresource.MCPServerResource, error) {
+	return manager.ListByIndexes[*meshresource.MCPServerResource](resources, meshresource.MCPServerKind,
+		[]index.IndexCondition{{IndexName: index.ByMeshIndex, Value: mesh, Operator: index.Equals}})
+}
+
 func (r *Servers) Get(mesh, name string) (*meshresource.MCPServerResource, error) {
+	return GetServer(r.resources, mesh, name)
+}
+
+// GetServer returns the versioned parent observed by the caller.
+func GetServer(resources manager.ResourceManager, mesh, name string) (*meshresource.MCPServerResource, error) {
 	server, exists, err := manager.GetByKey[*meshresource.MCPServerResource](
-		r.resources, meshresource.MCPServerKind, coremodel.BuildResourceKey(mesh, name))
+		resources, meshresource.MCPServerKind, coremodel.BuildResourceKey(mesh, name))
 	if err != nil {
 		return nil, err
 	}
-	if !exists {
-		return nil, fmt.Errorf("MCP server %q not found", name)
+	if !exists || server.Mesh != mesh || server.Name != name {
+		return nil, bizerror.New(bizerror.NotFoundError, fmt.Sprintf("MCP server %q not found", name))
 	}
 	return server, nil
 }
@@ -85,6 +96,14 @@ func (r *Servers) UpdateDraft(mesh, name, expectedVersion string, draft *meshpro
 	server, err := r.Get(mesh, name)
 	if err != nil {
 		return nil, err
+	}
+	return r.SaveDraft(server, expectedVersion, draft)
+}
+
+// SaveDraft commits a nested tool edit against the observed Server.
+func (r *Servers) SaveDraft(server *meshresource.MCPServerResource, expectedVersion string, draft *meshproto.MCPServerSnapshot) (*meshresource.MCPServerResource, error) {
+	if server == nil || server.Spec == nil || draft == nil {
+		return nil, fmt.Errorf("server and draft are required")
 	}
 	updated := server.DeepCopyObject().(*meshresource.MCPServerResource)
 	updated.Spec.Draft = proto.Clone(draft).(*meshproto.MCPServerSnapshot)
@@ -106,7 +125,7 @@ func (r *Servers) Publish(mesh, name, expectedVersion string, validate func(*mes
 		return nil, err
 	}
 	if server.Spec == nil || server.Spec.Draft == nil {
-		return nil, fmt.Errorf("server draft is required")
+		return nil, bizerror.New(bizerror.InvalidArgument, "server draft is required")
 	}
 	snapshot := proto.Clone(server.Spec.Draft).(*meshproto.MCPServerSnapshot)
 	if err := validate(snapshot); err != nil {

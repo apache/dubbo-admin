@@ -240,3 +240,22 @@ func hasSQLiteColumn(t *testing.T, managed *GormStore, table, name string) bool 
 	}
 	return false
 }
+
+func TestAddWithParentRejectsRecreatedServer(t *testing.T) {
+	servers := setupConditionalStore(t)
+	children := NewGormStore(meshresource.MCPCredentialKind, t.Name()+"-credentials", servers.pool)
+	require.NoError(t, children.Init(nil))
+	old := meshresource.NewMCPServerResourceWithAttributes("support", "demo")
+	require.NoError(t, servers.Add(old))
+	require.NoError(t, servers.CompareAndDelete(old, old.ResourceVersion))
+	current := meshresource.NewMCPServerResourceWithAttributes(old.Name, old.Mesh)
+	require.NoError(t, servers.Add(current))
+	require.NotEqual(t, old.UID, current.UID)
+	key := meshresource.NewMCPCredentialResourceWithAttributes("agent", old.Mesh)
+	key.Spec.ServerId = old.Name
+	require.ErrorIs(t, children.AddWithParent(old, servers, key), store.ErrorResourceConflict("", "", ""))
+	_, exists, err := children.GetByKey(key.ResourceKey())
+	require.NoError(t, err)
+	require.False(t, exists)
+	require.NoError(t, children.AddWithParent(current, servers, key))
+}

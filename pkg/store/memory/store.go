@@ -111,10 +111,19 @@ func (rs *resourceStore) AddWithParent(parent coremodel.Resource, parentStore st
 	defer serverStore.mutationMu.Unlock()
 	rs.mutationMu.Lock()
 	defer rs.mutationMu.Unlock()
-	if _, exists, err := serverStore.storeProxy.GetByKey(parent.ResourceKey()); err != nil {
+	obj, exists, err := serverStore.storeProxy.GetByKey(parent.ResourceKey())
+	if err != nil {
 		return err
-	} else if !exists {
+	}
+	if !exists {
 		return store.ErrorResourceNotFound(parent.ResourceKind().ToString(), parent.ResourceMeta().Name, parent.ResourceMesh())
+	}
+	current, ok := obj.(coremodel.Resource)
+	if !ok {
+		return bizerror.NewAssertionError("Resource", reflect.TypeOf(obj).Name())
+	}
+	if _, err := store.CheckVersion(current, parent.ResourceMeta().ResourceVersion); err != nil {
+		return err
 	}
 	candidate := child.DeepCopyObject().(coremodel.Resource)
 	if err := store.PrepareInitialVersion(candidate); err != nil {
