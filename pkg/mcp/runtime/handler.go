@@ -40,11 +40,9 @@ import (
 	"github.com/apache/dubbo-admin/pkg/common/util/genericinvoke"
 	"github.com/apache/dubbo-admin/pkg/config/app"
 	"github.com/apache/dubbo-admin/pkg/config/discovery"
-	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
 	"github.com/apache/dubbo-admin/pkg/core/logger"
 	"github.com/apache/dubbo-admin/pkg/core/manager"
 	"github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
-	"github.com/apache/dubbo-admin/pkg/core/store/index"
 	"github.com/apache/dubbo-admin/pkg/mcp/availability"
 	"github.com/apache/dubbo-admin/pkg/mcp/business"
 	"github.com/apache/dubbo-admin/pkg/mcp/invocation"
@@ -89,24 +87,55 @@ type Options struct {
 	OAuthVerifier OAuthVerifier
 }
 
+// Context contains only the dependencies required by the business endpoint.
+type Context interface {
+	Config() app.AdminConfig
+	ResourceManager() manager.ResourceManager
+}
+
+// ToolCache belongs to one Console context. Handlers sharing that context
+// must agree on confirmed input conflicts even when discovery goes away.
+type ToolCache struct {
+	mu      sync.Mutex
+	entries map[cacheKey]*toolEntry
+}
+
+// Resolve one binding at a time without holding a lock across different
+// tools, resource reads, or RPC. The generation only orders observations.
+// Reuse still requires matching binding and provider content.
+type toolEntry struct {
+	mu         sync.Mutex
+	generation uint64
+	compiled   *compiledTool
+}
+
+func (c *ToolCache) entry(key cacheKey) *toolEntry {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[cacheKey]*toolEntry)
+	}
+	if c.entries[key] == nil {
+		c.entries[key] = &toolEntry{}
+	}
+	return c.entries[key]
+}
+
 type Handler struct {
-	ctx          consolectx.Context
+	ctx          Context
 	cfg          *app.MCPConfig
 	invoker      Invoker
 	now          func() time.Time
 	oauthVerify  OAuthVerifier
 	availability *availability.LiveServiceIndex
-
-	cacheMu sync.Mutex
-	cache   map[cacheKey]*compiledTool
+	cache        *ToolCache
 }
 
 type cacheKey struct {
-	mesh, serverID, toolID string
+	mesh, serverID, serverUID, toolID string
 }
 
 type compiledTool struct {
-	serverUID      string
 	conflict       error
 	revision       int64
 	metadataDigest string
@@ -115,7 +144,7 @@ type compiledTool struct {
 	callable       bool
 }
 
-func NewHandler(ctx consolectx.Context, cfg *app.MCPConfig, options Options) *Handler {
+func NewHandler(ctx Context, cfg *app.MCPConfig, options Options) *Handler {
 	if cfg == nil {
 		cfg = &app.MCPConfig{}
 	}
@@ -138,6 +167,13 @@ func NewHandler(ctx consolectx.Context, cfg *app.MCPConfig, options Options) *Ha
 	if live == nil {
 		live = availability.NewLiveServiceIndex(time.Duration(cfg.InactiveGraceSeconds) * time.Second)
 	}
+	var cache *ToolCache
+	if source, ok := ctx.(interface{ MCPToolCache() *ToolCache }); ok {
+		cache = source.MCPToolCache()
+	}
+	if cache == nil {
+		cache = &ToolCache{}
+	}
 	return &Handler{
 		ctx:          ctx,
 		cfg:          cfg,
@@ -145,7 +181,7 @@ func NewHandler(ctx consolectx.Context, cfg *app.MCPConfig, options Options) *Ha
 		now:          now,
 		oauthVerify:  oauthVerify,
 		availability: live,
-		cache:        make(map[cacheKey]*compiledTool),
+		cache:        cache,
 	}
 }
 
@@ -275,17 +311,21 @@ func (h *Handler) buildServer(resource *v1alpha1.MCPServerResource) (*mcp.Server
 	if published == nil || published.Snapshot == nil {
 		return nil, errors.New("published MCP snapshot is missing")
 	}
-	metadata, err := manager.ListByIndexes[*v1alpha1.ServiceProviderMetadataResource](
-		h.ctx.ResourceManager(),
-		v1alpha1.ServiceProviderMetadataKind,
-		[]index.IndexCondition{{IndexName: index.ByMeshIndex, Value: mesh, Operator: index.Equals}},
-	)
+	source, _ := h.ctx.(availability.SyncStateSource)
+	resources := h.ctx.ResourceManager()
+	snapshot, err := availability.ReadSnapshot(resources, source, mesh)
 	if err != nil {
 		return nil, err
 	}
-	snapshot, err := h.readAvailabilitySnapshot(mesh)
+	metadata, err := repository.ListToolProviders(resources, mesh, published.Snapshot.Tools)
 	if err != nil {
 		return nil, err
+	}
+	// Only a stable view of the instance and definition resources can
+	// establish contract recovery. Ignore definitions read across an update.
+	if source != nil && source.DiscoverySyncState(mesh) != snapshot.Sync {
+		snapshot.Sync = availability.SyncState{}
+		metadata = nil
 	}
 	snapshot.Now = h.now()
 	states := h.availability.ToolStates(mesh, published.Snapshot.Tools, snapshot)
@@ -436,18 +476,28 @@ func (h *Handler) compileTool(server *v1alpha1.MCPServerResource, published *mes
 	if err != nil {
 		return nil, err
 	}
-	// A recreated server can reuse the same tool ID and published revision.
-	// Cache only the latest compilation per tool and verify the whole binding.
-	key := cacheKey{mesh: mesh, serverID: serverID, toolID: published.ToolId}
-	h.cacheMu.Lock()
-	cached := h.cache[key]
-	h.cacheMu.Unlock()
-	sameBinding := cached != nil && cached.serverUID == string(server.UID) && cached.revision == revision && proto.Equal(cached.published, published)
-	if sameBinding && cached.conflict != nil && (!syncState.Healthy || !syncState.InitialSyncComplete) {
-		return nil, cached.conflict
-	}
-	if sameBinding && cached.metadataDigest == digest {
-		return cached, cached.conflict
+	// An in-flight request for a deleted server must not overwrite a
+	// conflict on its replacement, even if both reuse the same tool ID.
+	key := cacheKey{mesh: mesh, serverID: serverID, serverUID: string(server.UID), toolID: published.ToolId}
+	entry := h.cache.entry(key)
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	cached := entry.compiled
+	sameBinding := cached != nil && cached.revision == revision && proto.Equal(cached.published, published)
+	if sameBinding {
+		if syncState.Generation < entry.generation {
+			if cached.conflict != nil {
+				return nil, cached.conflict
+			}
+			return nil, business.ErrNoProviderDefinition
+		}
+		entry.generation = syncState.Generation
+		if cached.conflict != nil && (!syncState.Healthy || !syncState.InitialSyncComplete) {
+			return nil, cached.conflict
+		}
+		if cached.metadataDigest == digest {
+			return cached, cached.conflict
+		}
 	}
 	contract, err := business.ResolvePublishedOperation(mesh, published, metadata)
 	if errors.Is(err, business.ErrNoProviderDefinition) {
@@ -460,26 +510,23 @@ func (h *Handler) compileTool(server *v1alpha1.MCPServerResource, published *mes
 		err = errors.New("published input contract drifted")
 	}
 	compiled := &compiledTool{
-		serverUID: string(server.UID), revision: revision, metadataDigest: digest,
+		revision: revision, metadataDigest: digest,
 		published: proto.Clone(published).(*meshproto.MCPToolBinding), conflict: err,
 	}
-	if err != nil {
-		h.cacheMu.Lock()
-		h.cache[key] = compiled
-		h.cacheMu.Unlock()
-		return nil, err
+	if err == nil {
+		if contract.OutputError != nil || contract.MixedOutput || contract.OutputFingerprint != published.OutputFingerprint {
+			logger.Sugar().Warnw("MCP tool output contract varies",
+				"mesh", mesh, "server_id", serverID, "tool_id", published.ToolId,
+				"mixed_provider_outputs", contract.MixedOutput, "output_error", contract.OutputError)
+		}
+		compiled.contract = publishedContract(compiled.published)
+		compiled.callable = true
 	}
-	if contract.OutputError != nil || contract.MixedOutput || contract.OutputFingerprint != published.OutputFingerprint {
-		logger.Sugar().Warnw("MCP tool output contract varies",
-			"mesh", mesh, "server_id", serverID, "tool_id", published.ToolId,
-			"mixed_provider_outputs", contract.MixedOutput, "output_error", contract.OutputError)
+	if cached == nil || revision >= cached.revision {
+		entry.compiled = compiled
+		entry.generation = syncState.Generation
 	}
-	compiled.contract = publishedContract(compiled.published)
-	compiled.callable = true
-	h.cacheMu.Lock()
-	h.cache[key] = compiled
-	h.cacheMu.Unlock()
-	return compiled, nil
+	return compiled, err
 }
 
 func publishedContract(published *meshproto.MCPToolBinding) *business.ResolvedContract {
@@ -562,9 +609,4 @@ type principalKey struct{}
 func PrincipalFromContext(ctx context.Context) (MCPPrincipal, bool) {
 	principal, ok := ctx.Value(principalKey{}).(MCPPrincipal)
 	return principal, ok
-}
-
-func (h *Handler) readAvailabilitySnapshot(mesh string) (availability.Snapshot, error) {
-	source, _ := h.ctx.(availability.SyncStateSource)
-	return availability.ReadSnapshot(h.ctx.ResourceManager(), source, mesh)
 }

@@ -19,6 +19,8 @@ package repository
 
 import (
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -28,6 +30,7 @@ import (
 	"github.com/apache/dubbo-admin/pkg/core/manager"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
+	"github.com/apache/dubbo-admin/pkg/core/store"
 	"github.com/apache/dubbo-admin/pkg/core/store/index"
 	"github.com/apache/dubbo-admin/pkg/mcp/business"
 )
@@ -72,12 +75,31 @@ func ListServers(resources manager.ResourceManager, mesh string) ([]*meshresourc
 		[]index.IndexCondition{{IndexName: index.ByMeshIndex, Value: mesh, Operator: index.Equals}})
 }
 
+// ListToolProviders reads one snapshot for all bindings. Narrow it by service
+// when possible. Bindings spanning services share a single mesh lookup.
+func ListToolProviders(resources manager.ResourceManager, mesh string, tools []*meshproto.MCPToolBinding) ([]*meshresource.ServiceProviderMetadataResource, error) {
+	if len(tools) == 0 {
+		return nil, nil
+	}
+	conditions := []index.IndexCondition{{IndexName: index.ByMeshIndex, Value: mesh, Operator: index.Equals}}
+	name := tools[0].GetOperation().GetServiceName()
+	if name != "" && !slices.ContainsFunc(tools[1:], func(tool *meshproto.MCPToolBinding) bool {
+		return tool.GetOperation().GetServiceName() != name
+	}) {
+		conditions = append(conditions, index.IndexCondition{IndexName: index.ByServiceProviderServiceName, Value: name, Operator: index.Equals})
+	}
+	return manager.ListByIndexes[*meshresource.ServiceProviderMetadataResource](resources, meshresource.ServiceProviderMetadataKind, conditions)
+}
+
 func (r *Servers) Get(mesh, name string) (*meshresource.MCPServerResource, error) {
 	return GetServer(r.resources, mesh, name)
 }
 
 // GetServer returns the versioned parent observed by the caller.
 func GetServer(resources manager.ResourceManager, mesh, name string) (*meshresource.MCPServerResource, error) {
+	if strings.TrimSpace(mesh) == "" {
+		return nil, bizerror.New(bizerror.InvalidArgument, "mesh is required")
+	}
 	server, exists, err := manager.GetByKey[*meshresource.MCPServerResource](
 		resources, meshresource.MCPServerKind, coremodel.BuildResourceKey(mesh, name))
 	if err != nil {
@@ -89,11 +111,24 @@ func GetServer(resources manager.ResourceManager, mesh, name string) (*meshresou
 	return server, nil
 }
 
+// GetServerForUpdate rejects stale requests before looking at the latest
+// draft or reading provider metadata. The final write still requires CAS.
+func GetServerForUpdate(resources manager.ResourceManager, mesh, name, expectedVersion string) (*meshresource.MCPServerResource, error) {
+	server, err := GetServer(resources, mesh, name)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := store.CheckVersion(server, expectedVersion); err != nil {
+		return nil, err
+	}
+	return server, nil
+}
+
 func (r *Servers) UpdateDraft(mesh, name, expectedVersion string, draft *meshproto.MCPServerSnapshot) (*meshresource.MCPServerResource, error) {
 	if draft == nil {
 		return nil, fmt.Errorf("draft is required")
 	}
-	server, err := r.Get(mesh, name)
+	server, err := GetServerForUpdate(r.resources, mesh, name, expectedVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -120,7 +155,7 @@ func (r *Servers) Publish(mesh, name, expectedVersion string, validate func(*mes
 	if validate == nil {
 		return nil, fmt.Errorf("publish validator is required")
 	}
-	server, err := r.Get(mesh, name)
+	server, err := GetServerForUpdate(r.resources, mesh, name, expectedVersion)
 	if err != nil {
 		return nil, err
 	}

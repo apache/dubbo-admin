@@ -119,8 +119,9 @@ func checkMCPServiceRuntime(t *testing.T, a, b *mcpServiceTestContext) {
 	require.Equal(t, int64(1), current.Spec.Published.Revision)
 	engine := gin.New()
 	mcpruntime.RegisterRoutes(engine, mcpruntime.NewHandler(b, &app.MCPConfig{Enabled: true}, mcpruntime.Options{}))
-	list := func(key string, want int) {
-		req := httptest.NewRequest(http.MethodPost, "/mcp/"+mesh+"/"+name, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
+	list := func(target, key string, want int) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/mcp/"+target+"/"+name, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
 		req.Header.Set("Authorization", "Bearer "+key)
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json, text/event-stream")
@@ -128,6 +129,10 @@ func checkMCPServiceRuntime(t *testing.T, a, b *mcpServiceTestContext) {
 		w := httptest.NewRecorder()
 		engine.ServeHTTP(w, req)
 		require.Equal(t, want, w.Code)
+		if want == http.StatusOK && target != mesh {
+			require.Contains(t, w.Body.String(), `"tools":[]`)
+			return
+		}
 		if want == http.StatusOK {
 			require.Contains(t, w.Body.String(), "orderId")
 			require.Contains(t, w.Body.String(), "Lookup ID")
@@ -135,16 +140,35 @@ func checkMCPServiceRuntime(t *testing.T, a, b *mcpServiceTestContext) {
 		}
 	}
 
+	// A same-name server in another mesh owns an independent publication and key.
+	const otherMesh = "mesh-2"
+	other, err := CreateMCPServer(b, &model.MCPServerCreateReq{Mesh: otherMesh, Name: name, Draft: &meshproto.MCPServerSnapshot{Description: "Empty"}})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if s, err := GetMCPServerInMesh(b, otherMesh, name); err == nil {
+			require.NoError(t, DeleteMCPServer(b, otherMesh, name, s.ResourceVersion))
+		}
+	})
+	_, err = PublishMCPServer(b, otherMesh, name, &model.MCPPublishReq{ExpectedResourceVersion: other.ResourceVersion})
+	require.NoError(t, err)
 	request := &model.MCPCredentialCreateReq{DisplayName: "support"}
+	otherKey, err := CreateMCPCredential(b, otherMesh, name, request)
+	require.NoError(t, err)
+	list(otherMesh, otherKey.Token, http.StatusOK)
+	list(mesh, otherKey.Token, http.StatusUnauthorized)
 	key, err := CreateMCPCredential(a, mesh, name, request)
 	require.NoError(t, err)
-	list(key.Token, http.StatusOK)
+	list(mesh, key.Token, http.StatusOK)
+	list(otherMesh, key.Token, http.StatusUnauthorized)
+	_, err = RevokeMCPCredential(a, otherMesh, name, key.Credential.ID, key.Credential.ResourceVersion)
+	require.Error(t, err)
+	list(mesh, key.Token, http.StatusOK)
 	_, err = RevokeMCPCredential(a, mesh, name, key.Credential.ID, key.Credential.ResourceVersion)
 	require.NoError(t, err)
-	list(key.Token, http.StatusUnauthorized)
+	list(mesh, key.Token, http.StatusUnauthorized)
 	oldKey, err := CreateMCPCredential(a, mesh, name, request)
 	require.NoError(t, err)
-	list(oldKey.Token, http.StatusOK)
+	list(mesh, oldKey.Token, http.StatusOK)
 	rm := a.resourceManager
 	a.resourceManager = replacingParentManager{
 		ResourceManager: rm, ConditionalResourceManager: rm.(manager.ConditionalResourceManager),
@@ -161,11 +185,12 @@ func checkMCPServiceRuntime(t *testing.T, a, b *mcpServiceTestContext) {
 	stale, err := CreateMCPCredential(a, mesh, name, request)
 	require.ErrorIs(t, err, store.ErrorResourceConflict("", "", ""))
 	require.Nil(t, stale)
-	list(oldKey.Token, http.StatusUnauthorized)
+	list(mesh, oldKey.Token, http.StatusUnauthorized)
 	keys, err := ListMCPCredentials(b, mesh, name)
 	require.NoError(t, err)
 	require.Empty(t, keys)
 	fresh, err := CreateMCPCredential(b, mesh, name, request)
 	require.NoError(t, err)
-	list(fresh.Token, http.StatusOK)
+	list(mesh, fresh.Token, http.StatusOK)
+	list(otherMesh, otherKey.Token, http.StatusOK)
 }

@@ -58,6 +58,7 @@ type Result struct {
 	State         State
 	InactiveSince time.Time
 	Evidence      Evidence
+	generation    uint64
 }
 
 type Snapshot struct {
@@ -143,10 +144,18 @@ func (i *LiveServiceIndex) refresh(mesh string, snapshot Snapshot) map[string]Re
 		}
 		evidence := protocolEvidence(identity, snapshot)
 		for _, protocol := range []string{"dubbo", "tri"} {
-			result := evaluate(identity, protocol, snapshot.Sync, evidence)
 			key := resultKey(identity, protocol)
+			previous := i.items[key]
+			// A delayed handler must not restart the clock established by
+			// a newer discovery snapshot. An empty sync state is unknown.
+			if snapshot.Sync != (SyncState{}) && snapshot.Sync.Generation < previous.generation {
+				next[key] = previous
+				continue
+			}
+			result := evaluate(identity, protocol, snapshot.Sync, evidence)
+			result.generation = snapshot.Sync.Generation
 			if result.State == Inactive {
-				if previous, ok := i.items[key]; ok && previous.State == Inactive {
+				if previous.State == Inactive {
 					result.InactiveSince = previous.InactiveSince
 				} else {
 					result.InactiveSince = now

@@ -63,8 +63,10 @@ Send `POST /api/v1/mcp/servers/{serverId}/publish?mesh={mesh}` with a JSON body
 of `{"expectedResourceVersion":"<current metadata.resourceVersion>"}`. Copy
 the version from the latest server response unchanged. Publication rechecks
 the draft against current provider and discovery metadata, even after a
-successful validation. A stale version returns HTTP 409. A version conflict
-or an invalid draft leaves the previous publication intact.
+successful validation. Draft edits, tool edits and publication check for a
+stale version before resolving tools or reading provider metadata. If you get
+HTTP 409, reload the server and reconcile your changes before retrying. A
+version conflict or an invalid draft leaves the previous publication intact.
 
 A successful response includes the server and a `data.warnings` array. This
 example shows the relevant fields when the last provider went offline after
@@ -103,7 +105,8 @@ changes every second and on requests. After continuous inactivity exceeds
 A call using a cached name returns `not-executed` without dispatching an RPC.
 An unrecognized name still returns `unknown tool`.
 
-Uncertain discovery resets the inactivity timer. A confirmed input contract
-conflict keeps the affected tool hidden until compatibility is verified again
-or a new binding is published. A return-type change alone logs a warning and
-keeps the tool available.
+Uncertain discovery resets the inactivity timer. Handlers sharing the same
+Console context keep a tool with a confirmed input contract conflict hidden
+until a consistent discovery snapshot confirms compatibility or the server
+is republished. Older discovery results cannot clear a newer conflict.
+A return-type change alone logs a warning and keeps the tool available.

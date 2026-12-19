@@ -29,9 +29,7 @@ import (
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
 	"github.com/apache/dubbo-admin/pkg/console/model"
-	"github.com/apache/dubbo-admin/pkg/core/manager"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
-	"github.com/apache/dubbo-admin/pkg/core/store/index"
 	"github.com/apache/dubbo-admin/pkg/mcp/availability"
 	"github.com/apache/dubbo-admin/pkg/mcp/business"
 	"github.com/apache/dubbo-admin/pkg/mcp/repository"
@@ -45,9 +43,6 @@ func ListMCPServers(ctx consolectx.Context, mesh string) ([]*meshresource.MCPSer
 }
 
 func GetMCPServerInMesh(ctx consolectx.Context, mesh, serverID string) (*meshresource.MCPServerResource, error) {
-	if err := requireMCPMesh(mesh); err != nil {
-		return nil, err
-	}
 	return repository.GetServer(ctx.ResourceManager(), mesh, serverID)
 }
 
@@ -112,18 +107,15 @@ func ReplaceMCPDraft(ctx consolectx.Context, mesh, serverID string, req *model.M
 	if req == nil || req.Draft == nil || strings.TrimSpace(req.ExpectedResourceVersion) == "" {
 		return nil, bizerror.New(bizerror.InvalidArgument, "draft and expectedResourceVersion are required")
 	}
-	if err := requireMCPMesh(mesh); err != nil {
+	server, err := repository.GetServerForUpdate(ctx.ResourceManager(), mesh, serverID, req.ExpectedResourceVersion)
+	if err != nil {
 		return nil, err
 	}
 	draft := cloneMCPDraftInput(req.Draft)
 	if _, err := prepareMCPDraft(ctx, mesh, draft); err != nil {
 		return nil, err
 	}
-	repo, err := repository.NewServers(ctx.ResourceManager())
-	if err != nil {
-		return nil, err
-	}
-	return repo.UpdateDraft(mesh, serverID, req.ExpectedResourceVersion, draft)
+	return saveMCPDraft(ctx, server, req.ExpectedResourceVersion, draft)
 }
 
 func ValidateMCPServer(ctx consolectx.Context, mesh, serverID string) (*model.MCPValidationResult, error) {
@@ -154,7 +146,7 @@ func saveMCPTool(ctx consolectx.Context, mesh, serverID string, targetID *string
 	if req == nil || req.Tool == nil || strings.TrimSpace(req.ExpectedResourceVersion) == "" {
 		return nil, nil, bizerror.New(bizerror.InvalidArgument, "tool and expectedResourceVersion are required")
 	}
-	server, err := GetMCPServerInMesh(ctx, mesh, serverID)
+	server, err := repository.GetServerForUpdate(ctx.ResourceManager(), mesh, serverID, req.ExpectedResourceVersion)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -192,7 +184,7 @@ func DeleteMCPTool(ctx consolectx.Context, mesh, serverID, toolID, expectedVersi
 	if strings.TrimSpace(expectedVersion) == "" {
 		return nil, bizerror.New(bizerror.InvalidArgument, "expectedResourceVersion is required")
 	}
-	server, err := GetMCPServerInMesh(ctx, mesh, serverID)
+	server, err := repository.GetServerForUpdate(ctx.ResourceManager(), mesh, serverID, expectedVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -314,13 +306,7 @@ func validateMCPProtocolEvidence(ctx consolectx.Context, mesh string, tools []*m
 // Resolve a private copy against one metadata snapshot per operation. Return
 // the failing tool ID so whole-server validation can locate the same error.
 func resolveMCPTools(ctx consolectx.Context, mesh string, tools ...*meshproto.MCPToolBinding) (string, error) {
-	if len(tools) == 0 {
-		return "", nil
-	}
-	metadata, err := manager.ListByIndexes[*meshresource.ServiceProviderMetadataResource](
-		ctx.ResourceManager(), meshresource.ServiceProviderMetadataKind,
-		[]index.IndexCondition{{IndexName: index.ByMeshIndex, Value: mesh, Operator: index.Equals}},
-	)
+	metadata, err := repository.ListToolProviders(ctx.ResourceManager(), mesh, tools)
 	if err != nil {
 		return "", err
 	}

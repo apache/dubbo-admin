@@ -286,3 +286,20 @@ func TestFilterToolsPreservesOtherMeshDowntime(t *testing.T) {
 	idx.FilterTools("mesh-2", tools, Snapshot{Now: now.Add(30 * time.Second)})
 	require.Empty(t, idx.FilterTools("mesh-1", tools, Snapshot{Now: now.Add(grace + time.Second), Sync: healthy}))
 }
+
+func TestOutOfOrderSnapshotsDoNotRestartInactiveGrace(t *testing.T) {
+	idx := NewLiveServiceIndex(time.Minute)
+	tools := []*meshproto.MCPToolBinding{{
+		ToolId: "orders", Operation: &meshproto.MCPOperation{ServiceName: "orders", Protocol: "tri"},
+	}}
+	down := Snapshot{Now: time.Unix(100, 0), Sync: SyncState{InitialSyncComplete: true, Healthy: true, Generation: 4}}
+	require.Len(t, idx.FilterTools("mesh-1", tools, down), 1)
+
+	// A prior discovery snapshot finishes processing after the down event.
+	stale := Snapshot{Now: down.Now.Add(40 * time.Second), Sync: SyncState{InitialSyncComplete: true, Healthy: false, Generation: 2}}
+	idx.FilterTools("mesh-1", tools, stale)
+	down.Now = down.Now.Add(61 * time.Second)
+	require.Empty(t, idx.FilterTools("mesh-1", tools, down))
+	stale.Sync.Generation = 6
+	require.Len(t, idx.FilterTools("mesh-1", tools, stale), 1, "a new discovery outage still resets grace")
+}

@@ -24,6 +24,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
@@ -326,11 +327,14 @@ func TestMCPCredentialViewDoesNotExposeSecretHash(t *testing.T) {
 type countingMetadataStore struct {
 	store.ResourceStore
 	reads int
+	rows  int
 }
 
 func (s *countingMetadataStore) ListByIndexes(conditions []index.IndexCondition) ([]coremodel.Resource, error) {
 	s.reads++
-	return s.ResourceStore.ListByIndexes(conditions)
+	items, err := s.ResourceStore.ListByIndexes(conditions)
+	s.rows += len(items)
+	return items, err
 }
 
 func orderTool(method, alias string) *meshproto.MCPToolBinding {
@@ -353,6 +357,9 @@ func TestMCPToolBindingsSurviveFirstPublishAndRebind(t *testing.T) {
 	require.Equal(t, "orderId", tool.Parameters[0].Alias)
 	require.Equal(t, "Lookup ID", tool.Parameters[0].Description)
 
+	unrelated := meshresource.NewServiceProviderMetadataResourceWithAttributes("unrelated", server.Mesh)
+	unrelated.Spec = &meshproto.ServiceProviderMetadata{ServiceName: "com.example.OtherService"}
+	require.NoError(t, ctx.stores[meshresource.ServiceProviderMetadataKind].Add(unrelated))
 	counts := &countingMetadataStore{ResourceStore: ctx.stores[meshresource.ServiceProviderMetadataKind]}
 	ctx.stores[meshresource.ServiceProviderMetadataKind] = counts
 	validation, err := ValidateMCPServer(ctx, server.Mesh, server.Name)
@@ -362,6 +369,7 @@ func TestMCPToolBindingsSurviveFirstPublishAndRebind(t *testing.T) {
 	published, err := PublishMCPServer(ctx, server.Mesh, server.Name, &model.MCPPublishReq{ExpectedResourceVersion: updated.ResourceVersion})
 	require.NoError(t, err)
 	require.Equal(t, 2, counts.reads)
+	require.Equal(t, 2, counts.rows, "two methods of one service should not load unrelated definitions")
 	props := published.Spec.Published.Snapshot.Tools[1].InputSchema.AsMap()["properties"].(map[string]any)
 	require.Contains(t, props, "orderId")
 	require.Equal(t, "Lookup ID", props["orderId"].(map[string]any)["description"])
@@ -463,4 +471,33 @@ func TestMCPServerValidationIdentifiesBrokenTool(t *testing.T) {
 	require.False(t, validation.Valid)
 	require.Len(t, validation.Errors, 1)
 	require.Equal(t, server.Spec.Draft.Tools[0].ToolId, validation.Errors[0].ToolID)
+}
+
+func TestMCPStaleVersionPrecedesDraftAndToolValidation(t *testing.T) {
+	ctx, server := newMCPServiceTestContext(t, false)
+	mesh, name, stale := server.Mesh, server.Name, server.ResourceVersion
+	current, err := ReplaceMCPDraft(ctx, mesh, name, &model.MCPDraftReq{ExpectedResourceVersion: stale, Draft: server.Spec.Draft})
+	require.NoError(t, err)
+	require.NotEqual(t, stale, current.ResourceVersion)
+	counts := &countingMetadataStore{ResourceStore: ctx.stores[meshresource.ServiceProviderMetadataKind]}
+	ctx.stores[meshresource.ServiceProviderMetadataKind] = counts
+	conflict := store.ErrorResourceConflict("", "", "")
+	// The current draft cannot be published with the live provider's protocol.
+	// That error belongs to the current editor, not the stale requester.
+	_, err = PublishMCPServer(ctx, mesh, name, &model.MCPPublishReq{ExpectedResourceVersion: stale})
+	assert.ErrorIs(t, err, conflict)
+	_, err = ReplaceMCPDraft(ctx, mesh, name, &model.MCPDraftReq{ExpectedResourceVersion: stale, Draft: &meshproto.MCPServerSnapshot{}})
+	assert.ErrorIs(t, err, conflict)
+	edit := &model.MCPToolReq{ExpectedResourceVersion: stale, Tool: orderTool("missing", "orderId")}
+	_, _, err = CreateMCPTool(ctx, mesh, name, edit)
+	assert.ErrorIs(t, err, conflict)
+	_, _, err = UpdateMCPTool(ctx, mesh, name, "removed", edit)
+	assert.ErrorIs(t, err, conflict)
+	_, err = DeleteMCPTool(ctx, mesh, name, "removed", stale)
+	assert.ErrorIs(t, err, conflict)
+	require.Zero(t, counts.reads)
+	stored, err := GetMCPServerInMesh(ctx, mesh, name)
+	require.NoError(t, err)
+	require.Equal(t, current.ResourceVersion, stored.ResourceVersion)
+	require.Equal(t, int64(7), stored.Spec.Published.Revision)
 }

@@ -29,6 +29,7 @@ import (
 	"github.com/apache/dubbo-admin/pkg/core/runtime"
 	"github.com/apache/dubbo-admin/pkg/core/versioning"
 	"github.com/apache/dubbo-admin/pkg/mcp/availability"
+	mcpruntime "github.com/apache/dubbo-admin/pkg/mcp/runtime"
 )
 
 type Context interface {
@@ -55,7 +56,10 @@ func NewConsoleContext(coreRt runtime.Runtime) Context {
 type context struct {
 	coreRt runtime.Runtime
 	live   *availability.LiveServiceIndex
+	tools  mcpruntime.ToolCache
 }
+
+func (c *context) MCPToolCache() *mcpruntime.ToolCache { return &c.tools }
 
 func (c *context) MCPAvailability() *availability.LiveServiceIndex { return c.live }
 

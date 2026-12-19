@@ -37,15 +37,12 @@ import (
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
 	"github.com/apache/dubbo-admin/pkg/config/app"
 	configdiscovery "github.com/apache/dubbo-admin/pkg/config/discovery"
-	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
-	"github.com/apache/dubbo-admin/pkg/console/counter"
 	corediscovery "github.com/apache/dubbo-admin/pkg/core/discovery"
-	"github.com/apache/dubbo-admin/pkg/core/lock"
 	"github.com/apache/dubbo-admin/pkg/core/manager"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
 	"github.com/apache/dubbo-admin/pkg/core/store"
-	"github.com/apache/dubbo-admin/pkg/core/versioning"
+	"github.com/apache/dubbo-admin/pkg/core/store/index"
 	"github.com/apache/dubbo-admin/pkg/mcp/availability"
 	"github.com/apache/dubbo-admin/pkg/mcp/business"
 	"github.com/apache/dubbo-admin/pkg/store/memory"
@@ -68,6 +65,7 @@ func (r runtimeTestRouter) ResourceKindRoute(kind coremodel.ResourceKind) (store
 }
 
 type runtimeTestContext struct {
+	tools           ToolCache
 	live            *availability.LiveServiceIndex
 	resourceManager manager.ResourceManager
 	stores          map[coremodel.ResourceKind]store.ResourceStore
@@ -75,7 +73,7 @@ type runtimeTestContext struct {
 	syncState       corediscovery.SyncState
 }
 
-var _ consolectx.Context = (*runtimeTestContext)(nil)
+func (c *runtimeTestContext) MCPToolCache() *ToolCache { return &c.tools }
 
 func (c *runtimeTestContext) MCPAvailability() *availability.LiveServiceIndex {
 	if c.live == nil {
@@ -88,24 +86,8 @@ func (c *runtimeTestContext) ResourceManager() manager.ResourceManager {
 	return c.resourceManager
 }
 
-func (*runtimeTestContext) CounterManager() counter.CounterManager {
-	return nil
-}
-
 func (c *runtimeTestContext) Config() app.AdminConfig {
 	return c.config
-}
-
-func (*runtimeTestContext) AppContext() context.Context {
-	return context.Background()
-}
-
-func (*runtimeTestContext) LockManager() lock.Lock {
-	return nil
-}
-
-func (*runtimeTestContext) RuleVersioning() *versioning.Service {
-	return nil
 }
 
 func (c *runtimeTestContext) DiscoverySyncState(string) corediscovery.SyncState {
@@ -615,7 +597,7 @@ func TestCompileToolRechecksBindingAfterRecreation(t *testing.T) {
 	require.Equal(t, "alternate", second.contract.Operation.MethodName)
 	require.Equal(t, "echo", first.contract.Operation.MethodName)
 	require.Same(t, second, compile(replacement))
-	require.Len(t, handler.cache, 1)
+	require.Len(t, handler.cache.entries, 1)
 }
 
 func TestInactiveGraceUsesRuntimeConfig(t *testing.T) {
@@ -742,12 +724,18 @@ func TestContractConflictSurvivesDiscoveryOutage(t *testing.T) {
 	ctx.syncState.Healthy = false
 	require.Equal(t, []string{"other"}, listedToolNames(t, engine, key))
 	require.NoError(t, providers.Delete(changed))
+	second := gin.New()
+	RegisterRoutes(second, NewHandler(ctx, ctx.config.MCP, Options{Invoker: iv}))
+	require.Equal(t, []string{"other"}, listedToolNames(t, second, key), "a different handler must honor the confirmed conflict")
 	require.Equal(t, []string{"other"}, listedToolNames(t, engine, key))
 	require.Contains(t, postMCP(t, engine, key, callEcho).Body.String(), "not-executed")
 	require.Zero(t, iv.count())
 	require.NoError(t, providers.Add(original))
 	require.Equal(t, []string{"other"}, listedToolNames(t, engine, key), "unsynchronized evidence cannot clear a conflict")
+	require.Contains(t, postMCP(t, second, key, callEcho).Body.String(), "not-executed")
+	require.Zero(t, iv.count())
 	ctx.syncState.Healthy = true
+	require.ElementsMatch(t, []string{"echo", "other"}, listedToolNames(t, second, key))
 	require.ElementsMatch(t, []string{"echo", "other"}, listedToolNames(t, engine, key))
 	require.NotContains(t, postMCP(t, engine, key, callEcho).Body.String(), "not-executed")
 	require.Equal(t, 1, iv.count())
@@ -762,4 +750,76 @@ func TestContractConflictSurvivesDiscoveryOutage(t *testing.T) {
 	require.ElementsMatch(t, []string{"echo", "other"}, listedToolNames(t, engine, key))
 	require.Contains(t, postMCP(t, engine, key, callEcho).Body.String(), "not-executed")
 	require.Equal(t, 1, iv.count())
+}
+
+type changingMetadataStore struct {
+	store.ResourceStore
+	afterRead func()
+}
+
+func (s changingMetadataStore) ListByIndexes(conditions []index.IndexCondition) ([]coremodel.Resource, error) {
+	items, err := s.ResourceStore.ListByIndexes(conditions)
+	s.afterRead()
+	return items, err
+}
+
+func TestContractRecoveryRequiresStableProviderRead(t *testing.T) {
+	ctx, key, _ := newRuntimeFixture(t, corediscovery.SyncState{InitialSyncComplete: true, Healthy: true}, true)
+	invoker := &captureInvoker{}
+	engine := gin.New()
+	RegisterRoutes(engine, NewHandler(ctx, ctx.config.MCP, Options{Invoker: invoker}))
+	providers := ctx.stores[meshresource.ServiceProviderMetadataKind]
+	good := providers.List()[0].(*meshresource.ServiceProviderMetadataResource)
+	broken := good.DeepCopyObject().(*meshresource.ServiceProviderMetadataResource)
+	broken.Spec.Methods[0].ParameterTypes = []string{"int"}
+	require.NoError(t, providers.Update(broken))
+	require.Empty(t, listedToolNames(t, engine, key))
+
+	require.NoError(t, providers.Update(good))
+	ctx.stores[meshresource.ServiceProviderMetadataKind] = changingMetadataStore{
+		ResourceStore: providers,
+		afterRead: func() {
+			// Discovery replaces the compatible definition during the read.
+			require.NoError(t, providers.Update(broken))
+			ctx.syncState.Generation += 2
+		},
+	}
+	response := postMCP(t, engine, key, callEcho)
+	require.Zero(t, invoker.count(), "a mixed discovery snapshot must not clear a confirmed conflict")
+	require.Contains(t, response.Body.String(), "not-executed")
+	ctx.stores[meshresource.ServiceProviderMetadataKind] = providers
+	require.NoError(t, providers.Update(good))
+	require.Equal(t, []string{"echo"}, listedToolNames(t, engine, key))
+}
+
+func TestOlderDiscoveryReadCannotClearNewerConflict(t *testing.T) {
+	state := corediscovery.SyncState{InitialSyncComplete: true, Healthy: true, Generation: 4}
+	ctx, _, _ := newRuntimeFixture(t, state, true)
+	first := NewHandler(ctx, ctx.config.MCP, Options{})
+	second := NewHandler(ctx, ctx.config.MCP, Options{})
+	server, err := first.publishedServer("mesh-1", "server-1")
+	require.NoError(t, err)
+	tool := server.Spec.Published.Snapshot.Tools[0]
+	original := ctx.stores[meshresource.ServiceProviderMetadataKind].List()[0].(*meshresource.ServiceProviderMetadataResource)
+	broken := original.DeepCopyObject().(*meshresource.ServiceProviderMetadataResource)
+	broken.Spec.Methods[0].ParameterTypes = []string{"int"}
+	_, err = first.compileTool(server, tool, []*meshresource.ServiceProviderMetadataResource{broken}, state)
+	require.Error(t, err)
+
+	// An older request resumes after another handler saw the conflict.
+	state.Generation = 2
+	_, err = second.compileTool(server, tool, []*meshresource.ServiceProviderMetadataResource{original}, state)
+	require.Error(t, err)
+	// A delayed request for the previous server with the same name and
+	// tool ID must not evict the current server's confirmed conflict.
+	deleted := server.DeepCopyObject().(*meshresource.MCPServerResource)
+	deleted.UID = "previous-server"
+	_, err = second.compileTool(deleted, tool, []*meshresource.ServiceProviderMetadataResource{original}, state)
+	require.NoError(t, err)
+	_, err = first.compileTool(server, tool, nil, corediscovery.SyncState{})
+	require.Error(t, err)
+	require.NotErrorIs(t, err, business.ErrNoProviderDefinition)
+	state.Generation = 6
+	_, err = second.compileTool(server, tool, []*meshresource.ServiceProviderMetadataResource{original}, state)
+	require.NoError(t, err)
 }
