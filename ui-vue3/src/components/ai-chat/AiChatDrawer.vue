@@ -114,7 +114,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, shallowRef, watch, onMounted, nextTick } from 'vue'
+import { computed, ref, shallowRef, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { message } from 'ant-design-vue'
 import MarkdownIt from 'markdown-it'
 import hljs from 'highlight.js'
@@ -224,7 +224,10 @@ const messageListRef = ref<InstanceType<typeof MessageList> | null>(null)
 const chatInputRef = ref<InstanceType<typeof ChatInput> | null>(null)
 
 // 节流滚动函数，避免频繁滚动影响性能
-let scrollTimeout: any | null = null
+let scrollTimeout: ReturnType<typeof setTimeout> | null = null
+onBeforeUnmount(() => {
+  if (scrollTimeout) clearTimeout(scrollTimeout)
+})
 const throttledScrollToBottom = () => {
   if (scrollTimeout) return
   scrollTimeout = setTimeout(async () => {

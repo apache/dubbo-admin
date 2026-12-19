@@ -74,6 +74,8 @@ const labels = computed<Partial<AIChatLabels>>(() => ({
   history: '对话历史',
   clearHistory: t('aiChat.clearHistory'),
   clearHistoryConfirm: t('aiChat.clearHistoryConfirm'),
+  deleteConversation: t('aiChat.deleteConversation'),
+  cancel: t('aiChat.cancel'),
   placeholder: '输入你的问题，Shift + Enter 换行',
   thinking: '正在思考...',
   errorTitle: '出现错误',
