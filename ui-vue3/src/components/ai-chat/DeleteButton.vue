@@ -22,7 +22,7 @@
     :class="{ compact: iconOnly }"
     :aria-label="label"
     :title="iconOnly ? label : undefined"
-    aria-haspopup="dialog"
+    :aria-haspopup="hasDialog || chatDeleteDialog ? 'dialog' : undefined"
   >
     <TrashIcon />
     <span :class="{ 'sr-only': iconOnly }">{{ label }}</span>
@@ -30,9 +30,12 @@
 </template>
 
 <script setup lang="ts">
+import { inject } from 'vue'
 import TrashIcon from './TrashIcon.vue'
 
-defineProps<{ label: string; iconOnly?: boolean }>()
+// The drawer opts in for its conversation actions when it owns a confirmation dialog.
+const chatDeleteDialog = inject('aiChatDeleteDialog', false)
+defineProps<{ label: string; iconOnly?: boolean; hasDialog?: boolean }>()
 </script>
 
 <style scoped lang="less">

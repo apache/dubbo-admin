@@ -126,7 +126,16 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, shallowRef, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import {
+  computed,
+  ref,
+  shallowRef,
+  watch,
+  onMounted,
+  onBeforeUnmount,
+  nextTick,
+  provide
+} from 'vue'
 import { message } from 'ant-design-vue'
 import { InvalidChatStream, readChatEvents, type TokenUsage } from './stream'
 import MarkdownIt from 'markdown-it'
@@ -230,7 +239,6 @@ const lifetime = new AbortController()
 
 onBeforeUnmount(() => {
   lifetime.abort()
-  if (scrollTimeout) clearTimeout(scrollTimeout)
 })
 
 // Clear retry state whenever the active conversation changes. Otherwise a stale
@@ -248,6 +256,9 @@ const chatInputRef = ref<InstanceType<typeof ChatInput> | null>(null)
 
 // 节流滚动函数，避免频繁滚动影响性能
 let scrollTimeout: ReturnType<typeof setTimeout> | null = null
+onBeforeUnmount(() => {
+  if (scrollTimeout) clearTimeout(scrollTimeout)
+})
 const throttledScrollToBottom = () => {
   if (scrollTimeout) return
   scrollTimeout = setTimeout(async () => {
@@ -541,6 +552,13 @@ async function sendMessage(options: SendOptions = {}) {
     isAiThinking.value = false
   }
 }
+
+provide(
+  'aiChatDeleteDialog',
+  computed(() =>
+    Boolean(props.service.deleteSession && (currentSessionId.value || historyModalVisible.value))
+  )
+)
 
 const removal = ref<{ id: string; clearing: boolean; preview: string }>()
 
