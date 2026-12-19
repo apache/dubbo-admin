@@ -19,14 +19,16 @@ package context
 
 import (
 	ctx "context"
-	"github.com/apache/dubbo-admin/pkg/core/lock"
+	"time"
 
 	"github.com/apache/dubbo-admin/pkg/config/app"
 	"github.com/apache/dubbo-admin/pkg/console/counter"
 	"github.com/apache/dubbo-admin/pkg/core/discovery"
+	"github.com/apache/dubbo-admin/pkg/core/lock"
 	"github.com/apache/dubbo-admin/pkg/core/manager"
 	"github.com/apache/dubbo-admin/pkg/core/runtime"
 	"github.com/apache/dubbo-admin/pkg/core/versioning"
+	"github.com/apache/dubbo-admin/pkg/mcp/availability"
 )
 
 type Context interface {
@@ -43,14 +45,19 @@ type Context interface {
 var _ Context = &context{}
 
 func NewConsoleContext(coreRt runtime.Runtime) Context {
-	return &context{
-		coreRt: coreRt,
+	c := &context{coreRt: coreRt}
+	if cfg := coreRt.Config().MCP; cfg != nil && cfg.Enabled {
+		c.live = availability.NewLiveServiceIndex(time.Duration(cfg.InactiveGraceSeconds) * time.Second)
 	}
+	return c
 }
 
 type context struct {
 	coreRt runtime.Runtime
+	live   *availability.LiveServiceIndex
 }
+
+func (c *context) MCPAvailability() *availability.LiveServiceIndex { return c.live }
 
 func (c *context) AppContext() ctx.Context {
 	return c.coreRt.AppContext()

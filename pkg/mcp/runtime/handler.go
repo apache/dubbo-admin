@@ -41,7 +41,6 @@ import (
 	"github.com/apache/dubbo-admin/pkg/config/app"
 	"github.com/apache/dubbo-admin/pkg/config/discovery"
 	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
-	corediscovery "github.com/apache/dubbo-admin/pkg/core/discovery"
 	"github.com/apache/dubbo-admin/pkg/core/logger"
 	"github.com/apache/dubbo-admin/pkg/core/manager"
 	"github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
@@ -107,6 +106,8 @@ type cacheKey struct {
 }
 
 type compiledTool struct {
+	serverUID      string
+	conflict       error
 	revision       int64
 	metadataDigest string
 	published      *meshproto.MCPToolBinding
@@ -130,13 +131,20 @@ func NewHandler(ctx consolectx.Context, cfg *app.MCPConfig, options Options) *Ha
 	if oauthVerify == nil {
 		oauthVerify = newOIDCVerifier(cfg, now)
 	}
+	var live *availability.LiveServiceIndex
+	if source, ok := ctx.(availability.IndexSource); ok {
+		live = source.MCPAvailability()
+	}
+	if live == nil {
+		live = availability.NewLiveServiceIndex(time.Duration(cfg.InactiveGraceSeconds) * time.Second)
+	}
 	return &Handler{
 		ctx:          ctx,
 		cfg:          cfg,
 		invoker:      invoker,
 		now:          now,
 		oauthVerify:  oauthVerify,
-		availability: availability.NewLiveServiceIndex(time.Duration(cfg.InactiveGraceSeconds) * time.Second),
+		availability: live,
 		cache:        make(map[cacheKey]*compiledTool),
 	}
 }
@@ -187,7 +195,7 @@ func (h *Handler) ServeHTTP(mesh, serverID string, w http.ResponseWriter, r *htt
 	}
 	r = r.WithContext(context.WithValue(r.Context(), principalKey{}, principal))
 
-	mcpServer, err := h.buildServer(mesh, serverID, server.Spec.Published)
+	mcpServer, err := h.buildServer(server)
 	if err != nil {
 		logger.Sugar().Errorw("MCP server build failed", "mesh", mesh, "server_id", serverID, "error", err)
 		http.Error(w, "MCP server is unavailable", http.StatusServiceUnavailable)
@@ -262,7 +270,8 @@ func (h *Handler) authenticateAPIKey(mesh, serverID, credentialID, secret string
 	}, nil
 }
 
-func (h *Handler) buildServer(mesh, serverID string, published *meshproto.MCPPublishedSnapshot) (*mcp.Server, error) {
+func (h *Handler) buildServer(resource *v1alpha1.MCPServerResource) (*mcp.Server, error) {
+	mesh, serverID, published := resource.Mesh, resource.Name, resource.Spec.Published
 	if published == nil || published.Snapshot == nil {
 		return nil, errors.New("published MCP snapshot is missing")
 	}
@@ -279,14 +288,8 @@ func (h *Handler) buildServer(mesh, serverID string, published *meshproto.MCPPub
 		return nil, err
 	}
 	snapshot.Now = h.now()
-	visible := h.availability.FilterTools(mesh, published.Snapshot.Tools, snapshot)
-	visibleByID := make(map[string]struct{}, len(visible))
-	for _, tool := range visible {
-		if tool != nil {
-			visibleByID[tool.ToolId] = struct{}{}
-		}
-	}
-
+	states := h.availability.ToolStates(mesh, published.Snapshot.Tools, snapshot)
+	hidden := make(map[string]string)
 	server := mcp.NewServer(&mcp.Implementation{Name: "dubbo-admin", Version: "1.0.0"}, &mcp.ServerOptions{
 		Capabilities: &mcp.ServerCapabilities{
 			Tools: &mcp.ToolCapabilities{ListChanged: false},
@@ -296,33 +299,24 @@ func (h *Handler) buildServer(mesh, serverID string, published *meshproto.MCPPub
 		if publishedTool == nil || publishedTool.Operation == nil {
 			continue
 		}
-		if _, ok := visibleByID[publishedTool.ToolId]; !ok {
+		operation := publishedTool.Operation
+		state := states[publishedTool.ToolId]
+		if !h.availability.Visible(state, snapshot.Now) {
+			hidden[publishedTool.ToolName] = operation.Protocol
 			continue
 		}
-		operation := publishedTool.Operation
-		identity := availability.Identity{
-			Mesh:        mesh,
-			ServiceName: operation.ServiceName,
-			Group:       operation.Group,
-			Version:     operation.Version,
-		}
-		compiled, err := h.compileTool(mesh, serverID, published.Revision, publishedTool, metadata)
+		identity := state.Identity
+		compiled, err := h.compileTool(resource, publishedTool, metadata, snapshot.Sync)
 		if err != nil {
-			if result, ok := h.availability.Get(identity, operation.Protocol); ok &&
-				(result.State == availability.Unknown ||
-					(result.State == availability.Inactive && h.availability.Visible(result, snapshot.Now))) {
-				compiled = &compiledTool{
-					published: proto.Clone(publishedTool).(*meshproto.MCPToolBinding),
-					contract:  publishedContract(publishedTool),
-					callable:  false,
-				}
-				logger.Sugar().Warnw("MCP tool is visible but unavailable while discovery evidence is unknown",
-					"mesh", mesh, "server_id", serverID, "tool_id", publishedTool.ToolId, "error", err)
-			} else {
+			// Missing evidence can be temporary. A concrete contract conflict
+			// cannot be cleared just because the registry becomes unhealthy.
+			if !errors.Is(err, business.ErrNoProviderDefinition) || state.State == availability.Active {
+				hidden[publishedTool.ToolName] = operation.Protocol
 				logger.Sugar().Warnw("MCP tool disabled after contract validation",
 					"mesh", mesh, "server_id", serverID, "tool_id", publishedTool.ToolId, "error", err)
 				continue
 			}
+			compiled = &compiledTool{published: publishedTool, contract: publishedContract(publishedTool)}
 		}
 		// Prefer the interface directory when this exact binding has a live
 		// interface registration. The SDK still owns routing and Provider selection.
@@ -332,7 +326,28 @@ func (h *Handler) buildServer(mesh, serverID string, published *meshproto.MCPPub
 		}
 		h.addTool(server, mesh, registryMode, compiled)
 	}
+	if len(hidden) > 0 {
+		server.AddReceivingMiddleware(unavailableTools(hidden))
+	}
 	return server, nil
+}
+
+// Only intercept calls to names in this authenticated published snapshot.
+// The SDK still handles genuinely unknown names and all other MCP methods.
+func unavailableTools(hidden map[string]string) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if call, ok := req.(*mcp.CallToolRequest); ok && call.Params != nil {
+				if protocol, found := hidden[call.Params.Name]; found {
+					return toolError(&invocation.CallError{
+						Outcome: invocation.NotExecuted, Protocol: protocol,
+						Cause: errors.New("published tool is unavailable"),
+					}), nil
+				}
+			}
+			return next(ctx, method, req)
+		}
+	}
 }
 
 func (h *Handler) addTool(server *mcp.Server, mesh, registryMode string, compiled *compiledTool) {
@@ -415,7 +430,8 @@ func toolError(err error) *mcp.CallToolResult {
 	return result
 }
 
-func (h *Handler) compileTool(mesh, serverID string, revision int64, published *meshproto.MCPToolBinding, metadata []*v1alpha1.ServiceProviderMetadataResource) (*compiledTool, error) {
+func (h *Handler) compileTool(server *v1alpha1.MCPServerResource, published *meshproto.MCPToolBinding, metadata []*v1alpha1.ServiceProviderMetadataResource, syncState availability.SyncState) (*compiledTool, error) {
+	mesh, serverID, revision := server.Mesh, server.Name, server.Spec.Published.Revision
 	digest, err := metadataDigest(mesh, published.Operation, metadata)
 	if err != nil {
 		return nil, err
@@ -426,43 +442,40 @@ func (h *Handler) compileTool(mesh, serverID string, revision int64, published *
 	h.cacheMu.Lock()
 	cached := h.cache[key]
 	h.cacheMu.Unlock()
-	if cached != nil && cached.revision == revision && cached.metadataDigest == digest && proto.Equal(cached.published, published) {
-		return cached, nil
+	sameBinding := cached != nil && cached.serverUID == string(server.UID) && cached.revision == revision && proto.Equal(cached.published, published)
+	if sameBinding && cached.conflict != nil && (!syncState.Healthy || !syncState.InitialSyncComplete) {
+		return nil, cached.conflict
 	}
-
+	if sameBinding && cached.metadataDigest == digest {
+		return cached, cached.conflict
+	}
 	contract, err := business.ResolvePublishedOperation(mesh, published, metadata)
-	if err != nil {
+	if errors.Is(err, business.ErrNoProviderDefinition) {
+		if sameBinding && cached.conflict != nil {
+			return nil, cached.conflict
+		}
 		return nil, err
 	}
-	if contract.InputFingerprint != published.InputFingerprint {
-		return nil, fmt.Errorf("published input contract drifted")
+	if err == nil && contract.InputFingerprint != published.InputFingerprint {
+		err = errors.New("published input contract drifted")
+	}
+	compiled := &compiledTool{
+		serverUID: string(server.UID), revision: revision, metadataDigest: digest,
+		published: proto.Clone(published).(*meshproto.MCPToolBinding), conflict: err,
+	}
+	if err != nil {
+		h.cacheMu.Lock()
+		h.cache[key] = compiled
+		h.cacheMu.Unlock()
+		return nil, err
 	}
 	if contract.OutputError != nil || contract.MixedOutput || contract.OutputFingerprint != published.OutputFingerprint {
 		logger.Sugar().Warnw("MCP tool output contract varies",
 			"mesh", mesh, "server_id", serverID, "tool_id", published.ToolId,
 			"mixed_provider_outputs", contract.MixedOutput, "output_error", contract.OutputError)
 	}
-	contract.Operation = proto.Clone(published.Operation).(*meshproto.MCPOperation)
-	contract.Parameters = make([]*meshproto.MCPParameterBinding, len(published.Parameters))
-	for i, parameter := range published.Parameters {
-		if parameter != nil {
-			contract.Parameters[i] = proto.Clone(parameter).(*meshproto.MCPParameterBinding)
-		}
-	}
-	contract.InputSchema = published.InputSchema
-	contract.RelatedTypes = make([]*meshproto.MCPTypeDefinition, len(published.RelatedTypes))
-	for i, relatedType := range published.RelatedTypes {
-		if relatedType != nil {
-			contract.RelatedTypes[i] = proto.Clone(relatedType).(*meshproto.MCPTypeDefinition)
-		}
-	}
-	compiled := &compiledTool{
-		revision:       revision,
-		metadataDigest: digest,
-		published:      proto.Clone(published).(*meshproto.MCPToolBinding),
-		contract:       contract,
-		callable:       true,
-	}
+	compiled.contract = publishedContract(compiled.published)
+	compiled.callable = true
 	h.cacheMu.Lock()
 	h.cache[key] = compiled
 	h.cacheMu.Unlock()
@@ -552,11 +565,6 @@ func PrincipalFromContext(ctx context.Context) (MCPPrincipal, bool) {
 }
 
 func (h *Handler) readAvailabilitySnapshot(mesh string) (availability.Snapshot, error) {
-	var source availability.SyncStateSource
-	if candidate, ok := h.ctx.(interface {
-		DiscoverySyncState(string) corediscovery.SyncState
-	}); ok {
-		source = candidate
-	}
+	source, _ := h.ctx.(availability.SyncStateSource)
 	return availability.ReadSnapshot(h.ctx.ResourceManager(), source, mesh)
 }

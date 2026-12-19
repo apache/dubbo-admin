@@ -18,6 +18,7 @@
 package availability
 
 import (
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -70,6 +71,12 @@ type Snapshot struct {
 	Now        time.Time
 }
 
+// IndexSource shares one continuous view of discovery across HTTP handlers.
+type IndexSource interface {
+	SyncStateSource
+	MCPAvailability() *LiveServiceIndex
+}
+
 type LiveServiceIndex struct {
 	grace time.Duration
 	mu    sync.Mutex
@@ -84,10 +91,19 @@ func NewLiveServiceIndex(grace time.Duration) *LiveServiceIndex {
 }
 
 func (i *LiveServiceIndex) Refresh(snapshot Snapshot) []Result {
-	return i.refresh("", snapshot)
+	next := i.refresh("", snapshot)
+	results := make([]Result, 0, len(next))
+	for _, result := range next {
+		results = append(results, result)
+	}
+	sort.Slice(results, func(a, b int) bool {
+		return resultKey(results[a].Identity, results[a].Protocol) <
+			resultKey(results[b].Identity, results[b].Protocol)
+	})
+	return results
 }
 
-func (i *LiveServiceIndex) refresh(mesh string, snapshot Snapshot) []Result {
+func (i *LiveServiceIndex) refresh(mesh string, snapshot Snapshot) map[string]Result {
 	now := snapshot.Now
 	if now.IsZero() {
 		now = time.Now()
@@ -115,8 +131,8 @@ func (i *LiveServiceIndex) refresh(mesh string, snapshot Snapshot) []Result {
 
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	for _, previous := range i.items {
-		if mesh == "" || previous.Identity.Mesh == mesh {
+	if mesh == "" {
+		for _, previous := range i.items {
 			identities[previous.Identity] = struct{}{}
 		}
 	}
@@ -125,8 +141,9 @@ func (i *LiveServiceIndex) refresh(mesh string, snapshot Snapshot) []Result {
 		if mesh != "" && identity.Mesh != mesh {
 			continue
 		}
+		evidence := protocolEvidence(identity, snapshot)
 		for _, protocol := range []string{"dubbo", "tri"} {
-			result := evaluate(identity, protocol, snapshot)
+			result := evaluate(identity, protocol, snapshot.Sync, evidence)
 			key := resultKey(identity, protocol)
 			if result.State == Inactive {
 				if previous, ok := i.items[key]; ok && previous.State == Inactive {
@@ -140,27 +157,15 @@ func (i *LiveServiceIndex) refresh(mesh string, snapshot Snapshot) []Result {
 	}
 
 	if mesh == "" {
-		i.items = next
-	} else {
-		for key, result := range next {
-			i.items[key] = result
-		}
+		clear(i.items)
 	}
-
-	results := make([]Result, 0, len(next))
-	for _, result := range next {
-		results = append(results, result)
-	}
-	sort.Slice(results, func(a, b int) bool {
-		return resultKey(results[a].Identity, results[a].Protocol) <
-			resultKey(results[b].Identity, results[b].Protocol)
-	})
-	return results
+	maps.Copy(i.items, next)
+	return next
 }
 
-// FilterTools applies availability to a current published tool list. Call it on
-// every tools/list, including when the compiled handler is cached.
-func (i *LiveServiceIndex) FilterTools(mesh string, tools []*meshproto.MCPToolBinding, snapshot Snapshot) []*meshproto.MCPToolBinding {
+// ToolStates returns a consistent per-tool view from one observation. Another
+// request may refresh the shared index before this request builds its server.
+func (i *LiveServiceIndex) ToolStates(mesh string, tools []*meshproto.MCPToolBinding, snapshot Snapshot) map[string]Result {
 	for _, tool := range tools {
 		if tool != nil && tool.Operation != nil {
 			snapshot.Identities = append(snapshot.Identities, Identity{
@@ -169,20 +174,22 @@ func (i *LiveServiceIndex) FilterTools(mesh string, tools []*meshproto.MCPToolBi
 			})
 		}
 	}
-	results := make(map[string]Result)
-	for _, result := range i.refresh(mesh, snapshot) {
-		results[resultKey(result.Identity, result.Protocol)] = result
+	results := i.refresh(mesh, snapshot)
+	states := make(map[string]Result, len(tools))
+	for _, tool := range tools {
+		if op := tool.GetOperation(); op != nil {
+			id := Identity{Mesh: mesh, ServiceName: op.ServiceName, Group: op.Group, Version: op.Version}
+			states[tool.ToolId] = results[resultKey(id, op.Protocol)]
+		}
 	}
+	return states
+}
+
+func (i *LiveServiceIndex) FilterTools(mesh string, tools []*meshproto.MCPToolBinding, snapshot Snapshot) []*meshproto.MCPToolBinding {
+	states := i.ToolStates(mesh, tools, snapshot)
 	visible := make([]*meshproto.MCPToolBinding, 0, len(tools))
 	for _, tool := range tools {
-		if tool == nil || tool.Operation == nil {
-			continue
-		}
-		identity := Identity{
-			Mesh: mesh, ServiceName: tool.Operation.ServiceName,
-			Group: tool.Operation.Group, Version: tool.Operation.Version,
-		}
-		if i.Visible(results[resultKey(identity, tool.Operation.Protocol)], snapshot.Now) {
+		if tool.GetOperation() != nil && i.Visible(states[tool.ToolId], snapshot.Now) {
 			visible = append(visible, tool)
 		}
 	}
@@ -207,7 +214,7 @@ func (i *LiveServiceIndex) Visible(result Result, now time.Time) bool {
 }
 
 func Evaluate(snapshot Snapshot, identity Identity, protocol string) Result {
-	return evaluate(identity, protocol, snapshot)
+	return evaluate(identity, protocol, snapshot.Sync, protocolEvidence(identity, snapshot))
 }
 
 func ConfirmedProtocolIncompatibility(result Result) bool {
@@ -222,14 +229,14 @@ func ConfirmedProtocolIncompatibility(result Result) bool {
 	return true
 }
 
-func evaluate(identity Identity, protocol string, snapshot Snapshot) Result {
+func evaluate(identity Identity, protocol string, state SyncState, evidence Evidence) Result {
 	result := Result{
 		Identity: identity,
 		Protocol: protocol,
 		State:    Unknown,
+		Evidence: evidence,
 	}
-	result.Evidence = protocolEvidence(identity, snapshot)
-	if !snapshot.Sync.InitialSyncComplete || !snapshot.Sync.Healthy {
+	if !state.InitialSyncComplete || !state.Healthy {
 		return result
 	}
 	if result.Evidence.Available {

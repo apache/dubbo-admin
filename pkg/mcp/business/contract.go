@@ -33,6 +33,10 @@ import (
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 )
 
+// ErrNoProviderDefinition means that discovery has no matching definition.
+// A matching definition with incompatible inputs is a different condition.
+var ErrNoProviderDefinition = errors.New("no provider definition found")
+
 type ResolvedContract struct {
 	Operation         *meshproto.MCPOperation
 	Parameters        []*meshproto.MCPParameterBinding
@@ -122,7 +126,7 @@ func resolveOperation(
 		}
 	}
 	if resolved == nil {
-		return nil, fmt.Errorf("no provider definition found for operation %s", operationName(operation))
+		return nil, fmt.Errorf("%w for operation %s", ErrNoProviderDefinition, operationName(operation))
 	}
 	slices.Sort(outputs)
 	outputs = slices.Compact(outputs)

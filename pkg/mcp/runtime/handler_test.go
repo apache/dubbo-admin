@@ -46,6 +46,7 @@ import (
 	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
 	"github.com/apache/dubbo-admin/pkg/core/store"
 	"github.com/apache/dubbo-admin/pkg/core/versioning"
+	"github.com/apache/dubbo-admin/pkg/mcp/availability"
 	"github.com/apache/dubbo-admin/pkg/mcp/business"
 	"github.com/apache/dubbo-admin/pkg/store/memory"
 )
@@ -67,6 +68,7 @@ func (r runtimeTestRouter) ResourceKindRoute(kind coremodel.ResourceKind) (store
 }
 
 type runtimeTestContext struct {
+	live            *availability.LiveServiceIndex
 	resourceManager manager.ResourceManager
 	stores          map[coremodel.ResourceKind]store.ResourceStore
 	config          app.AdminConfig
@@ -74,6 +76,13 @@ type runtimeTestContext struct {
 }
 
 var _ consolectx.Context = (*runtimeTestContext)(nil)
+
+func (c *runtimeTestContext) MCPAvailability() *availability.LiveServiceIndex {
+	if c.live == nil {
+		c.live = availability.NewLiveServiceIndex(time.Duration(c.config.MCP.InactiveGraceSeconds) * time.Second)
+	}
+	return c.live
+}
 
 func (c *runtimeTestContext) ResourceManager() manager.ResourceManager {
 	return c.resourceManager
@@ -590,7 +599,7 @@ func TestCompileToolRechecksBindingAfterRecreation(t *testing.T) {
 	original := server.Spec.Published.Snapshot.Tools[0]
 	compile := func(tool *meshproto.MCPToolBinding) *compiledTool {
 		t.Helper()
-		result, err := handler.compileTool(server.Mesh, server.Name, 1, tool, metadata)
+		result, err := handler.compileTool(server, tool, metadata, ctx.syncState)
 		require.NoError(t, err)
 		return result
 	}
@@ -653,4 +662,104 @@ func TestToolCallEncodesHessianResultWithoutRetry(t *testing.T) {
 		require.Contains(t, result["content"].([]any)[0].(map[string]any)["text"], tt.expected)
 		require.Equal(t, 1, invoker.count())
 	}
+}
+
+func listedToolNames(t *testing.T, engine *gin.Engine, token string) []string {
+	t.Helper()
+	res := postMCP(t, engine, token, listToolsMessage())
+	require.Equal(t, http.StatusOK, res.Code)
+	var names []string
+	for _, tool := range decodeJSON(t, res)["result"].(map[string]any)["tools"].([]any) {
+		names = append(names, tool.(map[string]any)["name"].(string))
+	}
+	return names
+}
+
+const callEcho = `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"arg0":"value"}}}`
+
+func TestInactiveToolsShareGraceAndRejectCachedCalls(t *testing.T) {
+	ctx, key, _ := newRuntimeFixture(t, corediscovery.SyncState{InitialSyncComplete: true, Healthy: true}, true)
+	now := time.Unix(100, 0)
+	invoker := &captureInvoker{}
+	engine := func() *gin.Engine {
+		router := gin.New()
+		RegisterRoutes(router, NewHandler(ctx, ctx.config.MCP, Options{Invoker: invoker, Now: func() time.Time { return now }}))
+		return router
+	}
+	a, b := engine(), engine()
+	instances := ctx.stores[meshresource.RPCInstanceKind]
+	instance := instances.List()[0]
+	require.NoError(t, instances.Delete(instance))
+	require.Equal(t, []string{"echo"}, listedToolNames(t, a, key))
+	now = now.Add(30 * time.Second)
+	require.Equal(t, []string{"echo"}, listedToolNames(t, b, key))
+	now = now.Add(31 * time.Second)
+	for _, router := range []*gin.Engine{a, b} {
+		require.Empty(t, listedToolNames(t, router, key))
+		call := postMCP(t, router, key, callEcho)
+		require.Contains(t, call.Body.String(), "not-executed")
+		require.Equal(t, true, decodeJSON(t, call)["result"].(map[string]any)["isError"])
+		missing := postMCP(t, router, key, strings.Replace(callEcho, "echo", "missing", 1))
+		require.Contains(t, missing.Body.String(), "unknown tool")
+		require.Equal(t, float64(-32602), decodeJSON(t, missing)["error"].(map[string]any)["code"])
+	}
+	require.Zero(t, invoker.count())
+	require.NoError(t, instances.Add(instance))
+	require.Equal(t, []string{"echo"}, listedToolNames(t, b, key))
+	require.NotContains(t, postMCP(t, a, key, callEcho).Body.String(), "not-executed")
+	require.Equal(t, 1, invoker.count())
+	require.NoError(t, instances.Delete(instance))
+	require.Equal(t, []string{"echo"}, listedToolNames(t, a, key))
+}
+
+func TestContractConflictSurvivesDiscoveryOutage(t *testing.T) {
+	ctx, key, _ := newRuntimeFixture(t, corediscovery.SyncState{InitialSyncComplete: true, Healthy: true}, true)
+	iv := &captureInvoker{}
+	h := NewHandler(ctx, ctx.config.MCP, Options{Invoker: iv})
+	engine := gin.New()
+	RegisterRoutes(engine, h)
+	providers := ctx.stores[meshresource.ServiceProviderMetadataKind]
+	original := providers.List()[0].(*meshresource.ServiceProviderMetadataResource)
+	server, err := h.publishedServer("mesh-1", "server-1")
+	require.NoError(t, err)
+	sibling := business.CloneTool(server.Spec.Published.Snapshot.Tools[0])
+	sibling.ToolId = "tool-2"
+	sibling.ToolName = "other"
+	sibling.Operation.ServiceName = "com.example.OtherService"
+	other := meshresource.NewServiceProviderMetadataResourceWithAttributes("other", "mesh-1")
+	other.Spec = &meshproto.ServiceProviderMetadata{ServiceName: sibling.Operation.ServiceName, Methods: original.Spec.Methods}
+	require.NoError(t, providers.Add(other))
+	contract, err := business.ResolveOperation(server.Mesh, sibling.Operation, nil, []*meshresource.ServiceProviderMetadataResource{other})
+	require.NoError(t, err)
+	sibling.InputFingerprint = contract.InputFingerprint
+	server.Spec.Published.Snapshot.Tools = append(server.Spec.Published.Snapshot.Tools, sibling)
+	require.NoError(t, ctx.resourceManager.(manager.ConditionalResourceManager).CompareAndSwap(server, server.ResourceVersion))
+	require.ElementsMatch(t, []string{"other", "echo"}, listedToolNames(t, engine, key))
+	changed := original.DeepCopyObject().(*meshresource.ServiceProviderMetadataResource)
+	changed.Spec.Methods[0].ParameterTypes = []string{"int"}
+	require.NoError(t, providers.Update(changed))
+	require.Equal(t, []string{"other"}, listedToolNames(t, engine, key))
+	ctx.syncState.Healthy = false
+	require.Equal(t, []string{"other"}, listedToolNames(t, engine, key))
+	require.NoError(t, providers.Delete(changed))
+	require.Equal(t, []string{"other"}, listedToolNames(t, engine, key))
+	require.Contains(t, postMCP(t, engine, key, callEcho).Body.String(), "not-executed")
+	require.Zero(t, iv.count())
+	require.NoError(t, providers.Add(original))
+	require.Equal(t, []string{"other"}, listedToolNames(t, engine, key), "unsynchronized evidence cannot clear a conflict")
+	ctx.syncState.Healthy = true
+	require.ElementsMatch(t, []string{"echo", "other"}, listedToolNames(t, engine, key))
+	require.NotContains(t, postMCP(t, engine, key, callEcho).Body.String(), "not-executed")
+	require.Equal(t, 1, iv.count())
+
+	// A conflict in one published revision must not disable a new one.
+	require.NoError(t, providers.Update(changed))
+	require.Equal(t, []string{"other"}, listedToolNames(t, engine, key))
+	ctx.syncState.Healthy = false
+	require.NoError(t, providers.Delete(changed))
+	server.Spec.Published.Revision++
+	require.NoError(t, ctx.resourceManager.(manager.ConditionalResourceManager).CompareAndSwap(server, server.ResourceVersion))
+	require.ElementsMatch(t, []string{"echo", "other"}, listedToolNames(t, engine, key))
+	require.Contains(t, postMCP(t, engine, key, callEcho).Body.String(), "not-executed")
+	require.Equal(t, 1, iv.count())
 }
