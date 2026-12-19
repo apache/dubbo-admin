@@ -600,6 +600,48 @@ func TestCompileToolRechecksBindingAfterRecreation(t *testing.T) {
 	require.Len(t, handler.cache.entries, 1)
 }
 
+func TestToolCacheDropsReplacedPublications(t *testing.T) {
+	ctx, _, _ := newRuntimeFixture(t, corediscovery.SyncState{Healthy: true, InitialSyncComplete: true}, true)
+	h := NewHandler(ctx, ctx.config.MCP, Options{})
+	servers := ctx.resourceManager.(manager.ConditionalResourceManager)
+	load := func() *meshresource.MCPServerResource {
+		t.Helper()
+		server, err := h.publishedServer("mesh-1", "server-1")
+		require.NoError(t, err)
+		return server
+	}
+	build := func(server *meshresource.MCPServerResource) {
+		t.Helper()
+		_, err := h.buildServer(server)
+		require.NoError(t, err)
+	}
+	original := load()
+	build(original)
+	previous := h.cache.get(original.ResourceKey())
+	replacement := meshresource.NewMCPServerResourceWithAttributes(original.Name, original.Mesh)
+	replacement.Spec = original.Spec
+	require.NoError(t, servers.CompareAndDelete(original, original.ResourceVersion))
+	require.NoError(t, ctx.resourceManager.Add(replacement))
+	current := load()
+	require.NotEqual(t, original.UID, current.UID)
+	// An old request resumes after we read the replacement, before it
+	// compiles its first tool. Only the replacement may populate the cache.
+	h.cache.observe(original.ResourceKey(), previous, nil)
+	build(original)
+	build(current)
+	require.Len(t, h.cache.entries, 1)
+	active := h.cache.get(current.ResourceKey())
+	require.True(t, active.matches(current))
+	require.Len(t, active.tools, 1)
+
+	current.Spec.Published.Revision++
+	current.Spec.Published.Snapshot.Tools = nil
+	require.NoError(t, servers.CompareAndSwap(current, current.ResourceVersion))
+	build(load())
+	build(original)
+	require.Empty(t, h.cache.entries)
+}
+
 func TestInactiveGraceUsesRuntimeConfig(t *testing.T) {
 	for _, tt := range []struct {
 		seconds int32
@@ -800,6 +842,58 @@ func TestContractRecoveryRequiresStableProviderRead(t *testing.T) {
 	ctx.stores[meshresource.ServiceProviderMetadataKind] = providers
 	require.NoError(t, providers.Update(good))
 	require.Equal(t, []string{"echo"}, listedToolNames(t, engine, key))
+}
+
+func TestDelayedCallAfterProviderChange(t *testing.T) {
+	for _, change := range []string{"removed", "return type", "another method"} {
+		t.Run(change, func(t *testing.T) {
+			ctx, key, _ := newRuntimeFixture(t, corediscovery.SyncState{InitialSyncComplete: true, Healthy: true, Generation: 2}, true)
+			invoker := &captureInvoker{}
+			delayed, current := gin.New(), gin.New()
+			RegisterRoutes(current, NewHandler(ctx, ctx.config.MCP, Options{Invoker: invoker}))
+			providers := ctx.stores[meshresource.ServiceProviderMetadataKind]
+			original := providers.List()[0].(*meshresource.ServiceProviderMetadataResource)
+			read := false
+			ctx.stores[meshresource.ServiceProviderMetadataKind] = changingMetadataStore{
+				ResourceStore: providers, afterRead: func() { read = true },
+			}
+			// Let a second handler list the new definition after the call has
+			// read its snapshot, but before either handler has cached the tool.
+			RegisterRoutes(delayed, NewHandler(ctx, ctx.config.MCP, Options{Invoker: invoker, Now: func() time.Time {
+				if !read {
+					return time.Now()
+				}
+				read = false
+				ctx.stores[meshresource.ServiceProviderMetadataKind] = providers
+				ctx.syncState.Generation += 2
+				if change == "removed" {
+					require.NoError(t, providers.Delete(original))
+					require.Empty(t, listedToolNames(t, current, key))
+					return time.Now()
+				}
+				updated := original.DeepCopyObject().(*meshresource.ServiceProviderMetadataResource)
+				if change == "return type" {
+					updated.Spec.Methods[0].ReturnType = "java.lang.String"
+				} else {
+					updated.Spec.Methods = append(updated.Spec.Methods, &meshproto.Method{Name: "other", ReturnType: "void"})
+				}
+				require.NoError(t, providers.Update(updated))
+				require.Equal(t, []string{"echo"}, listedToolNames(t, current, key))
+				return time.Now()
+			}}))
+			response := postMCP(t, delayed, key, callEcho)
+			require.Equal(t, uint64(4), ctx.syncState.Generation)
+			if change == "removed" {
+				require.Zero(t, invoker.count())
+				require.Contains(t, response.Body.String(), "not-executed")
+				ctx.syncState.Generation += 2
+				require.NoError(t, providers.Add(original))
+				response = postMCP(t, current, key, callEcho)
+			}
+			require.NotContains(t, response.Body.String(), "not-executed")
+			require.Equal(t, 1, invoker.count())
+		})
+	}
 }
 
 func TestOlderDiscoveryReadCannotClearNewerConflict(t *testing.T) {

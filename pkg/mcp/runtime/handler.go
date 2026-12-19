@@ -43,6 +43,7 @@ import (
 	"github.com/apache/dubbo-admin/pkg/core/logger"
 	"github.com/apache/dubbo-admin/pkg/core/manager"
 	"github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
+	"github.com/apache/dubbo-admin/pkg/core/resource/model"
 	"github.com/apache/dubbo-admin/pkg/mcp/availability"
 	"github.com/apache/dubbo-admin/pkg/mcp/business"
 	"github.com/apache/dubbo-admin/pkg/mcp/invocation"
@@ -97,7 +98,17 @@ type Context interface {
 // must agree on confirmed input conflicts even when discovery goes away.
 type ToolCache struct {
 	mu      sync.Mutex
-	entries map[cacheKey]*toolEntry
+	entries map[string]*serverTools
+}
+
+type serverTools struct {
+	uid      string
+	revision int64
+	tools    map[string]*toolEntry
+}
+
+func (s *serverTools) matches(server *v1alpha1.MCPServerResource) bool {
+	return s != nil && s.uid == string(server.UID) && s.revision == server.Spec.Published.Revision
 }
 
 // Resolve one binding at a time without holding a lock across different
@@ -110,16 +121,49 @@ type toolEntry struct {
 	compiled   *compiledTool
 }
 
-func (c *ToolCache) entry(key cacheKey) *toolEntry {
+func (c *ToolCache) get(key string) *serverTools {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.entries == nil {
-		c.entries = make(map[cacheKey]*toolEntry)
-	}
-	if c.entries[key] == nil {
-		c.entries[key] = &toolEntry{}
-	}
 	return c.entries[key]
+}
+
+// Only retire the publication seen before the store read. A late lookup
+// must not evict a replacement server's confirmed conflicts.
+func (c *ToolCache) observe(key string, previous *serverTools, server *v1alpha1.MCPServerResource) {
+	if server != nil && previous.matches(server) {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries[key] != previous {
+		return
+	}
+	if server == nil || len(server.Spec.Published.Snapshot.Tools) == 0 {
+		delete(c.entries, key)
+		return
+	}
+	if c.entries == nil {
+		c.entries = make(map[string]*serverTools)
+	}
+	c.entries[key] = &serverTools{
+		uid:      string(server.UID),
+		revision: server.Spec.Published.Revision,
+		tools:    make(map[string]*toolEntry),
+	}
+}
+
+func (c *ToolCache) entry(server *v1alpha1.MCPServerResource, toolID string) *toolEntry {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	current := c.entries[server.ResourceKey()]
+	if !current.matches(server) {
+		// A request for a retired snapshot must not repopulate the cache.
+		return &toolEntry{}
+	}
+	if current.tools[toolID] == nil {
+		current.tools[toolID] = &toolEntry{}
+	}
+	return current.tools[toolID]
 }
 
 type Handler struct {
@@ -132,16 +176,11 @@ type Handler struct {
 	cache        *ToolCache
 }
 
-type cacheKey struct {
-	mesh, serverID, serverUID, toolID string
-}
-
 type compiledTool struct {
-	conflict  error
-	revision  int64
-	published *meshproto.MCPToolBinding
-	contract  *business.ResolvedContract
-	callable  bool
+	resolveErr error
+	published  *meshproto.MCPToolBinding
+	contract   *business.ResolvedContract
+	callable   bool
 }
 
 func NewHandler(ctx Context, cfg *app.MCPConfig, options Options) *Handler {
@@ -460,49 +499,39 @@ func toolError(err error) *mcp.CallToolResult {
 }
 
 func (h *Handler) compileTool(server *v1alpha1.MCPServerResource, published *meshproto.MCPToolBinding, metadata []*v1alpha1.ServiceProviderMetadataResource, syncState availability.SyncState) (*compiledTool, error) {
-	mesh, serverID, revision := server.Mesh, server.Name, server.Spec.Published.Revision
+	mesh, serverID := server.Mesh, server.Name
 	digest, err := metadataDigest(mesh, published.Operation, metadata)
 	if err != nil {
 		return nil, err
 	}
-	// An in-flight request for a deleted server must not overwrite a
-	// conflict on its replacement, even if both reuse the same tool ID.
-	key := cacheKey{mesh: mesh, serverID: serverID, serverUID: string(server.UID), toolID: published.ToolId}
-	entry := h.cache.entry(key)
+	entry := h.cache.entry(server, published.ToolId)
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	cached := entry.compiled
-	sameBinding := cached != nil && cached.revision == revision && proto.Equal(cached.published, published)
+	sameBinding := cached != nil && proto.Equal(cached.published, published)
+	older := sameBinding && syncState.Generation < entry.generation
+	conflict := sameBinding && cached.resolveErr != nil && !errors.Is(cached.resolveErr, business.ErrNoProviderDefinition)
 	if sameBinding {
-		older := syncState.Generation < entry.generation
 		entry.generation = max(entry.generation, syncState.Generation)
-		if cached.conflict != nil && (older || !syncState.Healthy || !syncState.InitialSyncComplete) {
-			return nil, cached.conflict
+		if entry.digest == digest || (older && cached.resolveErr != nil) {
+			return cached, cached.resolveErr
 		}
-		// Unrelated events can advance discovery without changing this tool.
-		if entry.digest == digest {
-			return cached, cached.conflict
-		}
-		if older {
-			return nil, business.ErrNoProviderDefinition
+		if conflict && (!syncState.Healthy || !syncState.InitialSyncComplete) {
+			return nil, cached.resolveErr
 		}
 	}
+	// A different digest can be an output-only change. Validate the delayed
+	// snapshot too, without letting it replace a newer observation.
 	contract, err := business.ResolvePublishedOperation(mesh, published, metadata)
-	if errors.Is(err, business.ErrNoProviderDefinition) {
-		if sameBinding {
-			if cached.conflict != nil {
-				return nil, cached.conflict
-			}
-			entry.digest = "" // A delayed read must not restore a removed definition.
-		}
-		return nil, err
+	if conflict && errors.Is(err, business.ErrNoProviderDefinition) {
+		return nil, cached.resolveErr
 	}
 	if err == nil && contract.InputFingerprint != published.InputFingerprint {
 		err = errors.New("published input contract drifted")
 	}
 	compiled := &compiledTool{
-		revision:  revision,
-		published: proto.Clone(published).(*meshproto.MCPToolBinding), conflict: err,
+		published:  proto.Clone(published).(*meshproto.MCPToolBinding),
+		resolveErr: err,
 	}
 	if err == nil {
 		if contract.OutputError != nil || contract.MixedOutput || contract.OutputFingerprint != published.OutputFingerprint {
@@ -513,7 +542,9 @@ func (h *Handler) compileTool(server *v1alpha1.MCPServerResource, published *mes
 		compiled.contract = publishedContract(compiled.published)
 		compiled.callable = true
 	}
-	if cached == nil || revision >= cached.revision {
+	// Record missing definitions even on the first lookup so an older
+	// request cannot restore a definition that has since disappeared.
+	if !older {
 		entry.compiled = compiled
 		entry.digest = digest
 		entry.generation = syncState.Generation
@@ -582,17 +613,22 @@ func metadataDigest(mesh string, operation *meshproto.MCPOperation, metadata []*
 }
 
 func (h *Handler) publishedServer(mesh, serverID string) (*v1alpha1.MCPServerResource, error) {
+	key := model.BuildResourceKey(mesh, serverID)
+	previous := h.cache.get(key)
 	server, err := repository.GetServer(h.ctx.ResourceManager(), mesh, serverID)
 	if err != nil {
 		var serviceErr bizerror.Error
 		if errors.As(err, &serviceErr) && serviceErr.Code() == bizerror.NotFoundError {
+			h.cache.observe(key, previous, nil)
 			return nil, errUnauthorized
 		}
 		return nil, err
 	}
 	if server.Spec == nil || server.Spec.Published == nil || server.Spec.Published.Snapshot == nil {
+		h.cache.observe(key, previous, nil)
 		return nil, errUnauthorized
 	}
+	h.cache.observe(key, previous, server)
 	return server, nil
 }
 
