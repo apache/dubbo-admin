@@ -16,18 +16,21 @@ limitations under the License.
 -->
 
 <template>
-  <a-form layout="inline" @submit.prevent="submit">
-    <a-form-item :label="$t('traceLog.traceId')">
-      <a-input
-        v-model:value="traceId"
-        allow-clear
-        :placeholder="$t('traceLog.traceIdPlaceholder')"
-      />
-    </a-form-item>
-    <a-button type="primary" :loading="loading" @click="submit">
-      {{ $t('traceLog.search') }}
-    </a-button>
-  </a-form>
+  <div class="trace-log-toolbar da-panel">
+    <a-form class="trace-log-form" layout="inline" @submit.prevent="submit">
+      <a-form-item class="trace-log-field" :label="$t('traceLog.traceId')">
+        <a-input
+          v-model:value="traceId"
+          class="trace-log-input da-mono"
+          allow-clear
+          :placeholder="$t('traceLog.traceIdPlaceholder')"
+        />
+      </a-form-item>
+      <a-button type="primary" :loading="loading" @click="submit">
+        {{ $t('traceLog.search') }}
+      </a-button>
+    </a-form>
+  </div>
 </template>
 
 <script setup lang="ts">
@@ -93,3 +96,33 @@ const submit = async () => {
   }
 }
 </script>
+
+<style scoped lang="less">
+.trace-log-toolbar {
+  margin-bottom: 12px;
+  padding: 12px 16px;
+  background: var(--da-bg-subtle);
+}
+
+.trace-log-form {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+
+  :deep(.ant-form-item) {
+    margin-inline-end: 0;
+    margin-bottom: 0;
+  }
+
+  :deep(.ant-form-item-label > label) {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--da-text-secondary);
+  }
+}
+
+.trace-log-input {
+  width: clamp(240px, 28vw, 360px);
+}
+</style>

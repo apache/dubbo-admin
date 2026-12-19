@@ -15,30 +15,19 @@
   ~ limitations under the License.
 -->
 <template>
-  <!--      example like blow-->
-  <div class="__container_AppTabHeaderSlot">
-    <a-row>
-      <a-col :span="12">
-        <span class="header-desc"
-          >{{ $t('applicationDomain.name') }}: {{ route.params?.pathId }}</span
-        >
-      </a-col>
-      <!--      <a-col :span="12">-->
-      <!--       <a-button>custom function</a-button>-->
-      <!--      </a-col>-->
-    </a-row>
-  </div>
+  <TabHeaderTitle
+    icon="CodeSandboxOutlined"
+    :tooltip="$t('application')"
+    :title="appName"
+    copyable
+  />
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
 import { useRoute } from 'vue-router'
+import TabHeaderTitle from '@/components/TabHeaderTitle.vue'
+
 const route = useRoute()
+const appName = computed(() => String(route.params?.pathId || ''))
 </script>
-<style lang="less" scoped>
-.__container_AppTabHeaderSlot {
-  .header-desc {
-    line-height: 30px;
-    vertical-align: center;
-  }
-}
-</style>

@@ -19,45 +19,45 @@
     <search-table :search-domain="searchDomain">
       <template #customOperation>
         <a-button type="primary" @click="router.push('/traffic/addTagRule/addByFormView')">
-          新增标签路由规则
+          {{ $t('add') }} {{ $t('tagRule') }}
         </a-button>
       </template>
       <template #bodyCell="{ text, column, record }">
         <template v-if="column.dataIndex === 'ruleName'">
           <span
-            class="rule-link"
+            class="da-entity-link da-mono"
             @click="router.push(`/traffic/tagRule/formview/${record[column.key]}`)"
           >
-            <b>
-              <Icon style="margin-bottom: -2px" icon="material-symbols:attach-file-rounded"></Icon>
-              {{ text }}
-            </b>
+            {{ text }}
           </span>
         </template>
-        <template v-if="column.dataIndex === 'createTime'">
-          {{ formattedDate(text) }}
+        <template v-else-if="column.dataIndex === 'createTime'">
+          <span class="da-tabular">{{ formattedDate(text) }}</span>
         </template>
-        <template v-if="column.dataIndex === 'enabled'">
-          {{ text ? $t('flowControlDomain.enabled') : $t('flowControlDomain.disabled') }}
+        <template v-else-if="column.dataIndex === 'enabled'">
+          <span class="da-status-badge" :class="text ? 'is-active' : 'is-inactive'">
+            {{ text ? $t('flowControlDomain.enabled') : $t('flowControlDomain.disabled') }}
+          </span>
         </template>
-        <template v-if="column.dataIndex === 'operation'">
-          <a-button type="link" @click="router.push(`formview/${record.ruleName}`)">
-            查看
-          </a-button>
-          <a-button
-            @click="router.push(`/traffic/updateTagRule/updateByFormView/${record.ruleName}`)"
-            type="link"
-          >
-            修改
-          </a-button>
-          <a-popconfirm
-            title="确认删除该标签路由规则？"
-            ok-text="Yes"
-            cancel-text="No"
-            @confirm="confirm(record.ruleName)"
-          >
-            <a-button type="link"> 删除 </a-button>
-          </a-popconfirm>
+        <template v-else-if="column.dataIndex === 'operation'">
+          <a-space :size="4">
+            <a-button type="link" size="small" @click="router.push(`formview/${record.ruleName}`)">
+              {{ $t('view') }}
+            </a-button>
+            <a-button
+              size="small"
+              @click="router.push(`/traffic/updateTagRule/updateByFormView/${record.ruleName}`)"
+              type="link"
+            >
+              {{ $t('edit') }}
+            </a-button>
+            <a-popconfirm
+              :title="$t('routingRuleDomain.warnDeleteRouteRule')"
+              @confirm="confirm(record.ruleName)"
+            >
+              <a-button type="link" size="small" danger>{{ $t('delete') }}</a-button>
+            </a-popconfirm>
+          </a-space>
         </template>
       </template>
     </search-table>
@@ -71,7 +71,6 @@ import SearchTable from '@/components/SearchTable.vue'
 import { SearchDomain, sortString } from '@/utils/SearchUtil'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
 import router from '@/router'
-import { Icon } from '@iconify/vue'
 import { PRIMARY_COLOR } from '@/base/constants'
 import { formattedDate } from '@/utils/DateUtil'
 import { useRoute } from 'vue-router'

@@ -25,8 +25,8 @@
   >
     <template #title>
       <div class="drawer-title">
-        <a-typography-text strong>{{ title }}</a-typography-text>
-        <a-tag v-if="latestRecordedVersionNo !== undefined" color="blue">{{
+        <a-typography-text strong class="drawer-title-text da-mono">{{ title }}</a-typography-text>
+        <a-tag v-if="latestRecordedVersionNo !== undefined" color="blue" class="drawer-badge">{{
           t('ruleVersionDomain.latestRecordedVersionBadge', {
             versionNo: latestRecordedVersionNo
           })
@@ -44,35 +44,47 @@
           :class="{ current: item.isLatestRecorded }"
         >
           <div class="history-head">
-            <a-space wrap>
-              <a-tag color="geekblue">v{{ item.versionNo }}</a-tag>
-              <a-tag>{{ sourceLabel(item.source) }}</a-tag>
-              <a-tag v-if="item.isLatestRecorded" color="green">{{
+            <a-space :size="6" wrap>
+              <span class="version-pill da-mono">v{{ item.versionNo }}</span>
+              <span class="da-meta-tag">{{ sourceLabel(item.source) }}</span>
+              <span v-if="item.isLatestRecorded" class="da-status-badge is-active">{{
                 t('ruleVersionDomain.latestRecorded')
-              }}</a-tag>
+              }}</span>
             </a-space>
           </div>
           <div class="history-body">
-            <div>{{ authorLabel(item.author) }}</div>
-            <div>{{ t('ruleVersionDomain.modifiedAt') }}: {{ createdAtLabel(item.createdAt) }}</div>
-            <div v-if="item.reason">{{ reasonLabel(item) }}: {{ item.reason }}</div>
+            <div class="history-meta-row">
+              <span class="meta-author">{{ authorLabel(item.author) }}</span>
+              <span class="meta-dot">·</span>
+              <span class="meta-time da-tabular"
+                >{{ t('ruleVersionDomain.modifiedAt') }}: {{ createdAtLabel(item.createdAt) }}</span
+              >
+            </div>
+            <div v-if="item.reason" class="history-reason">
+              <span class="reason-label">{{ reasonLabel(item) }}:</span>
+              <span>{{ item.reason }}</span>
+            </div>
           </div>
-          <a-space>
-            <a-button type="link" @click="$emit('view-json', item)">{{
-              t('ruleVersionDomain.view')
-            }}</a-button>
-            <a-button type="link" @click="$emit('diff-current', item)">{{
-              t('ruleVersionDomain.diffCurrent')
-            }}</a-button>
-            <a-tooltip v-if="isRollbackDisabled(item)" :title="rollbackDisabledReason(item)">
-              <span>
-                <a-button type="link" disabled>{{ t('ruleVersionDomain.rollback') }}</a-button>
-              </span>
-            </a-tooltip>
-            <a-button v-else type="link" @click="$emit('rollback', item)">{{
-              t('ruleVersionDomain.rollback')
-            }}</a-button>
-          </a-space>
+          <div class="history-actions">
+            <a-space :size="4">
+              <a-button type="link" size="small" @click="$emit('view-json', item)">{{
+                t('ruleVersionDomain.view')
+              }}</a-button>
+              <a-button type="link" size="small" @click="$emit('diff-current', item)">{{
+                t('ruleVersionDomain.diffCurrent')
+              }}</a-button>
+              <a-tooltip v-if="isRollbackDisabled(item)" :title="rollbackDisabledReason(item)">
+                <span>
+                  <a-button type="link" size="small" disabled>{{
+                    t('ruleVersionDomain.rollback')
+                  }}</a-button>
+                </span>
+              </a-tooltip>
+              <a-button v-else type="link" size="small" @click="$emit('rollback', item)">{{
+                t('ruleVersionDomain.rollback')
+              }}</a-button>
+            </a-space>
+          </div>
         </div>
       </div>
     </a-spin>
@@ -130,33 +142,108 @@ const reasonLabel = (item: RuleVersion) => {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+}
+
+.drawer-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.drawer-badge {
+  margin-inline-end: 0;
+  flex-shrink: 0;
 }
 
 .history-list {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
 .history-item {
-  padding: 12px 14px;
-  background: #fff;
-  border: 1px solid #f0f0f0;
-  border-radius: 6px;
-  box-shadow: 0 1px 2px rgb(0 0 0 / 4%);
+  padding: 13px 14px 10px;
+  background: var(--da-bg-surface);
+  border: 1px solid var(--da-border-subtle);
+  border-radius: var(--da-radius-md);
+  transition: border-color var(--da-duration-fast) ease;
+
+  &:hover {
+    border-color: var(--da-border-strong);
+  }
+
+  &.current {
+    border-color: var(--da-success-border);
+    background: color-mix(in srgb, var(--da-success-bg) 55%, var(--da-bg-surface));
+  }
 }
 
-.history-item.current {
-  border-color: #b7eb8f;
-  background: #fcfffa;
+.version-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 5px;
+  background: var(--da-primary-soft);
+  border: 1px solid var(--da-primary-border);
+  color: var(--da-primary);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 20px;
 }
 
-.history-head,
-.history-body {
+.history-head {
   margin-bottom: 8px;
 }
 
 .history-body {
-  line-height: 1.7;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 8px;
+  font-size: 12.5px;
+  color: var(--da-text-secondary);
+}
+
+.history-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.meta-author {
+  font-weight: 500;
+  color: var(--da-text-default);
+}
+
+.meta-dot {
+  color: var(--da-text-faint);
+}
+
+.meta-time {
+  color: var(--da-text-muted);
+}
+
+.history-reason {
+  padding: 6px 8px;
+  border-radius: var(--da-radius-sm);
+  background: var(--da-bg-subtle);
+  border: 1px solid var(--da-border-subtle);
+  color: var(--da-text-default);
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.reason-label {
+  font-weight: 500;
+  color: var(--da-text-muted);
+  margin-right: 4px;
+}
+
+.history-actions {
+  border-top: 1px solid var(--da-border-subtle);
+  padding-top: 6px;
+  margin-inline: -6px;
 }
 </style>

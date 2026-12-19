@@ -30,58 +30,136 @@
   <a-modal
     v-model:open="versionJsonOpen"
     :title="t('ruleVersionDomain.versionJson')"
-    width="900px"
+    width="min(94vw, 900px)"
     :footer="null"
   >
-    <MonacoEditor
-      v-model:modelValue="versionJson"
-      language="json"
-      theme="vs-dark"
-      height="500px"
-      :readonly="true"
-    />
+    <div class="da-editor-pane">
+      <div class="da-editor-pane-header">
+        <span class="da-editor-lang-badge">JSON</span>
+      </div>
+      <MonacoEditor
+        v-model:modelValue="versionJson"
+        language="json"
+        theme="vs-dark"
+        height="500px"
+        :readonly="true"
+      />
+    </div>
   </a-modal>
 
   <a-modal
     v-model:open="versionDiffOpen"
     :title="t('ruleVersionDomain.versionDiff')"
-    width="1100px"
+    width="min(96vw, 1140px)"
     :footer="null"
   >
-    <div class="version-diff-labels">
-      <span>{{ versionDiffLeftLabel }}</span>
-      <span>{{ versionDiffRightLabel }}</span>
+    <div class="diff-toolbar">
+      <div class="diff-toolbar-group">
+        <button
+          type="button"
+          class="diff-pill"
+          :class="{ active: diffAgainst === 'current' }"
+          @click="switchDiffAgainst('current')"
+        >
+          {{ t('ruleVersionDomain.diffCurrent') }}
+        </button>
+        <button
+          type="button"
+          class="diff-pill"
+          :class="{ active: diffAgainst === 'previous' }"
+          @click="switchDiffAgainst('previous')"
+        >
+          {{ t('ruleVersionDomain.diffPrevious') }}
+        </button>
+      </div>
+
+      <div class="diff-toolbar-right">
+        <div class="diff-toolbar-group">
+          <button
+            type="button"
+            class="diff-pill"
+            :class="{ active: diffFormat === 'yaml' }"
+            @click="diffFormat = 'yaml'"
+          >
+            {{ t('ruleVersionDomain.formatYaml') }}
+          </button>
+          <button
+            type="button"
+            class="diff-pill"
+            :class="{ active: diffFormat === 'json' }"
+            @click="diffFormat = 'json'"
+          >
+            {{ t('ruleVersionDomain.formatJson') }}
+          </button>
+        </div>
+
+        <div class="diff-toolbar-group">
+          <button
+            type="button"
+            class="diff-pill"
+            :class="{ active: diffSideBySide }"
+            @click="diffSideBySide = true"
+          >
+            {{ t('ruleVersionDomain.layoutSideBySide') }}
+          </button>
+          <button
+            type="button"
+            class="diff-pill"
+            :class="{ active: !diffSideBySide }"
+            @click="diffSideBySide = false"
+          >
+            {{ t('ruleVersionDomain.layoutInline') }}
+          </button>
+        </div>
+      </div>
     </div>
-    <RuleDiffEditor :original="versionDiffLeft" :modified="versionDiffRight" height="520px" />
+
+    <div class="version-diff-labels" :class="{ inline: !diffSideBySide }">
+      <span class="diff-side-label">{{ versionDiffLeftLabel }}</span>
+      <span class="diff-side-label">{{ versionDiffRightLabel }}</span>
+    </div>
+    <RuleDiffEditor
+      :original="formattedDiffLeft"
+      :modified="formattedDiffRight"
+      :language="diffFormat"
+      :render-side-by-side="diffSideBySide"
+      height="520px"
+    />
   </a-modal>
 
   <a-modal
     v-model:open="rollbackConfirmOpen"
     :title="t('ruleVersionDomain.rollbackConfirmTitle')"
-    width="700px"
+    width="min(92vw, 680px)"
     @ok="handleRollbackConfirm"
     :confirmLoading="rollbackLoading"
   >
-    <div v-if="rollbackTarget" style="margin-bottom: 16px">
-      <div>
-        <strong>{{ t('ruleVersionDomain.targetVersion') }}:</strong>
-        v{{ rollbackTarget.versionNo }}
-      </div>
-      <div>
-        <strong>{{ t('ruleVersionDomain.latestRecordedVersion') }}:</strong>
-        {{ latestRecordedVersionNo ? `v${latestRecordedVersionNo}` : t('ruleVersionDomain.none') }}
-      </div>
-      <div>
-        <strong>{{ t('ruleVersionDomain.source') }}:</strong>
-        {{ sourceLabel(rollbackTarget.source) }}
-      </div>
-      <div>
-        <strong>{{ t('ruleVersionDomain.author') }}:</strong>
-        {{ authorLabel(rollbackTarget.author) }}
-      </div>
-      <div>
-        <strong>{{ t('ruleVersionDomain.createdAt') }}:</strong>
-        {{ createdAtLabel(rollbackTarget.createdAt) }}
+    <div v-if="rollbackTarget" class="rollback-summary da-panel">
+      <div class="da-kv-grid">
+        <div class="da-kv-item">
+          <span class="da-kv-key">{{ t('ruleVersionDomain.targetVersion') }}</span>
+          <span class="da-kv-val da-mono">v{{ rollbackTarget.versionNo }}</span>
+        </div>
+        <div class="da-kv-item">
+          <span class="da-kv-key">{{ t('ruleVersionDomain.latestRecordedVersion') }}</span>
+          <span class="da-kv-val da-mono">
+            {{
+              latestRecordedVersionNo ? `v${latestRecordedVersionNo}` : t('ruleVersionDomain.none')
+            }}
+          </span>
+        </div>
+        <div class="da-kv-item">
+          <span class="da-kv-key">{{ t('ruleVersionDomain.source') }}</span>
+          <span class="da-kv-val">{{ sourceLabel(rollbackTarget.source) }}</span>
+        </div>
+        <div class="da-kv-item">
+          <span class="da-kv-key">{{ t('ruleVersionDomain.author') }}</span>
+          <span class="da-kv-val">{{ authorLabel(rollbackTarget.author) }}</span>
+        </div>
+        <div class="da-kv-item is-full">
+          <span class="da-kv-key">{{ t('ruleVersionDomain.createdAt') }}</span>
+          <span class="da-kv-val da-tabular">{{ createdAtLabel(rollbackTarget.createdAt) }}</span>
+        </div>
       </div>
     </div>
     <a-typography-text type="secondary" class="rollback-hint">
@@ -104,6 +182,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
 import { useI18n } from 'vue-i18n'
+import yaml from 'js-yaml'
 import MonacoEditor from '@/components/editor/MonacoEditor.vue'
 import { HTTP_STATUS } from '@/base/http/constants'
 import {
@@ -152,6 +231,10 @@ const versionDiffLeft = ref('')
 const versionDiffRight = ref('')
 const versionDiffLeftLabel = ref(t('ruleVersionDomain.targetVersion'))
 const versionDiffRightLabel = ref(t('ruleVersionDomain.currentRule'))
+const activeDiffItem = ref<RuleVersion | null>(null)
+const diffAgainst = ref<'current' | 'previous'>('current')
+const diffFormat = ref<'yaml' | 'json'>('yaml')
+const diffSideBySide = ref(typeof window === 'undefined' ? true : window.innerWidth >= 960)
 const rollbackConfirmOpen = ref(false)
 const rollbackTarget = ref<RuleVersion | null>(null)
 const rollbackReason = ref('')
@@ -159,6 +242,22 @@ const rollbackLoading = ref(false)
 let requestSeq = 0
 let operationSeq = 0
 let disposed = false
+
+const formatSpecForView = (raw: string, format: 'yaml' | 'json') => {
+  if (!raw) return ''
+  if (format === 'json') return raw
+  try {
+    const parsed = JSON.parse(raw)
+    return yaml.dump(parsed)
+  } catch {
+    return raw
+  }
+}
+
+const formattedDiffLeft = computed(() => formatSpecForView(versionDiffLeft.value, diffFormat.value))
+const formattedDiffRight = computed(() =>
+  formatSpecForView(versionDiffRight.value, diffFormat.value)
+)
 
 const sourceLabels: Record<string, string> = {
   ADMIN: 'ruleVersionDomain.sourceAdmin',
@@ -244,10 +343,13 @@ const openVersionJson = (item: RuleVersion) => {
   versionJsonOpen.value = true
 }
 
-const openVersionDiff = async (item: RuleVersion) => {
+const loadVersionDiff = async (item: RuleVersion, against: 'current' | 'previous') => {
   const token = nextOperationToken(item.versionNo)
   try {
-    const res = await diffRuleVersionAPI(token.kind, token.ruleName, item.versionNo)
+    const res =
+      against === 'current'
+        ? await diffRuleVersionAPI(token.kind, token.ruleName, item.versionNo)
+        : await diffRuleVersionAPI(token.kind, token.ruleName, item.versionNo, against)
     if (!isLatestRecordedOperation(token, item.versionNo)) {
       return
     }
@@ -255,11 +357,15 @@ const openVersionDiff = async (item: RuleVersion) => {
       versionDiffLeft.value = formatRuleSpec(res.data.left.specJson)
       versionDiffRight.value = formatRuleSpec(res.data.right.specJson)
       versionDiffLeftLabel.value = versionDiffLabel(
-        t('ruleVersionDomain.targetVersion'),
+        against === 'previous'
+          ? t('ruleVersionDomain.previousVersion')
+          : t('ruleVersionDomain.targetVersion'),
         res.data.left?.versionNo
       )
       versionDiffRightLabel.value = versionDiffLabel(
-        t('ruleVersionDomain.currentRule'),
+        against === 'previous'
+          ? t('ruleVersionDomain.targetVersion')
+          : t('ruleVersionDomain.currentRule'),
         res.data.right?.versionNo
       )
       versionDiffOpen.value = true
@@ -269,6 +375,18 @@ const openVersionDiff = async (item: RuleVersion) => {
       message.error(e?.message || t('ruleVersionDomain.diffFailed'))
     }
   }
+}
+
+const openVersionDiff = async (item: RuleVersion) => {
+  activeDiffItem.value = item
+  diffAgainst.value = 'current'
+  await loadVersionDiff(item, 'current')
+}
+
+const switchDiffAgainst = async (target: 'current' | 'previous') => {
+  if (diffAgainst.value === target || !activeDiffItem.value) return
+  diffAgainst.value = target
+  await loadVersionDiff(activeDiffItem.value, target)
 }
 
 const openRollbackConfirm = (item: RuleVersion) => {
@@ -348,20 +466,90 @@ onBeforeUnmount(() => {
 })
 </script>
 
-<style scoped>
+<style scoped lang="less">
+.diff-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.diff-toolbar-right {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.diff-toolbar-group {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: var(--da-radius-sm);
+  background: var(--da-bg-hover);
+  gap: 2px;
+}
+
+.diff-pill {
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--da-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 3px 10px;
+  line-height: 18px;
+  cursor: pointer;
+  transition:
+    background-color var(--da-duration-fast) ease,
+    color var(--da-duration-fast) ease;
+
+  &:hover:not(.active) {
+    color: var(--da-text-primary);
+  }
+
+  &.active {
+    background: var(--da-bg-surface);
+    color: var(--da-primary);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  }
+}
+
 .version-diff-labels {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 12px;
   margin-bottom: 8px;
-  color: var(--el-text-color-regular, rgba(0, 0, 0, 0.65));
-  font-size: 13px;
+  padding: 7px 12px;
+  border-radius: var(--da-radius-sm);
+  background: var(--da-bg-subtle);
+  border: 1px solid var(--da-border-subtle);
+  color: var(--da-text-secondary);
+  font-size: 12.5px;
   font-weight: 500;
+
+  &.inline {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+}
+
+.diff-side-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rollback-summary {
+  margin-bottom: 14px;
 }
 
 .rollback-hint {
   display: block;
-  margin: -4px 0 12px;
+  margin: 0 0 14px;
   font-size: 13px;
 }
 </style>

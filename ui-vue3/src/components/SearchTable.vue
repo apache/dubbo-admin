@@ -15,114 +15,135 @@
   ~ limitations under the License.
 -->
 <template>
-  <div class="__container_search_table">
+  <div class="__container_search_table da-panel">
     <div class="search-query-container">
-      <a-row>
-        <a-col :span="18">
-          <a-form @keyup.enter="searchDomain.onSearch()">
-            <a-flex wrap="wrap" gap="large">
-              <template v-for="q in searchDomain.params">
-                <a-form-item :label="$t(q.label)">
-                  <template v-if="q.dict && q.dict.length > 0">
-                    <a-radio-group
-                      button-style="solid"
-                      v-model:value="searchDomain.queryForm[q.param]"
-                      v-if="q.dictType === 'BUTTON'"
-                    >
-                      <a-radio-button v-for="item in q.dict" :value="item.value">
-                        {{ $t(item.label) }}
-                      </a-radio-button>
-                    </a-radio-group>
-                    <a-select
-                      v-else
-                      class="select-type"
-                      :style="q.style"
-                      v-model:value="searchDomain.queryForm[q.param]"
-                    >
-                      <a-select-option
-                        :value="item.value"
-                        v-for="item in [...q.dict, { label: 'none', value: '' }]"
-                      >
-                        {{ $t(item.label) }}
-                      </a-select-option>
-                    </a-select>
-                  </template>
-
-                  <a-input
-                    v-else
-                    :style="q.style"
-                    :placeholder="$t('placeholder.' + (q.placeholder || `typeDefault`))"
-                    v-model:value="searchDomain.queryForm[q.param]"
-                  ></a-input>
-                </a-form-item>
+      <div class="search-toolbar">
+        <a-form class="search-form" layout="inline" @submit.prevent="searchDomain.onSearch()">
+          <template v-for="q in searchDomain.params" :key="q.param">
+            <a-form-item class="search-field" :label="$t(q.label)">
+              <template v-if="q.dict && q.dict.length > 0">
+                <a-radio-group
+                  v-if="q.dictType === 'BUTTON'"
+                  button-style="solid"
+                  v-model:value="searchDomain.queryForm[q.param]"
+                >
+                  <a-radio-button
+                    v-for="item in q.dict"
+                    :key="String(item.value)"
+                    :value="item.value"
+                  >
+                    {{ $t(item.label) }}
+                  </a-radio-button>
+                </a-radio-group>
+                <a-select
+                  v-else
+                  class="select-type"
+                  allow-clear
+                  :style="q.style"
+                  v-model:value="searchDomain.queryForm[q.param]"
+                >
+                  <a-select-option
+                    v-for="item in [...q.dict, { label: 'none', value: '' }]"
+                    :key="String(item.value)"
+                    :value="item.value"
+                  >
+                    {{ $t(item.label) }}
+                  </a-select-option>
+                </a-select>
               </template>
-              <a-form-item :label="''">
-                <a-button type="primary" @click="searchDomain.onSearch()">
-                  <Icon
-                    style="margin-bottom: -2px; font-size: 1.3rem"
-                    icon="ic:outline-manage-search"
-                  ></Icon>
-                </a-button>
-              </a-form-item>
-            </a-flex>
-          </a-form>
-        </a-col>
-        <a-col :span="6">
-          <a-flex style="justify-content: flex-end; align-items: center; gap: 12px">
-            <slot name="customOperation"></slot>
-            <div class="common-tool" @click="commonTool.customColumns = !commonTool.customColumns">
-              <div class="custom-column button">
-                <Icon icon="material-symbols-light:format-list-bulleted-rounded"></Icon>
+
+              <a-input
+                v-else
+                allow-clear
+                :style="q.style"
+                :placeholder="$t('placeholder.' + (q.placeholder || 'typeDefault'))"
+                v-model:value="searchDomain.queryForm[q.param]"
+                @pressEnter="searchDomain.onSearch()"
+              />
+            </a-form-item>
+          </template>
+          <a-form-item class="search-submit">
+            <a-button type="primary" @click="searchDomain.onSearch()">
+              <template #icon>
+                <SearchOutlined />
+              </template>
+              {{ $t('searchDomain.search') }}
+            </a-button>
+          </a-form-item>
+        </a-form>
+
+        <div class="toolbar-actions">
+          <slot name="customOperation"></slot>
+          <a-popover
+            v-model:open="commonTool.customColumns"
+            trigger="click"
+            placement="bottomRight"
+            overlayClassName="da-column-popover"
+          >
+            <template #title>
+              <span class="column-popover-title">{{ $t('searchDomain.customColumns') }}</span>
+            </template>
+            <template #content>
+              <div class="column-list">
+                <button
+                  v-for="(item, idx) in searchDomain?.table.columns"
+                  :key="item.key || item.dataIndex || idx"
+                  type="button"
+                  class="column-item"
+                  :class="{ hidden: item.__hide }"
+                  @click="hideColumn(item)"
+                >
+                  <EyeInvisibleOutlined v-if="item.__hide" class="column-item-icon" />
+                  <EyeOutlined v-else class="column-item-icon" />
+                  <span class="column-item-label">{{ item.title }}</span>
+                </button>
               </div>
-              <div class="dropdown" v-show="commonTool.customColumns">
-                <a-card style="max-width: 300px" title="Custom Column">
-                  <div class="body">
-                    <div
-                      class="item"
-                      @click.stop="hideColumn(item)"
-                      v-for="(item, i) in searchDomain?.table.columns"
-                    >
-                      <Icon
-                        style="margin-bottom: -4px; font-size: 1rem; margin-right: 2px"
-                        :icon="item.__hide ? 'zondicons:view-hide' : 'zondicons:view-show'"
-                      ></Icon>
-                      {{ item.title }}
-                    </div>
-                  </div>
-                </a-card>
-              </div>
-            </div>
-          </a-flex>
-        </a-col>
-      </a-row>
+            </template>
+            <a-tooltip :title="$t('searchDomain.customColumns')">
+              <button
+                type="button"
+                class="column-trigger-btn"
+                :class="{ active: commonTool.customColumns }"
+                :aria-label="$t('searchDomain.customColumns')"
+              >
+                <SettingOutlined />
+              </button>
+            </a-tooltip>
+          </a-popover>
+        </div>
+      </div>
     </div>
+
     <div class="search-table-container">
       <a-table
+        class="da-table"
         :loading="searchDomain.table.loading"
         :pagination="pagination"
         :scroll="{
           scrollToFirstRowOnChange: true,
           y: searchDomain.tableStyle?.scrollY || undefined,
-          x: searchDomain.tableStyle?.scrollX || undefined
+          x: resolvedScrollX
         }"
         :columns="searchDomain?.table.columns.filter((x: any) => !x.__hide)"
         :data-source="searchDomain?.result"
         @change="handleTableChange"
       >
+        <template #emptyText>
+          <a-empty :image="Empty.PRESENTED_IMAGE_SIMPLE" :description="$t('noData')" />
+        </template>
         <template #bodyCell="{ text, record, index, column }">
-          <span v-if="column.key === 'idx'">{{ index + 1 }}</span>
-          <span v-if="text === 'skeleton-loading'">
-            <a-skeleton-button active size="small"></a-skeleton-button>
+          <span v-if="column.key === 'idx'" class="da-tabular">{{ index + 1 }}</span>
+          <span v-else-if="text === 'skeleton-loading'">
+            <a-skeleton-button active size="small" />
           </span>
           <slot
+            v-else
             name="bodyCell"
             :text="text"
             :record="record"
             :index="index"
             :column="column"
-            v-else
-          >
-          </slot>
+          />
         </template>
       </a-table>
     </div>
@@ -132,32 +153,42 @@
 <script setup lang="ts">
 import type { ComponentInternalInstance } from 'vue'
 import { computed, getCurrentInstance, inject, reactive } from 'vue'
-
+import {
+  EyeInvisibleOutlined,
+  EyeOutlined,
+  SearchOutlined,
+  SettingOutlined
+} from '@ant-design/icons-vue'
+import { Empty, message } from 'ant-design-vue'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
 import type { SearchDomain } from '@/utils/SearchUtil'
-import { Icon } from '@iconify/vue'
-import { PRIMARY_COLOR } from '@/base/constants'
-import { message } from 'ant-design-vue'
 
 const commonTool = reactive({
   customColumns: false
 })
-let __ = PRIMARY_COLOR
 
 const {
   appContext: {
     config: { globalProperties }
   }
-} = <ComponentInternalInstance>getCurrentInstance()
+} = getCurrentInstance() as ComponentInternalInstance
 
 const searchDomain: SearchDomain | any = inject(PROVIDE_INJECT_KEY.SEARCH_DOMAIN)
 
 searchDomain.table.columns.forEach((column: any) => {
-  if (column.title) {
+  if (column.title && typeof column.title === 'string') {
     const tmp = column.title
     column.title = computed(() => globalProperties.$t(tmp))
   }
 })
+
+const resolvedScrollX = computed(() => {
+  const x = searchDomain.tableStyle?.scrollX
+  if (!x) return 'max-content'
+  if (x === '100' || x === 100) return 'max-content'
+  return x
+})
+
 const pagination: any = computed(() => {
   if (searchDomain.noPaged) {
     return false
@@ -166,32 +197,22 @@ const pagination: any = computed(() => {
     pageSize: searchDomain.paged.pageSize,
     current: searchDomain.paged.curPage,
     total: searchDomain.paged.total,
+    showSizeChanger: true,
     showTotal: (v: any) =>
-      globalProperties.$t('searchDomain.total') +
-      ': ' +
-      v +
-      ' ' +
-      globalProperties.$t('searchDomain.unit')
+      `${globalProperties.$t('searchDomain.total')}: ${v} ${globalProperties.$t('searchDomain.unit')}`
   }
 })
 
-const handleTableChange = (
-  pag: { pageSize: number; current: number },
-  filters: any,
-  sorter: any
-) => {
+const handleTableChange = (pag: { pageSize: number; current: number }) => {
   searchDomain.paged.pageSize = pag.pageSize
   searchDomain.paged.curPage = pag.current
-
   searchDomain.onSearch()
-
-  return
 }
 
 function hideColumn(item: any) {
-  let filter = searchDomain?.table.columns.filter((x: any) => !x.__hide)
-  if (!item.__hide && filter.length <= 1) {
-    message.warn('must show at least one column')
+  const visible = searchDomain?.table.columns.filter((x: any) => !x.__hide)
+  if (!item.__hide && visible.length <= 1) {
+    message.warn(globalProperties.$t('searchDomain.minOneColumn'))
     return
   }
   item.__hide = !item.__hide
@@ -200,68 +221,171 @@ function hideColumn(item: any) {
 <style lang="less" scoped>
 .__container_search_table {
   .search-query-container {
-    border-radius: 10px 10px 0 0;
-    border-bottom: 1px solid rgba(220, 219, 219, 0.29);
-    background: #fafafa;
-    padding: 20px 20px 0 20px;
-    //margin-bottom: 20px;
+    background: var(--da-bg-subtle);
+    border-bottom: 1px solid var(--da-border-subtle);
+    padding: 14px 18px;
+  }
+
+  .search-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px 16px;
+  }
+
+  .search-form {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px 16px;
+    flex: 1;
+    min-width: 0;
+
+    :deep(.ant-form-item) {
+      margin-inline-end: 0;
+      margin-bottom: 0;
+    }
+
+    :deep(.ant-form-item-label > label) {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--da-text-secondary);
+    }
   }
 
   .select-type {
-    width: 200px;
+    min-width: 168px;
   }
 
-  :deep(.ant-pagination) {
-    padding: 0 10px 20px 0;
+  .toolbar-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
   }
 
-  :deep(.ant-spin-container) {
-    background: #fafafa;
-  }
-
-  .common-tool {
-    margin-top: 5px;
+  .column-trigger-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    border: 1px solid var(--da-border-default);
+    border-radius: var(--da-radius-sm);
+    background: var(--da-bg-surface);
+    color: var(--da-text-secondary);
+    font-size: 15px;
     cursor: pointer;
-    position: relative;
-    flex: none;
+    transition:
+      background-color var(--da-duration-fast) ease,
+      border-color var(--da-duration-fast) ease,
+      color var(--da-duration-fast) ease;
 
-    .button {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      line-height: 24px;
-      font-size: 24px;
+    &:hover,
+    &.active {
+      border-color: var(--da-primary-border);
+      background: var(--da-primary-soft);
+      color: var(--da-primary);
+    }
+  }
 
-      &:hover {
-        color: v-bind('PRIMARY_COLOR');
-      }
+  .search-table-container {
+    background: var(--da-bg-surface);
+  }
 
-      svg {
-        margin-left: 0;
+  .da-table {
+    :deep(.ant-table) {
+      background: var(--da-bg-surface);
+      font-size: 13.5px;
+    }
+
+    :deep(.ant-table-thead > tr > th) {
+      background: var(--da-bg-subtle);
+      color: var(--da-text-secondary);
+      font-size: 12.5px;
+      font-weight: 600;
+      border-bottom: 1px solid var(--da-border-subtle);
+      padding: 11px 16px;
+
+      &::before {
+        display: none;
       }
     }
 
-    .dropdown {
-      top: 40px;
-      right: -40px;
-      position: absolute;
-      height: auto;
-      z-index: 1000;
+    :deep(.ant-table-tbody > tr > td) {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--da-border-subtle);
+      color: var(--da-text-default);
+    }
 
-      .body {
-        max-height: 200px;
-        overflow: auto;
-      }
+    :deep(.ant-table-tbody > tr:hover > td) {
+      background: var(--da-bg-subtle);
+    }
 
-      .item {
-        line-height: 30px;
-
-        &:hover {
-          color: v-bind('PRIMARY_COLOR');
-        }
-      }
+    :deep(.ant-pagination) {
+      margin: 0 !important;
+      padding: 12px 18px;
+      border-top: 1px solid var(--da-border-subtle);
+      background: var(--da-bg-surface);
+      font-variant-numeric: tabular-nums;
     }
   }
 }
 </style>
-<style lang="less"></style>
+<style lang="less">
+.da-column-popover {
+  .column-popover-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--da-text-primary);
+  }
+
+  .column-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 240px;
+    overflow-y: auto;
+    min-width: 176px;
+  }
+
+  .column-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 6px 8px;
+    border: none;
+    border-radius: var(--da-radius-sm);
+    background: transparent;
+    color: var(--da-text-default);
+    font-size: 13px;
+    text-align: left;
+    cursor: pointer;
+    transition:
+      background-color var(--da-duration-fast) ease,
+      color var(--da-duration-fast) ease;
+
+    &:hover {
+      background: var(--da-bg-hover);
+      color: var(--da-primary);
+    }
+
+    &.hidden {
+      color: var(--da-text-faint);
+    }
+  }
+
+  .column-item-icon {
+    font-size: 15px;
+    flex-shrink: 0;
+  }
+
+  .column-item-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+</style>

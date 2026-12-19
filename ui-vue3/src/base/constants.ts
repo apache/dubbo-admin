@@ -48,8 +48,8 @@ function getTextColorByBackground(hex: string) {
   })
   const L = 0.2126 * rNorm + 0.7152 * gNorm + 0.0722 * bNorm
 
-  // 根据亮度返回文字色
-  return L > 0.5 ? '#131313' : '#e3e1e1'
+  // Return high-contrast ink for the given accent background
+  return L > 0.5 ? '#0f172a' : '#ffffff'
 }
 
 export const PRIMARY_COLOR = ref(item || PRIMARY_COLOR_DEFAULT)
@@ -98,4 +98,19 @@ export const INSTANCE_LIFECYCLE_COLOR: { [key: string]: string } = {
   TERMINATING: 'red',
   ERROR: 'red',
   UNKNOWN: 'default'
+}
+
+export function statusBadgeClass(color?: string): string {
+  switch (color) {
+    case 'green':
+      return 'is-active'
+    case 'gold':
+    case 'yellow':
+    case 'orange':
+      return 'is-warning'
+    case 'red':
+      return 'is-danger'
+    default:
+      return 'is-inactive'
+  }
 }

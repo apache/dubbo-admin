@@ -37,11 +37,7 @@
             </div>
           </a-tooltip>
         </a-space>
-        <Icon
-          @click="routingRuleLogic.deleteRoute(routeItemIndex)"
-          class="action-icon"
-          icon="tdesign:delete"
-        />
+        <DeleteOutlined @click="routingRuleLogic.deleteRoute(routeItemIndex)" class="action-icon" />
       </a-flex>
     </template>
 
@@ -59,10 +55,9 @@
                     style="min-width: 200px"
                   />
                 </a-form-item>
-                <Icon
+                <DeleteOutlined
                   @click="routingRuleLogic.deleteRequestMatch(routeItemIndex)"
                   class="action-icon"
-                  icon="tdesign:delete"
                 />
               </a-flex>
               <template v-for="(conditionItem, conditionItemIndex) in routeItem.requestMatch">
@@ -89,7 +84,7 @@
                     :placeholder="t('routingRuleDomain.host')"
                   />
 
-                  <Icon
+                  <DeleteOutlined
                     @click="
                       routingRuleLogic.deleteMatchConditionTypeItem(
                         conditionItem?.type,
@@ -97,7 +92,6 @@
                       )
                     "
                     class="action-icon"
-                    icon="tdesign:delete"
                   />
                 </a-space>
                 <!-- application -->
@@ -123,7 +117,7 @@
                     :placeholder="t('routingRuleDomain.application')"
                   />
 
-                  <Icon
+                  <DeleteOutlined
                     @click="
                       routingRuleLogic.deleteMatchConditionTypeItem(
                         conditionItem?.type,
@@ -131,7 +125,6 @@
                       )
                     "
                     class="action-icon"
-                    icon="tdesign:delete"
                   />
                 </a-space>
                 <!-- method -->
@@ -157,7 +150,7 @@
                     :placeholder="t('routingRuleDomain.method')"
                   />
 
-                  <Icon
+                  <DeleteOutlined
                     @click="
                       routingRuleLogic.deleteMatchConditionTypeItem(
                         conditionItem?.type,
@@ -165,7 +158,6 @@
                       )
                     "
                     class="action-icon"
-                    icon="tdesign:delete"
                   />
                 </a-space>
                 <!-- arguments -->
@@ -215,7 +207,7 @@
                         </template>
                         <template v-else-if="column.key === 'operation'">
                           <a-space align="center">
-                            <Icon
+                            <MinusCircleOutlined
                               @click="
                                 routingRuleLogic.deleteArgumentsItem(
                                   routeItemIndex,
@@ -223,7 +215,6 @@
                                   argumentIndex
                                 )
                               "
-                              icon="tdesign:remove"
                               class="action-icon"
                             />
                           </a-space>
@@ -281,7 +272,7 @@
                         </template>
                         <template v-else-if="column.key === 'operation'">
                           <a-space align="center">
-                            <Icon
+                            <MinusCircleOutlined
                               @click="
                                 routingRuleLogic.deleteAttachmentsItem(
                                   routeItemIndex,
@@ -289,7 +280,6 @@
                                   attachmentsIndex
                                 )
                               "
-                              icon="tdesign:remove"
                               class="action-icon"
                             />
                           </a-space>
@@ -349,7 +339,7 @@
                         </template>
                         <template v-else-if="column.key === 'operation'">
                           <a-space align="center">
-                            <Icon
+                            <MinusCircleOutlined
                               @click="
                                 routingRuleLogic.deleteOtherItem(
                                   routeItemIndex,
@@ -357,7 +347,6 @@
                                   otherIndex
                                 )
                               "
-                              icon="tdesign:remove"
                               class="action-icon"
                             />
                           </a-space>
@@ -376,7 +365,7 @@
             size="large"
           >
             <template #icon>
-              <Icon icon="tdesign:add" />
+              <PlusOutlined />
             </template>
             {{ t('routingRuleDomain.addMatchRequest') }}
           </a-button>
@@ -421,7 +410,7 @@
                     :placeholder="t('routingRuleDomain.host')"
                   />
 
-                  <Icon
+                  <DeleteOutlined
                     @click="
                       routingRuleLogic.deleteRouteDistributeMatchTypeItem(
                         conditionItem?.type,
@@ -429,7 +418,6 @@
                       )
                     "
                     class="action-icon"
-                    icon="tdesign:delete"
                   />
                 </a-space>
 
@@ -489,7 +477,7 @@
                         </template>
                         <template v-else-if="column.key === 'operation'">
                           <a-space align="center">
-                            <Icon
+                            <MinusCircleOutlined
                               @click="
                                 routingRuleLogic.deleteRouteDistributeOtherItem(
                                   routeItemIndex,
@@ -497,7 +485,6 @@
                                   otherIndex
                                 )
                               "
-                              icon="tdesign:remove"
                               class="action-icon"
                             />
                           </a-space>
@@ -519,7 +506,7 @@
 </template>
 
 <script lang="ts" setup>
-import { Icon } from '@iconify/vue'
+import { DeleteOutlined, MinusCircleOutlined, PlusOutlined } from '@ant-design/icons-vue'
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 

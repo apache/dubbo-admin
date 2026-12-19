@@ -21,12 +21,12 @@
         <a-flex gap="middle" :vertical="false" justify="space-between" align="center">
           <a-statistic :value="v.value" class="statistic">
             <template #prefix>
-              <Icon class="statistic-icon" icon="solar:target-line-duotone"></Icon>
+              <AimOutlined class="statistic-icon" />
             </template>
             <template #title> {{ $t(k.toString()) }}</template>
           </a-statistic>
           <div class="statistic-icon-big">
-            <Icon :icon="v.icon"></Icon>
+            <NavIcon :icon="v.icon" />
           </div>
         </a-flex>
       </a-card>
@@ -34,7 +34,10 @@
     <search-table :search-domain="searchDomain">
       <template #bodyCell="{ column, text }">
         <template v-if="column.dataIndex === 'serviceName'">
-          <a-button type="link" @click="viewDetail(text)">{{ text }}</a-button>
+          <span class="da-entity-link da-mono" @click="viewDetail(text)">{{ text }}</span>
+        </template>
+        <template v-else-if="column.dataIndex === 'version' || column.dataIndex === 'group'">
+          <span v-if="text" class="da-meta-tag da-mono">{{ text }}</span>
         </template>
       </template>
     </search-table>
@@ -46,7 +49,8 @@ import { computed, onMounted, reactive } from 'vue'
 import { getClusterInfo } from '@/api/service/clusterInfo'
 import { getMetricsMetadata } from '@/api/service/serverInfo'
 import { PRIMARY_COLOR } from '@/base/constants'
-import { Icon } from '@iconify/vue'
+import { AimOutlined } from '@ant-design/icons-vue'
+import NavIcon from '@/components/NavIcon.vue'
 import SearchTable from '@/components/SearchTable.vue'
 import { SearchDomain } from '@/utils/SearchUtil'
 import { provide } from 'vue'
@@ -82,11 +86,11 @@ onMounted(async () => {
   clusterInfo.info = <{ [key: string]: string }>clusterData
   clusterInfo.report = {
     providers: {
-      icon: 'carbon:branch',
+      icon: 'BranchesOutlined',
       value: clusterInfo.info.providers
     },
     consumers: {
-      icon: 'mdi:merge',
+      icon: 'ClusterOutlined',
       value: clusterInfo.info.consumers
     }
   }
