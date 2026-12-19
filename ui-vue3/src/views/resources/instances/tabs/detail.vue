@@ -23,9 +23,6 @@
 
     <template v-else>
       <section class="da-panel">
-        <header class="da-panel-header">
-          <h3 class="da-panel-title">{{ $t('detailDomain.basicInfo') }}</h3>
-        </header>
         <div class="da-kv-grid">
           <div class="da-kv-item">
             <span class="da-kv-key">{{ $t('instanceDomain.registerState') }}</span>
@@ -176,20 +173,7 @@
               </button>
             </div>
           </div>
-        </div>
-      </section>
 
-      <section
-        v-if="
-          (instanceDetail?.labels && Object.keys(instanceDetail.labels).length > 0) ||
-          instanceDetail?.probes
-        "
-        class="da-panel"
-      >
-        <header class="da-panel-header">
-          <h3 class="da-panel-title">{{ $t('detailDomain.probesAndLabels') }}</h3>
-        </header>
-        <div class="da-kv-grid">
           <div
             v-if="instanceDetail?.labels && Object.keys(instanceDetail.labels).length > 0"
             class="da-kv-item is-full"
@@ -207,29 +191,28 @@
               </div>
             </div>
           </div>
+        </div>
+      </section>
 
-          <div v-if="instanceDetail?.probes" class="da-kv-item is-full">
-            <span class="da-kv-key">{{ $t('instanceDomain.healthExamination_k8s') }}</span>
-            <div class="da-kv-val val-left">
-              <div class="probe-list">
-                <div v-for="probe in probeRows" :key="probe.key" class="probe-row">
-                  <span class="probe-name">{{ probe.label }}</span>
-                  <span
-                    class="da-status-badge"
-                    :class="probe.data?.open ? 'is-active' : 'is-inactive'"
-                  >
-                    {{
-                      probe.data?.open ? $t('detailDomain.enabled') : $t('detailDomain.disabled')
-                    }}
-                  </span>
-                  <span v-if="probe.data?.type" class="da-meta-tag da-mono">
-                    {{ $t('detailDomain.probeType') }}: {{ probe.data.type }}
-                  </span>
-                  <span v-if="probe.data?.port" class="da-meta-tag da-mono da-tabular">
-                    {{ $t('detailDomain.probePort') }}: {{ probe.data.port }}
-                  </span>
-                </div>
-              </div>
+      <section v-if="instanceDetail?.probes" class="da-panel">
+        <header class="da-panel-header">
+          <h3 class="da-panel-title">{{ $t('detailDomain.healthProbes') }}</h3>
+        </header>
+        <div class="probe-grid">
+          <div v-for="probe in probeRows" :key="probe.key" class="probe-card">
+            <div class="probe-card-head">
+              <span class="probe-name">{{ probe.label }}</span>
+              <span class="da-status-badge" :class="probe.data?.open ? 'is-active' : 'is-inactive'">
+                {{ probe.data?.open ? $t('detailDomain.enabled') : $t('detailDomain.disabled') }}
+              </span>
+            </div>
+            <div v-if="probe.data?.type || probe.data?.port" class="probe-meta">
+              <span v-if="probe.data?.type" class="da-meta-tag da-mono">
+                {{ $t('detailDomain.probeType') }}: {{ probe.data.type }}
+              </span>
+              <span v-if="probe.data?.port" class="da-meta-tag da-mono da-tabular">
+                {{ $t('detailDomain.probePort') }}: {{ probe.data.port }}
+              </span>
             </div>
           </div>
         </div>
@@ -344,28 +327,45 @@ const deployBadgeClass = (state?: string) => {
   gap: 6px;
 }
 
-.probe-list {
+.probe-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  padding: 14px 18px 16px;
+}
+
+.probe-card {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  width: 100%;
-}
-
-.probe-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 7px 10px;
+  padding: 12px 14px;
   border-radius: var(--da-radius-sm);
   background: var(--da-bg-subtle);
   border: 1px solid var(--da-border-subtle);
 }
 
+.probe-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.probe-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 .probe-name {
-  min-width: 170px;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 500;
   color: var(--da-text-default);
+}
+
+@media (max-width: 960px) {
+  .probe-grid {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

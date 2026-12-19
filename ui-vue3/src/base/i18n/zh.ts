@@ -825,8 +825,8 @@ const words: I18nType = {
   },
   detailDomain: {
     basicInfo: '基础信息',
-    runtimeInfo: '运行与网络',
-    probesAndLabels: '健康探针与标签',
+    runtimeInfo: '运行时信息',
+    healthProbes: '健康探针',
     metadataList: '部署与集群信息',
     notFoundInstance: '实例不存在或已下线',
     enabled: '开启',

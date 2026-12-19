@@ -854,8 +854,8 @@ const words: I18nType = {
   },
   detailDomain: {
     basicInfo: 'Basic Information',
-    runtimeInfo: 'Runtime & Network',
-    probesAndLabels: 'Probes & Labels',
+    runtimeInfo: 'Runtime Information',
+    healthProbes: 'Health Probes',
     metadataList: 'Metadata & Clusters',
     notFoundInstance: 'Instance not found or offline',
     enabled: 'Enabled',
