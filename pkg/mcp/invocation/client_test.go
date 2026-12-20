@@ -151,7 +151,7 @@ func TestRegistryOptionsPreserveAddressConfiguration(t *testing.T) {
 		config.Zone != "zone-a" || config.Weight != 11 ||
 		config.RegistryType != constant.RegistryTypeInterface ||
 		config.Params[applicationNativeProtocol] != constant.NacosKey ||
-		config.Params[applicationNativeNamespace] != "public" ||
+		config.Params[nativeRegistryNamespace] != "public" ||
 		config.Params[constant.RegistryAccessKey] != "ak" ||
 		config.Params[constant.RegistrySecretKey] != "sk" ||
 		config.Params["custom"] != "value" {
@@ -165,6 +165,26 @@ func TestRegistryOptionsPreserveAddressConfiguration(t *testing.T) {
 	if registry.NewOptions(other...).Registry.Namespace == config.Namespace {
 		t.Fatal("application references in two meshes share an SDK registry cache key")
 	}
+}
+
+func TestNacosInterfaceSubscriptionScope(t *testing.T) {
+	addr, err := url.Parse("nacos://127.0.0.1:8848?namespace=retail&group=staging")
+	require.NoError(t, err)
+	scope := func(mesh, service, protocol string) string {
+		opts, err := registryOptions(addr, referenceKey{
+			mesh: mesh, service: service, protocol: protocol, mode: constant.RegistryTypeInterface,
+		})
+		require.NoError(t, err)
+		config := registry.NewOptions(opts...).Registry
+		require.Equal(t, nacosInterfaceProtocol+"://127.0.0.1:8848", config.Address)
+		require.Equal(t, "retail", config.Params[nativeRegistryNamespace])
+		require.Equal(t, "staging", config.Group)
+		return config.Namespace
+	}
+	first := scope("a", "Order", "dubbo")
+	require.Equal(t, first, scope("a", "Member", "dubbo"))
+	require.NotEqual(t, first, scope("a", "Order", "tri"))
+	require.NotEqual(t, first, scope("b", "Order", "dubbo"))
 }
 
 func TestZooKeeperInterfaceCacheSeparatesWireProtocols(t *testing.T) {

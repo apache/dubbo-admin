@@ -29,3 +29,9 @@ registry bridge uses the SDK's instance discovery and reads mappings and
 revision metadata from the registry configured for that reference. In ZooKeeper
 it accepts the Java metadata node under `/<group>/metadata/<app>/<revision>`
 and the Go metadata node under `/<group>/<app>/<revision>`.
+
+For interface-level Nacos discovery, one subscription supplies the initial
+providers and subsequent changes. To test removal of the first provider and
+its replacement on a new port, set `DUBBO_ADMIN_E2E_NACOS_ADDR` to the
+`host:port` of a disposable Nacos server and run
+`go test -count=1 -run TestNacosFirstProviderRemoval ./pkg/mcp/invocation`.

@@ -69,6 +69,8 @@ func TestMCPRouteSurface(t *testing.T) {
 	}
 	require.ElementsMatch(t, []string{
 		"POST /mcp/:mesh/:serverId",
+		"GET /mcp/:mesh/:serverId",
+		"DELETE /mcp/:mesh/:serverId",
 		"GET /.well-known/oauth-protected-resource/mcp/:mesh/:serverId",
 	}, runtimeRoutes)
 }

@@ -22,10 +22,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
@@ -33,11 +37,96 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/protocol"
 	"dubbo.apache.org/dubbo-go/v3/registry"
 	"dubbo.apache.org/dubbo-go/v3/remoting"
+	"dubbo.apache.org/dubbo-go/v3/remoting/getty"
 	"dubbo.apache.org/dubbo-go/v3/server"
 
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
 	discovery "github.com/apache/dubbo-admin/pkg/config/discovery"
 )
+
+type nacosEvents chan *registry.ServiceEvent
+
+func (events nacosEvents) Notify(event *registry.ServiceEvent) { events <- event }
+func (events nacosEvents) NotifyAll(batch []*registry.ServiceEvent, done func()) {
+	for _, event := range batch {
+		events.Notify(event)
+	}
+	if done != nil {
+		done()
+	}
+}
+
+func TestNacosFirstProviderRemoval(t *testing.T) {
+	addr := os.Getenv("DUBBO_ADMIN_E2E_NACOS_ADDR")
+	if addr == "" {
+		t.Skip("set DUBBO_ADMIN_E2E_NACOS_ADDR to a disposable Nacos server")
+	}
+	service := fmt.Sprintf("demo.MCPRemoval%d", time.Now().UnixNano())
+	if !strings.Contains(addr, "://") {
+		addr = "nacos://" + addr
+	}
+	regURL, err := common.NewURL(addr,
+		common.WithParamsValue(constant.RegistryNamespaceKey, service),
+		common.WithParamsValue(constant.NacosCacheDirKey, t.TempDir()),
+		common.WithParamsValue(constant.NacosLogDirKey, t.TempDir()))
+	require.NoError(t, err)
+	reg, err := extension.GetRegistry(nacosInterfaceProtocol, regURL)
+	require.NoError(t, err)
+	defer reg.Destroy()
+
+	provider, err := common.NewURL("tri://127.0.0.1:50051/"+service,
+		common.WithParamsValue(constant.InterfaceKey, service),
+		common.WithParamsValue(constant.RegistryRoleKey, strconv.Itoa(common.PROVIDER)))
+	require.NoError(t, err)
+	consumer := provider.Clone()
+	consumer.SetParam(constant.RegistryRoleKey, strconv.Itoa(common.CONSUMER))
+	events := make(nacosEvents, 8)
+	expect := func(action remoting.EventType, port string) {
+		t.Helper()
+		select {
+		case event := <-events:
+			require.Equal(t, action, event.Action)
+			require.Equal(t, port, event.Service.Port)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("missing %s for port %s", action, port)
+		}
+	}
+	require.NoError(t, reg.Register(provider))
+	require.NoError(t, reg.LoadSubscribeInstances(consumer, events))
+	require.NoError(t, reg.Subscribe(consumer, events))
+	expect(remoting.EventTypeAdd, "50051")
+	require.NoError(t, reg.UnRegister(provider))
+	expect(remoting.EventTypeDel, "50051")
+	next := provider.Clone()
+	next.Port = "50052"
+	require.NoError(t, reg.Register(next))
+	expect(remoting.EventTypeAdd, "50052")
+}
+
+func TestDubboProviderShutdownDoesNotSpinOnEOF(t *testing.T) {
+	// A draining Java provider accepts and immediately closes new connections.
+	// Bound the listener as well as the observation window, even on regression.
+	listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer listener.Close()
+	endpoint, err := common.NewURL("dubbo://" + listener.Addr().String() + "/demo.OrderService")
+	require.NoError(t, err)
+	// The SDK closes the pool when EOF removes its last session. Calling
+	// Client.Close here would race that path and mask provider-initiated shutdown.
+	client := getty.NewClient(getty.Options{ConnectTimeout: time.Second})
+	require.NoError(t, client.Connect(endpoint))
+	require.NoError(t, listener.SetDeadline(time.Now().Add(500*time.Millisecond)))
+	// Allow normal connection pool startup, but never a tight redial loop.
+	for i := 0; i < 5; i++ {
+		conn, err := listener.AcceptTCP()
+		if i > 0 && errors.Is(err, os.ErrDeadlineExceeded) {
+			return
+		}
+		require.NoError(t, err)
+		require.NoError(t, conn.Close())
+	}
+	t.Fatal("Dubbo transport repeatedly redialed a closing provider on EOF")
+}
 
 type AttemptProvider struct{ attempts atomic.Int32 }
 

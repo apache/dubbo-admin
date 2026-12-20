@@ -268,6 +268,27 @@ func decodeJSON(t *testing.T, recorder *httptest.ResponseRecorder) map[string]an
 	return response
 }
 
+func TestStatelessBusinessEndpoint(t *testing.T) {
+	ctx, token, _ := newRuntimeFixture(t, corediscovery.SyncState{InitialSyncComplete: true, Healthy: true}, true)
+	engine := gin.New()
+	RegisterRoutes(engine, NewHandler(ctx, ctx.config.MCP, Options{}))
+	init := postMCP(t, engine, token, initializeMessage())
+	require.Equal(t, http.StatusOK, init.Code)
+	require.Empty(t, init.Header().Get("Mcp-Session-Id"))
+
+	for _, method := range []string{http.MethodGet, http.MethodDelete} {
+		req := httptest.NewRequest(method, "/mcp/mesh-1/server-1", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("Mcp-Session-Id", "previous-session")
+		resp := httptest.NewRecorder()
+		engine.ServeHTTP(resp, req)
+		require.Equal(t, http.StatusMethodNotAllowed, resp.Code, method)
+		require.Equal(t, http.MethodPost, resp.Header().Get("Allow"))
+	}
+	require.Equal(t, http.StatusOK, postMCP(t, engine, token, listToolsMessage()).Code)
+}
+
 func TestBusinessEndpointAuthenticatesAndScopesAPIKeys(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx, token, _ := newRuntimeFixture(t, corediscovery.SyncState{

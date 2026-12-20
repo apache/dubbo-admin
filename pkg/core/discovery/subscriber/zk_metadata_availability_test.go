@@ -19,6 +19,7 @@ package subscriber
 
 import (
 	"fmt"
+	"net/url"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -89,6 +90,36 @@ func TestZKApplicationRevisionNormalizesAndRemovesMetadata(t *testing.T) {
 	_, exists, err = st.GetByKey(normalized.ResourceKey())
 	require.NoError(t, err)
 	require.False(t, exists)
+}
+
+func TestZKProviderReplacementKeepsNewRegistration(t *testing.T) {
+	const endpoint = "tri://10.0.0.1:50051/demo.UserService?application=users&group=retail&version=1"
+	node := func(params string) *meshresource.ZKMetadataResource {
+		return zkMetadataEventResource("demo", "/dubbo/demo.UserService/providers/"+url.PathEscape(endpoint+params), "")
+	}
+	old, current := node(""), node("&weight=100")
+	for _, addFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("addFirst=%t", addFirst), func(t *testing.T) {
+			router := newZKMetadataStoreRouter(t, meshresource.RPCInstanceMetadataKind)
+			st := router[meshresource.RPCInstanceMetadataKind]
+			sub := NewZKMetadataEventSubscriber(&zkMetadataEmitter{}, router)
+			sub.CollectAvailability = true
+			require.NoError(t, sub.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, old)))
+			add := events.NewResourceChangedEvent(cache.Added, nil, current)
+			remove := events.NewResourceChangedEvent(cache.Deleted, old, nil)
+			if addFirst {
+				require.NoError(t, sub.ProcessEvent(add))
+				require.NoError(t, sub.ProcessEvent(remove))
+			} else {
+				require.NoError(t, sub.ProcessEvent(remove))
+				require.NoError(t, sub.ProcessEvent(add))
+			}
+			require.Len(t, st.List(), 1)
+			require.True(t, st.List()[0].(*meshresource.RPCInstanceMetadataResource).Spec.GetAvailable())
+			require.NoError(t, sub.ProcessEvent(events.NewResourceChangedEvent(cache.Deleted, current, nil)))
+			require.Empty(t, st.List())
+		})
+	}
 }
 
 func TestZKMetadataDirectoriesDoNotFailDiscovery(t *testing.T) {

@@ -48,7 +48,7 @@ import (
 const (
 	applicationRegistryProtocol = "dubbo-admin-mcp-application"
 	applicationNativeProtocol   = "mcp.registry.protocol"
-	applicationNativeNamespace  = "mcp.registry.namespace"
+	nativeRegistryNamespace     = "mcp.registry.namespace"
 	mappingGroup                = "mapping"
 )
 
@@ -75,7 +75,7 @@ func newApplicationRegistry(url *common.URL) (registry.Registry, error) {
 	native := url.Clone()
 	native.Protocol = url.GetParam(applicationNativeProtocol, "")
 	native.SetParam(constant.RegistryKey, native.Protocol)
-	native.SetParam(constant.RegistryNamespaceKey, url.GetParam(applicationNativeNamespace, ""))
+	native.SetParam(constant.RegistryNamespaceKey, url.GetParam(nativeRegistryNamespace, ""))
 	native.SetParam(constant.MetadataReportNamespaceKey, native.GetParam(constant.RegistryNamespaceKey, ""))
 	if group := native.GetParam(constant.RegistryGroupKey, ""); group != "" {
 		if native.GetParam(constant.MetadataReportGroupKey, "") == "" {

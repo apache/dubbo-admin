@@ -18,6 +18,7 @@
 package subscriber
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/url"
@@ -370,8 +371,9 @@ func zkInterfaceRegistration(mesh, path string) *meshresource.RPCInstanceMetadat
 		}
 		available = available && value > 0
 	}
-	name := fmt.Sprintf("interface:%s:%s:%s:%d:%s:%s:%s",
-		service, app, endpoint.Hostname(), port, group, version, endpoint.Scheme)
+	// A provider can create its replacement znode before deleting the old one.
+	// Keep one record per path so a late delete only removes that registration.
+	name := fmt.Sprintf("interface:%x", sha256.Sum256([]byte(path)))
 	res := meshresource.NewRPCInstanceMetadataResourceWithAttributes(name, mesh)
 	res.Spec = &meshproto.RPCInstanceMetadata{
 		App:          app,

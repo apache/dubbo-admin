@@ -233,6 +233,13 @@ func RegisterRoutes(engine *gin.Engine, handler *Handler) {
 	business.POST("/:mesh/:serverId", func(c *gin.Context) {
 		handler.ServeHTTP(c.Param("mesh"), c.Param("serverId"), c.Writer, c.Request)
 	})
+	// Stateless endpoints have neither a standalone SSE stream nor a session to delete.
+	postOnly := func(c *gin.Context) {
+		c.Header("Allow", http.MethodPost)
+		c.Status(http.StatusMethodNotAllowed)
+	}
+	business.GET("/:mesh/:serverId", postOnly)
+	business.DELETE("/:mesh/:serverId", postOnly)
 	metadata := engine.Group("/.well-known/oauth-protected-resource/mcp")
 	metadata.GET("/:mesh/:serverId", func(c *gin.Context) {
 		handler.ServeProtectedResourceMetadata(c.Param("mesh"), c.Param("serverId"), c.Writer, c.Request)
@@ -359,6 +366,7 @@ func (h *Handler) buildServer(resource *v1alpha1.MCPServerResource) (*mcp.Server
 	states := h.availability.ToolStates(mesh, published.Snapshot.Tools, snapshot)
 	hidden := make(map[string]string)
 	server := mcp.NewServer(&mcp.Implementation{Name: "dubbo-admin", Version: "1.0.0"}, &mcp.ServerOptions{
+		GetSessionID: func() string { return "" },
 		Capabilities: &mcp.ServerCapabilities{
 			Tools: &mcp.ToolCapabilities{ListChanged: false},
 		},

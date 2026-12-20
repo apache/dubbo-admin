@@ -369,6 +369,8 @@ func registryOptions(registryURL *url.URL, key referenceKey) ([]registry.Option,
 	scheme := registryURL.Scheme
 	if key.mode == constant.RegistryTypeService {
 		scheme = applicationRegistryProtocol
+	} else if scheme == constant.NacosKey {
+		scheme = nacosInterfaceProtocol
 	}
 	opts := []registry.Option{
 		registry.WithAddress(scheme + "://" + registryURL.Host + registryURL.Path),
@@ -420,11 +422,16 @@ func registryOptions(registryURL *url.URL, key referenceKey) ([]registry.Option,
 	}
 	removeParams("group", constant.RegistryGroupKey)
 	namespace := queryValue("namespace", constant.RegistryNamespaceKey)
-	if key.mode == constant.RegistryTypeService {
-		params[applicationNativeProtocol] = registryURL.Scheme
-		params[applicationNativeNamespace] = namespace
-		// The SDK caches Registry instances by address and namespace. Give each
-		// application reference its own subscription and metadata scope.
+	if scheme == applicationRegistryProtocol || scheme == nacosInterfaceProtocol {
+		params[nativeRegistryNamespace] = namespace
+		// The SDK caches registries by address and namespace. Application
+		// metadata belongs to a reference, while Nacos can share a naming
+		// client across services within one mesh, registry and wire protocol.
+		if scheme == applicationRegistryProtocol {
+			params[applicationNativeProtocol] = registryURL.Scheme
+		} else {
+			key.service, key.group, key.version = "", "", ""
+		}
 		namespace = fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%q", key))))
 	}
 	if registryURL.Scheme == constant.ZookeeperKey && key.mode == constant.RegistryTypeInterface {

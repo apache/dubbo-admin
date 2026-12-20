@@ -5,6 +5,10 @@ and the business endpoint `POST /mcp/{mesh}/{serverId}`. Both are disabled by
 default. Console operations require a Console login and registry permissions.
 Server names must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`.
 
+The business endpoint is stateless. Initialization omits `Mcp-Session-Id`.
+Send each JSON-RPC message by POST with its own credentials. GET and DELETE
+return HTTP 405 with `Allow: POST`.
+
 For API key access, create a credential for the published server and send it
 as `Authorization: Bearer <key>`. No OAuth settings are needed. Save the key
 when you create it. The next request after revocation will fail authentication.
