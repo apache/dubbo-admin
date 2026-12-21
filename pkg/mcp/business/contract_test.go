@@ -57,6 +57,24 @@ func TestResolveOperationAndRestoreArguments(t *testing.T) {
 	require.Equal(t, []any{"1", "2"}, request["items"])
 }
 
+func TestRecursiveInputKeepsAnIndependentContract(t *testing.T) {
+	op := testOperation()
+	bindings := DefaultParameterBindings(op.ParameterTypes)
+	provider := testProviderMetadata("orders", map[string]string{
+		"id": "long", "child": "com.example.OrderRequest",
+	})
+	contract, err := ResolveOperation("mesh-1", op, bindings, []*meshresource.ServiceProviderMetadataResource{provider})
+	require.NoError(t, err)
+
+	op.ParameterTypes[1] = "int"
+	bindings[1].Alias = "renamed"
+	provider.Spec.Types[0].Properties["id"] = "int"
+	input := map[string]any{"child": map[string]any{"id": "9223372036854775807"}}
+	args, err := RestoreArguments(contract, map[string]any{"arg0": "tenant", "arg1": input})
+	require.NoError(t, err)
+	require.Equal(t, input, args[1])
+}
+
 func TestResolveOperationRejectsUnknownProperty(t *testing.T) {
 	operation := testOperation()
 	contract, err := ResolveOperation("mesh-1", operation, nil, []*meshresource.ServiceProviderMetadataResource{
@@ -125,6 +143,37 @@ func TestResolveOperationRejectsAmbiguousMethodAndRawCollection(t *testing.T) {
 	})
 	_, err = ResolveOperation("mesh-1", operation, nil, []*meshresource.ServiceProviderMetadataResource{provider})
 	require.ErrorContains(t, err, "not supported")
+}
+
+func TestPublishedConflictOnlyBlocksReachableInputs(t *testing.T) {
+	provider := testProviderMetadata("provider", map[string]string{"id": "long"})
+	binding := &meshproto.MCPToolBinding{Operation: testOperation()}
+	definition := provider.Spec
+	resolve := func() (*ResolvedContract, error) {
+		return ResolvePublishedOperation("mesh-1", binding, []*meshresource.ServiceProviderMetadataResource{provider})
+	}
+	initial, err := resolve()
+	require.NoError(t, err)
+	definition.Types = append(definition.Types, &meshproto.Type{Type: "Unused"}, &meshproto.Type{Type: "Unused", Properties: map[string]string{"x": "long"}})
+	valid, err := resolve()
+	require.NoError(t, err)
+	require.NoError(t, valid.OutputError)
+	require.Equal(t, initial.OutputFingerprint, valid.OutputFingerprint)
+
+	definition.Types = append(definition.Types, &meshproto.Type{Type: "com.example.Order"})
+	warning, err := resolve()
+	require.NoError(t, err)
+	require.ErrorContains(t, warning.OutputError, "conflicting definitions")
+	require.Equal(t, initial.InputFingerprint, warning.InputFingerprint)
+	definition.Methods = append(definition.Methods, &meshproto.Method{Name: "createOrder", ParameterTypes: binding.Operation.ParameterTypes, ReturnType: "void"})
+	warning, err = resolve()
+	require.NoError(t, err)
+	require.ErrorContains(t, warning.OutputError, "conflicting return types")
+	require.Equal(t, initial.InputFingerprint, warning.InputFingerprint)
+
+	definition.Types[0].Properties["order"] = "com.example.Order"
+	_, err = resolve()
+	require.ErrorContains(t, err, "conflicting definitions")
 }
 
 func TestResolveOperationRejectsInvalidReturnContract(t *testing.T) {

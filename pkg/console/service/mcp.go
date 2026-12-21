@@ -93,7 +93,7 @@ func CreateMCPServer(ctx consolectx.Context, req *model.MCPServerCreateReq) (*me
 			tool.ToolId = business.NewToolID()
 		}
 	}
-	if _, err := prepareMCPDraft(ctx, req.Mesh, draft); err != nil {
+	if err := prepareMCPDraft(ctx, req.Mesh, draft); err != nil {
 		return nil, err
 	}
 	repo, err := repository.NewServers(ctx.ResourceManager())
@@ -112,7 +112,7 @@ func ReplaceMCPDraft(ctx consolectx.Context, mesh, serverID string, req *model.M
 		return nil, err
 	}
 	draft := cloneMCPDraftInput(req.Draft)
-	if _, err := prepareMCPDraft(ctx, mesh, draft); err != nil {
+	if err := prepareMCPDraft(ctx, mesh, draft); err != nil {
 		return nil, err
 	}
 	return saveMCPDraft(ctx, server, req.ExpectedResourceVersion, draft)
@@ -164,7 +164,7 @@ func saveMCPTool(ctx consolectx.Context, mesh, serverID string, targetID *string
 		tool.ToolId = *targetID
 		draft.Tools[pos] = tool
 	}
-	if _, err := resolveMCPTools(ctx, mesh, tool); err != nil {
+	if err := resolveMCPTools(ctx, mesh, tool); err != nil {
 		return nil, nil, err
 	}
 	if err := business.ValidateToolIdentity(draft); err != nil {
@@ -267,13 +267,9 @@ func validateMCPTools(ctx consolectx.Context, mesh string, tools []*meshproto.MC
 		}
 		return invalidMCPValidationResult("InvalidArgument", err.Error(), toolID), evidence, nil
 	}
-	validationErrors := make([]model.MCPValidationIssue, 0)
-	warnings := make([]model.MCPValidationIssue, 0)
+	var validationErrors, warnings []model.MCPValidationIssue
 	syncState := evidence.Sync
 	for _, tool := range tools {
-		if tool == nil || tool.Operation == nil {
-			continue
-		}
 		identity := availability.Identity{
 			Mesh: mesh, ServiceName: tool.Operation.ServiceName,
 			Group: tool.Operation.Group, Version: tool.Operation.Version,
@@ -318,16 +314,16 @@ func validateMCPTools(ctx consolectx.Context, mesh string, tools []*meshproto.MC
 	return mcpValidationIssues(validationErrors, warnings), evidence, nil
 }
 
-// Resolve a private copy against one metadata snapshot per operation. Return
-// the failing tool ID so whole-server validation can locate the same error.
-func resolveMCPTools(ctx consolectx.Context, mesh string, tools ...*meshproto.MCPToolBinding) (string, error) {
+func resolveMCPTools(ctx consolectx.Context, mesh string, tools ...*meshproto.MCPToolBinding) error {
 	metadata, err := repository.ListToolProviders(ctx.ResourceManager(), mesh, tools)
 	if err != nil {
-		return "", err
+		return err
 	}
-	return bindMCPTools(mesh, tools, metadata)
+	_, err = bindMCPTools(mesh, tools, metadata)
+	return err
 }
 
+// Return the failing tool ID so whole-server validation can locate the error.
 func bindMCPTools(mesh string, tools []*meshproto.MCPToolBinding, metadata []*meshresource.ServiceProviderMetadataResource) (string, error) {
 	for _, tool := range tools {
 		if tool == nil || tool.Operation == nil {
@@ -350,17 +346,17 @@ func bindMCPTools(mesh string, tools []*meshproto.MCPToolBinding, metadata []*me
 	return "", nil
 }
 
-func prepareMCPDraft(ctx consolectx.Context, mesh string, draft *meshproto.MCPServerSnapshot) (string, error) {
+func prepareMCPDraft(ctx consolectx.Context, mesh string, draft *meshproto.MCPServerSnapshot) error {
 	if strings.TrimSpace(draft.Description) == "" {
-		return "", bizerror.New(bizerror.InvalidArgument, "server draft description is required")
+		return bizerror.New(bizerror.InvalidArgument, "server draft description is required")
 	}
-	if toolID, err := resolveMCPTools(ctx, mesh, draft.Tools...); err != nil {
-		return toolID, err
+	if err := resolveMCPTools(ctx, mesh, draft.Tools...); err != nil {
+		return err
 	}
 	if err := business.ValidateToolIdentity(draft); err != nil {
-		return "", bizerror.New(bizerror.InvalidArgument, err.Error())
+		return bizerror.New(bizerror.InvalidArgument, err.Error())
 	}
-	return "", nil
+	return nil
 }
 
 func GetMCPTool(ctx consolectx.Context, mesh, serverID, toolID string) (*meshproto.MCPToolBinding, error) {
@@ -388,24 +384,14 @@ func ValidateMCPTool(ctx consolectx.Context, mesh, serverID, toolID string) (*mo
 }
 
 func mcpValidationResult(err error, toolID string) (*model.MCPValidationResult, error) {
-	result := &model.MCPValidationResult{
-		Valid:    err == nil,
-		Errors:   make([]model.MCPValidationIssue, 0),
-		Warnings: make([]model.MCPValidationIssue, 0),
-	}
 	if err == nil {
-		return result, nil
+		return mcpValidationIssues(nil, nil), nil
 	}
 	var validationError bizerror.Error
 	if !errors.As(err, &validationError) || validationError.Code() != bizerror.InvalidArgument {
 		return nil, err
 	}
-	result.Errors = append(result.Errors, model.MCPValidationIssue{
-		Code:    string(validationError.Code()),
-		Message: validationError.Message(),
-		ToolID:  toolID,
-	})
-	return result, nil
+	return invalidMCPValidationResult(string(validationError.Code()), validationError.Message(), toolID), nil
 }
 
 func mcpValidationIssues(errors, warnings []model.MCPValidationIssue) *model.MCPValidationResult {
@@ -423,15 +409,7 @@ func mcpValidationIssues(errors, warnings []model.MCPValidationIssue) *model.MCP
 }
 
 func invalidMCPValidationResult(code, message, toolID string) *model.MCPValidationResult {
-	return &model.MCPValidationResult{
-		Valid: false,
-		Errors: []model.MCPValidationIssue{{
-			Code:    code,
-			Message: message,
-			ToolID:  toolID,
-		}},
-		Warnings: make([]model.MCPValidationIssue, 0),
-	}
+	return mcpValidationIssues([]model.MCPValidationIssue{{Code: code, Message: message, ToolID: toolID}}, nil)
 }
 
 func requireMCPMesh(mesh string) error {

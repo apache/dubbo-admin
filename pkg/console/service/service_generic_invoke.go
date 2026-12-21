@@ -26,7 +26,6 @@ import (
 
 	hessian "github.com/apache/dubbo-go-hessian2"
 
-	dubbo "dubbo.apache.org/dubbo-go/v3"
 	"dubbo.apache.org/dubbo-go/v3/client"
 	dubboconstant "dubbo.apache.org/dubbo-go/v3/common/constant"
 	dubbogeneric "dubbo.apache.org/dubbo-go/v3/filter/generic"
@@ -87,13 +86,9 @@ var invokeGenericServiceRPC = func(callCtx context.Context, invocation genericIn
 		defer cancel()
 	}
 
-	// TODO: Cache generic invoke clients to avoid recreating the Dubbo instance/client on every call.
-	ins, err := dubbo.NewInstance(dubbo.WithName(genericInvokeInstanceName))
-	if err != nil {
-		return nil, err
-	}
-
+	// NewInstance resets the process-wide logger while other clients are active.
 	clientOpts := []client.ClientOption{
+		func(o *client.ClientOptions) { o.Application.Name = genericInvokeInstanceName },
 		client.WithClientSerialization(invocation.Serialization),
 	}
 	switch invocation.Protocol {
@@ -118,7 +113,7 @@ var invokeGenericServiceRPC = func(callCtx context.Context, invocation genericIn
 		referenceOpts = append(referenceOpts, client.WithRequestTimeout(timeout))
 	}
 
-	cli, err := ins.NewClient(clientOpts...)
+	cli, err := client.NewClient(clientOpts...)
 	if err != nil {
 		return nil, err
 	}

@@ -50,9 +50,8 @@ type NacosServiceListerWatcher struct {
 	namingClient    nacosnamingclient.INamingClient
 	configClient    nacosconfigclient.IConfigClient
 	resolveMetadata bool
-	// watchingServices is used to record the services that are currently being watched
-	// key -> nacos service name, value -> true if it is watched in current list turn
-	watchingServices   map[string]bool
+	// A nil subscription is a service seen by List before Watch starts.
+	watchingServices   map[string]*serviceSubscription
 	scheduler          *gocron.Scheduler
 	resultChan         chan watch.Event
 	done               chan struct{}
@@ -63,13 +62,19 @@ type NacosServiceListerWatcher struct {
 	subscriptionErrors map[string]error
 }
 
+type serviceSubscription struct {
+	param  nacosvo.SubscribeParam
+	mu     sync.Mutex
+	closed bool
+}
+
 func NewNacosServiceListerWatcher(cfg *discoverycfg.Config, namingClient nacosnamingclient.INamingClient, configClient nacosconfigclient.IConfigClient) *NacosServiceListerWatcher {
 	return &NacosServiceListerWatcher{
 		cfg:              cfg,
 		namingClient:     namingClient,
 		configClient:     configClient,
 		resultChan:       make(chan watch.Event),
-		watchingServices: make(map[string]bool),
+		watchingServices: make(map[string]*serviceSubscription),
 		scheduler:        gocron.NewScheduler(time.UTC),
 		done:             make(chan struct{}),
 	}
@@ -105,10 +110,14 @@ func (lw *NacosServiceListerWatcher) List(_ metav1.ListOptions) (k8sruntime.Obje
 	nacosServiceList := meshresource.NewNacosServiceResourceListWithItems()
 	resList := make([]*meshresource.NacosServiceResource, 0)
 	for _, serviceName := range serviceNames {
+		if _, exists := lw.watchingServices[serviceName]; !exists {
+			lw.watchingServices[serviceName] = nil
+		}
 		resource, err := lw.getService(serviceName)
+		lw.reportServiceHealth(serviceName, err)
 		if err != nil {
 			logger.Errorf("get instances of service %s failed in nacos %s, cause: %v", serviceName, lw.nacosAddress(), err)
-			return nil, err
+			continue
 		}
 		resList = append(resList, resource)
 	}
@@ -133,6 +142,8 @@ func (lw *NacosServiceListerWatcher) Watch(_ metav1.ListOptions) (watch.Interfac
 		return nil, bizerror.Wrap(err, bizerror.UnknownError,
 			fmt.Sprintf("watch all services of nacos %s in a schedule occurs error", lw.mesh()))
 	}
+	// Preserve partial List failures until the affected service recovers.
+	lw.reportHealth(nil)
 	lw.scheduler.StartAsync()
 	return lw, nil
 }
@@ -157,59 +168,50 @@ func (lw *NacosServiceListerWatcher) fetchAllServiceNames() ([]string, error) {
 }
 
 func (lw *NacosServiceListerWatcher) fetchAndProcessService() error {
-	var pageNum uint32 = 1
-	var pageSize uint32 = 100
-	// list all services by page search and subscribe it
-	for {
-		serviceNames, err := lw.listPage(pageNum, pageSize)
-		if err != nil {
-			return err
-		}
-		for _, item := range serviceNames {
-			if err := lw.processNacosService(item); err != nil {
-				return err
-			}
-		}
-		if len(serviceNames) < int(pageSize) {
-			break
-		}
-		pageNum++
+	names, err := lw.fetchAllServiceNames()
+	if err != nil {
+		// An incomplete listing cannot confirm removals.
+		return err
 	}
-	// remove subscribers for services that are no longer being watched
-	for serviceName, watched := range lw.watchingServices {
-		if watched {
-			lw.watchingServices[serviceName] = false
+	seen := make(map[string]bool, len(names))
+	var failures []error
+	for _, name := range names {
+		seen[name] = true
+		if err := lw.processNacosService(name); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	for name, sub := range lw.watchingServices {
+		if seen[name] {
 			continue
 		}
-		err := lw.unsubscribeService(serviceName)
-		if err != nil {
-			logger.Errorf("unsubscribe service %s failed in nacos %s, cause: %v", serviceName, lw.nacosAddress(), err)
-			return err
+		if sub != nil {
+			// Serialize the final deletion with already dispatched callbacks.
+			sub.mu.Lock()
+			sub.closed = true
+			sub.mu.Unlock()
+			// The SDK identifies the callback by the address of the param field.
+			if err := lw.namingClient.Unsubscribe(&sub.param); err != nil {
+				failures = append(failures, fmt.Errorf("unsubscribe %s: %w", name, err))
+			}
 		}
-		// delete service from watchingServices, only one go routine, thread safe
-		delete(lw.watchingServices, serviceName)
-		lw.reportServiceHealth(serviceName, nil)
+		lw.send(watch.Deleted, lw.toNacosServiceResource(name, nil))
+		delete(lw.watchingServices, name)
+		lw.reportServiceHealth(name, nil)
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 func (lw *NacosServiceListerWatcher) processNacosService(serviceName string) error {
-	if _, exists := lw.watchingServices[serviceName]; exists {
-		lw.watchingServices[serviceName] = true
-		resource, err := lw.getService(serviceName)
-		if err != nil {
-			return err
-		}
-		lw.send(watch.Modified, resource)
-		lw.reportServiceHealth(serviceName, nil)
-		return nil
+	if lw.watchingServices[serviceName] == nil {
+		return lw.subscribeService(serviceName)
 	}
-	err := lw.subscribeService(serviceName)
+	resource, err := lw.getService(serviceName)
 	if err != nil {
-		logger.Errorf("subscribe service %s failed in nacos %s, cause: %v", serviceName, lw.nacosAddress(), err)
 		return err
 	}
-	lw.watchingServices[serviceName] = true
+	lw.send(watch.Modified, resource)
+	lw.reportServiceHealth(serviceName, nil)
 	return nil
 }
 
@@ -230,42 +232,30 @@ func (lw *NacosServiceListerWatcher) listPage(pageNo, pageSize uint32) ([]string
 }
 
 func (lw *NacosServiceListerWatcher) subscribeService(serviceName string) error {
-	logger.Infof("subscribe service %s in nacos %s", serviceName, lw.mesh())
-	err := lw.namingClient.Subscribe(&nacosvo.SubscribeParam{GroupName: lw.group(),
-		ServiceName: serviceName,
+	sub := &serviceSubscription{}
+	sub.param = nacosvo.SubscribeParam{
+		GroupName: lw.group(), ServiceName: serviceName,
 		SubscribeCallback: func(instances []nacosmodel.Instance, err error) {
-			if err != nil {
-				logger.Errorf("subscribe service %s failed in nacos %s, cause: %v", serviceName, lw.nacosAddress(), err)
-				lw.reportServiceHealth(serviceName, err)
+			sub.mu.Lock()
+			defer sub.mu.Unlock()
+			if sub.closed {
 				return
 			}
-			resource := lw.toNacosServiceResource(serviceName, instances)
-			lw.send(watch.Modified, resource)
-			lw.reportServiceHealth(serviceName, nil)
+			if err == nil {
+				lw.send(watch.Modified, lw.toNacosServiceResource(serviceName, instances))
+			}
+			lw.reportServiceHealth(serviceName, err)
 		},
-	})
-	if err != nil {
-		lw.reportHealth(err)
-		return bizerror.Wrap(err, bizerror.NacosError,
-			fmt.Sprintf("subscribe service %s failed in nacos %s", serviceName, lw.mesh()))
 	}
+	if err := lw.namingClient.Subscribe(&sub.param); err != nil {
+		// The SDK may have registered the callback before the request failed.
+		sub.mu.Lock()
+		sub.closed = true
+		sub.mu.Unlock()
+		return fmt.Errorf("subscribe %s: %w", serviceName, errors.Join(err, lw.namingClient.Unsubscribe(&sub.param)))
+	}
+	lw.watchingServices[serviceName] = sub
 	return nil
-}
-
-func (lw *NacosServiceListerWatcher) unsubscribeService(serviceName string) error {
-	logger.Infof("unsubscribe service %s in nacos %s", serviceName, lw.mesh())
-	lw.send(watch.Deleted, lw.toNacosServiceResource(serviceName, nil))
-	return lw.namingClient.Unsubscribe(&nacosvo.SubscribeParam{
-		ServiceName: serviceName,
-		GroupName:   lw.group(),
-		SubscribeCallback: func(instances []nacosmodel.Instance, err error) {
-			if err != nil {
-				logger.Errorf("unsubscribe service %s failed in nacos %s, cause: %v", serviceName, lw.nacosAddress(), err)
-				return
-			}
-			lw.send(watch.Deleted, lw.toNacosServiceResource(serviceName, instances))
-		},
-	})
 }
 
 func (lw *NacosServiceListerWatcher) toNacosServiceResource(serviceName string, instances []nacosmodel.Instance) *meshresource.NacosServiceResource {

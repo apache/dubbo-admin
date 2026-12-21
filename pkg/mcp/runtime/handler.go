@@ -35,6 +35,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
+
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 	"github.com/apache/dubbo-admin/pkg/common/util/genericinvoke"
@@ -180,7 +181,6 @@ type compiledTool struct {
 	resolveErr error
 	published  *meshproto.MCPToolBinding
 	contract   *business.ResolvedContract
-	callable   bool
 }
 
 func NewHandler(ctx Context, cfg *app.MCPConfig, options Options) *Handler {
@@ -392,7 +392,7 @@ func (h *Handler) buildServer(resource *v1alpha1.MCPServerResource) (*mcp.Server
 					"mesh", mesh, "server_id", serverID, "tool_id", publishedTool.ToolId, "error", err)
 				continue
 			}
-			compiled = &compiledTool{published: publishedTool, contract: publishedContract(publishedTool)}
+			compiled = &compiledTool{published: publishedTool}
 		}
 		// Prefer the interface directory when this exact binding has a live
 		// interface registration. The SDK still owns routing and Provider selection.
@@ -448,10 +448,10 @@ func (h *Handler) addTool(server *mcp.Server, mesh, registryMode string, compile
 }
 
 func (h *Handler) callTool(ctx context.Context, mesh, registryMode string, compiled *compiledTool, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	if !compiled.callable {
+	if compiled.contract == nil {
 		return toolError(&invocation.CallError{
 			Outcome:  invocation.NotExecuted,
-			Protocol: compiled.contract.Operation.Protocol,
+			Protocol: compiled.published.Operation.Protocol,
 			Cause:    errors.New("discovery evidence is unknown"),
 		}), nil
 	}
@@ -538,7 +538,7 @@ func (h *Handler) compileTool(server *v1alpha1.MCPServerResource, published *mes
 		err = errors.New("published input contract drifted")
 	}
 	compiled := &compiledTool{
-		published:  proto.Clone(published).(*meshproto.MCPToolBinding),
+		published:  business.CloneTool(published),
 		resolveErr: err,
 	}
 	if err == nil {
@@ -547,8 +547,14 @@ func (h *Handler) compileTool(server *v1alpha1.MCPServerResource, published *mes
 				"mesh", mesh, "server_id", serverID, "tool_id", published.ToolId,
 				"mixed_provider_outputs", contract.MixedOutput, "output_error", contract.OutputError)
 		}
-		compiled.contract = publishedContract(compiled.published)
-		compiled.callable = true
+		// Argument decoding only reads the private copy of the published binding.
+		binding := compiled.published
+		compiled.contract = &business.ResolvedContract{
+			Operation:    binding.Operation,
+			Parameters:   binding.Parameters,
+			InputSchema:  binding.InputSchema,
+			RelatedTypes: binding.RelatedTypes,
+		}
 	}
 	// Record missing definitions even on the first lookup so an older
 	// request cannot restore a definition that has since disappeared.
@@ -558,31 +564,6 @@ func (h *Handler) compileTool(server *v1alpha1.MCPServerResource, published *mes
 		entry.generation = syncState.Generation
 	}
 	return compiled, err
-}
-
-func publishedContract(published *meshproto.MCPToolBinding) *business.ResolvedContract {
-	contract := &business.ResolvedContract{
-		ReturnType:        published.ReturnType,
-		InputSchema:       published.InputSchema,
-		InputFingerprint:  published.InputFingerprint,
-		OutputFingerprint: published.OutputFingerprint,
-	}
-	if published.Operation != nil {
-		contract.Operation = proto.Clone(published.Operation).(*meshproto.MCPOperation)
-	}
-	contract.Parameters = make([]*meshproto.MCPParameterBinding, len(published.Parameters))
-	for i, parameter := range published.Parameters {
-		if parameter != nil {
-			contract.Parameters[i] = proto.Clone(parameter).(*meshproto.MCPParameterBinding)
-		}
-	}
-	contract.RelatedTypes = make([]*meshproto.MCPTypeDefinition, len(published.RelatedTypes))
-	for i, relatedType := range published.RelatedTypes {
-		if relatedType != nil {
-			contract.RelatedTypes[i] = proto.Clone(relatedType).(*meshproto.MCPTypeDefinition)
-		}
-	}
-	return contract
 }
 
 func metadataDigest(mesh string, operation *meshproto.MCPOperation, metadata []*v1alpha1.ServiceProviderMetadataResource) (string, error) {

@@ -34,6 +34,8 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/metadata/info"
 	"dubbo.apache.org/dubbo-go/v3/registry"
+	"github.com/nacos-group/nacos-sdk-go/v2/clients/naming_client"
+	"github.com/nacos-group/nacos-sdk-go/v2/model"
 	"github.com/nacos-group/nacos-sdk-go/v2/vo"
 	"github.com/stretchr/testify/require"
 
@@ -41,6 +43,46 @@ import (
 	"github.com/apache/dubbo-admin/pkg/config/discovery"
 	"github.com/apache/dubbo-admin/pkg/core/clients"
 )
+
+type namingSnapshot struct {
+	naming_client.INamingClient
+	instances []model.Instance
+}
+
+func (n namingSnapshot) SelectAllInstances(vo.SelectAllInstancesParam) ([]model.Instance, error) {
+	return n.instances, nil
+}
+func (n namingSnapshot) Subscribe(param *vo.SubscribeParam) error {
+	param.SubscribeCallback(n.instances, nil)
+	return nil
+}
+
+func TestProviderNamingFiltersSnapshotsAndNotificationsBeforeRounding(t *testing.T) {
+	source := namingSnapshot{instances: []model.Instance{
+		{Port: 1, Enable: true, Healthy: true, Weight: 0.1, Metadata: map[string]string{"id": "original"}},
+		{Port: 2, Enable: true, Healthy: true, Weight: 0},
+		{Port: 3, Enable: true, Healthy: false, Weight: 1},
+		{Port: 4, Enable: false, Healthy: true, Weight: 1},
+		{Port: 5, Enable: true, Healthy: true, Weight: 1, Metadata: map[string]string{"dubbo.apache.org/pod-uid": "managed"}},
+	}}
+	for _, platform := range []bool{true, false} {
+		naming := &providerNamingClient{INamingClient: source, platform: platform}
+		expected := []model.Instance{source.instances[0]}
+		if !platform {
+			expected = append(expected, source.instances[4])
+		}
+		available, err := naming.SelectAllInstances(vo.SelectAllInstancesParam{})
+		require.NoError(t, err)
+		require.Equal(t, expected, available)
+		delete(available[0].Metadata, "id")
+		require.Equal(t, "original", source.instances[0].Metadata["id"])
+		var notified []model.Instance
+		require.NoError(t, naming.Subscribe(&vo.SubscribeParam{SubscribeCallback: func(instances []model.Instance, err error) {
+			notified = instances
+		}}))
+		require.Equal(t, expected, notified)
+	}
+}
 
 func TestPlatformNacosReferenceScope(t *testing.T) {
 	addr, err := url.Parse("nacos://127.0.0.1:8848")
@@ -116,14 +158,17 @@ func TestPlatformNacosInvocationScope(t *testing.T) {
 		}
 		for _, group := range []string{"DEFAULT_GROUP", scope.Group} {
 			selected := wrongPort
+			weight := 1.0
 			if ns == scope.Namespace && group == scope.Group {
 				selected = port
+				// Selection must happen before the SDK rounds this weight to zero.
+				weight = 0.1
 			}
 			for name, fields := range map[string]map[string]string{
 				"providers:" + service + "::": {"interface": service, "protocol": constant.TriProtocol, "methods": "Call"},
 				app:                           {constant.ExportedServicesRevisionPropertyName: revision, constant.MetadataStorageTypePropertyName: constant.RemoteMetadataStorageType, constant.ServiceInstanceEndpoints: "[]"},
 			} {
-				ok, err := naming.RegisterInstance(vo.RegisterInstanceParam{ServiceName: name, GroupName: group, Ip: "127.0.0.1", Port: uint64(selected), Weight: 1, Enable: true, Healthy: true, Ephemeral: true, Metadata: fields})
+				ok, err := naming.RegisterInstance(vo.RegisterInstanceParam{ServiceName: name, GroupName: group, Ip: "127.0.0.1", Port: uint64(selected), Weight: weight, Enable: true, Healthy: true, Ephemeral: true, Metadata: fields})
 				require.NoError(t, err)
 				require.True(t, ok)
 			}

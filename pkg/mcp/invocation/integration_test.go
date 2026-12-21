@@ -146,8 +146,6 @@ func (p *AttemptProvider) Call(name string) (string, error) {
 
 func startAttemptProvider(t *testing.T, serviceName, wire string) (*AttemptProvider, int) {
 	t.Helper()
-	_, err := getDubboInstance()
-	require.NoError(t, err)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -190,15 +188,16 @@ func TestRegistryBackedWireAttempts(t *testing.T) {
 			provider, port := startAttemptProvider(t, serviceName, wire)
 
 			registries := make(chan *registry.MockRegistry, 1)
-			extension.SetRegistry(constant.ZookeeperKey, func(url *common.URL) (registry.Registry, error) {
+			t.Cleanup(func() { extension.SetRegistry(nacosInterfaceProtocol, newNacosInterfaceRegistry) })
+			extension.SetRegistry(nacosInterfaceProtocol, func(url *common.URL) (registry.Registry, error) {
 				reg, err := registry.NewMockRegistry(url)
 				if err == nil {
 					registries <- reg.(*registry.MockRegistry)
 				}
 				return reg, err
 			})
-			config := &discovery.Config{ID: "wire-" + wire, Type: discovery.Zookeeper, Address: discovery.AddressConfig{
-				Registry: fmt.Sprintf("zookeeper://127.0.0.1:%d", port),
+			config := &discovery.Config{ID: "wire-" + wire, Type: discovery.Nacos2, Address: discovery.AddressConfig{
+				Registry: fmt.Sprintf("nacos://127.0.0.1:%d", port),
 			}}
 			op := &meshproto.MCPOperation{
 				ServiceName: serviceName, MethodName: "Call", Protocol: wire,

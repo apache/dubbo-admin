@@ -32,7 +32,6 @@ import (
 	hessian "github.com/apache/dubbo-go-hessian2"
 	javaexception "github.com/apache/dubbo-go-hessian2/java_exception"
 
-	dubbo "dubbo.apache.org/dubbo-go/v3"
 	"dubbo.apache.org/dubbo-go/v3/client"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	_ "dubbo.apache.org/dubbo-go/v3/imports"
@@ -54,11 +53,7 @@ const (
 
 var errNoProvider = errors.New("no provider available")
 
-var (
-	dubboInstanceMu     sync.Mutex
-	dubboInstance       *dubbo.Instance
-	referenceInitPermit = make(chan struct{}, 1)
-)
+var referenceInitPermit = make(chan struct{}, 1)
 
 type CallError struct {
 	Outcome  Outcome
@@ -82,6 +77,7 @@ type Client struct {
 type referenceKey struct {
 	mesh, registryID, registryURL, mode, service, group, version, protocol string
 	platform                                                               discovery.PlatformNacos
+	zkAuth                                                                 bool
 }
 
 func (key referenceKey) registryScope() string {
@@ -106,21 +102,6 @@ type hessianService struct {
 
 func NewClient() *Client {
 	return &Client{refs: make(map[referenceKey]*reference)}
-}
-
-func getDubboInstance() (*dubbo.Instance, error) {
-	dubboInstanceMu.Lock()
-	defer dubboInstanceMu.Unlock()
-	if dubboInstance == nil {
-		// NewInstance initializes SDK-wide configuration and logging. Its
-		// clients clone that configuration before applying registry options.
-		instance, err := dubbo.NewInstance(dubbo.WithName("dubbo-admin-mcp"))
-		if err != nil {
-			return nil, err
-		}
-		dubboInstance = instance
-	}
-	return dubboInstance, nil
 }
 
 // Call performs exactly one SDK generic invocation. Mode selects how providers
@@ -163,7 +144,7 @@ func (c *Client) Call(
 	key := referenceKey{
 		mesh: mesh, registryID: config.ID, registryURL: config.Address.Registry,
 		mode: mode, service: operation.ServiceName, group: operation.Group,
-		version: operation.Version, protocol: protocol,
+		version: operation.Version, protocol: protocol, zkAuth: config.Properties.ZookeeperAuth,
 	}
 	if platform := config.Properties.PlatformNacos; platform != nil {
 		key.platform = *platform
@@ -352,11 +333,9 @@ func newReference(key referenceKey, config *discovery.Config) (_ *reference, err
 	if err != nil {
 		return nil, err
 	}
-	ins, err := getDubboInstance()
-	if err != nil {
-		return nil, err
-	}
+	// NewInstance resets the process-wide logger while other clients are active.
 	clientOpts := []client.ClientOption{
+		func(o *client.ClientOptions) { o.Application.Name = "dubbo-admin-mcp" },
 		client.WithClientNoCheck(),
 		client.WithClientRegistry(registryOpts...),
 	}
@@ -365,7 +344,7 @@ func newReference(key referenceKey, config *discovery.Config) (_ *reference, err
 	} else {
 		clientOpts = append(clientOpts, client.WithClientProtocolDubbo())
 	}
-	cli, err := ins.NewClient(clientOpts...)
+	cli, err := client.NewClient(clientOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -387,7 +366,9 @@ func newReference(key referenceKey, config *discovery.Config) (_ *reference, err
 
 func registryOptions(registryURL *url.URL, key referenceKey) ([]registry.Option, error) {
 	scheme := registryURL.Scheme
-	if key.mode == constant.RegistryTypeService {
+	if scheme == constant.ZookeeperKey && key.zkAuth {
+		scheme = zkDigestProtocol
+	} else if key.mode == constant.RegistryTypeService {
 		scheme = applicationRegistryProtocol
 	} else if scheme == constant.NacosKey {
 		scheme = nacosInterfaceProtocol
@@ -441,19 +422,21 @@ func registryOptions(registryURL *url.URL, key referenceKey) ([]registry.Option,
 	namespace := queryValue("namespace", constant.RegistryNamespaceKey)
 	if key.platform.Group != "" {
 		group, namespace = key.platform.Group, key.platform.Namespace
+		params[platformNacosKey] = "true"
 	}
 	if group != "" {
 		opts = append(opts, registry.WithGroup(group))
 	}
 	removeParams("group", constant.RegistryGroupKey)
-	if scheme == applicationRegistryProtocol || scheme == nacosInterfaceProtocol {
+	if scheme == applicationRegistryProtocol || scheme == nacosInterfaceProtocol || scheme == zkDigestProtocol {
 		params[nativeRegistryNamespace] = namespace
-		if scheme == applicationRegistryProtocol {
+		delete(params, applicationNativeProtocol)
+		if key.mode == constant.RegistryTypeService {
 			params[applicationNativeProtocol] = registryURL.Scheme
 		}
 		namespace = key.registryScope()
 	}
-	if registryURL.Scheme == constant.ZookeeperKey && key.mode == constant.RegistryTypeInterface {
+	if scheme == constant.ZookeeperKey && key.mode == constant.RegistryTypeInterface {
 		// ZooKeeper subscriptions share a listener by service key, which omits
 		// the wire protocol. The SDK uses this field in its registry cache key;
 		// ZooKeeper itself uses Group, leaving the node paths unchanged.

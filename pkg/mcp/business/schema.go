@@ -34,9 +34,8 @@ import (
 const jsonSchema202012 = "https://json-schema.org/draft/2020-12/schema"
 
 type schemaBuilder struct {
-	types    map[string]*meshproto.MCPTypeDefinition
-	defs     map[string]*jsonschema.Schema
-	building map[string]bool
+	types map[string]*meshproto.MCPTypeDefinition
+	defs  map[string]*jsonschema.Schema
 }
 
 func BuildInputSchema(
@@ -48,9 +47,8 @@ func BuildInputSchema(
 		return nil, err
 	}
 	builder := &schemaBuilder{
-		types:    types,
-		defs:     make(map[string]*jsonschema.Schema),
-		building: make(map[string]bool),
+		types: types,
+		defs:  make(map[string]*jsonschema.Schema),
 	}
 	root := &jsonschema.Schema{
 		Schema:               jsonSchema202012,
@@ -127,13 +125,9 @@ func (b *schemaBuilder) buildDefinition(typeName string) error {
 		return nil
 	}
 	definition := b.types[typeName]
+	// Register the definition before walking recursive references.
 	placeholder := &jsonschema.Schema{}
 	b.defs[key] = placeholder
-	if b.building[typeName] {
-		return nil
-	}
-	b.building[typeName] = true
-	defer delete(b.building, typeName)
 
 	switch {
 	case len(definition.Enums) > 0:
@@ -286,7 +280,7 @@ func isUnsupportedType(typeName string) bool {
 		"java.util.Date", "java.time.", "java.math.BigInteger", "java.math.BigDecimal",
 	}
 	for _, prefix := range unsupported {
-		if typeName == prefix || strings.HasPrefix(typeName, prefix) {
+		if strings.HasPrefix(typeName, prefix) {
 			return true
 		}
 	}

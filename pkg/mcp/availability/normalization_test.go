@@ -58,6 +58,7 @@ func newRegistrationRouter(t *testing.T) registrationRouter {
 	t.Helper()
 	result := make(registrationRouter)
 	for _, kind := range []model.ResourceKind{
+		meshresource.ServiceConsumerMetadataKind,
 		meshresource.RPCInstanceKind,
 		meshresource.RPCInstanceMetadataKind,
 		meshresource.LifecycleEventKind,
@@ -91,6 +92,33 @@ func assertEquivalentEvidence(t *testing.T, nacos, zk availability.Snapshot, ide
 		require.Equal(t, availability.ConfirmedProtocolIncompatibility(fromNacos),
 			availability.ConfirmedProtocolIncompatibility(fromZK), protocol)
 	}
+}
+
+func TestNacosConsumerWithGroupAndVersionDoesNotChangeProviderEvidence(t *testing.T) {
+	router := newRegistrationRouter(t)
+	sub := subscriber.NewNacosServiceEventSubscriber(registrationEmitter{}, router)
+	sub.CollectAvailability = true
+	provider := meshresource.NewNacosServiceResourceWithAttributes("providers:demo.Orders::", "mesh")
+	provider.Spec.Instances = []*meshproto.NacosInstance{{
+		Ip: "127.0.0.1", Port: 12345, Healthy: true, Enabled: true, Weight: 1,
+		Metadata: map[string]string{"application": "orders", "protocol": "tri"},
+	}}
+	require.NoError(t, sub.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, provider)))
+	identity := availability.Identity{Mesh: "mesh", ServiceName: "demo.Orders"}
+	consumers := router[meshresource.ServiceConsumerMetadataKind]
+	var consumer *meshresource.NacosServiceResource
+	for _, group := range []string{"retail", "other"} {
+		consumer = meshresource.NewNacosServiceResourceWithAttributes("consumers:demo.Users:1.0.0:"+group, "mesh")
+		consumer.Spec.Instances = []*meshproto.NacosInstance{{
+			Metadata: map[string]string{"application": "mcp", "interface": "demo.Users", "version": "1.0.0", "group": group},
+		}}
+		require.NoError(t, sub.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, consumer)))
+	}
+	require.Len(t, consumers.List(), 2)
+	require.True(t, availability.ConfirmedProtocolIncompatibility(availability.Evaluate(registrationSnapshot(t, router), identity, "dubbo")))
+	require.NoError(t, sub.ProcessEvent(events.NewResourceChangedEvent(cache.Deleted, consumer, nil)))
+	require.Len(t, consumers.List(), 1)
+	require.Equal(t, "retail", consumers.List()[0].(*meshresource.ServiceConsumerMetadataResource).Spec.Group)
 }
 
 func TestNormalizedInterfaceRegistrationsHaveEquivalentEvidence(t *testing.T) {

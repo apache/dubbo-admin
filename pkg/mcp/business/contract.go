@@ -23,10 +23,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
 
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
@@ -209,17 +211,11 @@ func resolveDefinition(
 	bindings []*meshproto.MCPParameterBinding,
 	definition *meshproto.ServiceProviderMetadata,
 ) (*ResolvedContract, error) {
-	method, err := findMethod(definition.Methods, operation.MethodName, operation.ParameterTypes)
-	if err != nil {
-		return nil, err
-	}
+	method, outputErr := findMethod(definition.Methods, operation.MethodName, operation.ParameterTypes)
 	if method == nil {
 		return nil, fmt.Errorf("method %s with the selected parameter types is missing", operation.MethodName)
 	}
-	types, err := buildTypeIndex(definition.Types)
-	if err != nil {
-		return nil, err
-	}
+	types := buildTypeIndex(definition.Types)
 	inputTypes, err := reachableTypes(operation.ParameterTypes, types)
 	if err != nil {
 		return nil, err
@@ -240,11 +236,15 @@ func resolveDefinition(
 		return nil, err
 	}
 	contract := &ResolvedContract{
-		Operation:        cloneOperation(operation),
+		Operation:        proto.CloneOf(operation),
 		Parameters:       cloneBindings(bindings),
 		ReturnType:       method.ReturnType,
 		InputSchema:      schema,
 		InputFingerprint: inputFingerprint,
+	}
+	if outputErr != nil {
+		contract.RelatedTypes = toProtoTypes(inputTypes)
+		return contract, outputErr
 	}
 	outputTypes, outputFingerprint, err := resolveOutput(method.ReturnType, types)
 	if err != nil {
@@ -252,7 +252,8 @@ func resolveDefinition(
 		return contract, fmt.Errorf("return type: %w", err)
 	}
 	contract.OutputFingerprint = outputFingerprint
-	contract.RelatedTypes = toProtoTypes(mergeTypes(inputTypes, outputTypes))
+	maps.Copy(inputTypes, outputTypes)
+	contract.RelatedTypes = toProtoTypes(inputTypes)
 	return contract, nil
 }
 
@@ -279,7 +280,7 @@ func findMethod(methods []*meshproto.Method, name string, parameterTypes []strin
 	for _, method := range methods {
 		if method != nil && method.Name == name && slices.Equal(method.ParameterTypes, parameterTypes) {
 			if match != nil && match.ReturnType != method.ReturnType {
-				return nil, fmt.Errorf("method %s has conflicting return types", name)
+				return match, fmt.Errorf("method %s has conflicting return types", name)
 			}
 			match = method
 		}
@@ -287,7 +288,7 @@ func findMethod(methods []*meshproto.Method, name string, parameterTypes []strin
 	return match, nil
 }
 
-func buildTypeIndex(types []*meshproto.Type) (map[string]*meshproto.MCPTypeDefinition, error) {
+func buildTypeIndex(types []*meshproto.Type) map[string]*meshproto.MCPTypeDefinition {
 	result := make(map[string]*meshproto.MCPTypeDefinition, len(types))
 	for _, typ := range types {
 		if typ == nil || strings.TrimSpace(typ.Type) == "" {
@@ -297,19 +298,19 @@ func buildTypeIndex(types []*meshproto.Type) (map[string]*meshproto.MCPTypeDefin
 			Type:       typ.Type,
 			Items:      slices.Clone(typ.Items),
 			Enums:      slices.Clone(typ.Enums),
-			Properties: cloneStringMap(typ.Properties),
+			Properties: maps.Clone(typ.Properties),
 		}
-		if previous, exists := result[typ.Type]; exists && !equalType(previous, candidate) {
-			return nil, fmt.Errorf("type %q has conflicting definitions", typ.Type)
+		if previous, exists := result[typ.Type]; exists && !proto.Equal(previous, candidate) {
+			// A conflict only matters when the selected operation reaches this type.
+			candidate = nil
 		}
 		result[typ.Type] = candidate
 	}
-	return result, nil
+	return result
 }
 
 func reachableTypes(roots []string, types map[string]*meshproto.MCPTypeDefinition) (map[string]*meshproto.MCPTypeDefinition, error) {
 	result := make(map[string]*meshproto.MCPTypeDefinition)
-	visiting := make(map[string]bool)
 	var visit func(string) error
 	visit = func(name string) error {
 		if name == "" || isPrimitiveOrVoid(name) {
@@ -322,10 +323,9 @@ func reachableTypes(roots []string, types map[string]*meshproto.MCPTypeDefinitio
 		if !exists {
 			return fmt.Errorf("type definition %q is missing", name)
 		}
-		if visiting[name] {
-			return nil
+		if definition == nil {
+			return fmt.Errorf("type %q has conflicting definitions", name)
 		}
-		visiting[name] = true
 		result[name] = definition
 		for _, item := range definition.Items {
 			if err := visit(item); err != nil {
@@ -337,7 +337,6 @@ func reachableTypes(roots []string, types map[string]*meshproto.MCPTypeDefinitio
 				return err
 			}
 		}
-		visiting[name] = false
 		return nil
 	}
 	for _, root := range roots {
@@ -346,16 +345,6 @@ func reachableTypes(roots []string, types map[string]*meshproto.MCPTypeDefinitio
 		}
 	}
 	return result, nil
-}
-
-func mergeTypes(groups ...map[string]*meshproto.MCPTypeDefinition) map[string]*meshproto.MCPTypeDefinition {
-	result := make(map[string]*meshproto.MCPTypeDefinition)
-	for _, group := range groups {
-		for name, typ := range group {
-			result[name] = typ
-		}
-	}
-	return result
 }
 
 type canonicalType struct {
@@ -400,7 +389,7 @@ func toProtoTypes(types map[string]*meshproto.MCPTypeDefinition) []*meshproto.MC
 	sort.Strings(names)
 	result := make([]*meshproto.MCPTypeDefinition, 0, len(names))
 	for _, name := range names {
-		result = append(result, cloneType(types[name]))
+		result = append(result, types[name])
 	}
 	return result
 }
@@ -419,64 +408,10 @@ func operationName(operation *meshproto.MCPOperation) string {
 		operation.MethodName, strings.Join(operation.ParameterTypes, ","))
 }
 
-func equalType(left, right *meshproto.MCPTypeDefinition) bool {
-	return left.Type == right.Type && slices.Equal(left.Items, right.Items) &&
-		slices.Equal(left.Enums, right.Enums) && mapsEqual(left.Properties, right.Properties)
-}
-
-func mapsEqual(left, right map[string]string) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for key, value := range left {
-		if right[key] != value {
-			return false
-		}
-	}
-	return true
-}
-
-func cloneOperation(operation *meshproto.MCPOperation) *meshproto.MCPOperation {
-	return &meshproto.MCPOperation{
-		ServiceName:    operation.ServiceName,
-		Group:          operation.Group,
-		Version:        operation.Version,
-		MethodName:     operation.MethodName,
-		ParameterTypes: slices.Clone(operation.ParameterTypes),
-		Protocol:       operation.Protocol,
-	}
-}
-
 func cloneBindings(bindings []*meshproto.MCPParameterBinding) []*meshproto.MCPParameterBinding {
 	result := make([]*meshproto.MCPParameterBinding, len(bindings))
 	for i, binding := range bindings {
-		if binding != nil {
-			result[i] = &meshproto.MCPParameterBinding{
-				Position:    binding.Position,
-				Alias:       binding.Alias,
-				Description: binding.Description,
-			}
-		}
-	}
-	return result
-}
-
-func cloneType(typ *meshproto.MCPTypeDefinition) *meshproto.MCPTypeDefinition {
-	return &meshproto.MCPTypeDefinition{
-		Type:       typ.Type,
-		Items:      slices.Clone(typ.Items),
-		Enums:      slices.Clone(typ.Enums),
-		Properties: cloneStringMap(typ.Properties),
-	}
-}
-
-func cloneStringMap(input map[string]string) map[string]string {
-	if input == nil {
-		return nil
-	}
-	result := make(map[string]string, len(input))
-	for key, value := range input {
-		result[key] = value
+		result[i] = proto.CloneOf(binding)
 	}
 	return result
 }

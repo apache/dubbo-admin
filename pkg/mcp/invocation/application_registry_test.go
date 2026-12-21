@@ -44,10 +44,16 @@ type fixedDiscovery struct {
 	registry.ServiceDiscovery
 	instance  registry.ServiceInstance
 	destroyed atomic.Int32
+	listens   atomic.Int32
 }
 
-func (d *fixedDiscovery) Destroy() error                                             { d.destroyed.Add(1); return nil }
-func (d *fixedDiscovery) AddListener(registry.ServiceInstancesChangedListener) error { return nil }
+func (d *fixedDiscovery) Destroy() error { d.destroyed.Add(1); return nil }
+func (d *fixedDiscovery) AddListener(registry.ServiceInstancesChangedListener) error {
+	if d.listens.Add(1) == 1 {
+		return errors.New("naming unavailable")
+	}
+	return nil
+}
 func (d *fixedDiscovery) GetInstances(string) []registry.ServiceInstance {
 	return []registry.ServiceInstance{d.instance}
 }
@@ -105,12 +111,13 @@ func TestApplicationReferenceRecoversWithoutNewRegistryEvent(t *testing.T) {
 	require.Empty(t, consumer.refs)
 	require.Zero(t, provider.attempts.Load())
 
-	// The second initialization succeeds, but its only revision is missing on
-	// the first read. No mapping or instance events will arrive to unblock it.
+	// After initialization the first listener install and the first revision
+	// read fail independently. Neither mapping nor instance changes again.
 	value, err := call()
 	require.NoError(t, err)
 	require.Equal(t, "ok hello", value)
 	require.EqualValues(t, 2, metadata.creates.Load())
+	require.EqualValues(t, 2, source.listens.Load())
 	require.EqualValues(t, 2, metadata.reads.Load())
 	require.EqualValues(t, 1, provider.attempts.Load())
 }

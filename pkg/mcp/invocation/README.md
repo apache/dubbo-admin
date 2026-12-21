@@ -26,9 +26,18 @@ selected candidate. It rejects unsafe cluster or retry overrides without
 dispatching and bypasses cluster interceptors that could add another attempt.
 Both registration modes use the SDK directory and router. The application-level
 registry bridge uses the SDK's instance discovery and reads mappings and
-revision metadata from the registry configured for that reference. In ZooKeeper
-it accepts the Java metadata node under `/<group>/metadata/<app>/<revision>`
-and the Go metadata node under `/<group>/<app>/<revision>`.
+revision metadata from the registry configured for that reference. Failed
+listener installation and unavailable revisions are retried with backoff.
+These retries only refresh discovery data.
+
+With `properties.zookeeperAuth` enabled, both ZooKeeper registration modes
+use `ZOOKEEPER_USERNAME` and `ZOOKEEPER_PASSWORD` from the Admin environment.
+Application mapping and revision reads use the discovery session. The bridge
+accepts the Java metadata node under `/<group>/metadata/<app>/<revision>`
+and the Go node under `/<group>/<app>/<revision>`. To test digest ACLs and
+anonymous session isolation, set `DUBBO_ADMIN_E2E_ZK_ADDR` to the `host:port`
+of a disposable ZooKeeper server and run
+`go test -count=1 -run TestZooKeeperDigestInvocation ./pkg/mcp/invocation`.
 
 For interface-level Nacos discovery, one subscription supplies the initial
 providers and subsequent changes. To test removal of the first provider and
@@ -37,7 +46,9 @@ its replacement on a new port, set `DUBBO_ADMIN_E2E_NACOS_ADDR` to the
 `go test -count=1 -run TestNacosFirstProviderRemoval ./pkg/mcp/invocation`.
 
 Both Nacos registration modes use the namespace, Naming group and authentication
-configured under `properties.platformNacos`. Keep the registry URL free of
+configured under `properties.platformNacos`. The directory only admits enabled,
+healthy instances with positive weight. Platform discovery also excludes
+instances marked with `dubbo.apache.org/pod-uid`. Keep the registry URL free of
 credentials and query parameters. With `auth` enabled, set `NACOS_USERNAME`
 and `NACOS_PASSWORD` in the Admin environment. The Naming group is separate
 from the Config groups for provider definitions (`dubbo`) and mappings

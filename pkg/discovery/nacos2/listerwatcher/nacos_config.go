@@ -241,6 +241,16 @@ func (lw *ConfigListerWatcher[T]) listPage(pageNum int, pageSize int) (*nacosmod
 	return configPage, nil
 }
 
+// Callers hold state.mu so a change of key cannot leave the old resource
+// behind or interleave with deletion of this data ID.
+func (lw *ConfigListerWatcher[T]) replaceConfig(state *configWatch, res coremodel.Resource) {
+	if state.last != nil && state.last.ResourceKey() != res.ResourceKey() {
+		lw.send(watch.Deleted, state.last)
+	}
+	state.last = res
+	lw.send(watch.Modified, res)
+}
+
 func (lw *ConfigListerWatcher[T]) processConfig(item nacosmodel.ConfigItem) error {
 	res := lw.toResourceFunc(lw.mesh(), item.DataId, item.Content)
 	if res == nil {
@@ -252,8 +262,7 @@ func (lw *ConfigListerWatcher[T]) processConfig(item nacosmodel.ConfigItem) erro
 		lw.watchingCfg[item.DataId] = state
 	}
 	state.mu.Lock()
-	state.last = res
-	lw.send(watch.Modified, res)
+	lw.replaceConfig(state, res)
 	state.mu.Unlock()
 	if state.subscribed {
 		return nil
@@ -273,8 +282,7 @@ func (lw *ConfigListerWatcher[T]) processConfig(item nacosmodel.ConfigItem) erro
 			state.mu.Lock()
 			defer state.mu.Unlock()
 			if state.last != nil {
-				state.last = updated
-				lw.send(watch.Modified, updated)
+				lw.replaceConfig(state, updated)
 			}
 		},
 	})

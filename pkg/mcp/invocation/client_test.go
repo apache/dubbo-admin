@@ -55,15 +55,20 @@ func TestMain(m *testing.M) {
 }
 
 func TestRegistryReferenceUsesSafeCluster(t *testing.T) {
-	extension.SetRegistry("zookeeper", registry.NewMockRegistry)
+	extension.SetRegistry(nacosInterfaceProtocol, registry.NewMockRegistry)
+	extension.SetRegistry(applicationRegistryProtocol, registry.NewMockRegistry)
+	t.Cleanup(func() {
+		extension.SetRegistry(nacosInterfaceProtocol, newNacosInterfaceRegistry)
+		extension.SetRegistry(applicationRegistryProtocol, newApplicationRegistry)
+	})
 	for _, mode := range []string{constant.RegistryTypeInterface, constant.RegistryTypeService} {
 		for _, wire := range []string{constant.DubboProtocol, constant.TriProtocol} {
 			t.Run(mode+"/"+wire, func(t *testing.T) {
 				config := &discovery.Config{
 					ID:   "mcp-test-" + mode + "-" + wire,
-					Type: discovery.Zookeeper,
+					Type: discovery.Nacos2,
 					Address: discovery.AddressConfig{
-						Registry: "zookeeper://127.0.0.1:2181",
+						Registry: "nacos://127.0.0.1:8848",
 					},
 				}
 				consumer := &Client{}

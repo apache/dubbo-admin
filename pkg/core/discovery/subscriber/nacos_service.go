@@ -20,7 +20,6 @@ package subscriber
 import (
 	"fmt"
 	"reflect"
-	"regexp"
 	"strings"
 
 	"github.com/duke-git/lancet/v2/maputil"
@@ -101,49 +100,42 @@ func (n *NacosServiceEventSubscriber) processUpsert(
 	serviceRes *meshresource.NacosServiceResource,
 	eventType cache.DeltaType,
 ) error {
-	consumerRe := regexp.MustCompile(`^consumers:[\w.]+(?::[\w.]*:|::[\w.]*)?$`)
 	if strings.HasPrefix(serviceRes.Name, "providers:") {
 		return n.reconcileNacosMetadata(serviceRes)
 	}
-	if consumerRe.MatchString(serviceRes.Name) {
-		return n.processConsumerMetadataUpsert(oldServiceRes, serviceRes, eventType)
+	if strings.HasPrefix(serviceRes.Name, "consumers:") {
+		return n.processConsumerMetadata(oldServiceRes, serviceRes, eventType)
 	}
 	return n.processRPCInstanceUpsert(oldServiceRes, serviceRes, eventType)
 
 }
 
-func (n *NacosServiceEventSubscriber) processConsumerMetadataUpsert(
+func (n *NacosServiceEventSubscriber) processConsumerMetadata(
 	oldServiceRes *meshresource.NacosServiceResource,
 	serviceRes *meshresource.NacosServiceResource,
 	eventType cache.DeltaType,
 ) error {
-	serviceName, err := parseServiceName(serviceRes.Name)
-	if err != nil {
-		return bizerror.Wrap(err, bizerror.UnknownError, "parse service name error, raw nacos service is"+serviceRes.String())
+	source := serviceRes
+	if source == nil {
+		source = oldServiceRes
 	}
-	convertFunc := func(i int, instance *meshproto.NacosInstance) maputil.Entry[string, *meshresource.ServiceConsumerMetadataResource] {
-		res := meshresource.ToServiceConsumerMetadataByMap(instance.Metadata, serviceRes.Mesh)
-		if res == nil {
-			logger.Warnf("service consumer metadata is invalid, dataId: %s, raw metadata: %s", serviceRes.Name, instance.Metadata)
-			return maputil.Entry[string, *meshresource.ServiceConsumerMetadataResource]{}
-		}
-		return maputil.Entry[string, *meshresource.ServiceConsumerMetadataResource]{
-			Key:   res.ResourceKey(),
-			Value: res,
-		}
+	serviceName, suffix, _ := strings.Cut(strings.TrimPrefix(source.Name, "consumers:"), ":")
+	version, group, _ := strings.Cut(suffix, ":")
+	if serviceName == "" {
+		return fmt.Errorf("missing consumer interface in %q", source.Name)
 	}
-	newConsumers := maputil.FromEntries(slice.Map(serviceRes.Spec.Instances, convertFunc))
+	newConsumers := buildNacosConsumerMap(serviceRes)
 	st, err := n.storeRouter.ResourceKindRoute(meshresource.ServiceConsumerMetadataKind)
 	if err != nil {
 		logger.Errorf("process service consumer metadata upsert event, but cannot route to service consumer metadata resource, cause: %v", err)
 		return err
 	}
 	resources, err := st.ListByIndexes([]index.IndexCondition{
-		{IndexName: index.ByMeshIndex, Value: serviceRes.Mesh, Operator: index.Equals},
+		{IndexName: index.ByMeshIndex, Value: source.Mesh, Operator: index.Equals},
 		{IndexName: index.ByServiceConsumerServiceName, Value: serviceName, Operator: index.Equals},
 	})
 	if err != nil {
-		logger.Errorf("process service consumer metadata upsert event, but cannot list service consumer metadata resource of %s, cause: %v", serviceRes.Name, err)
+		logger.Errorf("process service consumer metadata upsert event, but cannot list service consumer metadata resource of %s, cause: %v", source.Name, err)
 		return err
 	}
 	oldConsumers := make(map[string]*meshresource.ServiceConsumerMetadataResource)
@@ -152,7 +144,9 @@ func (n *NacosServiceEventSubscriber) processConsumerMetadataUpsert(
 		if !ok {
 			return bizerror.NewAssertionError(meshresource.ServiceConsumerMetadataKind, reflect.TypeOf(res).Name())
 		}
-		oldConsumers[oldConsumer.ResourceKey()] = oldConsumer
+		if oldConsumer.Spec.GetVersion() == version && oldConsumer.Spec.GetGroup() == group {
+			oldConsumers[oldConsumer.ResourceKey()] = oldConsumer
+		}
 	}
 	// Find offline consumers and delete them
 	offlineConsumers := maputil.Minus(oldConsumers, newConsumers)
@@ -192,21 +186,6 @@ func (n *NacosServiceEventSubscriber) processConsumerMetadataUpsert(
 
 	n.recordNacosConsumerEvents(oldServiceRes, serviceRes, eventType, serviceName)
 	return nil
-}
-
-func parseServiceName(s string) (string, error) {
-	const prefix = "consumers:"
-	if !strings.HasPrefix(s, prefix) {
-		return "", fmt.Errorf("invalid prefix")
-	}
-
-	parts := strings.SplitN(s[len(prefix):], ":", 3)
-
-	if len(parts) < 1 {
-		return "", fmt.Errorf("invalid format")
-	}
-
-	return parts[0], nil
 }
 
 func (n *NacosServiceEventSubscriber) processRPCInstanceUpsert(
@@ -286,43 +265,13 @@ func (n *NacosServiceEventSubscriber) processRPCInstanceUpsert(
 }
 
 func (n *NacosServiceEventSubscriber) processDelete(serviceRes *meshresource.NacosServiceResource, eventType cache.DeltaType) error {
-	consumerRe := regexp.MustCompile(`^consumers:[\w.]+(?::[\w.]*:|::[\w.]*)?$`)
 	if strings.HasPrefix(serviceRes.Name, "providers:") {
 		return n.deleteNacosMetadata(serviceRes)
 	}
-	if consumerRe.MatchString(serviceRes.Name) {
-		return n.processServiceConsumerDelete(serviceRes, eventType)
+	if strings.HasPrefix(serviceRes.Name, "consumers:") {
+		return n.processConsumerMetadata(serviceRes, nil, eventType)
 	}
 	return n.processRPCInstanceDelete(serviceRes, eventType)
-}
-
-func (n *NacosServiceEventSubscriber) processServiceConsumerDelete(serviceRes *meshresource.NacosServiceResource, eventType cache.DeltaType) error {
-	st, err := n.storeRouter.ResourceKindRoute(meshresource.ServiceConsumerMetadataKind)
-	if err != nil {
-		logger.Errorf("process service consumer delete event, but cannot route to service consumer metadata resource, cause: %v", err)
-		return err
-	}
-	serviceName, parseErr := parseServiceName(serviceRes.Name)
-	if parseErr != nil {
-		return bizerror.Wrap(parseErr, bizerror.UnknownError, "parse service name error, raw nacos service is"+serviceRes.String())
-	}
-	resources, err := st.ListByIndexes([]index.IndexCondition{
-		{IndexName: index.ByMeshIndex, Value: serviceRes.Mesh, Operator: index.Equals},
-		{IndexName: index.ByServiceConsumerServiceName, Value: serviceName, Operator: index.Equals},
-	})
-	if err != nil {
-		logger.Errorf("process service consumer delete event, but cannot list service consumer metadata resource of %s, cause: %v", serviceRes.Name, err)
-		return err
-	}
-	slice.ForEach(resources, func(_ int, item coremodel.Resource) {
-		err := st.Delete(item)
-		if err != nil {
-			logger.Errorf("delete resource failed, resource: %s, cause: %v", item.String(), err)
-		}
-		n.emitter.Send(events.NewResourceChangedEvent(cache.Deleted, item, nil))
-	})
-	n.recordNacosConsumerEvents(serviceRes, nil, eventType, serviceName)
-	return nil
 }
 
 func (n *NacosServiceEventSubscriber) processRPCInstanceDelete(serviceRes *meshresource.NacosServiceResource, eventType cache.DeltaType) error {
@@ -492,7 +441,7 @@ func buildNacosConsumerMap(serviceRes *meshresource.NacosServiceResource) map[st
 		return result
 	}
 	for _, item := range serviceRes.Spec.Instances {
-		res := meshresource.ToServiceConsumerMetadataByMap(item.Metadata, serviceRes.Mesh)
+		res := meshresource.ToServiceConsumerMetadataByMap(item.GetMetadata(), serviceRes.Mesh)
 		if res == nil {
 			continue
 		}

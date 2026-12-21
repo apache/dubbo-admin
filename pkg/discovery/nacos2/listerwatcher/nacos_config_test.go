@@ -99,6 +99,96 @@ func TestConfigScanContinuesAfterInvalidProvider(t *testing.T) {
 	require.Empty(t, lw.resultChan, "late callback resurrected deleted config")
 }
 
+func TestConfigReplacesProviderIdentityOnPollAndCallback(t *testing.T) {
+	client := &configPages{listeners: make(map[string]vo.ConfigParam)}
+	lw, err := NewConfigListerWatcher(meshresource.ServiceProviderMetadataKind, &discovery.Config{ID: "mesh"}, client, meshresource.ToServiceProviderMetadataResource, true, "*", "dubbo")
+	require.NoError(t, err)
+	lw.resultChan = make(chan watch.Event, 8)
+	item := model.ConfigItem{DataId: "orders", Group: "dubbo", Content: `{"canonicalName":"A"}`}
+	require.NoError(t, lw.processConfig(item))
+	change := client.listeners[item.DataId].OnChange
+	change("", item.Group, item.DataId, `{"canonicalName":"B"}`)
+	item.Content = `{"canonicalName":"C"}`
+	require.NoError(t, lw.processConfig(item))
+	item.Content = `{}`
+	require.Error(t, lw.processConfig(item))
+	change("", item.Group, item.DataId, item.Content)
+	client.pages = []model.ConfigPage{{}}
+	require.NoError(t, lw.fetchAndProcessConfigs())
+	change("", item.Group, item.DataId, `{"canonicalName":"D"}`)
+	require.Len(t, lw.resultChan, 6)
+	for _, name := range []string{"A", "B", "C"} {
+		added, removed := <-lw.resultChan, <-lw.resultChan
+		require.Equal(t, watch.Modified, added.Type)
+		require.Equal(t, name, added.Object.(*meshresource.ServiceProviderMetadataResource).Spec.ServiceName)
+		require.Equal(t, watch.Event{Type: watch.Deleted, Object: added.Object}, removed)
+	}
+}
+
+type pollingNaming struct {
+	groupProbe
+	names   []string
+	broken  string
+	listErr error
+	subs    map[string]*vo.SubscribeParam
+}
+
+func (n *pollingNaming) GetAllServicesInfo(vo.GetAllServiceInfoParam) (model.ServiceList, error) {
+	return model.ServiceList{Doms: n.names}, n.listErr
+}
+func (n *pollingNaming) GetService(p vo.GetServiceParam) (model.Service, error) {
+	if p.ServiceName == n.broken {
+		return model.Service{}, errors.New("service unavailable")
+	}
+	return model.Service{}, nil
+}
+func (n *pollingNaming) Subscribe(p *vo.SubscribeParam) error {
+	n.subs[p.ServiceName] = p
+	return nil
+}
+func (n *pollingNaming) Unsubscribe(p *vo.SubscribeParam) error {
+	if n.subs[p.ServiceName] != p {
+		return errors.New("different Nacos callback")
+	}
+	delete(n.subs, p.ServiceName)
+	return nil
+}
+
+func TestServicePollIsolatesFailuresAndRemovesOnlyMissingSubscriptions(t *testing.T) {
+	naming := &pollingNaming{names: []string{"broken", "before-watch"}, broken: "broken", subs: make(map[string]*vo.SubscribeParam)}
+	lw := NewNacosServiceListerWatcher(&discovery.Config{ID: "mesh"}, naming, nil)
+	lw.resultChan = make(chan watch.Event, 10)
+	var health error
+	lw.SetWatchHealthHandler(func(err error) { health = err })
+	list, err := lw.List(metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, list.(*meshresource.NacosServiceResourceList).Items, 1)
+	require.Error(t, health)
+	naming.names = []string{"broken", "old"}
+	require.NoError(t, lw.fetchAndProcessService())
+	require.Len(t, lw.resultChan, 1)
+	removed := <-lw.resultChan
+	require.Equal(t, watch.Deleted, removed.Type)
+	require.Equal(t, "before-watch", removed.Object.(*meshresource.NacosServiceResource).Name)
+	late := naming.subs["old"].SubscribeCallback
+	naming.names = []string{"broken", "new"}
+	naming.listErr = errors.New("incomplete listing")
+	require.ErrorContains(t, lw.fetchAndProcessService(), "incomplete")
+	require.Contains(t, naming.subs, "old")
+	require.Empty(t, lw.resultChan)
+
+	naming.listErr = nil
+	require.ErrorContains(t, lw.fetchAndProcessService(), "service unavailable")
+	require.Contains(t, naming.subs, "new")
+	require.NotContains(t, naming.subs, "old")
+	late(nil, nil)
+	require.Len(t, lw.resultChan, 1)
+	require.Equal(t, watch.Deleted, (<-lw.resultChan).Type)
+	naming.broken = ""
+	require.NoError(t, lw.fetchAndProcessService())
+	require.NoError(t, health)
+}
+
 type slowNaming struct {
 	groupProbe
 	started chan struct{}
@@ -115,7 +205,7 @@ func (*slowNaming) CloseClient() {}
 func TestSlowNacosPollDoesNotOverlap(t *testing.T) {
 	naming := &slowNaming{started: make(chan struct{}, 4), release: make(chan struct{})}
 	lw := NewNacosServiceListerWatcher(&discovery.Config{ID: "mesh", Properties: discovery.Properties{ServiceWatchPeriod: 1}}, naming, nil)
-	lw.watchingServices["orders"] = false
+	lw.watchingServices["orders"] = &serviceSubscription{}
 	_, err := lw.Watch(metav1.ListOptions{})
 	require.NoError(t, err)
 	defer lw.Stop()

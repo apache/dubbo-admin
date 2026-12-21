@@ -86,32 +86,37 @@ func newApplicationRegistry(url *common.URL) (registry.Registry, error) {
 		}
 	}
 	native.SetParam(constant.TimeoutKey, native.GetParam(constant.RegistryTimeoutKey, constant.DefaultRegTimeout))
-	factory := extension.GetMetadataReportFactory(native.Protocol)
-	if factory == nil {
-		return nil, fmt.Errorf("application metadata report for registry protocol %q is unavailable", native.Protocol)
+	if native.Protocol == constant.NacosKey {
+		release, err := prepareProviderNaming(native)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 	}
 	discovery, err := extension.GetServiceDiscovery(native)
 	if err != nil {
 		return nil, err
 	}
-	metadataReport := factory.CreateMetadataReport(native.Clone())
-	if metadataReport == nil {
-		_ = discovery.Destroy()
-		return nil, fmt.Errorf("cannot initialize %s application metadata report", native.Protocol)
-	}
 	result := &applicationRegistry{
-		url: url, discovery: discovery, report: metadataReport,
+		url: url, discovery: discovery,
 		subs: make(map[registry.NotifyListener]*applicationSubscription),
 	}
 	if native.Protocol == constant.ZookeeperKey {
-		var err error
-		result.zk, err = gxzk.NewZookeeperClient("dubbo-admin-mcp-metadata", strings.Split(native.Location, ","), false,
-			gxzk.WithZkTimeOut(native.GetParamDuration(constant.TimeoutKey, constant.DefaultRegTimeout)))
-		if err != nil {
+		provider, ok := discovery.(interface{ ZkClient() *gxzk.ZookeeperClient })
+		if !ok || provider.ZkClient() == nil {
 			_ = discovery.Destroy()
-			return nil, err
+			return nil, errors.New("ZooKeeper discovery session is unavailable")
 		}
+		result.zk = provider.ZkClient()
 		result.zkRoot = path.Join("/", native.GetParam(constant.MetadataReportGroupKey, "dubbo"))
+	} else {
+		if factory := extension.GetMetadataReportFactory(native.Protocol); factory != nil {
+			result.report = factory.CreateMetadataReport(native.Clone())
+		}
+		if result.report == nil {
+			_ = discovery.Destroy()
+			return nil, fmt.Errorf("cannot initialize %s application metadata report", native.Protocol)
+		}
 	}
 	return result, nil
 }
@@ -126,14 +131,13 @@ func (r *applicationRegistry) Destroy() {
 	r.mu.Lock()
 	for _, subscription := range r.subs {
 		subscription.Stop()
-		_ = r.report.RemoveServiceAppMappingListener(subscription.service, mappingGroup)
+		if r.report != nil {
+			_ = r.report.RemoveServiceAppMappingListener(subscription.service, mappingGroup)
+		}
 	}
 	clear(r.subs)
 	r.mu.Unlock()
 	_ = r.discovery.Destroy()
-	if r.zk != nil {
-		r.zk.Close()
-	}
 }
 
 func (*applicationRegistry) Register(*common.URL) error   { return nil }
@@ -148,7 +152,7 @@ func (*applicationRegistry) LoadSubscribeInstances(*common.URL, registry.NotifyL
 func (r *applicationRegistry) Subscribe(url *common.URL, listener registry.NotifyListener) error {
 	sub := &applicationSubscription{
 		registry: r, listener: listener, service: url.Service(), matchKey: url.ServiceKey() + ":" + url.Protocol,
-		watched: make(map[string]bool), providers: make(map[string]applicationProviders),
+		listeners: make(map[string]*applicationInstanceListener), providers: make(map[string]applicationProviders),
 	}
 	r.mu.Lock()
 	if r.destroyed.Load() {
@@ -156,6 +160,12 @@ func (r *applicationRegistry) Subscribe(url *common.URL, listener registry.Notif
 		return fmt.Errorf("application registry is closed")
 	}
 	r.subs[listener] = sub
+	if r.zk != nil {
+		sub.done = make(chan struct{})
+		r.mu.Unlock()
+		go sub.watchZKMapping()
+		return nil
+	}
 	apps, err := r.report.GetServiceAppMapping(sub.service, mappingGroup, sub)
 	r.mu.Unlock()
 	if err != nil {
@@ -163,7 +173,12 @@ func (r *applicationRegistry) Subscribe(url *common.URL, listener registry.Notif
 		// A service that has not registered yet can still notify this reference.
 		logger.Sugar().Debugw("MCP application mapping unavailable", "service", url.Service(), "error", err)
 	}
-	return sub.updateApps(apps, true)
+	// The mapping subscription is live. Discovery failures are retried by
+	// the subscription and must not be reported as a failed SDK directory.
+	if err := sub.updateApps(apps, true); err != nil {
+		logger.Sugar().Debugw("MCP application providers unavailable", "service", sub.service, "error", err)
+	}
+	return nil
 }
 
 func (r *applicationRegistry) UnSubscribe(url *common.URL, listener registry.NotifyListener) error {
@@ -175,7 +190,7 @@ func (r *applicationRegistry) UnSubscribe(url *common.URL, listener registry.Not
 	}
 	sub.Stop()
 	delete(r.subs, listener)
-	if len(r.subs) == 0 {
+	if len(r.subs) == 0 && r.report != nil {
 		return r.report.RemoveServiceAppMappingListener(url.Service(), mappingGroup)
 	}
 	return nil
@@ -211,16 +226,17 @@ func (r *applicationRegistry) readMetadata(instance registry.ServiceInstance) (*
 		// Java Dubbo writes under /<group>/metadata/<app>/<revision>, while the
 		// pinned SDK report reads /<group>/<app>/<revision> for Go providers.
 		data, _, err := r.zk.GetContent(path.Join(r.zkRoot, "metadata", app, revision))
-		if err == nil {
-			var result info.MetadataInfo
-			if err := json.Unmarshal(data, &result); err != nil {
-				return nil, err
-			}
-			return &result, nil
+		if errors.Is(err, zk.ErrNoNode) {
+			data, _, err = r.zk.GetContent(path.Join(r.zkRoot, app, revision))
 		}
-		if !errors.Is(err, zk.ErrNoNode) {
+		if err != nil {
 			return nil, err
 		}
+		var result info.MetadataInfo
+		if err := json.Unmarshal(data, &result); err != nil {
+			return nil, err
+		}
+		return &result, nil
 	}
 	return r.report.GetAppMetadata(app, revision)
 }
@@ -237,11 +253,12 @@ type applicationSubscription struct {
 
 	mappingMu   sync.Mutex
 	mappingSeen bool
-	watched     map[string]bool
+	listeners   map[string]*applicationInstanceListener
 
 	mu        sync.Mutex
 	providers map[string]applicationProviders
 	stopped   bool
+	done      chan struct{}
 }
 
 type applicationProviders struct {
@@ -259,8 +276,19 @@ func (s *applicationSubscription) OnEvent(event observer.Event) error {
 }
 
 func (s *applicationSubscription) Stop() {
+	s.mappingMu.Lock()
+	defer s.mappingMu.Unlock()
+	for _, listener := range s.listeners {
+		if listener.retry != nil {
+			listener.retry.Stop()
+		}
+	}
+	clear(s.listeners)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.done != nil && !s.stopped {
+		close(s.done)
+	}
 	s.stopped = true
 	for _, group := range s.providers {
 		if group.retry != nil {
@@ -295,6 +323,10 @@ func (s *applicationSubscription) updateApps(names *gxset.HashSet, initial bool)
 			if group.retry != nil {
 				group.retry.Stop()
 			}
+			if l := s.listeners[app]; l != nil && l.retry != nil {
+				l.retry.Stop()
+				l.retry = nil
+			}
 			delete(s.providers, app)
 		}
 	}
@@ -308,28 +340,55 @@ func (s *applicationSubscription) updateApps(names *gxset.HashSet, initial bool)
 
 	var errs []error
 	for app := range apps {
-		if !s.watched[app] {
-			listener := &applicationInstanceListener{
-				ServiceInstancesChangedListener: servicediscovery.NewServiceInstancesChangedListener("", gxset.NewSet(app)),
-				sub:                             s,
-			}
-			if err := s.registry.discovery.AddListener(listener); err != nil {
-				errs = append(errs, err)
-				continue
-			}
-			s.watched[app] = true
-		}
-		observedAt := time.Now()
-		if err := s.updateInstances(app, s.registry.discovery.GetInstances(app), observedAt); err != nil {
+		if err := s.watchApp(app, time.Second); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
+// mappingMu serializes installation with mapping changes. A failed subscription
+// receives no instance events, so retry just that listener, never the RPC.
+func (s *applicationSubscription) watchApp(app string, delay time.Duration) error {
+	l := s.listeners[app]
+	if l == nil {
+		l = &applicationInstanceListener{
+			ServiceInstancesChangedListener: servicediscovery.NewServiceInstancesChangedListener("", gxset.NewSet(app)),
+			sub:                             s,
+		}
+		s.listeners[app] = l
+	}
+	if l.retry != nil {
+		return nil
+	}
+	if !l.installed {
+		// Nacos retains the listener pointer even when Subscribe fails.
+		// Reuse it on retry to avoid accumulating duplicate callbacks.
+		if err := s.registry.discovery.AddListener(l); err != nil {
+			var timer *time.Timer
+			timer = time.AfterFunc(delay, func() {
+				s.mappingMu.Lock()
+				defer s.mappingMu.Unlock()
+				if s.listeners[app] != l || l.retry != timer {
+					return
+				}
+				l.retry = nil
+				_ = s.watchApp(app, min(2*delay, 30*time.Second))
+			})
+			l.retry = timer
+			return err
+		}
+		l.installed = true
+	}
+	observedAt := time.Now()
+	return s.updateInstances(app, s.registry.discovery.GetInstances(app), observedAt)
+}
+
 type applicationInstanceListener struct {
 	registry.ServiceInstancesChangedListener
-	sub *applicationSubscription
+	sub       *applicationSubscription
+	installed bool
+	retry     *time.Timer
 }
 
 func (l *applicationInstanceListener) OnEvent(event observer.Event) error {

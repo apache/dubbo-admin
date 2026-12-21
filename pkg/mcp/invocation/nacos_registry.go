@@ -19,18 +19,24 @@ package invocation
 
 import (
 	"errors"
+	"maps"
 
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	"dubbo.apache.org/dubbo-go/v3/registry"
+	"dubbo.apache.org/dubbo-go/v3/remoting/nacos"
 	gxnacos "github.com/dubbogo/gost/database/kv/nacos"
+	"github.com/nacos-group/nacos-sdk-go/v2/clients/naming_client"
+	"github.com/nacos-group/nacos-sdk-go/v2/model"
+	"github.com/nacos-group/nacos-sdk-go/v2/vo"
 
 	"github.com/apache/dubbo-admin/pkg/config/discovery"
 	"github.com/apache/dubbo-admin/pkg/core/clients"
 )
 
 const nacosInterfaceProtocol = "dubbo-admin-mcp-nacos"
+const platformNacosKey = "mcp.registry.platform"
 
 func init() {
 	extension.SetRegistry(nacosInterfaceProtocol, newNacosInterfaceRegistry)
@@ -71,12 +77,71 @@ func preparePlatformNacos(cfg *discovery.Config, key referenceKey) (func(), erro
 	}, nil
 }
 
+// Filter before dubbo-go rounds weights, rewrites health on notifications
+// and removes instance IDs from the SDK's shared metadata maps.
+type providerNamingClient struct {
+	naming_client.INamingClient
+	platform bool
+}
+
+func (c *providerNamingClient) providers(instances []model.Instance) []model.Instance {
+	out := make([]model.Instance, 0, len(instances))
+	for _, ins := range instances {
+		if !ins.Enable || !ins.Healthy || ins.Weight <= 0 || (c.platform && ins.Metadata["dubbo.apache.org/pod-uid"] != "") {
+			continue
+		}
+		ins.Metadata = maps.Clone(ins.Metadata)
+		out = append(out, ins)
+	}
+	return out
+}
+
+func (c *providerNamingClient) SelectAllInstances(param vo.SelectAllInstancesParam) ([]model.Instance, error) {
+	instances, err := c.INamingClient.SelectAllInstances(param)
+	return c.providers(instances), err
+}
+
+func (c *providerNamingClient) Subscribe(param *vo.SubscribeParam) error {
+	callback := param.SubscribeCallback
+	param.SubscribeCallback = func(instances []model.Instance, err error) {
+		callback(c.providers(instances), err)
+	}
+	if err := c.INamingClient.Subscribe(param); err != nil {
+		return errors.Join(err, c.INamingClient.Unsubscribe(param))
+	}
+	return nil
+}
+
+// The SDK builders share a naming client by name and namespace. Install the
+// filter once on our own scoped client before handing it to either builder.
+func prepareProviderNaming(native *common.URL) (func(), error) {
+	native.SetParam(constant.NacosNamespaceID, native.GetParam(constant.RegistryNamespaceKey, ""))
+	native.SetParam(constant.NacosUsername, native.Username)
+	native.SetParam(constant.NacosPassword, native.Password)
+	native.SetParam(constant.NacosAccessKey, native.GetParam(constant.RegistryAccessKey, ""))
+	native.SetParam(constant.NacosSecretKey, native.GetParam(constant.RegistrySecretKey, ""))
+	native.SetParam(constant.NacosTimeout, native.GetParam(constant.RegistryTimeoutKey, constant.DefaultRegTimeout))
+	naming, err := nacos.NewNacosClientByURL(native)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := naming.Client().(*providerNamingClient); !ok {
+		naming.SetClient(&providerNamingClient{naming.Client(), native.GetParamBool(platformNacosKey, false)})
+	}
+	return naming.Close, nil
+}
+
 func newNacosInterfaceRegistry(url *common.URL) (registry.Registry, error) {
 	native := url.Clone()
 	native.Protocol = constant.NacosKey
 	native.SetParam(constant.RegistryKey, constant.NacosKey)
 	native.SetParam(constant.ClientNameKey, nacosClientName(url.GetParam(constant.RegistryNamespaceKey, "")))
 	native.SetParam(constant.RegistryNamespaceKey, url.GetParam(nativeRegistryNamespace, ""))
+	release, err := prepareProviderNaming(native)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	reg, err := extension.GetRegistry(constant.NacosKey, native)
 	if err != nil {
 		return nil, err
