@@ -144,45 +144,50 @@ func (p *AttemptProvider) Call(name string) (string, error) {
 	return "ok " + name, nil
 }
 
-func TestRegistryBackedWireAttempts(t *testing.T) {
-	// Initialize the MCP SDK before the in-process Provider starts its own SDK goroutines.
-	if _, err := getDubboInstance(); err != nil {
+func startAttemptProvider(t *testing.T, serviceName, wire string) (*AttemptProvider, int) {
+	t.Helper()
+	_, err := getDubboInstance()
+	require.NoError(t, err)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
 		t.Fatal(err)
 	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	listener.Close()
+
+	provider := &AttemptProvider{}
+	var wireOption protocol.Option = protocol.WithDubbo()
+	if wire == constant.TriProtocol {
+		wireOption = protocol.WithTriple()
+	}
+	srv, err := server.NewServer(
+		server.WithServerProtocol(wireOption, protocol.WithPort(port)),
+		server.WithServerNotRegister(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.RegisterService(provider, server.WithInterface(serviceName),
+		server.WithSerialization(constant.Hessian2Serialization), server.WithNotRegister()); err != nil {
+		t.Fatal(err)
+	}
+	export := srv.GetServiceOptionsByInterfaceName(serviceName)
+	if export == nil {
+		t.Fatal("service registration missing")
+	}
+	if err := export.Export(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(export.Unexport)
+
+	return provider, port
+}
+
+func TestRegistryBackedWireAttempts(t *testing.T) {
 	for _, wire := range []string{constant.DubboProtocol, constant.TriProtocol} {
 		t.Run(wire, func(t *testing.T) {
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			port := listener.Addr().(*net.TCPAddr).Port
-			listener.Close()
-
 			serviceName := "org.apache.dubbo.mcp.AttemptProvider" + wire
-			provider := &AttemptProvider{}
-			var wireOption protocol.Option = protocol.WithDubbo()
-			if wire == constant.TriProtocol {
-				wireOption = protocol.WithTriple()
-			}
-			srv, err := server.NewServer(
-				server.WithServerProtocol(wireOption, protocol.WithPort(port)),
-				server.WithServerNotRegister(),
-			)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := srv.RegisterService(provider, server.WithInterface(serviceName),
-				server.WithSerialization(constant.Hessian2Serialization), server.WithNotRegister()); err != nil {
-				t.Fatal(err)
-			}
-			export := srv.GetServiceOptionsByInterfaceName(serviceName)
-			if export == nil {
-				t.Fatal("service registration missing")
-			}
-			if err := export.Export(); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(export.Unexport)
+			provider, port := startAttemptProvider(t, serviceName, wire)
 
 			registries := make(chan *registry.MockRegistry, 1)
 			extension.SetRegistry(constant.ZookeeperKey, func(url *common.URL) (registry.Registry, error) {

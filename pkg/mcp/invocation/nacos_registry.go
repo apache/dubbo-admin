@@ -18,10 +18,16 @@
 package invocation
 
 import (
+	"errors"
+
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	"dubbo.apache.org/dubbo-go/v3/registry"
+	gxnacos "github.com/dubbogo/gost/database/kv/nacos"
+
+	"github.com/apache/dubbo-admin/pkg/config/discovery"
+	"github.com/apache/dubbo-admin/pkg/core/clients"
 )
 
 const nacosInterfaceProtocol = "dubbo-admin-mcp-nacos"
@@ -34,11 +40,42 @@ type nacosInterfaceRegistry struct {
 	registry.Registry
 }
 
+func nacosClientName(scope string) string {
+	return nacosInterfaceProtocol + "-" + scope
+}
+
+// The SDK logs registry URLs. Open the same shared clients its Nacos builders
+// use without putting platform credentials in those URLs. Only the naming
+// builder appends the namespace. Release our references after SDK initialization.
+func preparePlatformNacos(cfg *discovery.Config, key referenceKey) (func(), error) {
+	params, err := clients.PlatformNacosParameters(cfg)
+	if err != nil {
+		return nil, err
+	}
+	name := nacosClientName(key.registryScope())
+	naming, err := gxnacos.NewNacosNamingClient(name+params.ClientConfig.NamespaceId, true, params.ServerConfigs, *params.ClientConfig)
+	if err != nil {
+		return nil, errors.New("cannot start platform Nacos naming client")
+	}
+	if key.mode != constant.RegistryTypeService {
+		return naming.Close, nil
+	}
+	config, err := gxnacos.NewNacosConfigClient(name, true, params.ServerConfigs, *params.ClientConfig)
+	if err != nil {
+		naming.Close()
+		return nil, errors.New("cannot start platform Nacos configuration client")
+	}
+	return func() {
+		config.Close()
+		naming.Close()
+	}, nil
+}
+
 func newNacosInterfaceRegistry(url *common.URL) (registry.Registry, error) {
 	native := url.Clone()
 	native.Protocol = constant.NacosKey
 	native.SetParam(constant.RegistryKey, constant.NacosKey)
-	native.SetParam(constant.ClientNameKey, nacosInterfaceProtocol+"-"+url.GetParam(constant.RegistryNamespaceKey, ""))
+	native.SetParam(constant.ClientNameKey, nacosClientName(url.GetParam(constant.RegistryNamespaceKey, "")))
 	native.SetParam(constant.RegistryNamespaceKey, url.GetParam(nativeRegistryNamespace, ""))
 	reg, err := extension.GetRegistry(constant.NacosKey, native)
 	if err != nil {

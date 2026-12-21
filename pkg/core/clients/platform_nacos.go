@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	nacos "github.com/nacos-group/nacos-sdk-go/v2/clients"
 	"github.com/nacos-group/nacos-sdk-go/v2/clients/config_client"
@@ -33,13 +34,13 @@ import (
 	"github.com/apache/dubbo-admin/pkg/config/discovery"
 )
 
-// Platform clients use the same SDK as workload registration. Keep credentials
-// out of URLs, identifiers, logger arguments and shared on-disk snapshots.
-func platformParameters(cfg *discovery.Config) (vo.NacosClientParam, error) {
+// PlatformNacosParameters resolves the platform endpoint and credentials for
+// discovery and invocation without adding secrets to URLs or identifiers.
+func PlatformNacosParameters(cfg *discovery.Config) (vo.NacosClientParam, error) {
 	var p vo.NacosClientParam
 	opt := cfg.Properties.PlatformNacos
 	endpoint, err := url.Parse(cfg.Address.Registry)
-	if opt == nil || err != nil || endpoint.Scheme != "nacos" || endpoint.Hostname() == "" || endpoint.RawQuery != "" || endpoint.User != nil || endpoint.Fragment != "" || endpoint.Path != "" {
+	if opt == nil || strings.TrimSpace(opt.Group) == "" || err != nil || endpoint.Scheme != "nacos" || endpoint.Hostname() == "" || endpoint.RawQuery != "" || endpoint.User != nil || endpoint.Fragment != "" || endpoint.Path != "" {
 		return p, fmt.Errorf("invalid platform Nacos endpoint")
 	}
 	port, err := strconv.ParseUint(endpoint.Port(), 10, 16)
@@ -59,7 +60,7 @@ func platformParameters(cfg *discovery.Config) (vo.NacosClientParam, error) {
 }
 
 func PlatformNacosClients(cfg *discovery.Config) (config_client.IConfigClient, naming_client.INamingClient, error) {
-	p, err := platformParameters(cfg)
+	p, err := PlatformNacosParameters(cfg)
 	if err != nil {
 		return nil, nil, err
 	}

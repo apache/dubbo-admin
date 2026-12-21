@@ -35,3 +35,17 @@ providers and subsequent changes. To test removal of the first provider and
 its replacement on a new port, set `DUBBO_ADMIN_E2E_NACOS_ADDR` to the
 `host:port` of a disposable Nacos server and run
 `go test -count=1 -run TestNacosFirstProviderRemoval ./pkg/mcp/invocation`.
+
+Both Nacos registration modes use the namespace, Naming group and authentication
+configured under `properties.platformNacos`. Keep the registry URL free of
+credentials and query parameters. With `auth` enabled, set `NACOS_USERNAME`
+and `NACOS_PASSWORD` in the Admin environment. The Naming group is separate
+from the Config groups for provider definitions (`dubbo`) and mappings
+(`mapping`). When Java uses a custom registry group, explicitly set the
+metadata report group to `dubbo` for provider definitions.
+
+To verify isolation, set `DUBBO_ADMIN_E2E_NACOS_ADDR` and
+`DUBBO_ADMIN_E2E_NACOS_NAMESPACE` to a disposable Nacos server and an
+existing non-default namespace. For an authenticated server, also set
+`DUBBO_TEST_NACOS_AUTH=1` and the credentials above. Run
+`go test -count=1 -run TestPlatformNacosInvocationScope ./pkg/mcp/invocation`.

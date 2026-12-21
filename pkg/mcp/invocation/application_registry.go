@@ -75,6 +75,9 @@ func newApplicationRegistry(url *common.URL) (registry.Registry, error) {
 	native := url.Clone()
 	native.Protocol = url.GetParam(applicationNativeProtocol, "")
 	native.SetParam(constant.RegistryKey, native.Protocol)
+	if native.Protocol == constant.NacosKey {
+		native.SetParam(constant.ClientNameKey, nacosClientName(url.GetParam(constant.RegistryNamespaceKey, "")))
+	}
 	native.SetParam(constant.RegistryNamespaceKey, url.GetParam(nativeRegistryNamespace, ""))
 	native.SetParam(constant.MetadataReportNamespaceKey, native.GetParam(constant.RegistryNamespaceKey, ""))
 	if group := native.GetParam(constant.RegistryGroupKey, ""); group != "" {
@@ -91,8 +94,13 @@ func newApplicationRegistry(url *common.URL) (registry.Registry, error) {
 	if err != nil {
 		return nil, err
 	}
+	metadataReport := factory.CreateMetadataReport(native.Clone())
+	if metadataReport == nil {
+		_ = discovery.Destroy()
+		return nil, fmt.Errorf("cannot initialize %s application metadata report", native.Protocol)
+	}
 	result := &applicationRegistry{
-		url: url, discovery: discovery, report: factory.CreateMetadataReport(native.Clone()),
+		url: url, discovery: discovery, report: metadataReport,
 		subs: make(map[registry.NotifyListener]*applicationSubscription),
 	}
 	if native.Protocol == constant.ZookeeperKey {
@@ -239,6 +247,7 @@ type applicationSubscription struct {
 type applicationProviders struct {
 	observedAt time.Time
 	urls       []*common.URL
+	retry      *time.Timer
 }
 
 func (s *applicationSubscription) OnEvent(event observer.Event) error {
@@ -253,6 +262,12 @@ func (s *applicationSubscription) Stop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.stopped = true
+	for _, group := range s.providers {
+		if group.retry != nil {
+			group.retry.Stop()
+		}
+	}
+	clear(s.providers)
 }
 
 func (s *applicationSubscription) updateApps(names *gxset.HashSet, initial bool) error {
@@ -275,11 +290,19 @@ func (s *applicationSubscription) updateApps(names *gxset.HashSet, initial bool)
 		s.mu.Unlock()
 		return nil
 	}
-	current := make(map[string]applicationProviders, len(apps))
-	for app := range apps {
-		current[app] = s.providers[app]
+	for app, group := range s.providers {
+		if _, ok := apps[app]; !ok {
+			if group.retry != nil {
+				group.retry.Stop()
+			}
+			delete(s.providers, app)
+		}
 	}
-	s.providers = current
+	for app := range apps {
+		if _, ok := s.providers[app]; !ok {
+			s.providers[app] = applicationProviders{}
+		}
+	}
 	s.notifyLocked()
 	s.mu.Unlock()
 
@@ -325,9 +348,19 @@ func (s *applicationSubscription) updateInstances(app string, instances []regist
 	if !active || s.stopped || observedAt.Before(current.observedAt) {
 		return nil
 	}
+	if current.retry != nil {
+		current.retry.Stop()
+	}
+	return s.resolveLocked(app, instances, observedAt, make(map[string]*info.MetadataInfo), time.Second)
+}
+
+// A revision can arrive after Naming announces the instance. Retry only the
+// missing metadata for this snapshot, never the business invocation.
+func (s *applicationSubscription) resolveLocked(app string, instances []registry.ServiceInstance, observedAt time.Time,
+	metadataByRevision map[string]*info.MetadataInfo, delay time.Duration) error {
 	var providers []*common.URL
 	var errs []error
-	metadataByRevision := make(map[string]*info.MetadataInfo)
+	retry := false
 	for _, instance := range instances {
 		if instance == nil || instance.GetServiceName() != app || !instance.IsEnable() || !instance.IsHealthy() {
 			continue
@@ -339,11 +372,13 @@ func (s *applicationSubscription) updateInstances(app string, instances []regist
 			resolved, err = s.registry.readMetadata(instance)
 			if err != nil {
 				errs = append(errs, err)
+				retry = retry || (revision != "" && revision != "0")
 				continue
 			}
 			if resolved == nil || (resolved.App != "" && resolved.App != app) ||
 				(resolved.Revision != "" && resolved.Revision != revision) {
 				errs = append(errs, fmt.Errorf("metadata identity does not match %s revision %s", app, revision))
+				retry = true
 				continue
 			}
 			metadataByRevision[revision] = resolved
@@ -352,7 +387,20 @@ func (s *applicationSubscription) updateInstances(app string, instances []regist
 			providers = append(providers, instance.ToURLs(service)...)
 		}
 	}
-	s.providers[app] = applicationProviders{observedAt: observedAt, urls: providers}
+	group := applicationProviders{observedAt: observedAt, urls: providers}
+	if retry {
+		var timer *time.Timer
+		timer = time.AfterFunc(delay, func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.stopped || s.providers[app].retry != timer {
+				return
+			}
+			_ = s.resolveLocked(app, instances, observedAt, metadataByRevision, min(2*delay, 30*time.Second))
+		})
+		group.retry = timer
+	}
+	s.providers[app] = group
 	s.notifyLocked()
 	return errors.Join(errs...)
 }

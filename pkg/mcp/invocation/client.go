@@ -81,6 +81,16 @@ type Client struct {
 
 type referenceKey struct {
 	mesh, registryID, registryURL, mode, service, group, version, protocol string
+	platform                                                               discovery.PlatformNacos
+}
+
+func (key referenceKey) registryScope() string {
+	// Interface subscriptions can share a naming client across services.
+	// Application metadata subscriptions belong to a single reference.
+	if key.mode == constant.RegistryTypeInterface {
+		key.service, key.group, key.version = "", "", ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%#v", key))))
 }
 
 type reference struct {
@@ -154,6 +164,9 @@ func (c *Client) Call(
 		mesh: mesh, registryID: config.ID, registryURL: config.Address.Registry,
 		mode: mode, service: operation.ServiceName, group: operation.Group,
 		version: operation.Version, protocol: protocol,
+	}
+	if platform := config.Properties.PlatformNacos; platform != nil {
+		key.platform = *platform
 	}
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -328,6 +341,13 @@ func newReference(key referenceKey, config *discovery.Config) (_ *reference, err
 		config.Type == discovery.Zookeeper && registryURL.Scheme != constant.ZookeeperKey {
 		return nil, fmt.Errorf("discovery registry scheme does not match %s", config.Type)
 	}
+	if config.Properties.PlatformNacos != nil {
+		release, err := preparePlatformNacos(config, key)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
 	registryOpts, err := registryOptions(registryURL, key)
 	if err != nil {
 		return nil, err
@@ -417,22 +437,21 @@ func registryOptions(registryURL *url.URL, key referenceKey) ([]registry.Option,
 	}
 	removeParams("username", "password")
 
-	if value := queryValue("group", constant.RegistryGroupKey); value != "" {
-		opts = append(opts, registry.WithGroup(value))
+	group := queryValue("group", constant.RegistryGroupKey)
+	namespace := queryValue("namespace", constant.RegistryNamespaceKey)
+	if key.platform.Group != "" {
+		group, namespace = key.platform.Group, key.platform.Namespace
+	}
+	if group != "" {
+		opts = append(opts, registry.WithGroup(group))
 	}
 	removeParams("group", constant.RegistryGroupKey)
-	namespace := queryValue("namespace", constant.RegistryNamespaceKey)
 	if scheme == applicationRegistryProtocol || scheme == nacosInterfaceProtocol {
 		params[nativeRegistryNamespace] = namespace
-		// The SDK caches registries by address and namespace. Application
-		// metadata belongs to a reference, while Nacos can share a naming
-		// client across services within one mesh, registry and wire protocol.
 		if scheme == applicationRegistryProtocol {
 			params[applicationNativeProtocol] = registryURL.Scheme
-		} else {
-			key.service, key.group, key.version = "", "", ""
 		}
-		namespace = fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%q", key))))
+		namespace = key.registryScope()
 	}
 	if registryURL.Scheme == constant.ZookeeperKey && key.mode == constant.RegistryTypeInterface {
 		// ZooKeeper subscriptions share a listener by service key, which omits
