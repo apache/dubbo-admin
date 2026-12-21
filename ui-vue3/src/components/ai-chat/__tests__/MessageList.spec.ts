@@ -226,6 +226,47 @@ describe('MessageList interaction', () => {
     wrapper.unmount()
   })
 
+  it('copies each nested code block without flattening the list or quote', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    const source = [
+      '3. **Configure**',
+      '',
+      '   ~~~yaml',
+      '   provider:',
+      '     timeout: 2000',
+      '   ~~~',
+      '',
+      '   > ~~~xml',
+      '   > <retry count="1" />',
+      '   > ~~~',
+      '',
+      '4. Verify',
+      '',
+      '       echo done',
+      '',
+      'After'
+    ].join('\n')
+    const wrapper = mountList([assistant('2', source)])
+    expect(wrapper.get('ol').attributes('start')).toBe('3')
+    expect(wrapper.findAll('ol > li')).toHaveLength(2)
+    expect(wrapper.get('li strong').text()).toBe('Configure')
+    expect(wrapper.find('blockquote retry').exists()).toBe(false)
+    expect(wrapper.get('li blockquote .snippet pre').text()).toBe('<retry count="1" />')
+    const buttons = wrapper.findAll('li .snippet button')
+    expect(buttons).toHaveLength(3)
+    for (const button of buttons) await button.trigger('click')
+    await wrapper.get('.byline button').trigger('click')
+    expect(writeText.mock.calls).toEqual([
+      ['provider:\n  timeout: 2000\n'],
+      ['<retry count="1" />\n'],
+      ['echo done\n'],
+      [source]
+    ])
+    expect(wrapper.text()).toContain('After')
+    wrapper.unmount()
+  })
+
   it('offers shortcuts only for the latest complete answer', async () => {
     const wrapper = mountList([assistant('1', 'answer')])
     await wrapper.setProps({

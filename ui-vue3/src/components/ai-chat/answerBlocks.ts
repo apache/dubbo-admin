@@ -17,36 +17,49 @@
 
 import type MarkdownIt from 'markdown-it'
 
-type AnswerBlock =
+export type AnswerPart =
   | { type: 'markdown'; html: string }
-  | { type: 'checklist'; items: string[] }
+  | {
+      type: 'container'
+      tag: 'ol' | 'ul' | 'li' | 'blockquote'
+      start?: string
+      children: AnswerPart[]
+    }
   | { type: 'code'; html: string; source: string; language: string }
 
-// Keep the existing Markdown renderer (including HTML escaping, references
-// and syntax highlighting). Only split at complete, top-level block boundaries.
+type AnswerBlock = AnswerPart | { type: 'checklist'; items: string[] }
+
+// Keep MarkdownIt's escaping, reference resolution and highlighting. Only open
+// up the list/quote hierarchy when a nested block needs its own copy control.
 export function answerBlocks(md: MarkdownIt, source: string): AnswerBlock[] {
   const env = {}
   const tokens = md.parse(source, env)
   const render = (slice: typeof tokens) => md.renderer.render(slice, md.options, env)
   const blocks: AnswerBlock[] = []
+  const containers: AnswerPart[][] = []
+  const current = () => containers[containers.length - 1] ?? blocks
+  const hasNestedCode = tokens.some(
+    (t) => t.level > 0 && (t.type === 'fence' || t.type === 'code_block')
+  )
   let start = 0
   function flush(end: number) {
-    if (end > start) blocks.push({ type: 'markdown', html: render(tokens.slice(start, end)) })
+    if (end > start) current().push({ type: 'markdown', html: render(tokens.slice(start, end)) })
   }
 
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i]
-    if (token.level !== 0) continue
     if (token.type === 'fence' || token.type === 'code_block') {
       flush(i)
-      blocks.push({
+      current().push({
         type: 'code',
         html: render([token]),
         source: token.content,
         language: token.info.trim().split(/\s+/)[0]
       })
       start = i + 1
-    } else if (token.type === 'ordered_list_open' && !token.attrGet('start')) {
+      continue
+    }
+    if (token.level === 0 && token.type === 'ordered_list_open' && !token.attrGet('start')) {
       // Only simple one-paragraph rows can be turned into checklist items.
       // Preserve complex lists, nested blocks and deliberate numbering as-is.
       const items: string[] = []
@@ -61,11 +74,31 @@ export function answerBlocks(md: MarkdownIt, source: string): AnswerBlock[] {
         items.push(render([tokens[end + 2]]))
         end += 5
       }
-      if (items.length < 2 || tokens[end]?.type !== 'ordered_list_close') continue
+      if (items.length >= 2 && tokens[end]?.type === 'ordered_list_close') {
+        flush(i)
+        blocks.push({ type: 'checklist', items })
+        start = end + 1
+        i = end
+        continue
+      }
+    }
+
+    const tag = token.tag
+    if (hasNestedCode && (tag === 'ol' || tag === 'ul' || tag === 'li' || tag === 'blockquote')) {
       flush(i)
-      blocks.push({ type: 'checklist', items })
-      start = end + 1
-      i = end
+      if (token.nesting === 1) {
+        const children: AnswerPart[] = []
+        current().push({
+          type: 'container',
+          tag,
+          start: token.attrGet('start') ?? undefined,
+          children
+        })
+        containers.push(children)
+      } else {
+        containers.pop()
+      }
+      start = i + 1
     }
   }
   flush(tokens.length)

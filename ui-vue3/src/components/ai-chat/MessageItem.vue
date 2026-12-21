@@ -38,14 +38,10 @@
             :items="block.items"
             :labels="labels"
           />
-          <section v-else-if="block.type === 'code'" class="snippet">
-            <div class="snippet-title">
-              <CodeOutlined />{{ block.language || labels.code }}
-              <CopyButton :text="block.source" :label="labels.copyCode" :labels="labels" />
-            </div>
-            <div class="prose" v-html="block.html" />
-          </section>
-          <div v-else class="prose" v-html="block.html" />
+          <div v-else-if="block.type === 'markdown'" class="prose" v-html="block.html" />
+          <div v-else class="prose">
+            <AnswerPartView :part="block" :labels="labels" />
+          </div>
         </template>
       </template>
     </div>
@@ -58,8 +54,9 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import { CodeOutlined, ExclamationCircleOutlined, RedoOutlined } from '@ant-design/icons-vue'
+import { ExclamationCircleOutlined, RedoOutlined } from '@ant-design/icons-vue'
 import CopyButton from './CopyButton.vue'
+import AnswerPartView from './AnswerPartView.vue'
 import AnswerChecklist from './AnswerChecklist.vue'
 import { answerBlocks } from './answerBlocks'
 import type MarkdownIt from 'markdown-it'
@@ -115,35 +112,6 @@ const blocks = computed(() => answerBlocks(props.md, props.message.content))
   margin-bottom: 12px;
   > svg {
     width: 26px;
-  }
-}
-.snippet {
-  margin: 14px 0;
-  border-radius: 14px;
-  border: 1px solid var(--line);
-  overflow: hidden;
-  min-width: 0;
-  .snippet-title {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 7px 10px 7px 14px;
-    color: #445b6b;
-    background: #f0f4f7;
-    font-size: 13px;
-    font-weight: 600;
-    .anticon {
-      font-size: 16px;
-    }
-    .copy-action {
-      background-color: white;
-      flex: none;
-    }
-  }
-  .prose :deep(pre code) {
-    border: none;
-    border-radius: 0;
-    overflow-x: auto;
   }
 }
 .progress {
