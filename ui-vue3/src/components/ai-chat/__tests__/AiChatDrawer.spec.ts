@@ -218,17 +218,198 @@ describe('AiChatDrawer', () => {
     wrapper.unmount()
   })
 
-  const truncatedStream = () =>
+  const truncatedStream = (text = 'partial') =>
     new ReadableStream({
       start(controller) {
         controller.enqueue(
           new TextEncoder().encode(
-            'event: content_block_delta\ndata: {"delta":{"type":"text_delta","text":"partial"}}\n\nevent: message_'
+            'event: content_block_delta\ndata: ' +
+              JSON.stringify({ delta: { type: 'text_delta', text } }) +
+              '\n\nevent: message_'
           )
         )
         controller.close()
       }
     })
+
+  it.each(['Enter', 'send button'])(
+    'replays an unacknowledged draft via %s only once',
+    async (action) => {
+      const service = historyService()
+      service.sendChatMessage.mockRejectedValueOnce(new Error('response lost'))
+      const wrapper = mountConversation(service)
+      await wrapper.setProps({ collectContext: () => ({ matchContext: { taskType: 'debug' } }) })
+      await send(wrapper)
+      const field = wrapper.get('textarea')
+      expect(field.element.value).toBe('question')
+      const original = service.sendChatMessage.mock.calls[0]
+      if (action === 'Enter') await field.trigger('keydown', { key: 'Enter' })
+      else await wrapper.get('.anticon-arrow-up').trigger('click')
+      await flushPromises()
+      expect(service.sendChatMessage.mock.calls[1]).toEqual(original)
+      expect(wrapper.findComponent(MessageListStub).props('messages')).toMatchObject([
+        { content: 'question' },
+        { content: 'answer' }
+      ])
+      expect(field.element.value).toBe('')
+      await send(wrapper)
+      expect(service.sendChatMessage.mock.calls[2][3]).not.toBe(original[3])
+      wrapper.unmount()
+    }
+  )
+
+  it.each(['message', 'context'])(
+    'allocates a fresh key when the %s changes after a network failure',
+    async (change) => {
+      const service = historyService()
+      service.sendChatMessage.mockRejectedValueOnce(new Error('response lost'))
+      const wrapper = mountConversation(service)
+      let page = 'instances'
+      await wrapper.setProps({ collectContext: () => ({ page }) })
+      await send(wrapper)
+      if (change === 'context') page = 'services'
+      await send(wrapper, change === 'message' ? 'different' : 'question')
+      const [first, second] = service.sendChatMessage.mock.calls
+      expect(second[3]).not.toBe(first[3])
+      expect(second[2]).toEqual({ page })
+      wrapper.unmount()
+    }
+  )
+
+  it.each([false, true])(
+    'keeps the unconfirmed turn across history selections with prior turns (%s)',
+    async (hasHistory) => {
+      const service = historyService()
+      const wrapper = mountConversation(service)
+      const history = wrapper.findComponent(SessionHistoryModalStub)
+      if (hasHistory) await send(wrapper, 'earlier')
+      service.sendChatMessage.mockResolvedValueOnce(truncatedStream())
+      await send(wrapper)
+      const original = service.sendChatMessage.mock.calls.at(-1)!
+      const field = wrapper.get('textarea')
+      await field.setValue('new draft')
+      const saved = wrapper.findComponent(MessageListStub).props('messages').slice(0, -2)
+      const select = async (id: string) => {
+        service.getSessionInfo.mockResolvedValueOnce({
+          data: { session_id: id, messages: id === 'first' ? saved : [] }
+        })
+        await clickAction(wrapper, DEFAULT_AI_CHAT_LABELS.history)
+        history.vm.$emit('loadSession', id)
+        await flushPromises()
+      }
+      const list = () => wrapper.findComponent(MessageListStub).props('messages')
+      await select('first')
+      expect(list()).toMatchObject([
+        ...saved,
+        { content: 'question' },
+        { type: 'error', content: expect.stringContaining('partial') }
+      ])
+      await select('other')
+      expect(list()).toEqual([])
+      expect(field.element.value).toBe('')
+      await select('first')
+      expect(list().at(-1).content).toContain('partial')
+      expect(field.element.value).toBe('new draft')
+      await wrapper.get('.retry-message').trigger('click')
+      await flushPromises()
+      expect(service.sendChatMessage.mock.calls.at(-1)).toEqual(original)
+      expect(list()).toMatchObject([...saved, { content: 'question' }, { content: 'answer' }])
+      expect(field.element.value).toBe('new draft')
+      wrapper.unmount()
+    }
+  )
+
+  it('does not add a second copy when history already contains the unacknowledged answer', async () => {
+    const service = historyService()
+    service.sendChatMessage.mockRejectedValueOnce(new Error('response lost'))
+    const wrapper = mountConversation(service)
+    await send(wrapper)
+    await clickAction(wrapper, DEFAULT_AI_CHAT_LABELS.newChat)
+    service.getSessionInfo.mockResolvedValue({
+      data: {
+        session_id: 'first',
+        messages: [
+          { id: '1', role: 'user', timestamp: 1, content: 'question' },
+          { id: '2', role: 'assistant', timestamp: 2, content: 'answer' }
+        ]
+      }
+    })
+    wrapper.findComponent(SessionHistoryModalStub).vm.$emit('loadSession', 'first')
+    await flushPromises()
+    await wrapper.get('textarea').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(service.sendChatMessage.mock.calls[1]).toEqual(service.sendChatMessage.mock.calls[0])
+    expect(wrapper.findComponent(MessageListStub).props('messages')).toMatchObject([
+      { content: 'question' },
+      { content: 'answer' }
+    ])
+    wrapper.unmount()
+  })
+
+  it.each(['', '   '])(
+    'offers a retry for an initial stop without meaningful text (%j)',
+    async (text) => {
+      const service = historyService()
+      service.sendChatMessage.mockResolvedValueOnce(
+        text ? createMessageStream(text) : createEmptyStream()
+      )
+      const wrapper = mountConversation(service)
+      await send(wrapper)
+      const list = wrapper.findComponent(MessageListStub)
+      expect(list.props('messages')[1]).toMatchObject({
+        type: 'error',
+        content: DEFAULT_AI_CHAT_LABELS.parseStreamError
+      })
+      await wrapper.get('.retry-message').trigger('click')
+      await flushPromises()
+      expect(service.sendChatMessage.mock.calls[1]).toEqual(service.sendChatMessage.mock.calls[0])
+      expect(list.props('messages')).toMatchObject([{ content: 'question' }, { content: 'answer' }])
+      wrapper.unmount()
+    }
+  )
+
+  it('replaces temporary progress with a divergent replay fragment without concatenating versions', async () => {
+    const service = historyService()
+    service.sendChatMessage
+      .mockResolvedValueOnce(truncatedStream('calling tools'))
+      .mockResolvedValueOnce(truncatedStream('actual answer'))
+    const wrapper = mountConversation(service)
+    await send(wrapper)
+    await wrapper.get('.retry-message').trigger('click')
+    await flushPromises()
+    expect(wrapper.findComponent(MessageListStub).props('messages')[1]).toMatchObject({
+      type: 'error',
+      content: DEFAULT_AI_CHAT_LABELS.parseStreamError + '\n\nactual answer'
+    })
+    wrapper.unmount()
+  })
+
+  it('keeps the streaming message ID on failure so the list preserves the reading position', async () => {
+    const service = historyService()
+    let stream!: ReadableStreamDefaultController<Uint8Array>
+    service.sendChatMessage.mockResolvedValueOnce(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          stream = controller
+        }
+      })
+    )
+    const wrapper = mountConversation(service)
+    await send(wrapper)
+    stream.enqueue(
+      new TextEncoder().encode(
+        'event: content_block_delta\ndata: {"delta":{"type":"text_delta","text":"answer"}}\n\n'
+      )
+    )
+    await flushPromises()
+    const list = wrapper.findComponent(MessageListStub)
+    const inFlight = list.props('messages')[1]
+    expect(inFlight.content).toBe('answer')
+    stream.close()
+    await flushPromises()
+    expect(list.props('messages')[1]).toMatchObject({ id: inFlight.id, type: 'error' })
+    wrapper.unmount()
+  })
 
   it('preserves a truncated reply through a 409 and replaces it once on successful replay', async () => {
     const service = historyService()
@@ -459,12 +640,12 @@ describe('AiChatDrawer', () => {
     const signal = service.sendChatMessage.mock.calls[0][4]
     expect(service.createSession).toHaveBeenCalledWith(signal)
     await clickAction(wrapper, DEFAULT_AI_CHAT_LABELS.history)
-    expect(service.getSessions).toHaveBeenCalledWith(signal)
+    expect(service.getSessions).toHaveBeenCalledWith(expect.any(AbortSignal))
     const history = wrapper.findComponent(SessionHistoryModalStub)
     service.getSessionInfo.mockResolvedValue({ data: { session_id: 'first', messages: [] } })
     history.vm.$emit('loadSession', 'first')
     await flushPromises()
-    expect(service.getSessionInfo).toHaveBeenCalledWith('first', signal)
+    expect(service.getSessionInfo).toHaveBeenCalledWith('first', expect.any(AbortSignal))
     history.vm.$emit('deleteSession', 'first')
     await flushPromises()
     await wrapper.get('[data-testid="confirm-action"]').trigger('click')
@@ -486,9 +667,26 @@ describe('AiChatDrawer', () => {
     const wrapper = mountConversation(service)
     await clickAction(wrapper, DEFAULT_AI_CHAT_LABELS.history)
     await wrapper.setProps({ open: false })
+    expect(service.getSessions.mock.calls[0][0].aborted).toBe(true)
+    await wrapper.setProps({ open: true })
+    const field = wrapper.get('textarea')
+    expect(field.element.disabled).toBe(false)
+    let complete!: () => void
+    service.sendChatMessage.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          complete = () => resolve(createMessageStream('answer'))
+        })
+    )
+    await send(wrapper)
+    expect(service.sendChatMessage).toHaveBeenCalledOnce()
     finish()
     await flushPromises()
     expect(wrapper.findComponent(SessionHistoryModalStub).props('visible')).toBe(false)
+    expect(field.element.disabled).toBe(true)
+    complete()
+    await flushPromises()
+    expect(field.element.disabled).toBe(false)
     wrapper.unmount()
   })
 
@@ -509,11 +707,49 @@ describe('AiChatDrawer', () => {
     history.vm.$emit('loadSession', 'old')
     await flushPromises()
     history.vm.$emit('update:visible', false)
+    await flushPromises()
+    expect(service.getSessionInfo.mock.calls[0][1].aborted).toBe(true)
+    expect(wrapper.get('textarea').element.disabled).toBe(false)
     finish()
     await flushPromises()
     expect(wrapper.findComponent(MessageListStub).props('messages')[1].content).toBe('answer')
     expect(wrapper.get('textarea').element.value).toBe('draft')
     expect(wrapper.emitted('session-changed')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('aborts an outstanding history read when the drawer is unmounted', async () => {
+    const service = historyService()
+    service.getSessions.mockReturnValueOnce(new Promise(() => {}))
+    const wrapper = mountConversation(service)
+    await clickAction(wrapper, DEFAULT_AI_CHAT_LABELS.history)
+    wrapper.unmount()
+    expect(service.getSessions.mock.calls[0][0].aborted).toBe(true)
+  })
+
+  it('allows returning to the unsent draft from an empty saved session before sending', async () => {
+    const service = historyService()
+    const wrapper = mountConversation(service)
+    const field = wrapper.get('textarea')
+    await field.setValue('local draft')
+    service.getSessionInfo.mockResolvedValue({ data: { session_id: 'empty', messages: [] } })
+    wrapper.findComponent(SessionHistoryModalStub).vm.$emit('loadSession', 'empty')
+    await flushPromises()
+    expect(field.element.value).toBe('')
+    expect(wrapper.findComponent(MessageListStub).props('labels').welcomeMessage).toBe(
+      'Session #empty'
+    )
+    const start = wrapper.get<HTMLButtonElement>('[data-testid="new-chat"]')
+    expect(start.element.disabled).toBe(false)
+    await start.trigger('click')
+    expect(wrapper.findComponent(MessageListStub).props('labels').welcomeMessage).toBe(
+      DEFAULT_AI_CHAT_LABELS.welcomeMessage
+    )
+    expect(field.element.value).toBe('local draft')
+    expect(start.element.disabled).toBe(true)
+    expect(service.createSession).not.toHaveBeenCalled()
+    await send(wrapper, 'fresh question')
+    expect(service.sendChatMessage.mock.calls[0][1]).toBe('first')
     wrapper.unmount()
   })
 
@@ -731,8 +967,7 @@ describe('AiChatDrawer', () => {
 
     expect(service.sendChatMessage).toHaveBeenCalledOnce()
     const key = vi.mocked(service.sendChatMessage).mock.calls[0][3]
-    expect(typeof key).toBe('string')
-    expect(key.length).toBeGreaterThan(0)
+    expect(key).toEqual(expect.stringMatching(/.+/))
   })
 
   it('builds a UUID from getRandomValues when randomUUID is absent', async () => {
@@ -766,7 +1001,7 @@ describe('AiChatDrawer', () => {
       sendChatMessage: vi
         .fn()
         .mockRejectedValueOnce(new Error('network failed'))
-        .mockResolvedValueOnce(createEmptyStream())
+        .mockResolvedValueOnce(createMessageStream('answer'))
     }
     const wrapper = mountDrawer(service, { collectContext })
     const input = wrapper.findComponent(ChatInputStub)
@@ -891,7 +1126,7 @@ describe('AiChatDrawer', () => {
       sendChatMessage: vi
         .fn()
         .mockRejectedValueOnce(new Error('network failed'))
-        .mockResolvedValueOnce(createEmptyStream())
+        .mockResolvedValueOnce(createMessageStream('answer'))
     }
     const wrapper = mountDrawer(service)
     const input = wrapper.findComponent(ChatInputStub)
@@ -934,7 +1169,7 @@ describe('AiChatDrawer', () => {
         .fn()
         .mockRejectedValueOnce(new Error('session failed'))
         .mockResolvedValue('session-1'),
-      sendChatMessage: vi.fn().mockResolvedValue(createEmptyStream())
+      sendChatMessage: vi.fn().mockResolvedValue(createMessageStream('answer'))
     }
     const wrapper = mountDrawer(service)
     const input = wrapper.findComponent(ChatInputStub)

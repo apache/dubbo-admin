@@ -15,14 +15,15 @@
  * limitations under the License.
  */
 
-import { onMounted, onUnmounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { getUserInfo } from '@/api/service/login'
 import {
   AUTH_CHANGE_KEY,
   authenticatedSubject,
   invalidatePrincipal,
-  principalSignal
+  principalSignal,
+  setVerifiedPrincipal
 } from '@/utils/AuthUtil'
 import { accessTokenManager } from './accessToken'
 
@@ -30,15 +31,38 @@ export function useChatIdentity() {
   const route = useRoute()
   const checking = ref(document.hidden)
   let revision = 0
+  let retry: ReturnType<typeof setTimeout> | undefined
+  let delay = 1000
+
+  function stopRetry() {
+    clearTimeout(retry)
+    retry = undefined
+  }
+
+  // A local logout or a successful route check can supersede a failed check
+  // without producing a storage event in this window.
+  watch(authenticatedSubject, () => {
+    if (retry === undefined) return
+    stopRetry()
+    delay = 1000
+    checking.value = document.hidden
+  })
+
+  function online() {
+    if (retry !== undefined) void verify()
+  }
 
   function invalidate() {
     revision++
+    stopRetry()
+    delay = 1000
     invalidatePrincipal()
     accessTokenManager.clear()
     checking.value = false
   }
 
   async function verify() {
+    stopRetry()
     const current = ++revision
     checking.value = true
     if (document.hidden) return
@@ -50,15 +74,22 @@ export function useChatIdentity() {
     try {
       const { data } = await getUserInfo()
       if (current !== revision || signal.aborted) return
+      if (!data?.username) return invalidate()
       const subject = data.subject || data.username
-      if (authenticatedSubject.value !== subject) {
-        if (authenticatedSubject.value) invalidate()
-        authenticatedSubject.value = subject
-      }
-    } catch {
-      if (current === revision && !signal.aborted) invalidate()
+      if (authenticatedSubject.value !== subject) accessTokenManager.clear()
+      setVerifiedPrincipal(data.username, subject)
+      delay = 1000
+    } catch (error) {
+      if (current !== revision || signal.aborted) return
+      // The Admin interceptor normally handles 401 and aborts the principal.
+      const failure = error as { status?: number; response?: { status?: number } }
+      if ((failure?.response?.status ?? failure?.status) === 401) return invalidate()
+      // Keep the drawer and its portals hidden until we can verify the owner.
+      // Network failures are not evidence of a logout.
+      retry = setTimeout(verify, delay)
+      delay = Math.min(delay * 2, 30000)
     } finally {
-      if (current === revision) checking.value = false
+      if (current === revision && retry === undefined) checking.value = false
     }
   }
 
@@ -73,12 +104,15 @@ export function useChatIdentity() {
   }
 
   onMounted(() => {
+    window.addEventListener('online', online)
     window.addEventListener('storage', changed)
     window.addEventListener('pageshow', restored)
     document.addEventListener('visibilitychange', verify)
   })
   onUnmounted(() => {
     revision++
+    stopRetry()
+    window.removeEventListener('online', online)
     window.removeEventListener('storage', changed)
     window.removeEventListener('pageshow', restored)
     document.removeEventListener('visibilitychange', verify)

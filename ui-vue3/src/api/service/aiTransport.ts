@@ -34,7 +34,11 @@ type RetryConfig = InternalAxiosRequestConfig & { _aiAuthRetried?: boolean }
 // same-origin request header required for mutations.
 const BASE_URL = '/api/v1'
 
-export const aiClient = axios.create({ baseURL: `${BASE_URL}/ai`, headers: { 'X-AI-Cookie': '1' } })
+export const aiClient = axios.create({
+  baseURL: `${BASE_URL}/ai`,
+  timeout: 30000,
+  headers: { 'X-AI-Cookie': '1' }
+})
 
 aiClient.interceptors.response.use(undefined, async (error) => {
   const config = error.config as RetryConfig | undefined

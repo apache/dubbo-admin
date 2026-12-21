@@ -28,7 +28,9 @@ const ButtonStub = {
 }
 
 describe('ChatInput request budget', () => {
-  afterEach(() => vi.restoreAllMocks())
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
 
   it('preserves oversized input and blocks both click and Enter submission', async () => {
     const warning = vi.spyOn(message, 'warning').mockImplementation(() => undefined as never)

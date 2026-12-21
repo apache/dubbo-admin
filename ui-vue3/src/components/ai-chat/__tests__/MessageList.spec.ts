@@ -56,6 +56,36 @@ const mountList = (messages: ChatMessage[], lastUserMessage = '') =>
     }
   })
 
+it('does not move a reader on a partial answer, failure or completion, and follows the next turn', async () => {
+  const question = user('1', 'question')
+  const wrapper = mountList([question, assistant('2', 'begin')])
+  const container = wrapper.element as HTMLElement
+  Object.defineProperties(container, {
+    scrollHeight: { value: 800 },
+    clientHeight: { value: 300 },
+    scrollTo: {
+      value: ({ top }: { top: number }) => {
+        container.scrollTop = top
+      }
+    }
+  })
+  await wrapper.setProps({ isLoading: true, isAiThinking: true })
+  container.scrollTop = 50
+  await wrapper.trigger('scroll')
+  await wrapper.setProps({ messages: [question, assistant('2', 'begin and more')] })
+  await wrapper.setProps({
+    messages: [question, assistant('2', 'interrupted', 'error')],
+    isLoading: false,
+    isAiThinking: false
+  })
+  expect(container.scrollTop).toBe(50)
+  await wrapper.setProps({ messages: [question, assistant('2', 'complete')] })
+  expect(container.scrollTop).toBe(50)
+  await wrapper.setProps({ messages: [question, assistant('2', 'complete'), user('3', 'next')] })
+  expect(container.scrollTop).toBe(800)
+  wrapper.unmount()
+})
+
 describe('MessageList retry affordance', () => {
   it('does not offer retry on a historical error', () => {
     const wrapper = mountList(

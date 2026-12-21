@@ -107,7 +107,7 @@
                 </a-menu>
               </template>
             </a-dropdown>
-            <span class="username">{{ authState?.userinfo?.username }}</span>
+            <span class="username">{{ authenticatedUsername }}</span>
           </a-flex>
         </a-flex>
       </a-flex>
@@ -122,7 +122,7 @@ import {
   SearchOutlined,
   UserOutlined
 } from '@ant-design/icons-vue'
-import { type ComponentInternalInstance, onMounted } from 'vue'
+import type { ComponentInternalInstance } from 'vue'
 import { computed, getCurrentInstance, h, inject, reactive, ref, watch } from 'vue'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
 import { changeLanguage, localeConfig } from '@/base/i18n'
@@ -139,11 +139,15 @@ import { searchApplications } from '@/api/service/app'
 import { searchInstances } from '@/api/service/instance'
 import { searchService } from '@/api/service/service'
 import { useRoute, useRouter } from 'vue-router'
-import { getAuthState, removeAuthState } from '@/utils/AuthUtil'
+import {
+  authenticatedSubject,
+  authenticatedUsername,
+  principalSignal,
+  removeAuthState
+} from '@/utils/AuthUtil'
 import { logout } from '@/api/service/login'
 import { useMeshStore } from '@/stores/mesh'
 import { meshesSearch } from '@/api/service/globalSearch'
-import { syncAuthenticatedPrincipal } from '@/auth/session'
 
 const {
   appContext: {
@@ -171,7 +175,7 @@ function logoutHandle() {
   })
 }
 
-const meshes = ref([])
+const meshes = ref<Array<{ id: string; name: string }>>([])
 const meshStore = useMeshStore()
 const refreshCurrentRoute: any = inject(PROVIDE_INJECT_KEY.LAYOUT_ROUTE_KEY)
 const changeMesh = (value: any) => {
@@ -179,18 +183,6 @@ const changeMesh = (value: any) => {
   refreshCurrentRoute()
 }
 
-onMounted(async () => {
-  try {
-    const principal = await syncAuthenticatedPrincipal()
-    authState.value = { state: true, userinfo: { username: principal.username } }
-  } catch {
-    // The global Admin request interceptor handles an expired session.
-  }
-  const { data } = await meshesSearch()
-  meshes.value = data
-})
-
-const authState = ref(getAuthState())
 watch(locale, (value) => {
   changeLanguage(value)
 })
@@ -219,6 +211,7 @@ const searchType = ref(searchTypeOptions[0].value)
 const keywords = ref('')
 
 const onSearch = async () => {
+  const signal = principalSignal()
   const params = {
     keywords: keywords.value
   }
@@ -228,6 +221,7 @@ const onSearch = async () => {
     const {
       data: { list }
     } = await searchFunc(params)
+    if (signal.aborted) return
 
     // Using map instead of forEach is more concise.
     candidates.value = list.map((item: any) => ({
@@ -267,6 +261,29 @@ watch(searchType, async () => {
 const candidates = ref<Array<SelectOption>>([])
 
 const inputChange = debounce(onSearch, 300)
+// The router verifies the initial account. Revalidate its mesh selection on
+// account changes too, even when this header stays mounted in another tab.
+watch(
+  authenticatedSubject,
+  async (subject, previous) => {
+    inputChange.cancel()
+    candidates.value = []
+    keywords.value = ''
+    meshes.value = []
+    if (previous) meshStore.mesh = ''
+    if (!subject) return
+    const signal = principalSignal()
+    try {
+      const { data } = await meshesSearch(signal)
+      if (signal.aborted || !Array.isArray(data)) return
+      meshes.value = data
+      if (!data.some((item) => item.id === meshStore.mesh)) meshStore.mesh = data[0]?.id ?? ''
+    } catch {
+      // The global Admin interceptor handles errors, including expired sessions.
+    }
+  },
+  { immediate: true }
+)
 const router = useRouter()
 const route = useRoute()
 const globalSearch = () => {

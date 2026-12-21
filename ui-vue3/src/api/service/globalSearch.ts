@@ -25,9 +25,10 @@ export const globalSearch = (params: any): Promise<any> => {
   })
 }
 
-export const meshesSearch = (): Promise<any> => {
+export const meshesSearch = (signal?: AbortSignal): Promise<any> => {
   return request({
     url: '/meshes',
+    signal,
     method: 'get'
   })
 }

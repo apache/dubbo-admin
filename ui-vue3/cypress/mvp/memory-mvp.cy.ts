@@ -357,6 +357,34 @@ describe('MVP real HTTP and Provider user flows', () => {
     )
   })
 
+  it('replays the same turn on Enter when the response is lost after the server completes it', () => {
+    // Let the real handler finish before simulating a gateway failure.
+    cy.intercept({ method: 'POST', url: `${api}/chat/stream`, times: 1 }, (request) => {
+      request.continue((response) => {
+        expect(response.statusCode).to.equal(200)
+        expect(response.body).to.contain('message_stop')
+        response.send({ statusCode: 502, body: { code: 'REQUEST_FAILED' } })
+      })
+    }).as('lostResponse')
+    const field = '.ant-drawer textarea'
+    cy.get(field).type('check instance status{enter}')
+    cy.wait('@lostResponse', { timeout: 20000 }).then(({ request }) => {
+      const id = request.body.sessionID
+      const key = request.headers['idempotency-key']
+      expect(key).to.be.a('string').and.not.be.empty
+      const history = () => cy.request(`${api}/sessions/${id}`).its('body.data.messages')
+      history().should('have.length', 2)
+      cy.get(field).should('have.value', 'check instance status').and('be.enabled').type('{enter}')
+      cy.wait('@chat').then(({ request: replay, response }) => {
+        expect(response?.statusCode).to.equal(200)
+        expect(replay.body.sessionID).to.equal(id)
+        expect(replay.headers['idempotency-key']).to.equal(key)
+      })
+      cy.get(field).should('have.value', '').and('be.enabled')
+      history().should('have.length', 2)
+    })
+  })
+
   it('clears only the confirmed conversation and sends the next question in a fresh session', () => {
     send('question to remove').then((oldID) => {
       cy.intercept('DELETE', api + '/sessions/' + oldID).as('deleteSession')

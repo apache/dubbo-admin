@@ -16,10 +16,12 @@
  */
 
 import Cookies from 'js-cookie'
-import { ref } from 'vue'
+import { computed, shallowRef } from 'vue'
 
 // Only a server-verified subject owns private state in this tab.
-export const authenticatedSubject = ref('')
+const principal = shallowRef<{ subject: string; username: string }>()
+export const authenticatedSubject = computed(() => principal.value?.subject ?? '')
+export const authenticatedUsername = computed(() => principal.value?.username ?? '')
 export const AUTH_CHANGE_KEY = 'dubbo-admin:auth-change'
 let lifetime = new AbortController()
 
@@ -41,15 +43,20 @@ function notifyTabs(event: 'login' | 'logout' | 'check') {
 export function invalidatePrincipal() {
   lifetime.abort()
   lifetime = new AbortController()
-  authenticatedSubject.value = ''
+  principal.value = undefined
+}
+
+// A verification triggered by another tab must not broadcast a new login.
+export function setVerifiedPrincipal(username: string, subject: string) {
+  if (authenticatedSubject.value && authenticatedSubject.value !== subject) invalidatePrincipal()
+  principal.value = { username, subject }
 }
 
 export function updateAuthState(state: boolean, username: string, subject = username) {
   if (!state) return removeAuthState()
   const previous = authenticatedSubject.value
-  if (previous && previous !== subject) invalidatePrincipal()
   const existing = Cookies.get('auth-state')
-  authenticatedSubject.value = subject
+  setVerifiedPrincipal(username, subject)
   Cookies.set('auth-state', JSON.stringify({ state, userinfo: { username } }))
   if (previous !== subject) notifyTabs(previous || !existing ? 'login' : 'check')
 }

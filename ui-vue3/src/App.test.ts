@@ -18,6 +18,12 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
+import { createPinia } from 'pinia'
+import { useMeshStore } from './stores/mesh'
+import { PROVIDE_INJECT_KEY } from './base/enums/ProvideInject'
+import { i18n, localeConfig } from './base/i18n'
+import LayoutHeader from './layout/header/layout_header.vue'
+import * as search from './api/service/globalSearch'
 import App from './App.vue'
 import {
   AUTH_CHANGE_KEY,
@@ -29,12 +35,13 @@ import { syncAuthenticatedPrincipal } from './auth/session'
 import * as login from './api/service/login'
 
 afterEach(() => {
+  vi.useRealTimers()
   vi.restoreAllMocks()
   removeAuthState()
 })
 
-async function mountConsole() {
-  const page = { template: '<main />' }
+async function mountConsole(withHeader = false) {
+  const page = withHeader ? LayoutHeader : { template: '<main />' }
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
@@ -46,8 +53,29 @@ async function mountConsole() {
   const wrapper = mount(App, {
     attachTo: document.body,
     global: {
-      plugins: [router],
+      plugins: [router, createPinia(), i18n],
+      provide: {
+        [PROVIDE_INJECT_KEY.LOCALE]: localeConfig,
+        [PROVIDE_INJECT_KEY.COLLAPSED]: false,
+        [PROVIDE_INJECT_KEY.LAYOUT_ROUTE_KEY]: vi.fn()
+      },
       stubs: {
+        'a-layout-header': { template: '<header><slot /></header>' },
+        'a-flex': { template: '<div><slot /></div>' },
+        'a-form': true,
+        'a-form-item': true,
+        'a-select': true,
+        'a-select-option': true,
+        'a-input-group': true,
+        'a-auto-complete': true,
+        'a-button': true,
+        'a-popover': true,
+        'a-avatar': true,
+        'a-menu': true,
+        'a-menu-item': true,
+        'a-dropdown': true,
+        'a-segmented': true,
+        'color-picker': true,
         'a-config-provider': { template: '<div><slot /></div>' },
         'a-float-button': { template: '<button />' },
         AgentDrawer: {
@@ -169,7 +197,7 @@ it('masks private chat on return, preserving a draft only for the same verified 
   wrapper.unmount()
 })
 
-it('ignores a stale identity check that completes after a logout and fails closed on errors', async () => {
+it('ignores a stale identity check after logout and discards private state on 401', async () => {
   let finish!: (value: ReturnType<typeof user>) => void
   const getUser = vi.spyOn(login, 'getUserInfo').mockImplementationOnce(
     () =>
@@ -187,9 +215,100 @@ it('ignores a stale identity check that completes after a logout and fails close
   expect(wrapper.find('textarea').exists()).toBe(false)
   updateAuthState(true, 'admin', 'two')
   await flushPromises()
-  getUser.mockRejectedValueOnce(new Error('offline'))
+  getUser.mockRejectedValueOnce({ response: { status: 401 } })
   document.dispatchEvent(new Event('visibilitychange'))
   await flushPromises()
   expect(wrapper.find('textarea').exists()).toBe(false)
   wrapper.unmount()
 })
+
+it('changes the header and chat together and ignores a previous account’s late mesh list', async () => {
+  updateAuthState(true, 'alice', 'one')
+  let finish!: (value: { data: { id: string }[] }) => void
+  const meshes = vi
+    .spyOn(search, 'meshesSearch')
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve
+        })
+    )
+    .mockResolvedValue({ data: [{ id: 'bob-mesh' }] })
+  const getUser = vi.spyOn(login, 'getUserInfo').mockResolvedValue({
+    data: { ...user('two').data, username: 'bob' }
+  })
+  const { wrapper } = await mountConsole(true)
+  expect(wrapper.get('.username').text()).toBe('alice')
+  const store = useMeshStore()
+  store.mesh = 'alice-mesh'
+  await wrapper.get('button').trigger('click')
+  await wrapper.get('textarea').setValue('private')
+  otherTab('check')
+  await flushPromises()
+  expect(wrapper.get('.username').text()).toBe('bob')
+  expect(authenticatedSubject.value).toBe('two')
+  expect(wrapper.get('textarea').element.value).toBe('')
+  expect(meshes).toHaveBeenCalledTimes(2)
+  expect(store.mesh).toBe('bob-mesh')
+  finish({ data: [{ id: 'alice-mesh' }] })
+  await flushPromises()
+  expect(store.mesh).toBe('bob-mesh')
+  getUser.mockResolvedValue(user('two'))
+  otherTab('check')
+  await flushPromises()
+  expect(wrapper.get('.username').text()).toBe('admin')
+  expect(meshes).toHaveBeenCalledTimes(2)
+  wrapper.unmount()
+})
+
+it.each(['one', 'two'])(
+  'keeps chat masked during an outage until subject %s is verified',
+  async (subject) => {
+    updateAuthState(true, 'admin', 'one')
+    const { wrapper } = await mountConsole()
+    await wrapper.get('button').trigger('click')
+    await wrapper.get('textarea').setValue('unsent')
+    const getUser = vi
+      .spyOn(login, 'getUserInfo')
+      .mockRejectedValueOnce({ response: { status: 503 } })
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue(user(subject))
+    vi.useFakeTimers()
+    otherTab('check')
+    await flushPromises()
+    expect(wrapper.get('textarea').isVisible()).toBe(false)
+    expect(wrapper.findAll('button')).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(getUser).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('textarea').isVisible()).toBe(false)
+    window.dispatchEvent(new Event('online'))
+    await flushPromises()
+    expect(wrapper.get('textarea').element.value).toBe(subject === 'one' ? 'unsent' : '')
+    expect(wrapper.get('textarea').isVisible()).toBe(subject === 'one')
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(getUser).toHaveBeenCalledTimes(3)
+    wrapper.unmount()
+  }
+)
+
+it.each(['local', 'remote'])(
+  'cancels scheduled verification on %s logout and unmount',
+  async (source) => {
+    updateAuthState(true, 'admin', 'one')
+    const { wrapper } = await mountConsole()
+    vi.useFakeTimers()
+    const getUser = vi.spyOn(login, 'getUserInfo').mockRejectedValue(new Error('offline'))
+    otherTab('check')
+    await flushPromises()
+    if (source === 'local') removeAuthState()
+    else otherTab('logout')
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(wrapper.find('textarea').exists()).toBe(false)
+    expect(getUser).toHaveBeenCalledOnce()
+    otherTab('login')
+    await flushPromises()
+    wrapper.unmount()
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(getUser).toHaveBeenCalledTimes(2)
+  }
+)
