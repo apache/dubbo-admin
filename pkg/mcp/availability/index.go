@@ -51,13 +51,21 @@ type Evidence struct {
 	Protocols []string
 }
 
+// Track directory choice only while evaluating this snapshot. Application
+// and interface registrations provide the same protocol evidence.
+type serviceExports struct {
+	Evidence
+	viaInterface map[string]bool
+}
+
 type Result struct {
-	Identity      Identity
-	Protocol      string
-	State         State
-	InactiveSince time.Time
-	Evidence      Evidence
-	generation    uint64
+	Identity        Identity
+	Protocol        string
+	State           State
+	InactiveSince   time.Time
+	Evidence        Evidence
+	PreferInterface bool
+	generation      uint64
 }
 
 type Snapshot struct {
@@ -100,7 +108,7 @@ func (i *LiveServiceIndex) ToolStates(mesh string, tools []*meshproto.MCPToolBin
 	if now.IsZero() {
 		now = time.Now()
 	}
-	evidence := make(map[Identity]Evidence)
+	evidence := make(map[Identity]serviceExports)
 	keys := make([]serviceKey, len(tools))
 	for n, tool := range tools {
 		if op := tool.GetOperation(); op != nil {
@@ -126,7 +134,13 @@ func (i *LiveServiceIndex) ToolStates(mesh string, tools []*meshproto.MCPToolBin
 			states[tool.ToolId] = previous
 			continue
 		}
-		result := evaluate(key.Identity, key.protocol, snapshot.Sync, evidence[key.Identity])
+		exports := evidence[key.Identity]
+		result := evaluate(key.Identity, key.protocol, snapshot.Sync, exports)
+		// An offline interval followed by a relist does not mean the provider
+		// changed registration mode. Only a matching live export can change it.
+		if _, known := exports.viaInterface[key.protocol]; !known {
+			result.PreferInterface = previous.PreferInterface
+		}
 		result.generation = snapshot.Sync.Generation
 		if result.State == Inactive {
 			result.InactiveSince = now
@@ -166,34 +180,30 @@ func ConfirmedProtocolIncompatibility(result Result) bool {
 	return true
 }
 
-func evaluate(identity Identity, protocol string, state SyncState, evidence Evidence) Result {
+func evaluate(identity Identity, protocol string, state SyncState, exports serviceExports) Result {
+	viaInterface, available := exports.viaInterface[protocol]
 	result := Result{
-		Identity: identity,
-		Protocol: protocol,
-		State:    Unknown,
-		Evidence: evidence,
+		Identity:        identity,
+		Protocol:        protocol,
+		State:           Unknown,
+		Evidence:        exports.Evidence,
+		PreferInterface: viaInterface,
 	}
 	if !state.InitialSyncComplete || !state.Healthy {
 		return result
 	}
-	if result.Evidence.Available {
-		for _, availableProtocol := range result.Evidence.Protocols {
-			if availableProtocol == protocol {
-				result.State = Active
-				return result
-			}
-		}
-	}
-	if result.Evidence.Complete {
+	if available {
+		result.State = Active
+	} else if exports.Complete {
 		result.State = Inactive
 	}
 	return result
 }
 
-func protocolEvidence(identity Identity, snapshot Snapshot) Evidence {
-	protocols := make(map[string]struct{})
+func protocolEvidence(identity Identity, snapshot Snapshot) serviceExports {
+	protocols := make(map[string]bool)
 	complete := snapshot.Sync.InitialSyncComplete && snapshot.Sync.Healthy
-	result := Evidence{}
+	result := serviceExports{viaInterface: protocols}
 	for _, instance := range snapshot.Instances {
 		if instance == nil || instance.Spec == nil || instance.Mesh != identity.Mesh {
 			continue
@@ -212,7 +222,7 @@ func protocolEvidence(identity Identity, snapshot Snapshot) Evidence {
 			}
 			result.Available = true
 			if value := strings.TrimSpace(export.Protocol); value != "" {
-				protocols[value] = struct{}{}
+				protocols[value] = false
 			} else {
 				complete = false
 			}
@@ -236,7 +246,7 @@ func protocolEvidence(identity Identity, snapshot Snapshot) Evidence {
 			}
 			result.Available = true
 			if value := strings.TrimSpace(export.Protocol); value != "" {
-				protocols[value] = struct{}{}
+				protocols[value] = true
 			} else {
 				complete = false
 			}

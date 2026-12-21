@@ -175,6 +175,8 @@ func TestLiveServiceIndexEquivalentNormalizedRegistrations(t *testing.T) {
 		fromZK := Evaluate(zookeeper, identity, protocol)
 		require.Equal(t, fromNacos.State, fromZK.State)
 		require.Equal(t, fromNacos.Evidence, fromZK.Evidence)
+		require.Equal(t, protocol == "tri", fromNacos.PreferInterface)
+		require.False(t, fromZK.PreferInterface)
 		require.Equal(t, ConfirmedProtocolIncompatibility(fromNacos), ConfirmedProtocolIncompatibility(fromZK))
 	}
 }

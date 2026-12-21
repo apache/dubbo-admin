@@ -109,8 +109,12 @@ changes every second and on requests. After continuous inactivity exceeds
 A call using a cached name returns `not-executed` without dispatching an RPC.
 An unrecognized name still returns `unknown tool`.
 
-Uncertain discovery resets the inactivity timer. Handlers sharing the same
-Console context keep a tool with a confirmed input contract conflict hidden
-until a consistent discovery snapshot confirms compatibility or the server
-is republished. Older discovery results cannot clear a newer conflict.
+Uncertain discovery resets the inactivity timer. While Admin rebuilds a
+registry snapshot, it uses the last known registration mode for the same
+mesh, service, group, version and protocol until a live export is visible.
+The SDK selects a current address. Admin does not retry business RPCs.
+
+Handlers sharing the same Console context keep a tool with a confirmed
+input contract conflict hidden until a consistent discovery snapshot
+confirms compatibility or the server is republished. Older discovery results cannot clear a newer conflict.
 A return-type change alone logs a warning and keeps the tool available.

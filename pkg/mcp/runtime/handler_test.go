@@ -529,7 +529,8 @@ func TestToolCallUsesCurrentRegistrationMode(t *testing.T) {
 	}, true)
 	invoker := &captureInvoker{}
 	engine := gin.New()
-	RegisterRoutes(engine, NewHandler(ctx, ctx.config.MCP, Options{Invoker: invoker}))
+	now := time.Unix(100, 0)
+	RegisterRoutes(engine, NewHandler(ctx, ctx.config.MCP, Options{Invoker: invoker, Now: func() time.Time { return now }}))
 
 	addRegistration := func(mesh, protocol string) *meshresource.RPCInstanceMetadataResource {
 		registration := meshresource.NewRPCInstanceMetadataResourceWithAttributes("interface:orders:"+protocol, mesh)
@@ -546,8 +547,9 @@ func TestToolCallUsesCurrentRegistrationMode(t *testing.T) {
 	}
 	call := func(expectedMode string) {
 		t.Helper()
-		response := postMCP(t, engine, token,
-			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"arg0":"value"}}}`)
+		before := invoker.count()
+		response := postMCP(t, engine, token, callEcho)
+		require.Equal(t, before+1, invoker.count())
 		require.Equal(t, http.StatusOK, response.Code)
 		result := decodeJSON(t, response)["result"].(map[string]any)
 		require.NotEqual(t, true, result["isError"])
@@ -561,7 +563,23 @@ func TestToolCallUsesCurrentRegistrationMode(t *testing.T) {
 	call(constant.RegistryTypeService)
 	registration := addRegistration("mesh-1", "dubbo")
 	call(constant.RegistryTypeInterface)
+	// ZooKeeper can deliver the new address to the SDK before Admin has
+	// replaced its snapshot. The first visible call must use the same directory.
+	instances := ctx.stores[meshresource.RPCInstanceKind]
+	app := instances.List()[0]
+	require.NoError(t, instances.Delete(app))
 	require.NoError(t, ctx.stores[meshresource.RPCInstanceMetadataKind].Delete(registration))
+	require.Equal(t, []string{"echo"}, listedToolNames(t, engine, token))
+	now = now.Add(61 * time.Second)
+	require.Empty(t, listedToolNames(t, engine, token))
+	ctx.syncState.Healthy = false
+	require.Equal(t, []string{"echo"}, listedToolNames(t, engine, token))
+	call(constant.RegistryTypeInterface)
+
+	// Current application evidence supersedes the old mode, even during a relist.
+	require.NoError(t, instances.Add(app))
+	call(constant.RegistryTypeService)
+	ctx.syncState.Healthy = true
 	call(constant.RegistryTypeService)
 }
 

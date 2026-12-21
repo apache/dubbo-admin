@@ -395,10 +395,9 @@ func (h *Handler) buildServer(resource *v1alpha1.MCPServerResource) (*mcp.Server
 			}
 			compiled = &compiledTool{published: publishedTool}
 		}
-		// Prefer the interface directory when this exact binding has a live
-		// interface registration. The SDK still owns routing and Provider selection.
+		// The SDK owns the current addresses, including during a registry relist.
 		registryMode := constant.RegistryTypeService
-		if snapshot.HasAvailableInterfaceRegistration(identity, operation.Protocol) {
+		if state.PreferInterface && state.State != availability.Inactive {
 			registryMode = constant.RegistryTypeInterface
 		}
 		h.addTool(server, mesh, registryMode, compiled)
