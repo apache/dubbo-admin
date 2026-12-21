@@ -230,10 +230,13 @@ const drafts = new Map<string, string>()
 let nextMessageId = 0
 const sessions = ref<Session[]>([])
 const historyModalVisible = ref(false)
+let historyRevision = 0
 
 const lastUserMessage = ref<string>('') // 保存最后一次用户消息用于重试
 const lastRequestContext = shallowRef<unknown>()
 const lastIdempotencyKey = ref('')
+// The same logical request can be retried while the server is still finishing it.
+let unfinishedReply = ''
 const usageInfo = ref<TokenUsage | null>(null)
 const lifetime = new AbortController()
 
@@ -248,6 +251,7 @@ function resetRetryState() {
   lastUserMessage.value = ''
   lastRequestContext.value = undefined
   lastIdempotencyKey.value = ''
+  unfinishedReply = ''
 }
 
 // 子组件引用
@@ -304,6 +308,9 @@ const addErrorMessage = (errorText: string) => {
 watch(localDrawerOpen, async (newVal) => {
   if (newVal) {
     await scrollToBottom()
+  } else {
+    handleHistoryModalVisibleUpdate(false)
+    removal.value = undefined
   }
 })
 
@@ -424,6 +431,7 @@ async function sendMessage(options: SendOptions = {}) {
   }
 
   // 保存最后一条用户消息
+  if (!isRetry) unfinishedReply = ''
   lastUserMessage.value = inputMsg
   lastRequestContext.value = context
   lastIdempotencyKey.value = idempotencyKey
@@ -468,7 +476,10 @@ async function sendMessage(options: SendOptions = {}) {
     timestamp: Date.now() + 1
   }
 
-  messages.value.push(aiMessage)
+  // Keep the last incomplete answer visible until its replay completes.
+  messages.value.push(
+    unfinishedReply ? { ...aiMessage, type: 'error', content: unfinishedReply } : aiMessage
+  )
   isLoading.value = true
   isAiThinking.value = true // 立即设置AI思考状态
 
@@ -507,8 +518,10 @@ async function sendMessage(options: SendOptions = {}) {
         case 'content_block_delta':
           if (event.delta?.type !== 'text_delta' || typeof event.delta.text !== 'string') break
           aiMessage.content += event.delta.text
-          messages.value[messages.value.length - 1] = { ...aiMessage }
-          throttledScrollToBottom()
+          if (!unfinishedReply) {
+            messages.value[messages.value.length - 1] = { ...aiMessage }
+            throttledScrollToBottom()
+          }
           break
         case 'message_delta':
           usageInfo.value = event.usage ?? event.final?.usage ?? usageInfo.value
@@ -521,6 +534,12 @@ async function sendMessage(options: SendOptions = {}) {
             event.error?.message || event.message || resolvedLabels.value.unknownStreamError
           )
       }
+    }
+    if (unfinishedReply) {
+      if (!aiMessage.content.trim()) throw new InvalidChatStream()
+      messages.value[messages.value.length - 1] = aiMessage
+      unfinishedReply = ''
+      throttledScrollToBottom()
     }
   } catch (error: any) {
     if (lifetime.signal.aborted) return
@@ -546,8 +565,10 @@ async function sendMessage(options: SendOptions = {}) {
 
     // Keep unfinished text in the retryable error, never in a completed assistant message.
     messages.value.pop()
-    const partial = aiMessage.content
-    addErrorMessage(partial.trim() ? errorMessage + '\n\n' + partial : errorMessage)
+    if (aiMessage.content.trim() && aiMessage.content.startsWith(unfinishedReply)) {
+      unfinishedReply = aiMessage.content
+    }
+    addErrorMessage(unfinishedReply ? errorMessage + '\n\n' + unfinishedReply : errorMessage)
   } finally {
     isLoading.value = false
     isAiThinking.value = false
@@ -600,9 +621,10 @@ function handleNewChat() {
 async function handleViewHistory() {
   if (isLoading.value || !supportsHistory.value || !props.service.getSessions) return
   isLoading.value = true
+  const revision = historyRevision
   try {
     const list = await props.service.getSessions(lifetime.signal)
-    if (lifetime.signal.aborted) return
+    if (lifetime.signal.aborted || revision !== historyRevision) return
     sessions.value = list
       .filter((session) => session?.session_id)
       .sort(
@@ -611,7 +633,8 @@ async function handleViewHistory() {
       )
     historyModalVisible.value = true
   } catch {
-    if (!lifetime.signal.aborted) message.error(resolvedLabels.value.loadSessionFailed)
+    if (!lifetime.signal.aborted && revision === historyRevision)
+      message.error(resolvedLabels.value.loadSessionFailed)
   } finally {
     isLoading.value = false
   }
@@ -635,6 +658,7 @@ function handleSuggestionClick(suggestion: string) {
 
 // 处理会话历史模态框可见性更新
 function handleHistoryModalVisibleUpdate(value: boolean) {
+  if (!value) historyRevision++
   historyModalVisible.value = value
 }
 
@@ -646,9 +670,10 @@ onMounted(() => {
 async function loadSession(sessionId: string) {
   if (isLoading.value || !props.service.getSessionInfo) return
   isLoading.value = true
+  const revision = historyRevision
   try {
     const { data } = await props.service.getSessionInfo(sessionId, lifetime.signal)
-    if (lifetime.signal.aborted) return
+    if (lifetime.signal.aborted || revision !== historyRevision) return
     if (data?.session_id !== sessionId || !Array.isArray(data.messages)) {
       message.error(resolvedLabels.value.loadSessionFailed)
       return
@@ -657,7 +682,8 @@ async function loadSession(sessionId: string) {
     historyModalVisible.value = false
     await scrollToBottom()
   } catch {
-    if (!lifetime.signal.aborted) message.error(resolvedLabels.value.loadSessionFailed)
+    if (!lifetime.signal.aborted && revision === historyRevision)
+      message.error(resolvedLabels.value.loadSessionFailed)
   } finally {
     isLoading.value = false
   }

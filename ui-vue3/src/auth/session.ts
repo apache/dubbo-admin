@@ -22,7 +22,7 @@ import {
   type Principal
 } from '@/api/service/login'
 import { accessTokenManager } from './accessToken'
-import { updateAuthState } from '@/utils/AuthUtil'
+import { principalSignal, updateAuthState } from '@/utils/AuthUtil'
 
 let configurationPromise: Promise<AuthConfiguration> | undefined
 
@@ -46,7 +46,10 @@ export async function loadAuthConfiguration(force = false): Promise<AuthConfigur
 }
 
 export async function syncAuthenticatedPrincipal(): Promise<Principal> {
+  const signal = principalSignal()
   const { data } = await getUserInfo()
+  // A response started before logout must never restore the old principal.
+  signal.throwIfAborted()
   updateAuthState(true, data.username, data.subject || data.username)
   return data
 }

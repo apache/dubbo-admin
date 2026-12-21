@@ -18,6 +18,7 @@
 import { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { accessTokenManager } from '@/auth/accessToken'
+import { removeAuthState, updateAuthState } from '@/utils/AuthUtil'
 import { aiClient } from './aiTransport'
 import { aiService } from './ai'
 import { aiMemoryService } from './aiMemory'
@@ -101,6 +102,38 @@ describe('authenticated AI transport', () => {
       'get /sessions',
       'get /sessions'
     ])
+  })
+
+  it('does not retry memory writes under a different principal', async () => {
+    accessTokenManager.setEnabled(true)
+    updateAuthState(true, 'admin', 'alice')
+    let finish!: () => void
+    const refresh = vi.spyOn(accessTokenManager, 'refresh').mockReturnValue(
+      new Promise<void>((resolve) => {
+        finish = resolve
+      })
+    )
+    const seen: string[] = []
+    aiClient.defaults.adapter = async (config) => {
+      seen.push(config.url!)
+      if (seen.length === 1) {
+        const response = respond(config, 401, {}, { 'www-authenticate': 'Bearer' })
+        throw new AxiosError('Unauthorized', AxiosError.ERR_BAD_REQUEST, config, null, response)
+      }
+      return respond(config, 200, { data: {} })
+    }
+    try {
+      const pending = aiMemoryService.clear({ generation: 1, state_version: 2, enabled: true })
+      await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce())
+      updateAuthState(true, 'admin', 'bob')
+      finish()
+      await expect(pending).rejects.toBeDefined()
+      await aiMemoryService.options()
+      expect(seen).toEqual(['/memories/clear', '/memory-options'])
+    } finally {
+      finish()
+      removeAuthState()
+    }
   })
 
   it('renews the cookie once and retries a challenged Memory request', async () => {

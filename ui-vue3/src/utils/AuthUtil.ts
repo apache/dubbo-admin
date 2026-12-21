@@ -18,19 +18,49 @@
 import Cookies from 'js-cookie'
 import { ref } from 'vue'
 
-// Assigned by the verified userinfo response, never hydrated from a stale cookie.
+// Only a server-verified subject owns private state in this tab.
 export const authenticatedSubject = ref('')
+export const AUTH_CHANGE_KEY = 'dubbo-admin:auth-change'
+let lifetime = new AbortController()
+
+export function principalSignal() {
+  return lifetime.signal
+}
+
+// A storage event is an invalidation hint, never proof of identity. Do not
+// share a subject, credentials or conversation data between tabs.
+function notifyTabs(event: 'login' | 'logout' | 'check') {
+  try {
+    localStorage.setItem(AUTH_CHANGE_KEY, event)
+    localStorage.removeItem(AUTH_CHANGE_KEY)
+  } catch {
+    // With storage disabled the visibility/pageshow checks still run.
+  }
+}
+
+export function invalidatePrincipal() {
+  lifetime.abort()
+  lifetime = new AbortController()
+  authenticatedSubject.value = ''
+}
 
 export function updateAuthState(state: boolean, username: string, subject = username) {
-  authenticatedSubject.value = state ? subject : ''
-  const authState = { state: state, userinfo: { username } }
-  Cookies.set('auth-state', JSON.stringify(authState))
+  if (!state) return removeAuthState()
+  const previous = authenticatedSubject.value
+  if (previous && previous !== subject) invalidatePrincipal()
+  const existing = Cookies.get('auth-state')
+  authenticatedSubject.value = subject
+  Cookies.set('auth-state', JSON.stringify({ state, userinfo: { username } }))
+  if (previous !== subject) notifyTabs(previous || !existing ? 'login' : 'check')
 }
+
 export function getAuthState() {
   return JSON.parse(Cookies.get('auth-state') || '{}')
 }
 
 export function removeAuthState() {
-  authenticatedSubject.value = ''
+  const signedIn = authenticatedSubject.value || Cookies.get('auth-state')
+  invalidatePrincipal()
   Cookies.remove('auth-state')
+  if (signedIn) notifyTabs('logout')
 }

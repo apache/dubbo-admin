@@ -24,6 +24,7 @@ import { QuestionCircleOutlined, SlackOutlined } from '@ant-design/icons-vue'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
 import { PRIMARY_COLOR } from '@/base/constants'
 import { i18n, localeConfig } from '@/base/i18n'
+import { useChatIdentity } from '@/auth/useChatIdentity'
 import { authenticatedSubject } from '@/utils/AuthUtil'
 import AgentDrawer from '@/components/AgentDrawer.vue'
 
@@ -48,6 +49,9 @@ function globalQuestion() {
 const localeGlobal = reactive(i18n.global.locale)
 
 const route = useRoute()
+const checkingIdentity = useChatIdentity()
+const chatPortals = ref<HTMLElement>()
+const chatContainer = () => chatPortals.value ?? document.body
 const chatOwner = computed(() =>
   route.name && route.name !== 'Login' ? authenticatedSubject.value : ''
 )
@@ -73,7 +77,7 @@ const openAgentDrawer = () => {
     <RouterView />
 
     <a-float-button
-      v-if="chatOwner"
+      v-if="chatOwner && !checkingIdentity"
       type="primary"
       :style="{
         right: '100px'
@@ -91,7 +95,13 @@ const openAgentDrawer = () => {
       </template>
     </a-float-button>
 
-    <AgentDrawer v-if="chatOwner" :key="chatOwner" v-model:agentDrawerOpen="agentDrawerOpen" />
+    <!-- Cover teleported dialogs as well as the drawer while verifying the
+         shared login cookie. A same-account tab switch retains the draft. -->
+    <div ref="chatPortals" v-show="!checkingIdentity">
+      <a-config-provider :get-popup-container="chatContainer">
+        <AgentDrawer v-if="chatOwner" :key="chatOwner" v-model:agentDrawerOpen="agentDrawerOpen" />
+      </a-config-provider>
+    </div>
   </a-config-provider>
 </template>
 

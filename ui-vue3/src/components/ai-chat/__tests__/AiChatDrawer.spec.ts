@@ -218,20 +218,23 @@ describe('AiChatDrawer', () => {
     wrapper.unmount()
   })
 
-  it('retains the partial response and offers a retry when an SSE stream is truncated', async () => {
-    const service = historyService()
-    service.sendChatMessage.mockResolvedValueOnce(
-      new ReadableStream({
-        start(controller) {
-          controller.enqueue(
-            new TextEncoder().encode(
-              'event: content_block_delta\ndata: {"delta":{"type":"text_delta","text":"partial"}}\n\nevent: message_'
-            )
+  const truncatedStream = () =>
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(
+          new TextEncoder().encode(
+            'event: content_block_delta\ndata: {"delta":{"type":"text_delta","text":"partial"}}\n\nevent: message_'
           )
-          controller.close()
-        }
-      })
-    )
+        )
+        controller.close()
+      }
+    })
+
+  it('preserves a truncated reply through a 409 and replaces it once on successful replay', async () => {
+    const service = historyService()
+    service.sendChatMessage
+      .mockResolvedValueOnce(truncatedStream())
+      .mockRejectedValueOnce(new AIAPIError('INTERACTION_IN_PROGRESS', 409))
     const wrapper = mountConversation(service)
     await send(wrapper)
     const list = wrapper.findComponent(MessageListStub)
@@ -240,8 +243,91 @@ describe('AiChatDrawer', () => {
     ])
     await wrapper.find('.retry-message').trigger('click')
     await flushPromises()
+    expect(list.props('messages')).toMatchObject([
+      { content: 'question' },
+      { type: 'error', content: 'INTERACTION_IN_PROGRESS\n\npartial' }
+    ])
+    await wrapper.find('.retry-message').trigger('click')
+    await flushPromises()
     expect(list.props('messages')).toMatchObject([{ content: 'question' }, { content: 'answer' }])
-    expect(service.sendChatMessage.mock.calls[1][3]).toBe(service.sendChatMessage.mock.calls[0][3])
+    expect(new Set(service.sendChatMessage.mock.calls.map((call) => call[3])).size).toBe(1)
+    wrapper.unmount()
+  })
+
+  it('keeps the partial answer visible during a pending retry and an empty replay', async () => {
+    const service = historyService()
+    let finish!: () => void
+    service.sendChatMessage.mockResolvedValueOnce(truncatedStream()).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve(createEmptyStream())
+        })
+    )
+    const wrapper = mountConversation(service)
+    await send(wrapper)
+    const list = wrapper.findComponent(MessageListStub)
+    await wrapper.find('.retry-message').trigger('click')
+    await flushPromises()
+    expect(list.props('messages')[1].content).toContain('partial')
+    finish()
+    await flushPromises()
+    expect(list.props('messages')).toMatchObject([
+      { content: 'question' },
+      { type: 'error', content: DEFAULT_AI_CHAT_LABELS.parseStreamError + '\n\npartial' }
+    ])
+    wrapper.unmount()
+  })
+
+  it('does not shorten an interrupted answer when the replay stops early too', async () => {
+    const service = historyService()
+    let replay!: ReadableStreamDefaultController<Uint8Array>
+    service.sendChatMessage.mockResolvedValueOnce(truncatedStream()).mockResolvedValueOnce(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          replay = controller
+        }
+      })
+    )
+    const wrapper = mountConversation(service)
+    await send(wrapper)
+    const list = wrapper.findComponent(MessageListStub)
+    await wrapper.find('.retry-message').trigger('click')
+    replay.enqueue(
+      new TextEncoder().encode(
+        'event: content_block_delta\ndata: {"delta":{"type":"text_delta","text":"pa"}}\n\n'
+      )
+    )
+    await flushPromises()
+    expect(list.props('messages')[1].content).toContain('partial')
+    replay.close()
+    await flushPromises()
+    expect(list.props('messages')).toMatchObject([
+      { content: 'question' },
+      { type: 'error', content: DEFAULT_AI_CHAT_LABELS.parseStreamError + '\n\npartial' }
+    ])
+    wrapper.unmount()
+  })
+
+  it('does not carry unfinished text into another question', async () => {
+    const service = historyService()
+    service.sendChatMessage
+      .mockResolvedValueOnce(truncatedStream())
+      .mockRejectedValueOnce(new Error('offline'))
+    const wrapper = mountConversation(service)
+    await send(wrapper)
+    await send(wrapper, 'another question')
+    expect(
+      wrapper
+        .findComponent(MessageListStub)
+        .props('messages')
+        .map((m: { content: string }) => m.content)
+    ).toEqual([
+      'question',
+      DEFAULT_AI_CHAT_LABELS.parseStreamError + '\n\npartial',
+      'another question',
+      'offline'
+    ])
+    wrapper.unmount()
   })
 
   it('aborts a chat request before response headers arrive on unmount', async () => {
@@ -386,6 +472,49 @@ describe('AiChatDrawer', () => {
     expect(signal.aborted).toBe(false)
     wrapper.unmount()
     expect(signal.aborted).toBe(true)
+  })
+
+  it('does not reopen a history dialog when a pending lookup finishes after closing chat', async () => {
+    const service = historyService()
+    let finish!: () => void
+    service.getSessions.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve([])
+        })
+    )
+    const wrapper = mountConversation(service)
+    await clickAction(wrapper, DEFAULT_AI_CHAT_LABELS.history)
+    await wrapper.setProps({ open: false })
+    finish()
+    await flushPromises()
+    expect(wrapper.findComponent(SessionHistoryModalStub).props('visible')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('does not switch conversations after the user cancels a history selection', async () => {
+    const service = historyService()
+    let finish!: () => void
+    service.getSessionInfo.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve({ data: { session_id: 'old', messages: [] } })
+        })
+    )
+    const wrapper = mountConversation(service)
+    await send(wrapper)
+    await wrapper.get('textarea').setValue('draft')
+    await clickAction(wrapper, DEFAULT_AI_CHAT_LABELS.history)
+    const history = wrapper.findComponent(SessionHistoryModalStub)
+    history.vm.$emit('loadSession', 'old')
+    await flushPromises()
+    history.vm.$emit('update:visible', false)
+    finish()
+    await flushPromises()
+    expect(wrapper.findComponent(MessageListStub).props('messages')[1].content).toBe('answer')
+    expect(wrapper.get('textarea').element.value).toBe('draft')
+    expect(wrapper.emitted('session-changed')).toBeUndefined()
+    wrapper.unmount()
   })
 
   it('allows opening history before sending the first message', async () => {

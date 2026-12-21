@@ -97,6 +97,7 @@ response.use(
   },
   (error) => {
     NProgress.done()
+    if (axios.isCancel(error)) return Promise.reject(error)
     // Handle error response with data
     const response = error.response
 

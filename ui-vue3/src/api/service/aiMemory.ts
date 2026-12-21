@@ -10,6 +10,7 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  */
 import axios from 'axios'
+import { principalSignal } from '@/utils/AuthUtil'
 import { aiClient, AIAPIError } from './aiTransport'
 export { AIAPIError } from './aiTransport'
 
@@ -67,6 +68,7 @@ async function request<T>(method: string, url: string, data?: unknown): Promise<
       method,
       url,
       data,
+      signal: principalSignal(),
       timeout: 30000
     })
     return response.data.data
