@@ -50,11 +50,18 @@ type LeaderElection struct {
 	acquireRetry   time.Duration
 	isLeader       atomic.Bool
 	currentVersion int64
+	syncCheck      func() bool
+	published      bool
 	stopCh         chan struct{}
 }
 
 // Option is a functional option for configuring LeaderElection
 type Option func(*LeaderElection)
+
+// WithSyncCheck publishes cache readiness for this component's lease.
+func WithSyncCheck(check func() bool) Option {
+	return func(le *LeaderElection) { le.syncCheck = check }
+}
 
 // WithLeaseDuration sets the lease duration
 func WithLeaseDuration(d time.Duration) Option {
@@ -107,6 +114,7 @@ func (le *LeaderElection) EnsureTable() error {
 // existing self-held lease — use Renew for that.
 // Returns true if the current holder successfully acquired the lease.
 func (le *LeaderElection) TryAcquire(ctx context.Context) bool {
+	le.published = false
 	now := time.Now()
 	expiresAt := now.Add(le.leaseDuration)
 
@@ -114,10 +122,11 @@ func (le *LeaderElection) TryAcquire(ctx context.Context) bool {
 	result := le.db.WithContext(ctx).Model(&LeaderLease{}).
 		Where("component = ? AND expires_at < ?", le.component, now).
 		Updates(map[string]interface{}{
-			"holder_id":   le.holderID,
-			"acquired_at": now,
-			"expires_at":  expiresAt,
-			"version":     gorm.Expr("version + 1"),
+			"holder_id":      le.holderID,
+			"acquired_at":    now,
+			"expires_at":     expiresAt,
+			"version":        gorm.Expr("version + 1"),
+			"synced_version": 0,
 		})
 
 	if result.Error != nil {
@@ -131,7 +140,7 @@ func (le *LeaderElection) TryAcquire(ctx context.Context) bool {
 		// Fetch the updated version
 		var lease LeaderLease
 		err := le.db.WithContext(ctx).
-			Where("component = ?", le.component).
+			Where("component = ? AND holder_id = ?", le.component, le.holderID).
 			First(&lease).Error
 		if err != nil {
 			logger.Warnf("leader election: failed to read back updated lease for component %s: %v", le.component, err)
@@ -175,12 +184,16 @@ func (le *LeaderElection) Renew(ctx context.Context) bool {
 	now := time.Now()
 	expiresAt := now.Add(le.leaseDuration)
 
+	// Renew advances the lock version even within a single term.
+	next := le.currentVersion + 1
+	synced := le.syncCheck != nil && le.syncCheck()
 	result := le.db.WithContext(ctx).Model(&LeaderLease{}).
-		Where("component = ? AND holder_id = ? AND version = ?", le.component, le.holderID, le.currentVersion).
+		Where("component = ? AND holder_id = ? AND version = ? AND expires_at > ?", le.component, le.holderID, le.currentVersion, now).
 		Updates(map[string]interface{}{
-			"acquired_at": now,
-			"expires_at":  expiresAt,
-			"version":     gorm.Expr("version + 1"),
+			"acquired_at":    now,
+			"expires_at":     expiresAt,
+			"version":        next,
+			"synced_version": syncedVersion(next, synced),
 		})
 
 	if result.Error != nil {
@@ -190,7 +203,8 @@ func (le *LeaderElection) Renew(ctx context.Context) bool {
 	}
 
 	if result.RowsAffected > 0 {
-		le.currentVersion++
+		le.currentVersion = next
+		le.published = synced
 		return true
 	}
 
@@ -221,12 +235,36 @@ func (le *LeaderElection) IsLeader() bool {
 	return le.isLeader.Load()
 }
 
-// HasOtherLeader checks the shared lease without acquiring or renewing it.
-// A stale lease left by this replica cannot qualify it as a ready follower.
-func (le *LeaderElection) HasOtherLeader(ctx context.Context) (bool, error) {
+func syncedVersion(version int64, synced bool) int64 {
+	if synced {
+		return version
+	}
+	return 0
+}
+
+// Only the election loop publishes sync state, serialized with acquire and
+// renew. A delayed write cannot mark a different lease version ready.
+func (le *LeaderElection) publishSync(ctx context.Context) {
+	synced := le.syncCheck()
+	if synced == le.published {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	result := le.db.WithContext(ctx).Model(&LeaderLease{}).
+		Where("component = ? AND holder_id = ? AND version = ? AND expires_at > ?",
+			le.component, le.holderID, le.currentVersion, time.Now()).
+		Update("synced_version", syncedVersion(le.currentVersion, synced))
+	if result.Error == nil && result.RowsAffected == 1 {
+		le.published = synced
+	}
+}
+
+// HasSyncedPeer checks the current lease and excludes stale self-held leases.
+func (le *LeaderElection) HasSyncedPeer(ctx context.Context) (bool, error) {
 	var count int64
 	err := le.db.WithContext(ctx).Model(&LeaderLease{}).
-		Where("component = ? AND holder_id <> ? AND holder_id <> '' AND expires_at > ?",
+		Where("component = ? AND holder_id <> ? AND holder_id <> '' AND expires_at > ? AND synced_version = version AND version > 0",
 			le.component, le.holderID, time.Now()).
 		Count(&count).Error
 	return count > 0, err
@@ -245,6 +283,12 @@ func (le *LeaderElection) RunLeaderElection(ctx context.Context, stopCh <-chan s
 	defer renewTicker.Stop()
 	renewTicker.Stop() // Don't start renewal ticker yet
 
+	var syncTick <-chan time.Time
+	if le.syncCheck != nil {
+		syncTicker := time.NewTicker(200 * time.Millisecond)
+		defer syncTicker.Stop()
+		syncTick = syncTicker.C
+	}
 	isLeader := false
 
 	for {
@@ -261,6 +305,10 @@ func (le *LeaderElection) RunLeaderElection(ctx context.Context, stopCh <-chan s
 				onStopLeading()
 			}
 			return
+		case <-syncTick:
+			if isLeader {
+				le.publishSync(ctx)
+			}
 		case <-ticker.C:
 			// Try to acquire leadership if not already leader
 			if !isLeader {

@@ -59,7 +59,8 @@ func (s *InstanceEventSubscriber) AsyncEnabled() bool {
 	return true
 }
 
-func (s *InstanceEventSubscriber) ProcessEvent(event events.Event) error {
+func (s InstanceEventSubscriber) ProcessEvent(event events.Event) error {
+	s.emitter = events.DerivedEmitter(event, s.emitter)
 	newObj, ok := event.NewObj().(*meshresource.InstanceResource)
 	if !ok && event.NewObj() != nil {
 		return bizerror.NewAssertionError(meshresource.InstanceKind, event.NewObj())
@@ -78,6 +79,9 @@ func (s *InstanceEventSubscriber) ProcessEvent(event events.Event) error {
 		{IndexName: index.ByMeshIndex, Value: instanceRes.Mesh, Operator: index.Equals},
 		{IndexName: index.ByInstanceAppNameIndex, Value: instanceRes.Spec.AppName, Operator: index.Equals},
 	})
+	if err != nil {
+		return err
+	}
 
 	appResKey := coremodel.BuildResourceKey(instanceRes.Mesh, instanceRes.Spec.AppName)
 	res, exists, err := s.appStore.GetByKey(appResKey)

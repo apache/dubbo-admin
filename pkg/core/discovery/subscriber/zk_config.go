@@ -64,7 +64,8 @@ func (z *ZKConfigEventSubscriber) AsyncEnabled() bool {
 	return true
 }
 
-func (z *ZKConfigEventSubscriber) ProcessEvent(event events.Event) error {
+func (z ZKConfigEventSubscriber) ProcessEvent(event events.Event) error {
+	z.emitter = events.DerivedEmitter(event, z.emitter)
 	newObj, ok := event.NewObj().(*meshresource.ZKConfigResource)
 	if !ok && event.NewObj() != nil {
 		return bizerror.NewAssertionError(reflect.TypeOf(newObj), event.NewObj())

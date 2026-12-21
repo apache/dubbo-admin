@@ -66,7 +66,8 @@ func (s *ServiceProviderMetadataEventSubscriber) AsyncEnabled() bool {
 	return true
 }
 
-func (s *ServiceProviderMetadataEventSubscriber) ProcessEvent(event events.Event) error {
+func (s ServiceProviderMetadataEventSubscriber) ProcessEvent(event events.Event) error {
+	s.emitter = events.DerivedEmitter(event, s.emitter)
 	newObj, ok := event.NewObj().(*meshresource.ServiceProviderMetadataResource)
 	if !ok && event.NewObj() != nil {
 		return bizerror.NewAssertionError(reflect.TypeOf(newObj), event.NewObj())

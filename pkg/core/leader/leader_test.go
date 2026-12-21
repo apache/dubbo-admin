@@ -67,6 +67,36 @@ func TestLeaderElection_TryAcquire(t *testing.T) {
 	assert.Equal(t, "holder-1", lease.HolderID)
 }
 
+func TestSyncPublicationFencedByLeaseVersion(t *testing.T) {
+	db := setupTestDB(t)
+	ctx := context.Background()
+	synced := true
+	le := NewLeaderElection(db, "discovery", "local", WithSyncCheck(func() bool { return synced }))
+	peer := NewLeaderElection(db, "discovery", "peer")
+	require.NoError(t, le.EnsureTable())
+	require.True(t, le.TryAcquire(ctx))
+	check := func(want bool) {
+		t.Helper()
+		ready, err := peer.HasSyncedPeer(ctx)
+		require.NoError(t, err)
+		require.Equal(t, want, ready)
+	}
+	check(false)
+	le.publishSync(ctx)
+	check(true)
+	synced = false
+	le.publishSync(ctx)
+	check(false)
+
+	// A late completion from the same holder cannot mark a new version.
+	require.NoError(t, db.Model(&LeaderLease{}).Where("component = ?", "discovery").
+		Update("version", gorm.Expr("version + 1")).Error)
+	synced = true
+	le.publishSync(ctx)
+	check(false)
+	require.False(t, le.Renew(ctx))
+}
+
 func TestLeaderElection_TryAcquire_AlreadyHeld(t *testing.T) {
 	db := setupTestDB(t)
 	le1 := NewLeaderElection(db, "test-component", "holder-1")

@@ -18,6 +18,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -27,6 +28,7 @@ import (
 	"github.com/go-logr/zapr"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
@@ -66,6 +68,9 @@ type Options struct {
 	// ResyncPeriod is the default event handler resync period and resync check
 	// period. If unset/unspecified, these are defaulted to 0 (do not resync).
 	ResyncPeriod time.Duration
+	// RequireInitialSync waits for successful writes and subscriber delivery
+	// before allowing the initial discovery list to finish.
+	RequireInitialSync bool
 }
 
 func ResourceKeyFunc(obj interface{}) (string, error) {
@@ -101,7 +106,8 @@ type informer struct {
 	objectType runtime.Object
 	// resyncCheckPeriod is how often we want the reflector's resync timer to fire so it can call
 	// ShouldResync to check if any of our listeners need a resync.
-	resyncCheckPeriod time.Duration
+	resyncCheckPeriod  time.Duration
+	requireInitialSync bool
 
 	started, stopped bool
 	synced           bool
@@ -125,11 +131,12 @@ func NewInformerWithOptions(
 	keyFunc cache.KeyFunc,
 	options Options) Informer {
 	return &informer{
-		indexer:           store,
-		listerWatcher:     lw,
-		emitter:           emitter,
-		keyFunc:           keyFunc,
-		resyncCheckPeriod: options.ResyncPeriod,
+		indexer:            store,
+		listerWatcher:      lw,
+		emitter:            emitter,
+		keyFunc:            keyFunc,
+		resyncCheckPeriod:  options.ResyncPeriod,
+		requireInitialSync: options.RequireInitialSync,
 	}
 }
 
@@ -250,7 +257,7 @@ func (s *informer) ShouldResync() bool {
 }
 
 // HandleDeltas is called for each delta when pop out from queue.
-func (s *informer) HandleDeltas(obj interface{}, _ bool) error {
+func (s *informer) HandleDeltas(obj interface{}, isInInitialList bool) error {
 	s.blockDeltas.Lock()
 	defer s.blockDeltas.Unlock()
 
@@ -258,39 +265,80 @@ func (s *informer) HandleDeltas(obj interface{}, _ bool) error {
 	if !ok {
 		return errors.New("object given as Process argument is not Deltas")
 	}
-	// from oldest to newest
-	for _, d := range deltas {
-		resource, err := s.toResource(d.Object)
-		if err != nil {
-			logger.Errorf("object from ListWatcher is not conformed to Resource, obj: %v, err: %v", obj, err)
+	ctx := wait.ContextForChannel(s.stopCh)
+	initial := isInInitialList && s.requireInitialSync
+	for _, delta := range deltas {
+		if err := s.processDelta(ctx, delta, initial); err != nil {
 			return err
-		}
-		switch d.Type {
-		case cache.Sync, cache.Replaced, cache.Added, cache.Updated:
-			if old, exists, err := s.indexer.Get(resource); err == nil && exists {
-				if err := s.indexer.Update(resource); err != nil {
-					logger.Errorf("failed to update resource in informer, cause: %v, resource: %s,", err, resource.String())
-					return err
-				}
-				s.EmitEvent(cache.Updated, old.(model.Resource), resource)
-			} else {
-				if err := s.indexer.Add(resource); err != nil {
-					logger.Errorf("failed to add resource to informer, cause %v, resource: %s,", err, resource.String())
-					return err
-				}
-				s.EmitEvent(cache.Added, nil, resource)
-			}
-		case cache.Deleted:
-			logger.Infof("informer processing delete delta, resource kind: %s, key: %s",
-				resource.ResourceKind().ToString(), resource.ResourceKey())
-			if err := s.indexer.Delete(resource); err != nil {
-				logger.Errorf("failed to delete resource from informer, cause %v, resource: %s,", err, resource.String())
-				return err
-			}
-			s.EmitEvent(cache.Deleted, resource, nil)
 		}
 	}
 	return nil
+}
+
+// DeltaFIFO counts a key as popped even on error. Keep an initial delta
+// inside Pop until both stages succeed, or the term ends. A delivery retry
+// must not repeat a successful store write.
+func (s *informer) processDelta(ctx context.Context, delta cache.Delta, initial bool) error {
+	var event events.Event
+	var err error
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if event == nil {
+			event, err = s.applyDelta(delta)
+		}
+		if event != nil {
+			emitter, ok := s.emitter.(events.InitialEmitter)
+			if !initial || !ok {
+				s.emitter.Send(event)
+				return nil
+			}
+			err = emitter.SendInitial(ctx, event)
+		}
+		if err == nil {
+			return nil
+		}
+		logger.Errorf("failed to process informer delta %s: %v", delta.Type, err)
+		if !initial {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (s *informer) applyDelta(delta cache.Delta) (events.Event, error) {
+	resource, err := s.toResource(delta.Object)
+	if err != nil {
+		return nil, err
+	}
+	switch delta.Type {
+	case cache.Sync, cache.Replaced, cache.Added, cache.Updated:
+		old, exists, err := s.indexer.Get(resource)
+		if err != nil {
+			return nil, err
+		}
+		if exists {
+			if err := s.indexer.Update(resource); err != nil {
+				return nil, err
+			}
+			return events.NewResourceChangedEvent(cache.Updated, old.(model.Resource), resource), nil
+		}
+		if err := s.indexer.Add(resource); err != nil {
+			return nil, err
+		}
+		return events.NewResourceChangedEvent(cache.Added, nil, resource), nil
+	case cache.Deleted:
+		if err := s.indexer.Delete(resource); err != nil {
+			return nil, err
+		}
+		return events.NewResourceChangedEvent(cache.Deleted, resource, nil), nil
+	}
+	return nil, nil
 }
 
 func (s *informer) toResource(obj interface{}) (model.Resource, error) {
@@ -316,12 +364,6 @@ func (s *informer) toResource(obj interface{}) (model.Resource, error) {
 		return nil, bizerror.NewAssertionError("Resource", "nil")
 	}
 	return nil, bizerror.NewAssertionError("Resource", reflect.TypeOf(object).Name())
-}
-
-// EmitEvent emits an event to the event bus.
-func (s *informer) EmitEvent(typ cache.DeltaType, oldObj model.Resource, newObj model.Resource) {
-	event := events.NewResourceChangedEvent(typ, oldObj, newObj)
-	s.emitter.Send(event)
 }
 
 // IsStopped reports whether the informer has already been stopped.

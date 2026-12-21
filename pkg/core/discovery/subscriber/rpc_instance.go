@@ -67,7 +67,8 @@ func (s *RPCInstanceEventSubscriber) AsyncEnabled() bool {
 	return true
 }
 
-func (s *RPCInstanceEventSubscriber) ProcessEvent(event events.Event) error {
+func (s RPCInstanceEventSubscriber) ProcessEvent(event events.Event) error {
+	s.eventEmitter = events.DerivedEmitter(event, s.eventEmitter)
 	newObj, ok := event.NewObj().(*meshresource.RPCInstanceResource)
 	if !ok && event.NewObj() != nil {
 		return bizerror.NewAssertionError(meshresource.RPCInstanceKind, event.NewObj())

@@ -20,8 +20,10 @@ package discovery
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -509,4 +511,70 @@ func eventKeys(es []events.Event, typ cache.DeltaType) []string {
 		}
 	}
 	return keys
+}
+
+type initialStore struct {
+	store.ResourceStore
+	failed   chan struct{}
+	attempts atomic.Int32
+}
+
+func (s *initialStore) Add(obj any) error {
+	if s.attempts.Add(1) == 1 {
+		close(s.failed)
+		return fmt.Errorf("transient initial write failure")
+	}
+	return s.ResourceStore.Add(obj)
+}
+
+type initialBus struct {
+	catalogTestBus
+	delivered chan struct{}
+	release   chan struct{}
+}
+
+func (b *initialBus) SendInitial(ctx context.Context, event events.Event) error {
+	close(b.delivered)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-b.release:
+		return nil
+	}
+}
+
+func TestDiscoveryRetriesInitialWriteAndWaitsForDelivery(t *testing.T) {
+	logger.Init(&logcfg.Config{Level: logcfg.LevelError, OutputPath: os.DevNull})
+	rs := memory.NewMemoryResourceStore(meshresource.ServiceProviderMetadataKind)
+	require.NoError(t, rs.Init(nil))
+	st := &initialStore{ResourceStore: rs, failed: make(chan struct{})}
+	bus := &initialBus{delivered: make(chan struct{}), release: make(chan struct{})}
+	obj := meshresource.NewServiceProviderMetadataResourceWithAttributes("provider", "mesh")
+	lw := &cache.ListWatch{
+		ListFunc: func(metav1.ListOptions) (k8sruntime.Object, error) {
+			return meshresource.NewServiceProviderMetadataResourceListWithItems(obj), nil
+		},
+		WatchFunc: func(metav1.ListOptions) (watch.Interface, error) { return watch.NewRaceFreeFake(), nil },
+	}
+	informer := controller.NewInformerWithOptions(lw, bus, st, keyFunc, controller.Options{RequireInitialSync: true})
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		informer.Run(stop)
+	}()
+	t.Cleanup(func() {
+		close(stop)
+		awaitCatalogSignal(t, done, "informer shutdown")
+	})
+	awaitCatalogSignal(t, st.failed, "failed initial Add")
+	require.False(t, informer.HasSynced())
+	awaitCatalogSignal(t, bus.delivered, "retried initial Add")
+	require.False(t, informer.HasSynced())
+	close(bus.release)
+	require.Eventually(t, informer.HasSynced, 5*time.Second, time.Millisecond)
+	require.Equal(t, int32(2), st.attempts.Load())
+	_, found, err := rs.GetByKey(obj.ResourceKey())
+	require.NoError(t, err)
+	require.True(t, found)
 }

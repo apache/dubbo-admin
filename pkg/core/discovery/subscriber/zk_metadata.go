@@ -57,7 +57,8 @@ func (z *ZKMetadataEventSubscriber) AsyncEnabled() bool {
 	return true
 }
 
-func (z *ZKMetadataEventSubscriber) ProcessEvent(event events.Event) error {
+func (z ZKMetadataEventSubscriber) ProcessEvent(event events.Event) error {
+	z.emitter = events.DerivedEmitter(event, z.emitter)
 	newObj, ok := event.NewObj().(*meshresource.ZKMetadataResource)
 	if !ok && event.NewObj() != nil {
 		return bizerror.NewAssertionError(reflect.TypeOf(newObj), event.NewObj())

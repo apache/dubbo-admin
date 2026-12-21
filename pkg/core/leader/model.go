@@ -22,12 +22,13 @@ import "time"
 // LeaderLease is the GORM model for the leader_leases table
 // It uses optimistic locking via the Version field to ensure atomic leader elections
 type LeaderLease struct {
-	ID         uint      `gorm:"primaryKey;autoIncrement"`
-	Component  string    `gorm:"uniqueIndex;size:64;not null"`
-	HolderID   string    `gorm:"size:255;not null"`
-	AcquiredAt time.Time `gorm:"not null"`
-	ExpiresAt  time.Time `gorm:"not null"`
-	Version    int64     `gorm:"not null;default:0"`
+	ID            uint      `gorm:"primaryKey;autoIncrement"`
+	Component     string    `gorm:"uniqueIndex;size:64;not null"`
+	HolderID      string    `gorm:"size:255;not null"`
+	AcquiredAt    time.Time `gorm:"not null"`
+	ExpiresAt     time.Time `gorm:"not null"`
+	Version       int64     `gorm:"not null;default:0"`
+	SyncedVersion int64     `gorm:"not null;default:0"`
 }
 
 // TableName returns the table name for LeaderLease

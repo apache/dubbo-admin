@@ -163,6 +163,16 @@ func (b *eventBus) Unsubscribe(subscriber Subscriber) error {
 	return nil
 }
 
+func eventKind(event Event) model.ResourceKind {
+	if event.NewObj() != nil {
+		return event.NewObj().ResourceKind()
+	}
+	if event.OldObj() != nil {
+		return event.OldObj().ResourceKind()
+	}
+	return ""
+}
+
 func (b *eventBus) Send(event Event) {
 	if b.stopped.Load() {
 		return
@@ -170,12 +180,7 @@ func (b *eventBus) Send(event Event) {
 
 	b.rwMutex.RLock()
 	defer b.rwMutex.RUnlock()
-	var rk model.ResourceKind
-	if event.NewObj() != nil {
-		rk = event.NewObj().ResourceKind()
-	} else if event.OldObj() != nil {
-		rk = event.OldObj().ResourceKind()
-	}
+	rk := eventKind(event)
 	states, exists := b.subscriberDir[rk]
 	if !exists {
 		logger.Debugf("no subscriber for resource %s, skipped sending event%v", rk, event)
@@ -231,6 +236,13 @@ func (b *eventBus) launchDrainer(st *subscriberState) {
 		defer b.wg.Done()
 		defer close(st.done)
 		for event := range st.ch {
+			if initial, ok := event.(*initialEvent); ok {
+				// The term may have ended while this event was queued.
+				if initial.ctx.Err() == nil {
+					initial.done <- st.subscriber.ProcessEvent(event)
+				}
+				continue
+			}
 			if err := st.subscriber.ProcessEvent(event); err != nil {
 				logger.Errorf("async: failed to process event in %s, cause: %s, event: %v",
 					st.subscriber.Name(), err.Error(), event)

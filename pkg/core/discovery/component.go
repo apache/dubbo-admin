@@ -23,6 +23,7 @@ import (
 	"math"
 	"reflect"
 	"sync/atomic"
+	"time"
 
 	"github.com/duke-git/lancet/v2/slice"
 
@@ -55,11 +56,19 @@ var _ Component = &discoveryComponent{}
 
 type Informers []controller.Informer
 
+type discoveryTerm struct {
+	stop      chan struct{}
+	informers map[string]Informers
+	started   atomic.Bool
+}
+
 type discoveryComponent struct {
 	configs             []*discovery.Config
 	informers           map[string]Informers
 	subscribers         []events.Subscriber
-	subscriptionMgr     events.SubscriptionManager
+	eventBus            events.EventBus
+	storeRouter         store.Router
+	active              atomic.Pointer[discoveryTerm]
 	leaderElection      *leader.LeaderElection
 	needsLeaderElection bool
 	subscribed          atomic.Bool
@@ -99,7 +108,7 @@ func (d *discoveryComponent) Init(ctx runtime.BuilderContext) error {
 	if !ok {
 		return bizerror.NewAssertionError("EventBus", reflect.TypeOf(eventBusComponent).Name())
 	}
-	d.subscriptionMgr = eventBus
+	d.eventBus = eventBus
 	storeComponent, err := ctx.GetActivatedComponent(runtime.ResourceStore)
 	if err != nil {
 		return bizerror.New(bizerror.UnknownError,
@@ -110,40 +119,31 @@ func (d *discoveryComponent) Init(ctx runtime.BuilderContext) error {
 		return bizerror.NewAssertionError("store.Router", reflect.TypeOf(storeComponent).Name())
 	}
 	d.configs = ctx.Config().Discovery
-	for _, cfg := range d.configs {
-		informers, err := d.initInformers(cfg, storeRouter, eventBus)
-		if err != nil {
-			return err
-		}
-		d.informers[cfg.ID] = informers
-	}
-	err = d.initSubscribes(storeRouter, eventBus, ctx.Config().Engine)
-	if err != nil {
+	d.storeRouter = storeRouter
+	if err := d.initSubscribes(storeRouter, eventBus, ctx.Config().Engine); err != nil {
 		return err
 	}
-
-	// Memory store runs single-replica; leader election is not needed.
 	if ctx.Config().Store.Type == storecfg.Memory {
-		return nil
+		return d.buildInformers(d.informers)
 	}
 
+	// A database-backed discovery instance must participate in election.
+	// Falling back to standalone mode would bypass the shared sync marker.
 	dbSrc, ok := storeComponent.(leader.DBSource)
 	if !ok {
-		return nil
+		return fmt.Errorf("discovery: missing database source")
 	}
 	db, hasDB := dbSrc.GetDB()
-	if !hasDB {
-		return nil
+	if !hasDB || db == nil {
+		return fmt.Errorf("discovery: missing database for leader election")
 	}
 	holderID, err := leader.GenerateHolderID()
 	if err != nil {
-		logger.Warnf("discovery: failed to generate holder ID, skipping leader election: %v", err)
-		return nil
+		return fmt.Errorf("discovery: generate holder ID: %w", err)
 	}
-	le := leader.NewLeaderElection(db, runtime.ResourceDiscovery, holderID)
+	le := leader.NewLeaderElection(db, runtime.ResourceDiscovery, holderID, leader.WithSyncCheck(d.localSynced))
 	if err := le.EnsureTable(); err != nil {
-		logger.Warnf("discovery: failed to ensure leader lease table: %v", err)
-		return nil
+		return fmt.Errorf("discovery: initialize lease table: %w", err)
 	}
 	d.leaderElection = le
 	d.needsLeaderElection = true
@@ -155,41 +155,63 @@ func (d *discoveryComponent) Start(_ runtime.Runtime, ch <-chan struct{}) error 
 	d.stop = ch
 	d.started.Store(true)
 	if !d.needsLeaderElection {
-		return d.startBusinessLogic(ch)
+		if err := d.subscribe(); err != nil {
+			return err
+		}
+		runInformers(d.informers, ch)
+		return nil
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-
 	go func() {
 		<-ch
 		cancel()
 	}()
-
-	var leaderStopCh chan struct{}
-
-	d.leaderElection.RunLeaderElection(ctx, ch,
-		func() { // onStartLeading: create a fresh stopCh for this leadership term
-			leaderStopCh = make(chan struct{})
-			logger.Infof("discovery: became leader, starting business logic")
-			if err := d.startBusinessLogic(leaderStopCh); err != nil {
-				logger.Errorf("discovery: failed to start business logic: %v", err)
-			}
-		},
-		func() { // onStopLeading: stop informers from the current term
-			logger.Warnf("discovery: lost leadership, stopping business logic")
-			if leaderStopCh != nil {
-				close(leaderStopCh)
-				leaderStopCh = nil
-			}
-		},
-	)
-
+	d.leaderElection.RunLeaderElection(ctx, ch, d.startTerm, d.stopTerm)
 	return nil
 }
 
-// IsReady checks local sync on a leader or standalone instance. Followers
-// consume the shared store and require an unexpired lease held by a peer.
+func (d *discoveryComponent) startTerm() {
+	if !d.subscribed.Load() {
+		if err := d.subscribe(); err != nil {
+			logger.Errorf("discovery: subscribe: %v", err)
+			return
+		}
+	}
+	term := &discoveryTerm{stop: make(chan struct{}), informers: make(map[string]Informers)}
+	d.active.Store(term)
+	// Registry initialization may block. Keep renewals independent and
+	// publish each term's informers only to that term.
+	go func() {
+		for {
+			if err := d.buildInformers(term.informers); err == nil {
+				break
+			} else {
+				logger.Errorf("discovery: initialize informers: %v", err)
+			}
+			select {
+			case <-term.stop:
+				return
+			case <-time.After(time.Second):
+			}
+		}
+		select {
+		case <-term.stop:
+			return
+		default:
+		}
+		runInformers(term.informers, term.stop)
+		term.started.Store(true)
+	}()
+}
+
+func (d *discoveryComponent) stopTerm() {
+	if term := d.active.Swap(nil); term != nil {
+		close(term.stop)
+	}
+}
+
 func (d *discoveryComponent) IsReady(ctx context.Context) (bool, error) {
 	if !d.started.Load() {
 		return false, nil
@@ -200,45 +222,66 @@ func (d *discoveryComponent) IsReady(ctx context.Context) (bool, error) {
 	default:
 	}
 	if d.needsLeaderElection && !d.leaderElection.IsLeader() {
-		valid, err := d.leaderElection.HasOtherLeader(ctx)
+		valid, err := d.leaderElection.HasSyncedPeer(ctx)
 		return valid && !d.leaderElection.IsLeader(), err
 	}
-	if !d.subscribed.Load() {
-		return false, nil
-	}
-	// Mock and platform-only configurations have no informers to wait for.
-	for _, informers := range d.informers {
-		for _, informer := range informers {
-			if !informer.HasSynced() {
-				return false, nil
-			}
-		}
-	}
-	return true, nil
+	return d.localSynced(), nil
 }
 
-// startBusinessLogic starts subscribers and informers using the provided stopCh.
-// When stopCh is closed all informer goroutines will exit.
-func (d *discoveryComponent) startBusinessLogic(stopCh <-chan struct{}) error {
-	// 1. subscribe resource changed events (only once for the process lifetime)
+func (d *discoveryComponent) localSynced() bool {
 	if !d.subscribed.Load() {
-		for _, sub := range d.subscribers {
-			err := d.subscriptionMgr.Subscribe(sub)
-			if err != nil {
-				return bizerror.Wrap(err, bizerror.EventError,
-					fmt.Sprintf("subscriber %s can not subscribe resource changed events", sub.Name()))
+		return false
+	}
+	informers := d.informers
+	term := d.active.Load()
+	if d.needsLeaderElection {
+		if term == nil || !term.started.Load() {
+			return false
+		}
+		informers = term.informers
+	}
+	// Mock and platform-only configurations have no informers to wait for.
+	for _, group := range informers {
+		for _, informer := range group {
+			if !informer.HasSynced() {
+				return false
 			}
 		}
-		d.subscribed.Store(true)
 	}
-	// 2. start informers
-	for name, informers := range d.informers {
-		for _, informer := range informers {
-			go informer.Run(stopCh)
+	return d.active.Load() == term
+}
+
+func (d *discoveryComponent) subscribe() error {
+	for _, sub := range d.subscribers {
+		if err := d.eventBus.Subscribe(sub); err != nil {
+			return bizerror.Wrap(err, bizerror.EventError,
+				fmt.Sprintf("subscriber %s can not subscribe resource changed events", sub.Name()))
 		}
-		logger.Infof("resource discovery %s has started successfully", name)
+	}
+	d.subscribed.Store(true)
+	return nil
+}
+
+func (d *discoveryComponent) buildInformers(groups map[string]Informers) error {
+	for _, cfg := range d.configs {
+		if _, exists := groups[cfg.ID]; exists {
+			continue
+		}
+		group, err := d.initInformers(cfg, d.storeRouter, d.eventBus)
+		if err != nil {
+			return err
+		}
+		groups[cfg.ID] = group
 	}
 	return nil
+}
+
+func runInformers(groups map[string]Informers, stop <-chan struct{}) {
+	for _, group := range groups {
+		for _, informer := range group {
+			go informer.Run(stop)
+		}
+	}
 }
 
 func (d *discoveryComponent) initInformers(cfg *discovery.Config, storeRouter store.Router, eventBus events.EventBus) (Informers, error) {
@@ -257,7 +300,7 @@ func (d *discoveryComponent) initInformers(cfg *discovery.Config, storeRouter st
 			return nil, fmt.Errorf("cannot find store for resource kind %s", lw.ResourceKind())
 		}
 		informerStore := &meshScopedStore{ResourceStore: resourceStore, mesh: cfg.ID}
-		informer := controller.NewInformerWithOptions(lw, eventBus, informerStore, keyFunc, controller.Options{ResyncPeriod: 0})
+		informer := controller.NewInformerWithOptions(lw, eventBus, informerStore, keyFunc, controller.Options{RequireInitialSync: true})
 		informers[i] = informer
 	}
 	return informers, nil
