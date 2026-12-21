@@ -16,7 +16,7 @@
 -->
 
 <template>
-  <div class="chat-scroll" ref="messagesScrollContainer" @scroll="trackScroll">
+  <div class="chat-scroll" ref="messagesScrollContainer">
     <div v-if="!messages.length" class="welcome">
       <WelcomeIllustration class="illustration" />
       <h3>{{ labels.welcomeMessage }}</h3>
@@ -39,7 +39,7 @@
           :suggestion="suggestion"
           :selected="draft === suggestion.content"
           :disabled="isLoading"
-          @click="emit('suggestionClick', $event)"
+          @click="handleSuggestionClick"
         />
       </div>
     </div>
@@ -51,10 +51,8 @@
         :streaming="isAiThinking && index === messages.length - 1"
         :is-loading="isLoading"
         :labels="labels"
-        :can-retry="
-          index === messages.length - 1 && msg.type === 'error' && Boolean(lastUserMessage)
-        "
-        @retry-last-message="emit('retryLastMessage')"
+        :can-retry="canRetry(msg)"
+        @retry-last-message="retryLastMessage"
         :md="md"
       />
       <div v-if="canFollowUp" class="follow-ups" role="group" :aria-label="labels.followUp">
@@ -78,11 +76,11 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { SyncOutlined } from '@ant-design/icons-vue'
-import type MarkdownIt from 'markdown-it'
 import type { AIChatLabels, ChatMessage, ChatSuggestion } from './types'
 import MessageItem from './MessageItem.vue'
 import SuggestionCard from './SuggestionCard.vue'
+import { SyncOutlined } from '@ant-design/icons-vue'
+import type MarkdownIt from 'markdown-it'
 import WelcomeIllustration from './WelcomeIllustration.vue'
 
 const props = defineProps<{
@@ -102,6 +100,52 @@ const emit = defineEmits<{
   (e: 'suggestionClick', suggestion: string): void
 }>()
 
+const lastMessage = computed(() => props.messages[props.messages.length - 1])
+
+// Only the trailing error can be retried. Requiring retry state as well keeps
+// historical error bubbles inert after a Session switch clears that state.
+const canRetry = (message: ChatMessage) =>
+  message === lastMessage.value && message.type === 'error' && Boolean(props.lastUserMessage)
+
+// 消息滚动容器的引用
+const messagesScrollContainer = ref<HTMLElement | null>(null)
+let followLatest = true
+watch(messagesScrollContainer, (element, _, onCleanup) => {
+  if (!element) return
+  element.addEventListener('scroll', trackScroll)
+  onCleanup(() => element.removeEventListener('scroll', trackScroll))
+})
+function trackScroll() {
+  const el = messagesScrollContainer.value
+  if (el) followLatest = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+}
+function scrollToBottom() {
+  const el = messagesScrollContainer.value
+  if (!el || !props.messages.length || !followLatest) return
+  el.scrollTop = el.scrollHeight
+}
+watch([() => props.isAiThinking, () => props.isLoading], scrollToBottom, { flush: 'post' })
+// Resume following on submit or when loading a different conversation.
+// Streaming content updates must not pull a reader away from earlier messages.
+watch(
+  [() => props.messages.length, () => props.messages[0]?.id, () => lastMessage.value?.id],
+  () => {
+    followLatest = true
+    scrollToBottom()
+  },
+  { flush: 'post' }
+)
+
+// 重试上一条消息
+const retryLastMessage = () => {
+  emit('retryLastMessage')
+}
+
+// 处理建议问题的点击
+const handleSuggestionClick = (suggestion: string) => {
+  emit('suggestionClick', suggestion)
+}
+
 const pageSize = 4
 const offset = ref(0)
 const visibleQuestions = computed(() =>
@@ -118,7 +162,7 @@ watch(
 )
 
 const canFollowUp = computed(() => {
-  const last = props.messages[props.messages.length - 1]
+  const last = lastMessage.value
   return (
     !!props.followUps?.length &&
     !props.isLoading &&
@@ -129,33 +173,10 @@ const canFollowUp = computed(() => {
   )
 })
 
-const messagesScrollContainer = ref<HTMLElement | null>(null)
-let followLatest = true
-function trackScroll() {
-  const el = messagesScrollContainer.value
-  if (el) followLatest = el.scrollHeight - el.scrollTop - el.clientHeight < 48
-}
-function scrollToBottom() {
-  const el = messagesScrollContainer.value
-  if (!el || !props.messages.length || !followLatest) return
-  el.scrollTop = el.scrollHeight
-}
-watch(() => [props.isAiThinking, props.isLoading], scrollToBottom, { flush: 'post' })
-// Resume following on submit or when loading a different conversation.
-// Streaming content updates must not pull a reader away from earlier messages.
-watch(
-  [
-    () => props.messages.length,
-    () => props.messages[0]?.id,
-    () => props.messages[props.messages.length - 1]?.id
-  ],
-  () => {
-    followLatest = true
-    scrollToBottom()
-  },
-  { flush: 'post' }
-)
-defineExpose({ scrollToBottom })
+// 定义暴露给父组件的方法
+defineExpose({
+  scrollToBottom
+})
 </script>
 
 <style scoped lang="less">

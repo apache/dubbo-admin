@@ -49,8 +49,8 @@ describe('AgentDrawer locale', () => {
       loadSessionFailed: '加载会话失败'
     })
     for (const key of Object.keys(DEFAULT_AI_CHAT_LABELS)) {
-      expect(messages.cn.aiChat, key).toHaveProperty(key)
-      expect(messages.en.aiChat, key).toHaveProperty(key)
+      expect(messages.cn, key).toHaveProperty(['aiChat', key])
+      expect(messages.en, key).toHaveProperty(['aiChat', key])
     }
     i18n.global.locale.value = 'en'
     await nextTick()

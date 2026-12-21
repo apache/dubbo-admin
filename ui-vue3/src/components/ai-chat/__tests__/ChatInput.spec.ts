@@ -21,9 +21,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import ChatInput from '../ChatInput.vue'
 import { DEFAULT_AI_CHAT_LABELS } from '../types'
 
-describe('ChatInput request budget', () => {
-  afterEach(() => vi.restoreAllMocks())
-
+describe('ChatInput controls', () => {
   it('only shows the send button when the drawer provides the conversation controls', async () => {
     const wrapper = mount(ChatInput, {
       props: { isLoading: false, labels: DEFAULT_AI_CHAT_LABELS }
@@ -49,14 +47,20 @@ describe('ChatInput request budget', () => {
       props: { isLoading: false, labels: DEFAULT_AI_CHAT_LABELS }
     })
     const field = wrapper.get('textarea')
-    expect(wrapper.get('button.send').element.disabled).toBe(true)
+    expect(wrapper.get<HTMLButtonElement>('button.send').element.disabled).toBe(true)
     await field.setValue('检查实例')
-    expect(wrapper.get('button.send').element.disabled).toBe(false)
+    expect(wrapper.get<HTMLButtonElement>('button.send').element.disabled).toBe(false)
     await field.trigger('keydown', { key: 'Enter', shiftKey: true })
     expect(wrapper.emitted('sendMessage')).toBeUndefined()
     expect(wrapper.emitted('keydown')?.[0][0]).toMatchObject({ key: 'Enter', shiftKey: true })
     await wrapper.setProps({ isLoading: true })
-    expect(wrapper.get('button.send').element.disabled).toBe(true)
+    expect(wrapper.get<HTMLButtonElement>('button.send').element.disabled).toBe(true)
+  })
+})
+
+describe('ChatInput request budget', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
   })
 
   it('preserves oversized input and blocks both click and Enter submission', async () => {

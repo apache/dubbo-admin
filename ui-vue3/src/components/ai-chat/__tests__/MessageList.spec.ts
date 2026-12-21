@@ -89,7 +89,9 @@ describe('MessageList retry affordance', () => {
 })
 
 describe('MessageList interaction', () => {
-  afterEach(() => vi.unstubAllGlobals())
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
 
   it('keeps the reading position across stream blocks and follows a new turn or session', async () => {
     const messages = [user('1', 'question'), assistant('2', 'first block')]

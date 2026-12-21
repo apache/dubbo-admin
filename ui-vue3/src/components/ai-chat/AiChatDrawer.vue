@@ -38,17 +38,13 @@
         >
           <HistoryOutlined /><span class="action-text">{{ resolvedLabels.history }}</span>
         </button>
-        <button
-          type="button"
-          class="new-chat"
-          data-testid="new-chat"
+        <NewChatButton
+          :label="resolvedLabels.newChat"
           :disabled="!messages.length || isLoading"
-          :title="resolvedLabels.newChat"
-          :aria-label="resolvedLabels.newChat"
           @click="handleNewChat"
         >
           <PlusOutlined /><span class="action-text">{{ resolvedLabels.newChat }}</span>
-        </button>
+        </NewChatButton>
         <span class="divider" aria-hidden="true" />
         <DeleteButton
           v-if="messages.length"
@@ -143,6 +139,7 @@ import MessageList from './MessageList.vue'
 import ChatInput from './ChatInput.vue'
 import SessionHistoryModal from './SessionHistoryModal.vue'
 import ChatMark from './ChatMark.vue'
+import NewChatButton from './NewChatButton.vue'
 import DeleteButton from './DeleteButton.vue'
 import {
   CloseOutlined,

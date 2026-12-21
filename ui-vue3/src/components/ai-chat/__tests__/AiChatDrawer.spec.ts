@@ -192,8 +192,7 @@ describe('AiChatDrawer', () => {
 
     expect(service.sendChatMessage).toHaveBeenCalledOnce()
     const key = vi.mocked(service.sendChatMessage).mock.calls[0][3]
-    expect(typeof key).toBe('string')
-    expect(key.length).toBeGreaterThan(0)
+    expect(key).toEqual(expect.stringMatching(/.+/))
   })
 
   it('builds a UUID from getRandomValues when randomUUID is absent', async () => {
