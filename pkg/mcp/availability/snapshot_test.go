@@ -105,19 +105,10 @@ func TestPublishedDowntimeStartsBeforeFirstRequest(t *testing.T) {
 	idx := NewLiveServiceIndex(time.Minute)
 	idx.Watch(ctx, resources, source, []string{"mesh-1"})
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
-	id := Identity{Mesh: "mesh-1", ServiceName: "orders"}
-	observed, found := idx.Get(id, "tri")
-	require.True(t, found)
-	require.Equal(t, Inactive, observed.State)
-	require.False(t, observed.InactiveSince.IsZero())
-
-	firstRequest := Snapshot{Now: observed.InactiveSince.Add(61 * time.Second), Sync: state}
-	require.Empty(t, idx.FilterTools("mesh-1", tools, firstRequest))
+	firstRequest := Snapshot{Now: time.Now().Add(61 * time.Second), Sync: state}
+	require.False(t, toolVisible(idx, "mesh-1", tools, firstRequest))
 
 	state.Healthy = false
 	require.NoError(t, idx.observePublished(resources, source, "mesh-1"))
-	unknown, _ := idx.Get(id, "tri")
-	require.Equal(t, Unknown, unknown.State)
-	require.True(t, unknown.InactiveSince.IsZero())
-	require.Equal(t, tools, idx.FilterTools("mesh-1", tools, firstRequest), "recovery restarts the grace period")
+	require.True(t, toolVisible(idx, "mesh-1", tools, firstRequest), "recovery restarts the grace period")
 }

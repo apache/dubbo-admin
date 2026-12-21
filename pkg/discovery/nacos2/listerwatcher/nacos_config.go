@@ -63,6 +63,8 @@ type configWatch struct {
 	mu         sync.Mutex
 	last       coremodel.Resource
 	subscribed bool
+	closed     bool
+	lastPush   time.Time
 }
 
 func NewConfigListerWatcher(
@@ -169,6 +171,7 @@ func (lw *ConfigListerWatcher[T]) fetchAllConfigs() ([]coremodel.Resource, error
 func (lw *ConfigListerWatcher[T]) fetchAndProcessConfigs() error {
 	pageNum := 1
 	pageSize := 50
+	started := time.Now()
 	seen := make(map[string]bool)
 	var failures []error
 	// list all configs by page search
@@ -180,7 +183,7 @@ func (lw *ConfigListerWatcher[T]) fetchAndProcessConfigs() error {
 		}
 		for _, item := range configPage.PageItems {
 			seen[item.DataId] = true
-			if err := lw.processConfig(item); err != nil {
+			if err := lw.processConfig(item, started); err != nil {
 				failures = append(failures, err)
 			}
 		}
@@ -194,10 +197,12 @@ func (lw *ConfigListerWatcher[T]) fetchAndProcessConfigs() error {
 			continue
 		}
 		state.mu.Lock()
-		if state.last != nil {
-			lw.send(watch.Deleted, state.last)
-			state.last = nil
+		if state.lastPush.After(started) {
+			state.mu.Unlock()
+			continue
 		}
+		state.closed = true
+		lw.replaceConfig(state, nil)
 		state.mu.Unlock()
 		if state.subscribed {
 			if err := lw.configClient.CancelListenConfig(nacosvo.ConfigParam{DataId: id, Group: lw.nacosGroup}); err != nil {
@@ -244,24 +249,38 @@ func (lw *ConfigListerWatcher[T]) listPage(pageNum int, pageSize int) (*nacosmod
 // Callers hold state.mu so a change of key cannot leave the old resource
 // behind or interleave with deletion of this data ID.
 func (lw *ConfigListerWatcher[T]) replaceConfig(state *configWatch, res coremodel.Resource) {
-	if state.last != nil && state.last.ResourceKey() != res.ResourceKey() {
+	if state.last != nil && (res == nil || state.last.ResourceKey() != res.ResourceKey()) {
 		lw.send(watch.Deleted, state.last)
 	}
 	state.last = res
-	lw.send(watch.Modified, res)
+	if res != nil {
+		lw.send(watch.Modified, res)
+	}
 }
 
-func (lw *ConfigListerWatcher[T]) processConfig(item nacosmodel.ConfigItem) error {
+func (lw *ConfigListerWatcher[T]) processConfig(item nacosmodel.ConfigItem, started time.Time) error {
 	res := lw.toResourceFunc(lw.mesh(), item.DataId, item.Content)
-	if res == nil {
-		return fmt.Errorf("cannot normalize config %s", item.DataId)
-	}
 	state := lw.watchingCfg[item.DataId]
 	if state == nil {
 		state = &configWatch{}
 		lw.watchingCfg[item.DataId] = state
 	}
 	state.mu.Lock()
+	// A push received during SearchConfig supersedes the in-flight page.
+	if state.lastPush.After(started) {
+		state.mu.Unlock()
+		return nil
+	}
+	state.closed = false
+	if res == nil {
+		// A bad definition is positive evidence that the old contract is gone.
+		// Keep listening on this ID so a corrected definition can restore it.
+		if lw.rk == meshresource.ServiceProviderMetadataKind {
+			lw.replaceConfig(state, nil)
+		}
+		state.mu.Unlock()
+		return fmt.Errorf("cannot normalize config %s", item.DataId)
+	}
 	lw.replaceConfig(state, res)
 	state.mu.Unlock()
 	if state.subscribed {
@@ -270,18 +289,17 @@ func (lw *ConfigListerWatcher[T]) processConfig(item nacosmodel.ConfigItem) erro
 	err := lw.configClient.ListenConfig(nacosvo.ConfigParam{
 		DataId: item.DataId, Group: item.Group,
 		OnChange: func(_, _, id, content string) {
-			// A deletion can arrive as empty content. Only a full listing
-			// confirms removal, so retain the last valid identity until then.
-			if content == "" {
-				return
+			var updated coremodel.Resource
+			if content != "" {
+				updated = lw.toResourceFunc(lw.mesh(), id, content)
 			}
-			updated := lw.toResourceFunc(lw.mesh(), id, content)
-			if updated == nil {
+			if updated == nil && lw.rk != meshresource.ServiceProviderMetadataKind {
 				return
 			}
 			state.mu.Lock()
 			defer state.mu.Unlock()
-			if state.last != nil {
+			if !state.closed {
+				state.lastPush = time.Now()
 				lw.replaceConfig(state, updated)
 			}
 		},

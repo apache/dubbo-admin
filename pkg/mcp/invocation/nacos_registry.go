@@ -18,8 +18,11 @@
 package invocation
 
 import (
+	"context"
 	"errors"
 	"maps"
+	"sync"
+	"time"
 
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
@@ -44,6 +47,36 @@ func init() {
 
 type nacosInterfaceRegistry struct {
 	registry.Registry
+	done chan struct{}
+	stop sync.Once
+}
+
+func (r *nacosInterfaceRegistry) Destroy() {
+	r.stop.Do(func() {
+		close(r.done)
+		r.Registry.Destroy()
+	})
+}
+
+// The SDK subscribes on its own goroutine. Retry only discovery setup,
+// never a business invocation. Application listeners own their retries.
+func retrySubscription(done <-chan struct{}, subscribe func() error) error {
+	for delay := time.Second; ; delay = min(2*delay, 30*time.Second) {
+		select {
+		case <-done:
+			return context.Canceled
+		default:
+		}
+		err := subscribe()
+		if err == nil || done == nil {
+			return err
+		}
+		select {
+		case <-done:
+			return err
+		case <-time.After(delay):
+		}
+	}
 }
 
 func nacosClientName(scope string) string {
@@ -81,7 +114,8 @@ func preparePlatformNacos(cfg *discovery.Config, key referenceKey) (func(), erro
 // and removes instance IDs from the SDK's shared metadata maps.
 type providerNamingClient struct {
 	naming_client.INamingClient
-	platform bool
+	platform      bool
+	interfaceDone <-chan struct{}
 }
 
 func (c *providerNamingClient) providers(instances []model.Instance) []model.Instance {
@@ -106,15 +140,19 @@ func (c *providerNamingClient) Subscribe(param *vo.SubscribeParam) error {
 	param.SubscribeCallback = func(instances []model.Instance, err error) {
 		callback(c.providers(instances), err)
 	}
-	if err := c.INamingClient.Subscribe(param); err != nil {
-		return errors.Join(err, c.INamingClient.Unsubscribe(param))
-	}
-	return nil
+	// The pinned interface listener discards Subscribe errors. Handle them
+	// before returning to it, removing the SDK callback between attempts.
+	return retrySubscription(c.interfaceDone, func() error {
+		if err := c.INamingClient.Subscribe(param); err != nil {
+			return errors.Join(err, c.INamingClient.Unsubscribe(param))
+		}
+		return nil
+	})
 }
 
 // The SDK builders share a naming client by name and namespace. Install the
 // filter once on our own scoped client before handing it to either builder.
-func prepareProviderNaming(native *common.URL) (func(), error) {
+func prepareProviderNaming(native *common.URL, interfaceDone <-chan struct{}) (func(), error) {
 	native.SetParam(constant.NacosNamespaceID, native.GetParam(constant.RegistryNamespaceKey, ""))
 	native.SetParam(constant.NacosUsername, native.Username)
 	native.SetParam(constant.NacosPassword, native.Password)
@@ -126,7 +164,7 @@ func prepareProviderNaming(native *common.URL) (func(), error) {
 		return nil, err
 	}
 	if _, ok := naming.Client().(*providerNamingClient); !ok {
-		naming.SetClient(&providerNamingClient{naming.Client(), native.GetParamBool(platformNacosKey, false)})
+		naming.SetClient(&providerNamingClient{INamingClient: naming.Client(), platform: native.GetParamBool(platformNacosKey, false), interfaceDone: interfaceDone})
 	}
 	return naming.Close, nil
 }
@@ -137,7 +175,8 @@ func newNacosInterfaceRegistry(url *common.URL) (registry.Registry, error) {
 	native.SetParam(constant.RegistryKey, constant.NacosKey)
 	native.SetParam(constant.ClientNameKey, nacosClientName(url.GetParam(constant.RegistryNamespaceKey, "")))
 	native.SetParam(constant.RegistryNamespaceKey, url.GetParam(nativeRegistryNamespace, ""))
-	release, err := prepareProviderNaming(native)
+	done := make(chan struct{})
+	release, err := prepareProviderNaming(native, done)
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +185,7 @@ func newNacosInterfaceRegistry(url *common.URL) (registry.Registry, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &nacosInterfaceRegistry{reg}, nil
+	return &nacosInterfaceRegistry{Registry: reg, done: done}, nil
 }
 
 // The pinned SDK preloads the directory without seeding the Nacos listener's

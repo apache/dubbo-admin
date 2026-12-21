@@ -57,6 +57,25 @@ func TestResolveOperationAndRestoreArguments(t *testing.T) {
 	require.Equal(t, []any{"1", "2"}, request["items"])
 }
 
+func TestRestoreArgumentsSharesContractAcrossConcurrentCalls(t *testing.T) {
+	contract, err := ResolveOperation("mesh-1", testOperation(), nil, []*meshresource.ServiceProviderMetadataResource{
+		testProviderMetadata("provider", map[string]string{"id": "long"}),
+	})
+	require.NoError(t, err)
+	for range 8 {
+		t.Run("restore", func(t *testing.T) {
+			t.Parallel()
+			input := map[string]any{"arg0": t.Name(), "arg1": map[string]any{"id": "42"}}
+			args, err := RestoreArguments(contract, input)
+			require.NoError(t, err)
+			require.Equal(t, []any{t.Name(), map[string]any{"id": "42"}}, args)
+			input["unexpected"] = true
+			_, err = RestoreArguments(contract, input)
+			require.ErrorContains(t, err, "arguments do not match input schema")
+		})
+	}
+}
+
 func TestRecursiveInputKeepsAnIndependentContract(t *testing.T) {
 	op := testOperation()
 	bindings := DefaultParameterBindings(op.ParameterTypes)

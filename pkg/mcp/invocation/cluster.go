@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -35,6 +36,8 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/protocol/result"
+
+	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 )
 
 const safeClusterName = "mcp-single-attempt"
@@ -121,14 +124,28 @@ func (s *safeInvoker) Invoke(ctx context.Context, invocation base.Invocation) re
 	}
 	// Directory.List uses the SDK router chain. Check every candidate, because
 	// its load balancer may choose any one of them after this preflight.
-	candidates := s.dir.List(invocation)
-	if len(candidates) == 0 {
-		return &result.RPCResult{Err: errNoProvider}
-	}
-	for _, candidate := range candidates {
-		if candidate == nil || !safeURL(candidate.GetURL(), invocation.ActualMethodName()) {
+	routed := s.dir.List(invocation)
+	// The SDK can retain disabled registrations in its shared directory.
+	// Never modify its slice or let those addresses reach the load balancer.
+	candidates := make([]base.Invoker, 0, len(routed))
+	for _, candidate := range routed {
+		if candidate == nil {
 			return &result.RPCResult{Err: errUnsafeGovernance}
 		}
+		provider := candidate.GetURL()
+		if provider == nil {
+			return &result.RPCResult{Err: errUnsafeGovernance}
+		}
+		if !meshresource.ProviderEnabled(provider.GetParam(constant.EnabledKey, ""), provider.GetParam("disabled", ""), provider.GetParam(constant.WeightKey, "")) {
+			continue
+		}
+		if !safeURL(provider, invocation.ActualMethodName()) {
+			return &result.RPCResult{Err: errUnsafeGovernance}
+		}
+		candidates = append(candidates, candidate)
+	}
+	if len(candidates) == 0 {
+		return &result.RPCResult{Err: errNoProvider}
 	}
 	// Use dubbo-go's load balancer directly. Cluster interceptors can wrap
 	// failfast with another dispatch, so the selected Provider is invoked once.
@@ -137,17 +154,11 @@ func (s *safeInvoker) Invoke(ctx context.Context, invocation base.Invocation) re
 	if selected == nil || !selected.IsAvailable() {
 		return &result.RPCResult{Err: errNoProvider}
 	}
-	found := false
-	for _, candidate := range candidates {
-		if candidate == selected {
-			found = true
-			break
-		}
-	}
-	if !found || !safeURL(selected.GetURL(), invocation.ActualMethodName()) {
+	providerURL := selected.GetURL()
+	if !slices.Contains(candidates, selected) || !safeURL(providerURL, invocation.ActualMethodName()) {
 		return &result.RPCResult{Err: errUnsafeGovernance}
 	}
-	if selected.GetURL().Protocol == constant.TriProtocol && invocation.MethodName() == constant.Generic && len(invocation.Arguments()) == 3 {
+	if providerURL.Protocol == constant.TriProtocol && invocation.MethodName() == constant.Generic && len(invocation.Arguments()) == 3 {
 		if _, ok := invocation.GetAttribute(constant.CallTypeKey); !ok {
 			// A Java Provider can advertise generic=false, causing the SDK's
 			// generic filter to skip preparing the Triple unary request.
@@ -161,7 +172,7 @@ func (s *safeInvoker) Invoke(ctx context.Context, invocation base.Invocation) re
 		return &result.RPCResult{Err: err}
 	}
 	// Classic Dubbo reads the invocation attachment, not the Go deadline.
-	if providerURL := selected.GetURL(); providerURL.Protocol == constant.DubboProtocol {
+	if providerURL.Protocol == constant.DubboProtocol {
 		if deadline, ok := ctx.Deadline(); ok {
 			timeout := time.Until(deadline)
 			if timeout <= 0 {

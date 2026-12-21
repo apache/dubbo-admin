@@ -357,20 +357,14 @@ func zkInterfaceRegistration(mesh, path string) *meshresource.RPCInstanceMetadat
 	if err != nil || port <= 0 {
 		return nil
 	}
-	app := endpoint.Query().Get(constants.Application)
+	params := endpoint.Query()
+	app := params.Get(constants.Application)
 	service := parts[2]
 	if service == "" {
 		return nil
 	}
-	group, version := endpoint.Query().Get(constants.GroupKey), endpoint.Query().Get(constants.VersionKey)
-	available := endpoint.Query().Get("disabled") != "true" && endpoint.Query().Get("enabled") != "false"
-	if weight := endpoint.Query().Get("weight"); weight != "" {
-		value, err := strconv.ParseFloat(weight, 64)
-		if err != nil {
-			return nil
-		}
-		available = available && value > 0
-	}
+	group, version := params.Get(constants.GroupKey), params.Get(constants.VersionKey)
+	available := meshresource.ProviderEnabled(params.Get("enabled"), params.Get("disabled"), params.Get("weight"))
 	// A provider can create its replacement znode before deleting the old one.
 	// Keep one record per path so a late delete only removes that registration.
 	name := fmt.Sprintf("interface:%x", sha256.Sum256([]byte(path)))

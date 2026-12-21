@@ -23,6 +23,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -250,15 +251,13 @@ func TestMCPProtocolValidation(t *testing.T) {
 	t.Run("unavailable provider is a warning and remains publishable", func(t *testing.T) {
 		ctx, server := newMCPServiceTestContext(t, true)
 		ctx.live = availability.NewLiveServiceIndex(0)
-		id := availability.Identity{Mesh: server.Mesh, ServiceName: "com.example.OrderService"}
 		validation, err := ValidateMCPServer(ctx, "mesh-1", "server-1")
 		require.NoError(t, err)
 		require.True(t, validation.Valid)
 		require.Empty(t, validation.Errors)
 		require.Len(t, validation.Warnings, 1)
 		require.Equal(t, "NoAvailableProvider", validation.Warnings[0].Code)
-		_, found := ctx.live.Get(id, "dubbo")
-		require.False(t, found, "validation must not change the live index")
+		beforePublish := time.Now()
 
 		published, err := PublishMCPServer(ctx, "mesh-1", "server-1", &model.MCPPublishReq{
 			ExpectedResourceVersion: server.ResourceVersion,
@@ -267,9 +266,11 @@ func TestMCPProtocolValidation(t *testing.T) {
 		require.NotEqual(t, server.ResourceVersion, published.ResourceVersion)
 		require.Equal(t, int64(8), published.Spec.Published.Revision)
 		require.Equal(t, validation.Warnings, published.Warnings)
-		state, found := ctx.live.Get(id, "dubbo")
-		require.True(t, found)
-		require.False(t, state.InactiveSince.IsZero())
+		tools := published.Spec.Published.Snapshot.Tools
+		firstRequest := availability.Snapshot{Now: time.Now().Add(time.Minute + time.Second), Sync: ctx.DiscoverySyncState(server.Mesh)}
+		state := ctx.live.ToolStates(server.Mesh, tools, firstRequest)[tools[0].ToolId]
+		require.False(t, state.InactiveSince.Before(beforePublish), "validation must not start the grace period")
+		require.False(t, ctx.live.Visible(state, firstRequest.Now), "publication starts the grace period before the first request")
 	})
 
 	t.Run("missing revision metadata leaves protocol evidence incomplete", func(t *testing.T) {

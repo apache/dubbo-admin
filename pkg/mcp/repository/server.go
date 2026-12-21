@@ -91,10 +91,6 @@ func ListToolProviders(resources manager.ResourceManager, mesh string, tools []*
 	return manager.ListByIndexes[*meshresource.ServiceProviderMetadataResource](resources, meshresource.ServiceProviderMetadataKind, conditions)
 }
 
-func (r *Servers) Get(mesh, name string) (*meshresource.MCPServerResource, error) {
-	return GetServer(r.resources, mesh, name)
-}
-
 // GetServer returns the versioned parent observed by the caller.
 func GetServer(resources manager.ResourceManager, mesh, name string) (*meshresource.MCPServerResource, error) {
 	if strings.TrimSpace(mesh) == "" {
@@ -122,17 +118,6 @@ func GetServerForUpdate(resources manager.ResourceManager, mesh, name, expectedV
 		return nil, err
 	}
 	return server, nil
-}
-
-func (r *Servers) UpdateDraft(mesh, name, expectedVersion string, draft *meshproto.MCPServerSnapshot) (*meshresource.MCPServerResource, error) {
-	if draft == nil {
-		return nil, fmt.Errorf("draft is required")
-	}
-	server, err := GetServerForUpdate(r.resources, mesh, name, expectedVersion)
-	if err != nil {
-		return nil, err
-	}
-	return r.SaveDraft(server, expectedVersion, draft)
 }
 
 // SaveDraft commits a nested tool edit against the observed Server.

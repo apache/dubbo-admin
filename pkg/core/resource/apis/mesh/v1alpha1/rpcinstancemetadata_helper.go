@@ -20,6 +20,7 @@ package v1alpha1
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"dubbo.apache.org/dubbo-go/v3/common"
@@ -40,38 +41,59 @@ func ParseRPCInstanceMetadata(mesh, app, revision, data string) (*RPCInstanceMet
 	}
 	spec.App, spec.Revision = app, revision
 	for key, service := range spec.Services {
-		if service == nil {
-			return nil, fmt.Errorf("metadata service %q is empty", key)
-		}
-		// MatchKey appends the protocol to ServiceKey, which omits empty group/version
-		// and treats version "0.0.0" as empty.
-		separator := strings.LastIndexByte(key, ':')
-		if separator < 0 || separator == len(key)-1 {
-			return nil, fmt.Errorf("metadata service %q has no protocol", key)
-		}
-		name, group, version := common.ParseServiceKey(key[:separator])
-		protocol := key[separator+1:]
-		if name == "" || strings.ContainsAny(name, "/:") {
-			return nil, fmt.Errorf("metadata service %q has no identity", key)
-		}
-		if service.Name == "" {
-			service.Name = name
-		}
-		if service.Group == "" {
-			service.Group = group
-		}
-		if service.Version == "" {
-			service.Version = version
-		}
-		if service.Protocol == "" {
-			service.Protocol = protocol
-		}
-		if service.Name != name || service.Group != group || service.Protocol != protocol ||
-			common.ServiceKey(name, group, service.Version) != common.ServiceKey(name, group, version) {
-			return nil, fmt.Errorf("metadata service %q identity does not match its key", key)
+		if err := NormalizeServiceIdentity(key, service); err != nil {
+			return nil, err
 		}
 	}
 	res := NewRPCInstanceMetadataResourceWithAttributes(app+"@"+revision, mesh)
 	res.Spec = spec
 	return res, nil
+}
+
+// NormalizeServiceIdentity fills only missing fields. Discovery and invocation
+// must reject the same conflicts between a service and its metadata key.
+func NormalizeServiceIdentity(key string, service *meshproto.ServiceInfo) error {
+	if service == nil {
+		return fmt.Errorf("metadata service %q is empty", key)
+	}
+	// MatchKey appends the protocol to ServiceKey, which omits empty group/version
+	// and treats version "0.0.0" as empty.
+	separator := strings.LastIndexByte(key, ':')
+	if separator < 0 || separator == len(key)-1 {
+		return fmt.Errorf("metadata service %q has no protocol", key)
+	}
+	name, group, version := common.ParseServiceKey(key[:separator])
+	protocol := key[separator+1:]
+	if name == "" || strings.ContainsAny(name, "/:") {
+		return fmt.Errorf("metadata service %q has no identity", key)
+	}
+	if service.Name == "" {
+		service.Name = name
+	}
+	if service.Group == "" {
+		service.Group = group
+	}
+	if service.Version == "" {
+		service.Version = version
+	}
+	if service.Protocol == "" {
+		service.Protocol = protocol
+	}
+	if service.Name != name || service.Group != group || service.Protocol != protocol ||
+		common.ServiceKey(name, group, service.Version) != common.ServiceKey(name, group, version) {
+		return fmt.Errorf("metadata service %q identity does not match its key", key)
+	}
+	return nil
+}
+
+// ProviderEnabled applies the registration flags before selecting a provider.
+func ProviderEnabled(enabled, disabled, weight string) bool {
+	if enabled == "false" || disabled == "true" {
+		return false
+	}
+	if weight == "" {
+		return true
+	}
+	value, err := strconv.ParseFloat(weight, 64)
+	return err == nil && value > 0
 }

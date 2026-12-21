@@ -29,6 +29,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/protocol/invocation"
 	"dubbo.apache.org/dubbo-go/v3/protocol/result"
+	"github.com/stretchr/testify/require"
 )
 
 type countingInvoker struct {
@@ -259,5 +260,31 @@ func TestUnsafeOverrideBeforeClusterCreation(t *testing.T) {
 				t.Errorf("%s %s before creation: error=%v attempts=%d", protocol, setting.key, err, provider.attempts)
 			}
 		}
+	}
+}
+
+func TestDisabledProvidersNeverReachLoadBalancer(t *testing.T) {
+	for _, flag := range []struct{ key, value string }{{"enabled", "false"}, {"disabled", "true"}, {"weight", "0"}} {
+		t.Run(flag.key, func(t *testing.T) {
+			ref := common.NewURLWithOptions(common.WithProtocol(constant.TriProtocol), common.WithParamsValue(constant.ClusterKey, safeClusterName))
+			reg := common.NewURLWithOptions(common.WithProtocol(constant.RegistryProtocol))
+			reg.SubURL = ref
+			healthy, other := &countingInvoker{url: ref.Clone()}, &countingInvoker{url: ref.Clone()}
+			other.url.SetParam(flag.key, flag.value)
+			dir := &candidateDirectory{url: reg, candidates: []base.Invoker{other, healthy}}
+			safe := safeCluster{}.Join(dir)
+			call := func() error {
+				return safe.Invoke(context.Background(), invocation.NewRPCInvocation(constant.Generic, []any{"update", []string{}, []any{}}, nil)).Error()
+			}
+			require.ErrorContains(t, call(), "provider failed")
+			require.Equal(t, 1, healthy.attempts)
+			healthy.url.SetParam(flag.key, flag.value)
+			require.ErrorIs(t, call(), errNoProvider)
+			require.Zero(t, other.attempts)
+			require.Equal(t, 1, healthy.attempts)
+			other.url = ref.Clone()
+			require.ErrorContains(t, call(), "provider failed")
+			require.Equal(t, 1, other.attempts)
+		})
 	}
 }

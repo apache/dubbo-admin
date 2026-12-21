@@ -38,11 +38,15 @@ import (
 type providerConfigs struct {
 	config_client.IConfigClient
 	removed atomic.Bool
+	invalid atomic.Bool
 }
 
 func (c *providerConfigs) SearchConfig(vo.SearchConfigParam) (*model.ConfigPage, error) {
 	if c.removed.Load() {
 		return &model.ConfigPage{}, nil
+	}
+	if c.invalid.Load() {
+		return &model.ConfigPage{TotalCount: 1, PageItems: []model.ConfigItem{{DataId: "com.example.OrderService:::provider:orders-app", Group: constants.NacosConfigGroup, Content: `{}`}}}, nil
 	}
 	return &model.ConfigPage{TotalCount: 1, PageItems: []model.ConfigItem{{
 		DataId: "com.example.OrderService:::provider:orders-app", Group: constants.NacosConfigGroup,
@@ -76,10 +80,22 @@ func TestNacosConfigRemovalInvalidatesCachedTool(t *testing.T) {
 	require.NotContains(t, postMCP(t, engine, key, callEcho).Body.String(), "not-executed")
 	require.Equal(t, 1, iv.count())
 
+	client.invalid.Store(true)
+	require.Eventually(t, func() bool { return len(providers.List()) == 0 }, 4*time.Second, 10*time.Millisecond)
+	ctx.syncState.Healthy = false
+	require.Contains(t, postMCP(t, engine, key, callEcho).Body.String(), "not-executed")
+	require.Equal(t, 1, iv.count())
+
+	client.invalid.Store(false)
+	require.Eventually(t, func() bool { return len(providers.List()) == 1 }, 4*time.Second, 10*time.Millisecond)
+	ctx.syncState.Healthy = true
+	require.NotContains(t, postMCP(t, engine, key, callEcho).Body.String(), "not-executed")
+	require.Equal(t, 2, iv.count())
+
 	client.removed.Store(true)
 	require.Eventually(t, func() bool { return len(providers.List()) == 0 }, 4*time.Second, 10*time.Millisecond)
 	require.Len(t, ctx.stores[meshresource.RPCInstanceKind].List(), 1)
 	require.Empty(t, listedToolNames(t, engine, key))
 	require.Contains(t, postMCP(t, engine, key, callEcho).Body.String(), "not-executed")
-	require.Equal(t, 1, iv.count())
+	require.Equal(t, 2, iv.count())
 }

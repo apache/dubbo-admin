@@ -60,8 +60,8 @@ func (d *fixedDiscovery) GetInstances(string) []registry.ServiceInstance {
 
 type delayedReport struct {
 	report.MetadataReport
-	service        string
-	creates, reads atomic.Int32
+	service                  string
+	creates, mappings, reads atomic.Int32
 }
 
 func (r *delayedReport) CreateMetadataReport(*common.URL) report.MetadataReport {
@@ -71,6 +71,9 @@ func (r *delayedReport) CreateMetadataReport(*common.URL) report.MetadataReport 
 	return r
 }
 func (r *delayedReport) GetServiceAppMapping(string, string, mapping.MappingListener) (*gxset.HashSet, error) {
+	if r.mappings.Add(1) == 1 {
+		return nil, errors.New("mapping subscription unavailable")
+	}
 	return gxset.NewSet("orders"), nil
 }
 func (r *delayedReport) RemoveServiceAppMappingListener(string, string) error { return nil }
@@ -79,7 +82,7 @@ func (r *delayedReport) GetAppMetadata(app, rev string) (*info.MetadataInfo, err
 		return nil, errors.New("revision not published yet")
 	}
 	return info.NewMetadataInfoWithParams(app, rev, map[string]*info.ServiceInfo{
-		r.service + ":tri": {Name: r.service, Protocol: constant.TriProtocol, Params: map[string]string{"methods": "Call", "interface": r.service}},
+		r.service + ":tri": {Params: map[string]string{"methods": "Call", "interface": r.service}},
 	}), nil
 }
 
@@ -103,7 +106,7 @@ func TestApplicationReferenceRecoversWithoutNewRegistryEvent(t *testing.T) {
 	op := &meshproto.MCPOperation{ServiceName: name, MethodName: "Call", Protocol: constant.TriProtocol, ParameterTypes: []string{"java.lang.String"}}
 	consumer := NewClient()
 	call := func() (any, error) {
-		return consumer.Call(context.Background(), "mesh", cfg, constant.RegistryTypeService, op, []any{"hello"}, 4*time.Second)
+		return consumer.Call(context.Background(), "mesh", cfg, constant.RegistryTypeService, op, []any{"hello"}, 6*time.Second)
 	}
 	_, err := call()
 	require.ErrorContains(t, err, "metadata report")
@@ -111,13 +114,27 @@ func TestApplicationReferenceRecoversWithoutNewRegistryEvent(t *testing.T) {
 	require.Empty(t, consumer.refs)
 	require.Zero(t, provider.attempts.Load())
 
-	// After initialization the first listener install and the first revision
-	// read fail independently. Neither mapping nor instance changes again.
+	// Mapping, instance subscription and revision lookup each fail once.
+	// No registry event follows and the match key is the sole protocol source.
 	value, err := call()
 	require.NoError(t, err)
 	require.Equal(t, "ok hello", value)
 	require.EqualValues(t, 2, metadata.creates.Load())
+	require.EqualValues(t, 2, metadata.mappings.Load())
 	require.EqualValues(t, 2, source.listens.Load())
 	require.EqualValues(t, 2, metadata.reads.Load())
 	require.EqualValues(t, 1, provider.attempts.Load())
+}
+
+func TestMatchingServiceFillsMissingIdentityWithoutChangingSDKMetadata(t *testing.T) {
+	const key = "retail/demo.Orders:1.0.0:tri"
+	raw := &info.ServiceInfo{Params: map[string]string{"methods": "getOrder"}}
+	services := map[string]*info.ServiceInfo{key: raw}
+	service := matchingService(services, key)
+	require.NotNil(t, service)
+	require.Equal(t, key, service.GetMatchKey())
+	require.Empty(t, raw.Protocol)
+	require.Empty(t, raw.Name)
+	raw.Protocol = constant.DubboProtocol
+	require.Nil(t, matchingService(services, key))
 }

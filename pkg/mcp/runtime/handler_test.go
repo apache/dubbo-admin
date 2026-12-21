@@ -566,10 +566,15 @@ func TestToolCallUsesCurrentRegistrationMode(t *testing.T) {
 }
 
 func TestMetadataDigestIgnoresResourceVersionAndOrdering(t *testing.T) {
-	operation := &meshproto.MCPOperation{
-		ServiceName: "com.example.OrderService",
-		MethodName:  "echo",
-		Protocol:    "dubbo",
+	id := availability.Identity{Mesh: "mesh-1", ServiceName: "com.example.OrderService"}
+	states := map[string]availability.Result{"first": {Identity: id}, "second": {Identity: id}}
+	digest := func(resources ...*meshresource.ServiceProviderMetadataResource) string {
+		t.Helper()
+		groups := groupProviders(states, resources)
+		require.Len(t, groups, 1)
+		hash, err := groups[id].digest()
+		require.NoError(t, err)
+		return hash
 	}
 	first := meshresource.NewServiceProviderMetadataResourceWithAttributes("provider-a", "mesh-1")
 	first.ResourceVersion = "1"
@@ -579,16 +584,14 @@ func TestMetadataDigestIgnoresResourceVersionAndOrdering(t *testing.T) {
 	}
 	second := first.DeepCopyObject().(*meshresource.ServiceProviderMetadataResource)
 	second.ResourceVersion = "2"
-	digestA, err := metadataDigest("mesh-1", operation, []*meshresource.ServiceProviderMetadataResource{first, second})
-	require.NoError(t, err)
-	digestB, err := metadataDigest("mesh-1", operation, []*meshresource.ServiceProviderMetadataResource{second, first})
-	require.NoError(t, err)
-	require.Equal(t, digestA, digestB)
-
+	second.Name = "provider-b"
+	digestA := digest(first, second)
+	second.ResourceVersion = "3"
+	unrelated := second.DeepCopyObject().(*meshresource.ServiceProviderMetadataResource)
+	unrelated.Spec.Group = "other"
+	require.Equal(t, digestA, digest(second, unrelated, first))
 	second.Spec.Methods[0].ReturnType = "java.lang.String"
-	digestC, err := metadataDigest("mesh-1", operation, []*meshresource.ServiceProviderMetadataResource{first, second})
-	require.NoError(t, err)
-	require.NotEqual(t, digestA, digestC)
+	require.NotEqual(t, digestA, digest(first, second))
 }
 
 func TestCompileToolRechecksBindingAfterRecreation(t *testing.T) {
@@ -602,7 +605,7 @@ func TestCompileToolRechecksBindingAfterRecreation(t *testing.T) {
 	original := server.Spec.Published.Snapshot.Tools[0]
 	compile := func(tool *meshproto.MCPToolBinding) *compiledTool {
 		t.Helper()
-		result, err := handler.compileTool(server, tool, metadata, ctx.syncState)
+		result, err := handler.compileTool(server, tool, &providerGroup{definitions: metadata}, ctx.syncState)
 		require.NoError(t, err)
 		return result
 	}
@@ -928,37 +931,37 @@ func TestOlderDiscoveryReadCannotClearNewerConflict(t *testing.T) {
 	original := ctx.stores[meshresource.ServiceProviderMetadataKind].List()[0].(*meshresource.ServiceProviderMetadataResource)
 	broken := original.DeepCopyObject().(*meshresource.ServiceProviderMetadataResource)
 	broken.Spec.Methods[0].ParameterTypes = []string{"int"}
-	_, err = first.compileTool(server, tool, []*meshresource.ServiceProviderMetadataResource{broken}, state)
+	_, err = first.compileTool(server, tool, &providerGroup{definitions: []*meshresource.ServiceProviderMetadataResource{broken}}, state)
 	require.Error(t, err)
 
 	// An older request resumes after another handler saw the conflict.
 	state.Generation = 2
-	_, err = second.compileTool(server, tool, []*meshresource.ServiceProviderMetadataResource{original}, state)
+	_, err = second.compileTool(server, tool, &providerGroup{definitions: []*meshresource.ServiceProviderMetadataResource{original}}, state)
 	require.Error(t, err)
 	// A delayed request for the previous server with the same name and
 	// tool ID must not evict the current server's confirmed conflict.
 	deleted := server.DeepCopyObject().(*meshresource.MCPServerResource)
 	deleted.UID = "previous-server"
-	_, err = second.compileTool(deleted, tool, []*meshresource.ServiceProviderMetadataResource{original}, state)
+	_, err = second.compileTool(deleted, tool, &providerGroup{definitions: []*meshresource.ServiceProviderMetadataResource{original}}, state)
 	require.NoError(t, err)
-	_, err = first.compileTool(server, tool, nil, corediscovery.SyncState{})
+	_, err = first.compileTool(server, tool, &providerGroup{}, corediscovery.SyncState{})
 	require.Error(t, err)
 	require.NotErrorIs(t, err, business.ErrNoProviderDefinition)
 	state.Generation = 6
 	metadata := []*meshresource.ServiceProviderMetadataResource{original}
-	current, err := second.compileTool(server, tool, metadata, state)
+	current, err := second.compileTool(server, tool, &providerGroup{definitions: metadata}, state)
 	require.NoError(t, err)
 
 	// An older handler may reuse an identical healthy binding, but not
 	// after a newer handler observes the loss of its last definition.
 	state.Generation = 4
-	older, err := first.compileTool(server, tool, metadata, state)
+	older, err := first.compileTool(server, tool, &providerGroup{definitions: metadata}, state)
 	require.NoError(t, err)
 	require.Same(t, current, older)
 	state.Generation = 8
-	_, err = second.compileTool(server, tool, nil, state)
+	_, err = second.compileTool(server, tool, &providerGroup{}, state)
 	require.ErrorIs(t, err, business.ErrNoProviderDefinition)
 	state.Generation = 6
-	_, err = first.compileTool(server, tool, metadata, state)
+	_, err = first.compileTool(server, tool, &providerGroup{definitions: metadata}, state)
 	require.ErrorIs(t, err, business.ErrNoProviderDefinition)
 }

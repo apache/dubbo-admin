@@ -63,9 +63,10 @@ type NacosServiceListerWatcher struct {
 }
 
 type serviceSubscription struct {
-	param  nacosvo.SubscribeParam
-	mu     sync.Mutex
-	closed bool
+	param    nacosvo.SubscribeParam
+	mu       sync.Mutex
+	closed   bool
+	lastPush time.Time
 }
 
 func NewNacosServiceListerWatcher(cfg *discoverycfg.Config, namingClient nacosnamingclient.INamingClient, configClient nacosconfigclient.IConfigClient) *NacosServiceListerWatcher {
@@ -168,6 +169,7 @@ func (lw *NacosServiceListerWatcher) fetchAllServiceNames() ([]string, error) {
 }
 
 func (lw *NacosServiceListerWatcher) fetchAndProcessService() error {
+	started := time.Now()
 	names, err := lw.fetchAllServiceNames()
 	if err != nil {
 		// An incomplete listing cannot confirm removals.
@@ -188,6 +190,10 @@ func (lw *NacosServiceListerWatcher) fetchAndProcessService() error {
 		if sub != nil {
 			// Serialize the final deletion with already dispatched callbacks.
 			sub.mu.Lock()
+			if sub.lastPush.After(started) {
+				sub.mu.Unlock()
+				continue
+			}
 			sub.closed = true
 			sub.mu.Unlock()
 			// The SDK identifies the callback by the address of the param field.
@@ -203,10 +209,19 @@ func (lw *NacosServiceListerWatcher) fetchAndProcessService() error {
 }
 
 func (lw *NacosServiceListerWatcher) processNacosService(serviceName string) error {
-	if lw.watchingServices[serviceName] == nil {
+	sub := lw.watchingServices[serviceName]
+	if sub == nil {
 		return lw.subscribeService(serviceName)
 	}
+	// Keep the network read outside the lock. A callback may have
+	// delivered fresher instances while Naming or Config was responding.
+	started := time.Now()
 	resource, err := lw.getService(serviceName)
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	if sub.closed || sub.lastPush.After(started) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -241,6 +256,7 @@ func (lw *NacosServiceListerWatcher) subscribeService(serviceName string) error 
 			if sub.closed {
 				return
 			}
+			sub.lastPush = time.Now()
 			if err == nil {
 				lw.send(watch.Modified, lw.toNacosServiceResource(serviceName, instances))
 			}

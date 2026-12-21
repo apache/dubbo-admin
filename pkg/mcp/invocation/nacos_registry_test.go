@@ -84,6 +84,40 @@ func TestProviderNamingFiltersSnapshotsAndNotificationsBeforeRounding(t *testing
 	}
 }
 
+type transientNaming struct {
+	namingSnapshot
+	attempts, cleanups int
+}
+
+func (n *transientNaming) Subscribe(p *vo.SubscribeParam) error {
+	n.attempts++
+	if n.attempts == 1 {
+		return fmt.Errorf("temporary naming error")
+	}
+	return n.namingSnapshot.Subscribe(p)
+}
+
+func (n *transientNaming) Unsubscribe(*vo.SubscribeParam) error {
+	n.cleanups++
+	return nil
+}
+
+func TestInterfaceSubscriptionRecoversWithoutDuplicateCallbacks(t *testing.T) {
+	source := &transientNaming{}
+	done := make(chan struct{})
+	naming := &providerNamingClient{INamingClient: source, interfaceDone: done}
+	notifications := 0
+	param := &vo.SubscribeParam{SubscribeCallback: func([]model.Instance, error) { notifications++ }}
+	require.NoError(t, naming.Subscribe(param))
+	require.Equal(t, 2, source.attempts)
+	require.Equal(t, 1, source.cleanups)
+	require.Equal(t, 1, notifications)
+	close(done)
+	require.ErrorIs(t, naming.Subscribe(param), context.Canceled)
+	require.Equal(t, 2, source.attempts)
+	require.Equal(t, 1, notifications)
+}
+
 func TestPlatformNacosReferenceScope(t *testing.T) {
 	addr, err := url.Parse("nacos://127.0.0.1:8848")
 	require.NoError(t, err)

@@ -27,7 +27,9 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 
@@ -49,6 +51,12 @@ type ResolvedContract struct {
 	OutputFingerprint string
 	MixedOutput       bool
 	OutputError       error
+
+	// A published contract is immutable and shared by concurrent calls.
+	prepare       sync.Once
+	validator     *jsonschema.Resolved
+	validationErr error
+	types         map[string]*meshproto.MCPTypeDefinition
 }
 
 func DefaultParameterBindings(parameterTypes []string) []*meshproto.MCPParameterBinding {

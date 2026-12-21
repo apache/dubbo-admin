@@ -42,7 +42,9 @@ import (
 	gxzk "github.com/dubbogo/gost/database/kv/zk"
 	"github.com/dubbogo/gost/gof/observer"
 
+	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
 	"github.com/apache/dubbo-admin/pkg/core/logger"
+	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 )
 
 const (
@@ -87,7 +89,7 @@ func newApplicationRegistry(url *common.URL) (registry.Registry, error) {
 	}
 	native.SetParam(constant.TimeoutKey, native.GetParam(constant.RegistryTimeoutKey, constant.DefaultRegTimeout))
 	if native.Protocol == constant.NacosKey {
-		release, err := prepareProviderNaming(native)
+		release, err := prepareProviderNaming(native, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -151,7 +153,7 @@ func (*applicationRegistry) LoadSubscribeInstances(*common.URL, registry.NotifyL
 
 func (r *applicationRegistry) Subscribe(url *common.URL, listener registry.NotifyListener) error {
 	sub := &applicationSubscription{
-		registry: r, listener: listener, service: url.Service(), matchKey: url.ServiceKey() + ":" + url.Protocol,
+		registry: r, listener: listener, done: make(chan struct{}), service: url.Service(), matchKey: url.ServiceKey() + ":" + url.Protocol,
 		listeners: make(map[string]*applicationInstanceListener), providers: make(map[string]applicationProviders),
 	}
 	r.mu.Lock()
@@ -160,25 +162,32 @@ func (r *applicationRegistry) Subscribe(url *common.URL, listener registry.Notif
 		return fmt.Errorf("application registry is closed")
 	}
 	r.subs[listener] = sub
+	r.mu.Unlock()
 	if r.zk != nil {
-		sub.done = make(chan struct{})
-		r.mu.Unlock()
 		go sub.watchZKMapping()
 		return nil
 	}
-	apps, err := r.report.GetServiceAppMapping(sub.service, mappingGroup, sub)
-	r.mu.Unlock()
-	if err != nil {
-		// GetServiceAppMapping registers the change listener before the read.
-		// A service that has not registered yet can still notify this reference.
-		logger.Sugar().Debugw("MCP application mapping unavailable", "service", url.Service(), "error", err)
-	}
-	// The mapping subscription is live. Discovery failures are retried by
-	// the subscription and must not be reported as a failed SDK directory.
-	if err := sub.updateApps(apps, true); err != nil {
-		logger.Sugar().Debugw("MCP application providers unavailable", "service", sub.service, "error", err)
-	}
-	return nil
+	// The report can fail both to register its listener and to read the
+	// initial mapping. Stop retrying as soon as a push supplies the mapping.
+	return retrySubscription(sub.done, func() error {
+		r.mu.Lock()
+		sub.mappingMu.Lock()
+		seen := sub.mappingSeen
+		sub.mappingMu.Unlock()
+		if seen || r.subs[listener] != sub {
+			r.mu.Unlock()
+			return nil
+		}
+		apps, err := r.report.GetServiceAppMapping(sub.service, mappingGroup, sub)
+		r.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		if err := sub.updateApps(apps, true); err != nil {
+			logger.Sugar().Debugw("MCP application providers unavailable", "service", sub.service, "error", err)
+		}
+		return nil
+	})
 }
 
 func (r *applicationRegistry) UnSubscribe(url *common.URL, listener registry.NotifyListener) error {
@@ -410,13 +419,13 @@ func (s *applicationSubscription) updateInstances(app string, instances []regist
 	if current.retry != nil {
 		current.retry.Stop()
 	}
-	return s.resolveLocked(app, instances, observedAt, make(map[string]*info.MetadataInfo), time.Second)
+	return s.resolveLocked(app, instances, observedAt, make(map[string]*info.ServiceInfo), time.Second)
 }
 
 // A revision can arrive after Naming announces the instance. Retry only the
 // missing metadata for this snapshot, never the business invocation.
 func (s *applicationSubscription) resolveLocked(app string, instances []registry.ServiceInstance, observedAt time.Time,
-	metadataByRevision map[string]*info.MetadataInfo, delay time.Duration) error {
+	services map[string]*info.ServiceInfo, delay time.Duration) error {
 	var providers []*common.URL
 	var errs []error
 	retry := false
@@ -425,10 +434,9 @@ func (s *applicationSubscription) resolveLocked(app string, instances []registry
 			continue
 		}
 		revision := instance.GetMetadata()[constant.ExportedServicesRevisionPropertyName]
-		resolved := metadataByRevision[revision]
-		if resolved == nil {
-			var err error
-			resolved, err = s.registry.readMetadata(instance)
+		service, known := services[revision]
+		if !known {
+			resolved, err := s.registry.readMetadata(instance)
 			if err != nil {
 				errs = append(errs, err)
 				retry = retry || (revision != "" && revision != "0")
@@ -440,9 +448,10 @@ func (s *applicationSubscription) resolveLocked(app string, instances []registry
 				retry = true
 				continue
 			}
-			metadataByRevision[revision] = resolved
+			service = matchingService(resolved.Services, s.matchKey)
+			services[revision] = service
 		}
-		if service := resolved.Services[s.matchKey]; service != nil && service.GetMatchKey() == s.matchKey {
+		if service != nil {
 			providers = append(providers, instance.ToURLs(service)...)
 		}
 	}
@@ -455,13 +464,31 @@ func (s *applicationSubscription) resolveLocked(app string, instances []registry
 			if s.stopped || s.providers[app].retry != timer {
 				return
 			}
-			_ = s.resolveLocked(app, instances, observedAt, metadataByRevision, min(2*delay, 30*time.Second))
+			_ = s.resolveLocked(app, instances, observedAt, services, min(2*delay, 30*time.Second))
 		})
 		group.retry = timer
 	}
 	s.providers[app] = group
 	s.notifyLocked()
 	return errors.Join(errs...)
+}
+
+// Resolve once per revision. A registry may omit identity fields that
+// are already encoded in the key. Do not mutate the SDK metadata cache.
+func matchingService(services map[string]*info.ServiceInfo, matchKey string) *info.ServiceInfo {
+	for key, raw := range services {
+		if raw == nil {
+			continue
+		}
+		id := &meshproto.ServiceInfo{Name: raw.Name, Group: raw.Group, Version: raw.Version, Protocol: raw.Protocol}
+		if meshresource.NormalizeServiceIdentity(key, id) != nil || common.MatchKey(common.ServiceKey(id.Name, id.Group, id.Version), id.Protocol) != matchKey {
+			continue
+		}
+		service := *raw
+		service.Name, service.Group, service.Version, service.Protocol = id.Name, id.Group, id.Version, id.Protocol
+		return &service
+	}
+	return nil
 }
 
 func (s *applicationSubscription) notifyLocked() {

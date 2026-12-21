@@ -364,6 +364,7 @@ func (h *Handler) buildServer(resource *v1alpha1.MCPServerResource) (*mcp.Server
 	}
 	snapshot.Now = h.now()
 	states := h.availability.ToolStates(mesh, published.Snapshot.Tools, snapshot)
+	providers := groupProviders(states, snapshot.Providers)
 	hidden := make(map[string]string)
 	server := mcp.NewServer(&mcp.Implementation{Name: "dubbo-admin", Version: "1.0.0"}, &mcp.ServerOptions{
 		GetSessionID: func() string { return "" },
@@ -382,7 +383,7 @@ func (h *Handler) buildServer(resource *v1alpha1.MCPServerResource) (*mcp.Server
 			continue
 		}
 		identity := state.Identity
-		compiled, err := h.compileTool(resource, publishedTool, snapshot.Providers, snapshot.Sync)
+		compiled, err := h.compileTool(resource, publishedTool, providers[identity], snapshot.Sync)
 		if err != nil {
 			// Missing evidence can be temporary. A concrete contract conflict
 			// cannot be cleared just because the registry becomes unhealthy.
@@ -506,9 +507,9 @@ func toolError(err error) *mcp.CallToolResult {
 	return result
 }
 
-func (h *Handler) compileTool(server *v1alpha1.MCPServerResource, published *meshproto.MCPToolBinding, metadata []*v1alpha1.ServiceProviderMetadataResource, syncState availability.SyncState) (*compiledTool, error) {
+func (h *Handler) compileTool(server *v1alpha1.MCPServerResource, published *meshproto.MCPToolBinding, providers *providerGroup, syncState availability.SyncState) (*compiledTool, error) {
 	mesh, serverID := server.Mesh, server.Name
-	digest, err := metadataDigest(mesh, published.Operation, metadata)
+	digest, err := providers.digest()
 	if err != nil {
 		return nil, err
 	}
@@ -530,7 +531,7 @@ func (h *Handler) compileTool(server *v1alpha1.MCPServerResource, published *mes
 	}
 	// A different digest can be an output-only change. Validate the delayed
 	// snapshot too, without letting it replace a newer observation.
-	contract, err := business.ResolvePublishedOperation(mesh, published, metadata)
+	contract, err := business.ResolvePublishedOperation(mesh, published, providers.definitions)
 	if conflict && errors.Is(err, business.ErrNoProviderDefinition) {
 		return nil, cached.resolveErr
 	}
@@ -566,39 +567,53 @@ func (h *Handler) compileTool(server *v1alpha1.MCPServerResource, published *mes
 	return compiled, err
 }
 
-func metadataDigest(mesh string, operation *meshproto.MCPOperation, metadata []*v1alpha1.ServiceProviderMetadataResource) (string, error) {
-	if operation == nil {
-		return "", errors.New("operation is required")
+// A group lives for one HTTP request. Methods of the same service share
+// the definition set and digest, but still resolve their own exact signature.
+type providerGroup struct {
+	definitions []*v1alpha1.ServiceProviderMetadataResource
+	hash        string
+}
+
+func groupProviders(states map[string]availability.Result, metadata []*v1alpha1.ServiceProviderMetadataResource) map[availability.Identity]*providerGroup {
+	groups := make(map[availability.Identity]*providerGroup, len(states))
+	for _, state := range states {
+		if groups[state.Identity] == nil {
+			groups[state.Identity] = &providerGroup{}
+		}
 	}
-	type item struct {
-		key  string
-		data []byte
-	}
-	items := make([]item, 0)
 	for _, resource := range metadata {
-		if resource == nil || resource.Spec == nil || resource.Mesh != mesh ||
-			resource.Spec.ServiceName != operation.ServiceName ||
-			resource.Spec.Group != operation.Group ||
-			resource.Spec.Version != operation.Version {
+		if resource == nil || resource.Spec == nil {
 			continue
 		}
+		spec := resource.Spec
+		id := availability.Identity{Mesh: resource.Mesh, ServiceName: spec.ServiceName, Group: spec.Group, Version: spec.Version}
+		if group := groups[id]; group != nil {
+			group.definitions = append(group.definitions, resource)
+		}
+	}
+	return groups
+}
+
+func (group *providerGroup) digest() (string, error) {
+	if group.hash != "" {
+		return group.hash, nil
+	}
+	slices.SortFunc(group.definitions, func(a, b *v1alpha1.ServiceProviderMetadataResource) int {
+		return strings.Compare(a.ResourceKey(), b.ResourceKey())
+	})
+	hash := sha256.New()
+	for _, resource := range group.definitions {
 		data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(resource.Spec)
 		if err != nil {
 			return "", err
 		}
-		items = append(items, item{key: resource.ResourceKey(), data: data})
-	}
-	slices.SortFunc(items, func(left, right item) int {
-		return strings.Compare(left.key, right.key)
-	})
-	hash := sha256.New()
-	for _, item := range items {
-		_, _ = hash.Write([]byte(item.key))
+		_, _ = hash.Write([]byte(resource.ResourceKey()))
 		_, _ = hash.Write([]byte{0})
-		_, _ = hash.Write(item.data)
+		_, _ = hash.Write(data)
 		_, _ = hash.Write([]byte{0})
 	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
+	group.hash = hex.EncodeToString(hash.Sum(nil))
+	return group.hash, nil
 }
 
 func (h *Handler) publishedServer(mesh, serverID string) (*v1alpha1.MCPServerResource, error) {

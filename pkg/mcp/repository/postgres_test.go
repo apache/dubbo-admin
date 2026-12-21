@@ -51,7 +51,7 @@ func TestPostgresMCPMutationsAcrossReplicas(t *testing.T) {
 	server, err := serversA.Create(mesh, serverID, &meshproto.MCPServerSnapshot{Description: "Orders"})
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if current, err := serversA.Get(mesh, serverID); err == nil {
+		if current, err := GetServer(serversA.resources, mesh, serverID); err == nil {
 			require.NoError(t, serversA.Delete(mesh, serverID, current.ResourceVersion))
 		}
 	})
@@ -72,7 +72,7 @@ func TestPostgresMCPMutationsAcrossReplicas(t *testing.T) {
 	}
 	require.NoError(t, first)
 	require.ErrorIs(t, second, store.ErrorResourceConflict("", "", ""))
-	current, err := serversB.Get(mesh, serverID)
+	current, err := GetServer(serversB.resources, mesh, serverID)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), current.Spec.Published.Revision)
 

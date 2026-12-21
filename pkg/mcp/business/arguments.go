@@ -30,22 +30,24 @@ func RestoreArguments(contract *ResolvedContract, arguments map[string]any) ([]a
 	if contract == nil || contract.Operation == nil {
 		return nil, fmt.Errorf("resolved contract is required")
 	}
-	if err := ValidateParameterBindings(contract.Parameters, contract.Operation.ParameterTypes); err != nil {
-		return nil, err
-	}
-	validator, err := CompileInputSchema(contract.InputSchema)
-	if err != nil {
-		return nil, err
-	}
-	if err := validator.Validate(arguments); err != nil {
-		return nil, fmt.Errorf("arguments do not match input schema: %w", err)
-	}
-
-	types := make(map[string]*meshproto.MCPTypeDefinition, len(contract.RelatedTypes))
-	for _, typ := range contract.RelatedTypes {
-		if typ != nil {
-			types[typ.Type] = typ
+	contract.prepare.Do(func() {
+		if err := ValidateParameterBindings(contract.Parameters, contract.Operation.ParameterTypes); err != nil {
+			contract.validationErr = err
+			return
 		}
+		contract.validator, contract.validationErr = CompileInputSchema(contract.InputSchema)
+		contract.types = make(map[string]*meshproto.MCPTypeDefinition, len(contract.RelatedTypes))
+		for _, typ := range contract.RelatedTypes {
+			if typ != nil {
+				contract.types[typ.Type] = typ
+			}
+		}
+	})
+	if contract.validationErr != nil {
+		return nil, contract.validationErr
+	}
+	if err := contract.validator.Validate(arguments); err != nil {
+		return nil, fmt.Errorf("arguments do not match input schema: %w", err)
 	}
 	result := make([]any, len(contract.Operation.ParameterTypes))
 	for _, binding := range contract.Parameters {
@@ -54,7 +56,7 @@ func RestoreArguments(contract *ResolvedContract, arguments map[string]any) ([]a
 			return nil, fmt.Errorf("required argument %q is missing", binding.Alias)
 		}
 		position := int(binding.Position)
-		decoded, err := decodeValue(contract.Operation.ParameterTypes[position], value, types)
+		decoded, err := decodeValue(contract.Operation.ParameterTypes[position], value, contract.types)
 		if err != nil {
 			return nil, fmt.Errorf("argument %q: %w", binding.Alias, err)
 		}

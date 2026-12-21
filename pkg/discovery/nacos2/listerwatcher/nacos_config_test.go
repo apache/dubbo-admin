@@ -35,13 +35,17 @@ import (
 
 type configPages struct {
 	config_client.IConfigClient
-	pages     []model.ConfigPage
-	listeners map[string]vo.ConfigParam
+	pages        []model.ConfigPage
+	beforeReturn func()
+	listeners    map[string]vo.ConfigParam
 }
 
 func (c *configPages) SearchConfig(p vo.SearchConfigParam) (*model.ConfigPage, error) {
 	if p.PageNo > len(c.pages) {
 		return nil, errors.New("page unavailable")
+	}
+	if c.beforeReturn != nil {
+		c.beforeReturn()
 	}
 	return &c.pages[p.PageNo-1], nil
 }
@@ -69,8 +73,10 @@ func TestConfigScanContinuesAfterInvalidProvider(t *testing.T) {
 	change("", "dubbo", "broken", `{"canonicalName":"Previous","methods":[{"name":"newMethod"}]}`)
 	require.Len(t, lw.resultChan, 1)
 	last := (<-lw.resultChan).Object
-	change("", "dubbo", "broken", "")
 	change("", "dubbo", "broken", "{")
+	require.Len(t, lw.resultChan, 1)
+	require.Equal(t, watch.Event{Type: watch.Deleted, Object: last}, <-lw.resultChan)
+	change("", "dubbo", "broken", "")
 	require.Empty(t, lw.resultChan)
 
 	bad.Content = "{"
@@ -90,6 +96,10 @@ func TestConfigScanContinuesAfterInvalidProvider(t *testing.T) {
 	require.Equal(t, watch.Deleted, removed.Type)
 	require.Equal(t, "Old", removed.Object.(*meshresource.ServiceProviderMetadataResource).Spec.ServiceName)
 
+	change("", "dubbo", "broken", `{"canonicalName":"Recovered"}`)
+	require.Len(t, lw.resultChan, 1)
+	last = (<-lw.resultChan).Object
+	require.Equal(t, "Recovered", last.(*meshresource.ServiceProviderMetadataResource).Spec.ServiceName)
 	client.pages = []model.ConfigPage{{TotalCount: 1, PageItems: []model.ConfigItem{next}}}
 	require.NoError(t, lw.fetchAndProcessConfigs())
 	require.Len(t, lw.resultChan, 2)
@@ -105,13 +115,13 @@ func TestConfigReplacesProviderIdentityOnPollAndCallback(t *testing.T) {
 	require.NoError(t, err)
 	lw.resultChan = make(chan watch.Event, 8)
 	item := model.ConfigItem{DataId: "orders", Group: "dubbo", Content: `{"canonicalName":"A"}`}
-	require.NoError(t, lw.processConfig(item))
+	require.NoError(t, lw.processConfig(item, time.Now()))
 	change := client.listeners[item.DataId].OnChange
 	change("", item.Group, item.DataId, `{"canonicalName":"B"}`)
 	item.Content = `{"canonicalName":"C"}`
-	require.NoError(t, lw.processConfig(item))
+	require.NoError(t, lw.processConfig(item, time.Now()))
 	item.Content = `{}`
-	require.Error(t, lw.processConfig(item))
+	require.Error(t, lw.processConfig(item, time.Now()))
 	change("", item.Group, item.DataId, item.Content)
 	client.pages = []model.ConfigPage{{}}
 	require.NoError(t, lw.fetchAndProcessConfigs())
@@ -127,16 +137,24 @@ func TestConfigReplacesProviderIdentityOnPollAndCallback(t *testing.T) {
 
 type pollingNaming struct {
 	groupProbe
-	names   []string
-	broken  string
-	listErr error
-	subs    map[string]*vo.SubscribeParam
+	names        []string
+	broken       string
+	listErr      error
+	subs         map[string]*vo.SubscribeParam
+	beforeList   func()
+	beforeReturn func()
 }
 
 func (n *pollingNaming) GetAllServicesInfo(vo.GetAllServiceInfoParam) (model.ServiceList, error) {
+	if n.beforeList != nil {
+		n.beforeList()
+	}
 	return model.ServiceList{Doms: n.names}, n.listErr
 }
 func (n *pollingNaming) GetService(p vo.GetServiceParam) (model.Service, error) {
+	if n.beforeReturn != nil {
+		n.beforeReturn()
+	}
 	if p.ServiceName == n.broken {
 		return model.Service{}, errors.New("service unavailable")
 	}
@@ -220,4 +238,45 @@ func TestSlowNacosPollDoesNotOverlap(t *testing.T) {
 		t.Fatal("another poll entered while GetService was blocked")
 	case <-time.After(1200 * time.Millisecond):
 	}
+}
+
+func TestConfigPollDoesNotUndoNewerCallback(t *testing.T) {
+	item := model.ConfigItem{DataId: "orders", Group: "dubbo", Content: `{"canonicalName":"Old"}`}
+	client := &configPages{listeners: map[string]vo.ConfigParam{}, pages: []model.ConfigPage{{TotalCount: 1, PageItems: []model.ConfigItem{item}}}}
+	lw, err := NewConfigListerWatcher(meshresource.ServiceProviderMetadataKind, &discovery.Config{ID: "mesh"}, client, meshresource.ToServiceProviderMetadataResource, true, "*", "dubbo")
+	require.NoError(t, err)
+	lw.resultChan = make(chan watch.Event, 10)
+	require.NoError(t, lw.fetchAndProcessConfigs())
+	require.Len(t, lw.resultChan, 1)
+	<-lw.resultChan
+	client.beforeReturn = func() { client.listeners[item.DataId].OnChange("", item.Group, item.DataId, `{"canonicalName":"New"}`) }
+	require.NoError(t, lw.fetchAndProcessConfigs())
+	require.Len(t, lw.resultChan, 2)
+	require.Equal(t, watch.Deleted, (<-lw.resultChan).Type)
+	require.Equal(t, "New", (<-lw.resultChan).Object.(*meshresource.ServiceProviderMetadataResource).Spec.ServiceName)
+
+	// A page captured before the push can also omit the entire data ID.
+	client.pages = []model.ConfigPage{{}}
+	require.NoError(t, lw.fetchAndProcessConfigs())
+	require.Contains(t, client.listeners, item.DataId)
+	require.Len(t, lw.resultChan, 1)
+	require.Equal(t, watch.Modified, (<-lw.resultChan).Type)
+}
+
+func TestNamingPollDoesNotUndoNewerCallback(t *testing.T) {
+	naming := &pollingNaming{names: []string{"orders"}, subs: map[string]*vo.SubscribeParam{}}
+	lw := NewNacosServiceListerWatcher(&discovery.Config{ID: "mesh"}, naming, nil)
+	lw.resultChan = make(chan watch.Event, 10)
+	require.NoError(t, lw.fetchAndProcessService())
+	naming.beforeReturn = func() { naming.subs["orders"].SubscribeCallback([]model.Instance{{Ip: "127.0.0.1", Port: 20880}}, nil) }
+	require.NoError(t, lw.fetchAndProcessService())
+	require.Len(t, lw.resultChan, 1)
+	require.Len(t, (<-lw.resultChan).Object.(*meshresource.NacosServiceResource).Spec.Instances, 1)
+
+	naming.names = nil
+	naming.beforeList = naming.beforeReturn
+	require.NoError(t, lw.fetchAndProcessService())
+	require.Contains(t, naming.subs, "orders")
+	require.Len(t, lw.resultChan, 1)
+	require.Equal(t, watch.Modified, (<-lw.resultChan).Type)
 }
