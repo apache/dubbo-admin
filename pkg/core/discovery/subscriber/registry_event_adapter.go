@@ -94,7 +94,11 @@ func RecordRegistryEvent(storeRouter store.Router, input RegistryEventInput) {
 	if sanitized == "" {
 		sanitized = "event"
 	}
-	eventName := fmt.Sprintf("%d-%s", now.UnixNano(), sanitized)
+	prefix := fmt.Sprintf("%d-", now.UnixNano())
+	eventName := prefix + sanitized
+	if input.SourceType == "zookeeper" && input.Category == "metadata" {
+		eventName = meshresource.ZKMetadataName(input.Mesh, prefix, sanitized)
+	}
 
 	eventType := "normal"
 	if strings.EqualFold(input.Type, "warning") {

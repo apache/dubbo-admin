@@ -18,7 +18,10 @@
 package zk
 
 import (
+	"fmt"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 
@@ -53,4 +56,54 @@ func TestZKConfigResourcesAcceptOnlyGroupedRulePaths(t *testing.T) {
 		require.Nil(t, toUpsertZKConfigResource(mesh, path, "rule-content"), path)
 		require.Nil(t, toDeleteZKConfigResource(mesh, path), path)
 	}
+}
+
+func TestZKMetadataKeys(t *testing.T) {
+	const mesh = "test"
+	// PostgreSQL counts characters, including the mesh and separator.
+	path := "/dubbo/metadata/demo/provider/"
+	path += strings.Repeat("长", 255-len(mesh)-1-len(path))
+	original := toUpsertZKMetadataResource(mesh, path, "v1")
+	require.Equal(t, mesh+"/"+path, original.ResourceKey())
+
+	long := path + "1"
+	first := toUpsertZKMetadataResource(mesh, long, "v1").(*meshresource.ZKMetadataResource)
+	require.LessOrEqual(t, utf8.RuneCountInString(first.ResourceKey()), 255)
+	require.Equal(t, long, first.Spec.NodePath)
+	require.Equal(t, "v1", first.Spec.NodeData)
+	require.Equal(t, first.ResourceKey(), toUpsertZKMetadataResource(mesh, long, "v2").ResourceKey())
+	require.NotEqual(t, first.ResourceKey(), toUpsertZKMetadataResource(mesh, path+"2", "v1").ResourceKey())
+	require.NotEqual(t, first.ResourceKey(), toUpsertZKMetadataResource("other", long, "v1").ResourceKey())
+
+	deleted := toDeleteZKMetadataResource(mesh, long).(*meshresource.ZKMetadataResource)
+	require.Equal(t, first.ResourceKey(), deleted.ResourceKey())
+	require.Equal(t, long, deleted.Spec.NodePath)
+}
+
+func TestZKServiceMetadataKeys(t *testing.T) {
+	const mesh = "test"
+	const service = "org.example.catalog.OrderService"
+	app := strings.Repeat("a", 220)
+	params := fmt.Sprintf(`{"interface":%q,"application":%q,"version":"1.0","group":"retail"}`, service, app)
+	definition := fmt.Sprintf(`{"canonicalName":%q,"parameters":%s}`, service, params)
+	provider := meshresource.ToServiceProviderMetadataRes(mesh, definition).(*meshresource.ServiceProviderMetadataResource)
+	consumer := meshresource.ToServiceConsumerMetadataByRawData(mesh, params).(*meshresource.ServiceConsumerMetadataResource)
+	require.LessOrEqual(t, len(provider.ResourceKey()), 255)
+	require.LessOrEqual(t, len(consumer.ResourceKey()), 255)
+	require.Equal(t, app, provider.Spec.ProviderAppName)
+	require.Equal(t, app, consumer.Spec.ConsumerAppName)
+	require.Equal(t, service, provider.Spec.ServiceName)
+	require.Equal(t, service, consumer.Spec.ServiceName)
+	require.Equal(t, provider.ResourceKey(), meshresource.ToServiceProviderMetadataRes(mesh, definition).ResourceKey())
+	require.NotEqual(t, provider.ResourceKey(), meshresource.ToServiceProviderMetadataRes(mesh, strings.ReplaceAll(definition, app, app+"b")).ResourceKey())
+}
+
+func TestZKMetadataEventNameKeepsTimestamp(t *testing.T) {
+	const prefix = "1700000000000000000-"
+	require.Equal(t, prefix+"event", meshresource.ZKMetadataName("mesh", prefix, "event"))
+	long := strings.Repeat("a", 240)
+	name := meshresource.ZKMetadataName("mesh", prefix, long)
+	require.True(t, strings.HasPrefix(name, prefix))
+	require.LessOrEqual(t, len("mesh/"+name), 255)
+	require.NotEqual(t, name, meshresource.ZKMetadataName("mesh", prefix, long+"2"))
 }

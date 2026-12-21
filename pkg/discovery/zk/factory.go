@@ -157,24 +157,14 @@ func zkConfigName(nodePath string) (string, bool) {
 }
 
 func toUpsertZKMetadataResource(mesh, nodePath, nodeData string) coremodel.Resource {
-	paths := strings.Split(nodePath, constants.PathSeparator)
-	if len(paths) < 5 {
+	if strings.Count(nodePath, constants.PathSeparator) < 4 {
 		return nil
 	}
-	res := meshresource.NewZKMetadataResourceWithAttributes(nodePath, mesh)
-	res.Spec = &meshproto.ZKMetadata{
-		NodePath: nodePath,
-		NodeData: nodeData,
-	}
-	return res
+	return meshresource.ToZKMetadataResource(mesh, nodePath, nodeData)
 }
 
 func toDeleteZKMetadataResource(mesh, nodePath string) coremodel.Resource {
-	paths := strings.Split(nodePath, constants.PathSeparator)
-	if len(paths) < 5 {
-		return nil
-	}
-	return meshresource.NewZKMetadataResourceWithAttributes(nodePath, mesh)
+	return toUpsertZKMetadataResource(mesh, nodePath, "")
 }
 
 type ZooKeeperInstance struct {

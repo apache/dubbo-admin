@@ -142,17 +142,3 @@ type ResourceIndexModel struct {
 func (ResourceIndexModel) TableName() string {
 	return "resource_indices"
 }
-
-// ZooKeeper resource keys include the encoded provider URL. PostgreSQL can
-// index text directly, while MySQL needs a bounded indexed string.
-// Override only the column type for migration. The embedded models supply
-// the existing unique and secondary indexes.
-type postgresResourceModel struct {
-	ResourceModel
-	ResourceKey string `gorm:"type:text;not null"`
-}
-
-type postgresResourceIndexModel struct {
-	ResourceIndexModel
-	ResourceKey string `gorm:"type:text;not null"`
-}

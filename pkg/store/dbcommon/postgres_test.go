@@ -30,7 +30,7 @@ import (
 	"github.com/apache/dubbo-admin/pkg/core/store/index"
 )
 
-func TestPostgresLongResourceKeys(t *testing.T) {
+func TestPostgresZKMetadataRollback(t *testing.T) {
 	dsn := os.Getenv("DUBBO_ADMIN_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("set DUBBO_ADMIN_TEST_POSTGRES_DSN for PostgreSQL integration tests")
@@ -52,38 +52,49 @@ func TestPostgresLongResourceKeys(t *testing.T) {
 		require.NoError(t, store.Init(nil))
 		return store
 	}
-	store := openStore()
-	checkIndexes := func() {
-		t.Helper()
-		require.True(t, tx.Migrator().HasIndex("resources_zk_metadata", "idx_resources_zk_metadata_resource_key"))
-		require.True(t, tx.Migrator().HasIndex("resource_indices", "idx_resource_key"))
-	}
-	checkIndexes()
-	old := meshresource.NewZKMetadataResourceWithAttributes("/dubbo/old", "mesh")
-	require.NoError(t, store.Add(old))
-	// Simulate both columns from the original schema, with a row to preserve.
-	for _, table := range []string{"resources_zk_metadata", "resource_indices"} {
-		require.NoError(t, tx.Exec("ALTER TABLE "+table+" ALTER COLUMN resource_key TYPE varchar(255)").Error)
-	}
-	store = openStore()
+	// The pre-upgrade store uses mesh/name for both tables.
+	const mesh = "mesh"
+	old := meshresource.NewZKMetadataResourceWithAttributes("/dubbo/metadata/app/provider/old", mesh)
+	old.Spec.NodePath = old.Name
+	require.NoError(t, openStore().Add(old))
+
+	// Upgrade and store two distinct registrations sharing a long prefix.
 	prefix := "/dubbo/demo.OrderService/providers/" + strings.Repeat("method%2C", 120)
-	first := meshresource.NewZKMetadataResourceWithAttributes(prefix+"one", "mesh")
-	second := meshresource.NewZKMetadataResourceWithAttributes(prefix+"two", "mesh")
+	first := meshresource.ToZKMetadataResource(mesh, prefix+"one", "first")
+	second := meshresource.ToZKMetadataResource(mesh, prefix+"two", "second")
+	store := openStore()
 	require.NoError(t, store.Add(first))
 	require.NoError(t, store.Add(second))
-	first.Labels = map[string]string{"version": "updated"}
-	require.NoError(t, store.Update(first))
+
+	// Replay the old migration before rebuilding the mesh index. It used
+	// varchar(255) on both tables, even if a newer version widened them.
+	for _, table := range []string{"resources_zk_metadata", "resource_indices"} {
+		require.NoError(t, tx.Exec("ALTER TABLE "+table+" ALTER COLUMN resource_key TYPE varchar(255) USING resource_key::varchar(255)").Error)
+	}
+	check := func(store *GormStore) {
+		t.Helper()
+		keys, err := store.IndexKeys(index.ByMeshIndex, mesh)
+		require.NoError(t, err)
+		require.ElementsMatch(t, []string{old.ResourceKey(), first.ResourceKey(), second.ResourceKey()}, keys)
+		for _, want := range []*meshresource.ZKMetadataResource{old, first, second} {
+			got, found, err := store.GetByKey(want.ResourceKey())
+			require.NoError(t, err)
+			require.True(t, found)
+			resource := got.(*meshresource.ZKMetadataResource)
+			require.Equal(t, want.Spec.NodePath, resource.Spec.NodePath)
+			require.Equal(t, want.Spec.NodeData, resource.Spec.NodeData)
+		}
+	}
+	check(openStore())
+
+	// Re-upgrade. A change and a delete must still address the same nodes.
 	store = openStore()
-	checkIndexes()
-	keys, err := store.IndexKeys(index.ByMeshIndex, "mesh")
-	require.NoError(t, err)
-	require.ElementsMatch(t, []string{old.ResourceKey(), first.ResourceKey(), second.ResourceKey()}, keys)
-	updated, exists, err := store.GetByKey(first.ResourceKey())
-	require.NoError(t, err)
-	require.True(t, exists)
-	require.Equal(t, "updated", updated.(*meshresource.ZKMetadataResource).Labels["version"])
-	require.NoError(t, store.Delete(first))
-	keys, err = store.IndexKeys(index.ByMeshIndex, "mesh")
+	check(store)
+	first = meshresource.ToZKMetadataResource(mesh, prefix+"one", "updated")
+	require.NoError(t, store.Update(first))
+	check(store)
+	require.NoError(t, store.Delete(meshresource.ToZKMetadataResource(mesh, prefix+"one", "")))
+	keys, err := store.IndexKeys(index.ByMeshIndex, mesh)
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{old.ResourceKey(), second.ResourceKey()}, keys)
 }
