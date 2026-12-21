@@ -62,15 +62,17 @@ func NewGormStore(kind model.ResourceKind, address string, pool *ConnectionPool)
 
 // Init initializes the GORM store by migrating the schema and registering indexers
 func (gs *GormStore) Init(_ runtime.BuilderContext) error {
-	// Perform table migration
 	db := gs.pool.GetDB()
-	// Use Scopes to set the table name dynamically for migration
-	if err := db.Scopes(TableScope(gs.kind.ToString())).AutoMigrate(&ResourceModel{}); err != nil {
+	var resource, indices any = &ResourceModel{}, &ResourceIndexModel{}
+	if db.Dialector.Name() == "postgres" {
+		resource, indices = &postgresResourceModel{}, &postgresResourceIndexModel{}
+	}
+	if err := db.Scopes(TableScope(gs.kind.ToString())).AutoMigrate(resource); err != nil {
 		return fmt.Errorf("failed to migrate schema for %s: %w", gs.kind.ToString(), err)
 	}
 
 	// Migrate resource_indices table (shared across all resource kinds)
-	if err := db.AutoMigrate(&ResourceIndexModel{}); err != nil {
+	if err := db.AutoMigrate(indices); err != nil {
 		return fmt.Errorf("failed to migrate resource_indices: %w", err)
 	}
 
