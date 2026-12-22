@@ -154,6 +154,11 @@ func (n *NacosServiceEventSubscriber) processConsumerMetadata(
 	offlineConsumers := maputil.Minus(oldConsumers, newConsumers)
 	slice.ForEach(maputil.Values(offlineConsumers), func(_ int, item *meshresource.ServiceConsumerMetadataResource) {
 		err := st.Delete(item)
+		if err != nil && eventType == cache.Deleted {
+			// The watcher drops this subscription after its final event. Retry
+			// the failed row once before a replacement can arrive.
+			err = st.Delete(item)
+		}
 		if err != nil {
 			writeErr = errors.Join(writeErr, fmt.Errorf("delete service consumer metadata %s: %w", item.ResourceKey(), err))
 			return

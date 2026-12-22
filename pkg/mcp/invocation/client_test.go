@@ -56,10 +56,10 @@ func TestMain(m *testing.M) {
 }
 
 func TestRegistryReferenceUsesSafeCluster(t *testing.T) {
-	extension.SetRegistry(nacosInterfaceProtocol, registry.NewMockRegistry)
+	extension.SetRegistry(zkInterfaceProtocol, registry.NewMockRegistry)
 	extension.SetRegistry(applicationRegistryProtocol, registry.NewMockRegistry)
 	t.Cleanup(func() {
-		extension.SetRegistry(nacosInterfaceProtocol, newNacosInterfaceRegistry)
+		extension.SetRegistry(zkInterfaceProtocol, newZooKeeperInterfaceRegistry)
 		extension.SetRegistry(applicationRegistryProtocol, newApplicationRegistry)
 	})
 	for _, mode := range []string{constant.RegistryTypeInterface, constant.RegistryTypeService} {
@@ -67,9 +67,9 @@ func TestRegistryReferenceUsesSafeCluster(t *testing.T) {
 			t.Run(mode+"/"+wire, func(t *testing.T) {
 				config := &discovery.Config{
 					ID:   "mcp-test-" + mode + "-" + wire,
-					Type: discovery.Nacos2,
+					Type: discovery.Zookeeper,
 					Address: discovery.AddressConfig{
-						Registry: "nacos://127.0.0.1:8848",
+						Registry: "zookeeper://127.0.0.1:8848",
 					},
 				}
 				consumer := &Client{}
@@ -237,6 +237,7 @@ func TestZooKeeperInterfaceCacheSeparatesWireProtocols(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var previous string
 	for _, protocol := range []string{constant.DubboProtocol, constant.TriProtocol} {
 		key := referenceKey{mesh: "mesh-a", mode: constant.RegistryTypeInterface, protocol: protocol}
 		opts, err := registryOptions(registryURL, key)
@@ -244,11 +245,12 @@ func TestZooKeeperInterfaceCacheSeparatesWireProtocols(t *testing.T) {
 			t.Fatal(err)
 		}
 		config := registry.NewOptions(opts...).Registry
-		if config.Address != "zookeeper://127.0.0.1:2181" || config.Group != "services" ||
+		if config.Address != zkInterfaceProtocol+"://127.0.0.1:2181" || config.Group != "services" ||
 			config.Username != "admin" || config.Password != "secret" ||
-			config.Namespace != "existing/dubbo-admin-mcp/mesh-a/"+protocol {
+			config.Params[nativeRegistryNamespace] != "existing" || config.Namespace == "" || config.Namespace == previous {
 			t.Fatalf("unexpected %s registry options: %+v", protocol, config)
 		}
+		previous = config.Namespace
 	}
 }
 

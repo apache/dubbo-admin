@@ -196,6 +196,10 @@ func (lw *ListerWatcher[T]) toWatchEvent(event zkwatcher.ZookeeperEvent) *watch.
 		res, typ = lw.toUpsertResourceFunc(lw.cfg.ID, event.Path, event.Data), watch.Added
 	case zkwatcher.NodeChanged:
 		res, typ = lw.toUpsertResourceFunc(lw.cfg.ID, event.Path, event.Data), watch.Modified
+		if res == nil && lw.rk == meshresource.ZKMetadataKind {
+			// A revision that lost its service metadata must leave the store.
+			res, typ = lw.toDeleteResourceFunc(lw.cfg.ID, event.Path), watch.Deleted
+		}
 	case zkwatcher.NodeDeleted:
 		res, typ = lw.toDeleteResourceFunc(lw.cfg.ID, event.Path), watch.Deleted
 	}

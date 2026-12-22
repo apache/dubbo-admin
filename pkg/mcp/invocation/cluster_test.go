@@ -66,6 +66,12 @@ func (d *candidateDirectory) List(base.Invocation) []base.Invoker {
 	return d.candidates
 }
 
+func (s *safeInvoker) list(invocation base.Invocation) []base.Invoker {
+	s.ready.mu.RLock()
+	defer s.ready.mu.RUnlock()
+	return s.dir.List(invocation)
+}
+
 type testClusterInterceptor struct{}
 
 func (testClusterInterceptor) Invoke(ctx context.Context, next base.Invoker, call base.Invocation) result.Result {

@@ -18,6 +18,7 @@
 package invocation
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,7 +29,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"dubbo.apache.org/dubbo-go/v3/cluster/directory"
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
@@ -159,7 +159,7 @@ func (r *applicationRegistry) Subscribe(url *common.URL, listener registry.Notif
 		return errors.New("unsupported application discovery")
 	}
 	sub := &applicationSubscription{
-		registry: r, listener: listener, done: make(chan struct{}), service: url.Service(), matchKey: url.ServiceKey() + ":" + url.Protocol,
+		registry: r, listener: protectDirectory(listener), done: make(chan struct{}), service: url.Service(), matchKey: url.ServiceKey() + ":" + url.Protocol,
 		listeners: make(map[string]*applicationInstanceListener), providers: make(map[string]applicationProviders),
 	}
 	r.mu.Lock()
@@ -175,7 +175,7 @@ func (r *applicationRegistry) Subscribe(url *common.URL, listener registry.Notif
 	}
 	// The report can fail both to register its listener and to read the
 	// initial mapping. Stop retrying as soon as a push supplies the mapping.
-	return retrySubscription(sub.done, func() error {
+	err := retrySubscription(sub.done, func() error {
 		r.mu.Lock()
 		sub.mappingMu.Lock()
 		seen := sub.mappingSeen
@@ -194,6 +194,12 @@ func (r *applicationRegistry) Subscribe(url *common.URL, listener registry.Notif
 		}
 		return nil
 	})
+	// Unsubscribe is normal shutdown. Returning an error makes the SDK
+	// log the directory concurrently with its destruction.
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
 }
 
 func (r *applicationRegistry) UnSubscribe(url *common.URL, listener registry.NotifyListener) error {
@@ -494,11 +500,6 @@ func (s *applicationSubscription) notifyLocked() {
 				Action: remoting.EventTypeAdd, Service: provider, KeyFunc: (*common.URL).String,
 			})
 		}
-	}
-	dir, _ := s.listener.(directory.Directory)
-	if ready := referenceRouter(dir); ready != nil {
-		ready.mu.Lock()
-		defer ready.mu.Unlock()
 	}
 	s.listener.NotifyAll(events, func() {})
 }

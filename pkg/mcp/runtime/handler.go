@@ -136,7 +136,9 @@ func (c *ToolCache) observe(key string, previous *serverTools, server *v1alpha1.
 	current := c.entries[key]
 	if current != nil && server != nil && current.uid == string(server.UID) {
 		if current.revision >= server.Spec.Published.Revision {
-			return true
+			// A newer publication won the race with this store read.
+			// Retry only when the cache actually changed during the read.
+			return current.matches(server) || current == previous
 		}
 	} else if current != previous {
 		return false
@@ -161,8 +163,8 @@ func (c *ToolCache) entry(server *v1alpha1.MCPServerResource, toolID string) *to
 	defer c.mu.Unlock()
 	current := c.entries[server.ResourceKey()]
 	if !current.matches(server) {
-		// A request for a retired snapshot must not repopulate the cache.
-		return &toolEntry{}
+		// A fresh entry here would lose confirmed conflicts after a republish.
+		return nil
 	}
 	if current.tools[toolID] == nil {
 		current.tools[toolID] = &toolEntry{}
@@ -511,6 +513,9 @@ func (h *Handler) compileTool(server *v1alpha1.MCPServerResource, published *mes
 		return nil, err
 	}
 	entry := h.cache.entry(server, published.ToolId)
+	if entry == nil {
+		return nil, errors.New("published MCP tool has been superseded")
+	}
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	cached := entry.compiled

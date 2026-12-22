@@ -90,6 +90,8 @@ func (r *delayedReport) GetAppMetadata(app, rev string) (*info.MetadataInfo, err
 		params[constant.EnabledKey] = "false"
 	case "weight-zero":
 		params[constant.WeightKey] = "0"
+	case "timeout":
+		params["Call.timeout"] = "1000ms"
 	case "invalid-method-policy":
 		params["Call.loadbalance"] = "missing-strategy"
 	}
@@ -118,7 +120,7 @@ func TestApplicationReferenceRecoversWithoutNewRegistryEvent(t *testing.T) {
 		return reg, err
 	})
 	t.Cleanup(func() { extension.SetRegistry(applicationRegistryProtocol, newApplicationRegistry) })
-	cfg := &discovery.Config{ID: name, Type: discovery.Nacos2, Address: discovery.AddressConfig{Registry: "nacos://127.0.0.1:8848"}}
+	cfg := &discovery.Config{ID: name, Type: discovery.Zookeeper, Address: discovery.AddressConfig{Registry: "zookeeper://127.0.0.1:8848"}}
 	op := &meshproto.MCPOperation{ServiceName: name, MethodName: "Call", Protocol: constant.TriProtocol, ParameterTypes: []string{"java.lang.String"}}
 	consumer := NewClient()
 	call := func() (any, error) {
@@ -143,15 +145,17 @@ func TestApplicationReferenceRecoversWithoutNewRegistryEvent(t *testing.T) {
 
 	// The same address stays registered through all of these revisions.
 	// An unchanged export reuses its invoker, a disabled one must not.
+	require.Len(t, consumer.refs, 1)
+	var safe *safeInvoker
 	for _, ref := range consumer.refs {
-		safe := ref.options.GetInvoker().(*safeInvoker)
-		defer safe.Destroy()
-		rpc := invocation.NewRPCInvocation("Call", nil, nil)
-		before := safe.list(rpc)
-		require.Len(t, before, 1)
-		source.refresh()
-		require.Same(t, before[0], safe.list(rpc)[0])
+		safe = ref.options.GetInvoker().(*safeInvoker)
 	}
+	defer safe.Destroy()
+	rpc := invocation.NewRPCInvocation("Call", nil, nil)
+	before := safe.list(rpc)
+	require.Len(t, before, 1)
+	source.refresh()
+	require.Same(t, before[0], safe.list(rpc)[0])
 	for _, rev := range []string{"disabled", "weight-zero", "invalid-method-policy"} {
 		source.instance.GetMetadata()[constant.ExportedServicesRevisionPropertyName] = rev
 		source.refresh()
@@ -165,6 +169,16 @@ func TestApplicationReferenceRecoversWithoutNewRegistryEvent(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "ok hello", value)
 	require.EqualValues(t, 2, provider.attempts.Load())
+
+	checkInFlightUpdate(t, provider, func() (any, error) {
+		return consumer.Call(context.Background(), "mesh", cfg, constant.RegistryTypeService, op, []any{"slow"}, 2*time.Second)
+	}, func() {
+		source.instance.GetMetadata()[constant.ExportedServicesRevisionPropertyName] = "timeout"
+		source.refresh()
+	})
+	after := safe.list(rpc)
+	require.Len(t, after, 1)
+	require.Equal(t, "1000ms", after[0].GetURL().GetMethodParam("Call", constant.TimeoutKey, ""))
 }
 
 func TestMatchingServiceFillsMissingIdentityWithoutChangingSDKMetadata(t *testing.T) {
@@ -225,4 +239,17 @@ func TestConcurrentApplicationMappingAndInstanceChanges(t *testing.T) {
 	require.Same(t, watch, naming.watches["orders"])
 	sub.Stop()
 	require.Empty(t, naming.watches)
+}
+
+func TestUnsubscribeStopsMappingRetryWithoutSubscriptionError(t *testing.T) {
+	metadata := &delayedReport{}
+	r := &applicationRegistry{report: metadata, watchInstances: (&fixedDiscovery{}).watch, subs: make(map[registry.NotifyListener]*applicationSubscription)}
+	u, err := common.NewURL("tri://127.0.0.1:20880/demo.Order")
+	require.NoError(t, err)
+	listener := make(nacosEvents)
+	done := make(chan error, 1)
+	go func() { done <- r.Subscribe(u, listener) }()
+	require.Eventually(t, func() bool { return metadata.mappings.Load() == 1 }, time.Second, time.Millisecond)
+	require.NoError(t, r.UnSubscribe(u, listener))
+	require.NoError(t, <-done)
 }

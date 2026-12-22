@@ -146,7 +146,7 @@ func formatExpiration(expiresAt time.Time) string {
 	if expiresAt.IsZero() {
 		return ""
 	}
-	return expiresAt.UTC().Format(time.RFC3339)
+	return expiresAt.UTC().Format(time.RFC3339Nano)
 }
 
 func parseExpiration(value string) (time.Time, error) {

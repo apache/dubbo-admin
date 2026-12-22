@@ -137,7 +137,7 @@ func TestNormalizationFailureIsScopedAndNeedsSameResourceToRecover(t *testing.T)
 			return errors.New("offline")
 		}
 		return nil
-	}}, failures: make(map[string]string)}
+	}}, failures: make(map[string]normalizationFailure)}
 	first := meshresource.NewNacosServiceResourceWithAttributes("first", "mesh-1")
 	second := meshresource.NewNacosServiceResourceWithAttributes("second", "mesh-1")
 	require.Error(t, s.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, first)))
@@ -188,4 +188,24 @@ func TestDiscoveryRelistDeletesOnlyWithinMesh(t *testing.T) {
 	deleted := <-emitted
 	require.Equal(t, cache.Deleted, deleted.Type())
 	require.Equal(t, stale.ResourceKey(), deleted.OldObj().ResourceKey())
+}
+
+func TestNacosConsumerFailureDoesNotInvalidateProviders(t *testing.T) {
+	d := &discoveryComponent{mcpEnabled: true}
+	failing := d.trackNormalization(normalizationStub{process: func(events.Event) error { return errors.New("consumer write failed") }})
+	consumer := meshresource.NewNacosServiceResourceWithAttributes("consumers:demo.Orders::", "demo")
+	provider := meshresource.NewNacosServiceResourceWithAttributes("providers:demo.Orders::", "demo")
+	require.Error(t, failing.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, consumer)))
+	require.True(t, d.normalizations[0].healthy("demo"))
+	require.True(t, d.skipUnchangedNacosService(provider, provider))
+	require.False(t, d.skipUnchangedNacosService(consumer, consumer))
+	require.Error(t, failing.ProcessEvent(events.NewResourceChangedEvent(cache.Deleted, consumer, nil)))
+	require.True(t, d.normalizations[0].healthy("demo"))
+	require.Empty(t, d.normalizations[0].failures)
+}
+
+func TestNacosUpdateWithoutTrackingMustReconcile(t *testing.T) {
+	d := &discoveryComponent{}
+	raw := meshresource.NewNacosServiceResourceWithAttributes("orders", "demo")
+	require.False(t, d.skipUnchangedNacosService(raw, raw))
 }

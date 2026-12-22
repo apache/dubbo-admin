@@ -73,7 +73,7 @@ func retrySubscription(done <-chan struct{}, subscribe func() error) error {
 		}
 		select {
 		case <-done:
-			return err
+			return context.Canceled
 		case <-time.After(delay):
 		}
 	}
@@ -92,6 +92,9 @@ func nacosParameters(cfg *discovery.Config, address string) (vo.NacosClientParam
 		return vo.NacosClientParam{}, err
 	}
 	servers, client, err := nacos.GetNacosConfig(u)
+	// SDK disk snapshots are keyed by data ID, group and tenant only.
+	// A failed read must not use mappings or revisions from another center.
+	client.DisableUseSnapShot = true
 	return vo.NacosClientParam{ServerConfigs: servers, ClientConfig: &client}, err
 }
 
@@ -204,7 +207,7 @@ func newNacosInterfaceRegistry(url *common.URL) (registry.Registry, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &nacosInterfaceRegistry{Registry: reg, done: done}, nil
+	return &nacosInterfaceRegistry{Registry: interfaceRegistry{reg}, done: done}, nil
 }
 
 // The pinned SDK preloads the directory without seeding the Nacos listener's

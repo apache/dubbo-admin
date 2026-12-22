@@ -267,3 +267,40 @@ func TestOutOfOrderSnapshotsDoNotRestartInactiveGrace(t *testing.T) {
 	stale.Sync.Generation = 6
 	require.True(t, toolVisible(idx, "mesh-1", tools, stale), "a new discovery outage still resets grace")
 }
+
+func TestApplicationExportEligibility(t *testing.T) {
+	id := Identity{Mesh: "demo", ServiceName: "orders"}
+	instance := meshresource.NewRPCInstanceResourceWithAttributes("one", id.Mesh)
+	instance.Spec = &meshproto.RPCInstance{AppName: "app", Revision: "r1"}
+	for _, tc := range []struct {
+		name, fields string
+		active       bool
+	}{
+		{"enabled", `"params":{"enabled":"true"}`, true},
+		{"disabled", `"params":{"enabled":"false"}`, false},
+		{"disabled flag", `"params":{"disabled":"true"}`, false},
+		{"zero weight", `"params":{"weight":"0"}`, false},
+		{"default version", `"version":"0.0.0"`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			revision, err := meshresource.ParseRPCInstanceMetadata(id.Mesh, "app", "r1",
+				`{"services":{"orders:tri":{`+tc.fields+`}}}`)
+			require.NoError(t, err)
+			snapshot := Snapshot{
+				Sync:      SyncState{InitialSyncComplete: true, Healthy: true},
+				Instances: []*meshresource.RPCInstanceResource{instance},
+				Metadata:  []*meshresource.RPCInstanceMetadataResource{revision},
+				Now:       time.Unix(10, 0),
+			}
+			tools := []*meshproto.MCPToolBinding{{ToolId: "tool", Operation: &meshproto.MCPOperation{ServiceName: id.ServiceName, Protocol: "tri"}}}
+			idx := NewLiveServiceIndex(time.Minute)
+			tri := idx.ToolStates(id.Mesh, tools, snapshot)["tool"]
+			require.Equal(t, tc.active, tri.State == Active)
+			require.Equal(t, tc.active, idx.Visible(tri, snapshot.Now.Add(61*time.Second)))
+			require.Equal(t, tc.active, ConfirmedProtocolIncompatibility(Evaluate(snapshot, id, "dubbo")))
+			other := id
+			other.Version = "1.0.0"
+			require.Equal(t, Inactive, Evaluate(snapshot, other, "tri").State)
+		})
+	}
+}

@@ -111,3 +111,32 @@ func TestNacosFailedInstanceWriteNeedsReconciliation(t *testing.T) {
 	require.NoError(t, sub.ProcessEvent(poll))
 	require.Len(t, st.List(), 1)
 }
+
+type transientConsumerStore struct {
+	store.ResourceStore
+	attempts int
+}
+
+func (s *transientConsumerStore) Delete(obj any) error {
+	s.attempts++
+	if s.attempts == 1 {
+		return errors.New("temporary delete failure")
+	}
+	return s.ResourceStore.Delete(obj)
+}
+
+func TestNacosTerminalConsumerDeleteRetriesOnce(t *testing.T) {
+	router := newZKMetadataStoreRouter(t, meshresource.ServiceConsumerMetadataKind, meshresource.LifecycleEventKind)
+	st := &transientConsumerStore{ResourceStore: router[meshresource.ServiceConsumerMetadataKind]}
+	router[meshresource.ServiceConsumerMetadataKind] = st
+	sub := NewNacosServiceEventSubscriber(&zkMetadataEmitter{}, router)
+	sub.CollectAvailability = true
+	consumer := meshresource.NewNacosServiceResourceWithAttributes("consumers:demo.Orders::", "demo")
+	consumer.Spec.Instances = []*meshproto.NacosInstance{{Metadata: map[string]string{"application": "client", "interface": "demo.Orders"}}}
+	require.NoError(t, sub.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, consumer)))
+	require.Len(t, st.List(), 1)
+	tombstone := meshresource.NewNacosServiceResourceWithAttributes(consumer.Name, consumer.Mesh)
+	require.NoError(t, sub.ProcessEvent(events.NewResourceChangedEvent(cache.Deleted, tombstone, nil)))
+	require.Equal(t, 2, st.attempts)
+	require.Empty(t, st.List())
+}

@@ -122,7 +122,7 @@ func (*mcpHTTPContext) DiscoverySyncState(string) corediscovery.SyncState {
 func TestMCPHTTPPublishWarningsAndVersionConflicts(t *testing.T) {
 	stores := make(map[coremodel.ResourceKind]store.ResourceStore)
 	for _, kind := range []coremodel.ResourceKind{
-		meshresource.MCPServerKind, meshresource.ServiceProviderMetadataKind,
+		meshresource.MCPServerKind, meshresource.MCPCredentialKind, meshresource.ServiceProviderMetadataKind,
 		meshresource.RPCInstanceKind, meshresource.RPCInstanceMetadataKind,
 	} {
 		s := memory.NewMemoryResourceStore(kind)
@@ -180,10 +180,18 @@ func TestMCPHTTPPublishWarningsAndVersionConflicts(t *testing.T) {
 	replace("requiredOauthScopes", "InvalidArgument")
 	require.NoError(t, json.Unmarshal(replace("required_oauth_scopes", "Success"), &created))
 	require.Equal(t, []string{"orders.write"}, created.Spec.Draft.RequiredOauthScopes)
+	const credentials = "/support/credentials?mesh=orders"
+	request(http.MethodPost, credentials, `{"displayName":"client","expires_at":"2099-01-01T00:00:00Z"}`, http.StatusOK, "InvalidArgument")
+	require.Empty(t, stores[meshresource.MCPCredentialKind].List())
+	var issued struct{ Credential model.MCPCredentialView }
+	require.NoError(t, json.Unmarshal(post(credentials, `{"displayName":"client","expiresAt":"2099-01-01T00:00:00.75Z"}`), &issued))
+	require.Equal(t, "2099-01-01T00:00:00.75Z", issued.Credential.ExpiresAt)
+
 	body := fmt.Sprintf(`{"expectedResourceVersion":%q,"tool":{
-		"tool_name":"query_order","description":"Look up an order",
+		"tool_name":"query_order","description":"Look up an order","read_only_hint":true,"timeout_enabled":true,"timeout_millis":5000,
 		"operation":{"service_name":"OrderService","method_name":"lookup","parameter_types":["java.lang.String"],"protocol":"tri"},
 		"parameters":[{"position":0,"alias":"orderId","description":"Order to retrieve"}]}}`, created.ResourceVersion)
+	request(http.MethodPost, "/support/tools?mesh=orders", strings.Replace(body, "read_only_hint", "readOnlyHint", 1), http.StatusOK, "InvalidArgument")
 	var edited struct {
 		Server meshresource.MCPServerResource
 		Tool   meshproto.MCPToolBinding
@@ -191,6 +199,9 @@ func TestMCPHTTPPublishWarningsAndVersionConflicts(t *testing.T) {
 	require.NoError(t, json.Unmarshal(post("/support/tools?mesh=orders", body), &edited))
 	require.NotEmpty(t, edited.Tool.ToolId)
 	require.NotEqual(t, created.ResourceVersion, edited.Server.ResourceVersion)
+
+	edit := strings.Replace(body, created.ResourceVersion, edited.Server.ResourceVersion, 1)
+	request(http.MethodPut, "/support/tools/"+edited.Tool.ToolId+"?mesh=orders", strings.Replace(edit, "timeout_millis", "timeoutMillis", 1), http.StatusOK, "InvalidArgument")
 
 	const path = "/support/publish?mesh=orders"
 	version := func(v string) string { return fmt.Sprintf(`{"expectedResourceVersion":%q}`, v) }
@@ -204,7 +215,11 @@ func TestMCPHTTPPublishWarningsAndVersionConflicts(t *testing.T) {
 	require.Equal(t, "NoAvailableProvider", published.Warnings[0].Code)
 	require.Equal(t, edited.Tool.ToolId, published.Warnings[0].ToolID)
 	require.NotEmpty(t, published.Warnings[0].Message)
-	binding := published.Spec.Published.Snapshot.Tools[0].Parameters[0]
+	tool := published.Spec.Published.Snapshot.Tools[0]
+	require.True(t, tool.GetReadOnlyHint())
+	require.True(t, tool.TimeoutEnabled)
+	require.EqualValues(t, 5000, tool.TimeoutMillis)
+	binding := tool.Parameters[0]
 	require.Equal(t, "orderId", binding.Alias)
 	require.Equal(t, "Order to retrieve", binding.Description)
 

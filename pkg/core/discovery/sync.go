@@ -18,6 +18,7 @@
 package discovery
 
 import (
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -28,6 +29,7 @@ import (
 
 	"github.com/apache/dubbo-admin/pkg/core/controller"
 	"github.com/apache/dubbo-admin/pkg/core/events"
+	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 )
 
 type SyncState struct {
@@ -106,7 +108,12 @@ func (e trackedEmitter) Send(event events.Event) {
 type trackedNormalization struct {
 	events.Subscriber
 	mu       sync.Mutex
-	failures map[string]string
+	failures map[string]normalizationFailure
+}
+
+type normalizationFailure struct {
+	mesh     string
+	consumer bool
 }
 
 func (s *trackedNormalization) AsyncEnabled() bool { return false }
@@ -119,21 +126,37 @@ func (s *trackedNormalization) ProcessEvent(event events.Event) error {
 	err := s.Subscriber.ProcessEvent(event)
 	if resource != nil {
 		s.mu.Lock()
+		defer s.mu.Unlock()
+		key := resource.ResourceKey()
 		if err == nil {
-			delete(s.failures, resource.ResourceKey())
-		} else {
-			s.failures[resource.ResourceKey()] = resource.ResourceMesh()
+			delete(s.failures, key)
+			return nil
 		}
-		s.mu.Unlock()
+		// A failed consumer write still needs the next poll, but says nothing
+		// about providers. A final deletion has no further poll to wait for.
+		raw, nacos := resource.(*meshresource.NacosServiceResource)
+		consumer := nacos && strings.HasPrefix(raw.Name, "consumers:")
+		if consumer && event.Type() == cache.Deleted {
+			delete(s.failures, key)
+		} else {
+			s.failures[key] = normalizationFailure{mesh: resource.ResourceMesh(), consumer: consumer}
+		}
 	}
 	return err
+}
+
+func (s *trackedNormalization) failed(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, failed := s.failures[key]
+	return failed
 }
 
 func (s *trackedNormalization) healthy(mesh string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, failedMesh := range s.failures {
-		if failedMesh == mesh {
+	for _, failure := range s.failures {
+		if !failure.consumer && failure.mesh == mesh {
 			return false
 		}
 	}
@@ -144,7 +167,7 @@ func (d *discoveryComponent) trackNormalization(sub events.Subscriber) events.Su
 	if !d.mcpEnabled {
 		return sub
 	}
-	tracked := &trackedNormalization{Subscriber: sub, failures: make(map[string]string)}
+	tracked := &trackedNormalization{Subscriber: sub, failures: make(map[string]normalizationFailure)}
 	d.normalizations = append(d.normalizations, tracked)
 	return tracked
 }

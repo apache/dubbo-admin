@@ -35,6 +35,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/protocol/result"
+	"dubbo.apache.org/dubbo-go/v3/registry"
 
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 )
@@ -67,9 +68,7 @@ type referenceReadyRouter struct {
 	url  *common.URL
 	done chan struct{}
 	once sync.Once
-	// RouterChain.Route reads the invoker slice without taking the SDK's
-	// SetInvokers lock. Serialize snapshot reads with application updates.
-	mu sync.RWMutex
+	mu   sync.RWMutex
 }
 
 func (r *referenceReadyRouter) URL() *common.URL { return r.url }
@@ -95,6 +94,39 @@ func referenceRouter(dir directory.Directory) *referenceReadyRouter {
 	return ready
 }
 
+// Both native interface registries call Notify for incremental updates.
+// The application adapter sends complete snapshots through NotifyAll.
+type interfaceRegistry struct{ registry.Registry }
+
+func (r interfaceRegistry) Subscribe(url *common.URL, listener registry.NotifyListener) error {
+	return r.Registry.Subscribe(url, protectDirectory(listener))
+}
+
+type directoryListener struct {
+	registry.NotifyListener
+	mu *sync.RWMutex
+}
+
+func protectDirectory(listener registry.NotifyListener) registry.NotifyListener {
+	dir, _ := listener.(directory.Directory)
+	if ready := referenceRouter(dir); ready != nil {
+		return directoryListener{listener, &ready.mu}
+	}
+	return listener
+}
+
+func (l directoryListener) Notify(event *registry.ServiceEvent) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.NotifyListener.Notify(event)
+}
+
+func (l directoryListener) NotifyAll(events []*registry.ServiceEvent, done func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.NotifyListener.NotifyAll(events, done)
+}
+
 func (safeCluster) Join(dir directory.Directory) base.Invoker {
 	return &safeInvoker{dir: dir, ready: referenceRouter(dir)}
 }
@@ -102,15 +134,6 @@ func (safeCluster) Join(dir directory.Directory) base.Invoker {
 type safeInvoker struct {
 	dir   directory.Directory
 	ready *referenceReadyRouter
-}
-
-// Do not hold the directory lock while waiting for readiness or invoking a provider.
-func (s *safeInvoker) list(invocation base.Invocation) []base.Invoker {
-	if s.ready != nil {
-		s.ready.mu.RLock()
-		defer s.ready.mu.RUnlock()
-	}
-	return s.dir.List(invocation)
 }
 
 type dispatchStateKey struct{}
@@ -122,24 +145,39 @@ const (
 )
 
 func (s *safeInvoker) GetURL() *common.URL { return s.dir.GetURL() }
-func (s *safeInvoker) IsAvailable() bool   { return s.dir.IsAvailable() }
 func (s *safeInvoker) Destroy()            { s.dir.Destroy() }
 
-func (s *safeInvoker) Invoke(ctx context.Context, invocation base.Invocation) result.Result {
-	url := s.dir.GetURL()
-	if url == nil || url.SubURL == nil || !safeURL(url.SubURL, invocation.ActualMethodName()) {
-		return &result.RPCResult{Err: errUnsafeGovernance}
+func (s *safeInvoker) IsAvailable() bool {
+	if s.ready != nil {
+		s.ready.mu.RLock()
+		defer s.ready.mu.RUnlock()
 	}
+	return s.dir.IsAvailable()
+}
+
+func (s *safeInvoker) Invoke(ctx context.Context, invocation base.Invocation) result.Result {
 	if s.ready != nil {
 		select {
 		case <-s.ready.done:
 		case <-ctx.Done():
 			return &result.RPCResult{Err: ctx.Err()}
 		}
+		// Route reads the SDK directory without synchronization. A directory
+		// update also destroys retired invokers, whose URLs the response
+		// filters still need. Pin this reference through Invoke, after readiness.
+		s.ready.mu.RLock()
+		defer s.ready.mu.RUnlock()
+		if err := ctx.Err(); err != nil {
+			return &result.RPCResult{Err: err}
+		}
+	}
+	url := s.dir.GetURL()
+	if url == nil || url.SubURL == nil || !safeURL(url.SubURL, invocation.ActualMethodName()) {
+		return &result.RPCResult{Err: errUnsafeGovernance}
 	}
 	// Directory.List uses the SDK router chain. Check every candidate, because
 	// its load balancer may choose any one of them after this preflight.
-	routed := s.list(invocation)
+	routed := s.dir.List(invocation)
 	// The SDK can retain disabled registrations in its shared directory.
 	// Never modify its slice or let those addresses reach the load balancer.
 	candidates := make([]base.Invoker, 0, len(routed))

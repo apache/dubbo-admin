@@ -29,6 +29,7 @@ import (
 	discoverycfg "github.com/apache/dubbo-admin/pkg/config/discovery"
 	"github.com/apache/dubbo-admin/pkg/core/controller"
 	"github.com/apache/dubbo-admin/pkg/core/discovery"
+	"github.com/apache/dubbo-admin/pkg/core/discovery/subscriber"
 	"github.com/apache/dubbo-admin/pkg/core/logger"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
@@ -157,25 +158,35 @@ func zkConfigName(nodePath string) (string, bool) {
 }
 
 func toUpsertZKMetadataResource(mesh, nodePath, nodeData string) coremodel.Resource {
-	paths := strings.Split(nodePath, constants.PathSeparator)
-	if len(paths) < 5 || (paths[2] != "metadata" && (len(paths) != 5 || paths[3] != "providers")) {
-		return nil
-	}
-	res := meshresource.NewZKMetadataResourceWithAttributes(nodePath, mesh)
-	res.Spec = &meshproto.ZKMetadata{
-		NodePath: nodePath,
-		NodeData: nodeData,
-	}
-	return res
+	return zkMetadataResource(mesh, nodePath, &nodeData)
 }
 
 func toDeleteZKMetadataResource(mesh, nodePath string) coremodel.Resource {
+	return zkMetadataResource(mesh, nodePath, nil)
+}
+
+func zkMetadataResource(mesh, nodePath string, data *string) coremodel.Resource {
 	paths := strings.Split(nodePath, constants.PathSeparator)
-	if len(paths) < 5 || (paths[2] != "metadata" && (len(paths) != 5 || paths[3] != "providers")) {
+	if len(paths) == 4 {
+		if _, _, ok := subscriber.ZKApplicationMetadataPath(paths); !ok {
+			return nil
+		}
+		// Unlike Java metadata, Go revisions share their parent with unrelated
+		// nodes. A deletion carries only the path.
+		if data != nil {
+			var revision struct{ Services json.RawMessage }
+			if json.Unmarshal([]byte(*data), &revision) != nil || len(revision.Services) == 0 || revision.Services[0] != '{' {
+				return nil
+			}
+		}
+	} else if len(paths) < 5 || (paths[2] != "metadata" && (len(paths) != 5 || paths[3] != "providers")) {
 		return nil
 	}
 	res := meshresource.NewZKMetadataResourceWithAttributes(nodePath, mesh)
 	res.Spec.NodePath = nodePath
+	if data != nil {
+		res.Spec.NodeData = *data
+	}
 	return res
 }
 

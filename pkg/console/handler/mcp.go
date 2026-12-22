@@ -56,9 +56,9 @@ func ListMCPServers(ctx consolectx.Context) gin.HandlerFunc {
 	}
 }
 
-// Draft snapshots use the generated Go JSON tags. Reject unknown fields
-// here so a misspelled required_oauth_scopes cannot silently remove access checks.
-func bindMCPDraft(c *gin.Context, req any) error {
+// Reject misspelled scopes, timeouts and expiration fields before saving
+// a draft, tool or credential with unintended defaults.
+func bindMCPJSON(c *gin.Context, req any) error {
 	decoder := json.NewDecoder(c.Request.Body)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(req); err != nil {
@@ -70,7 +70,7 @@ func bindMCPDraft(c *gin.Context, req any) error {
 func CreateMCPServer(ctx consolectx.Context) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		req := new(model.MCPServerCreateReq)
-		if err := bindMCPDraft(c, req); err != nil {
+		if err := bindMCPJSON(c, req); err != nil {
 			util.HandleArgumentError(c, err)
 			return
 		}
@@ -119,7 +119,7 @@ func DeleteMCPServer(ctx consolectx.Context) gin.HandlerFunc {
 func ReplaceMCPDraft(ctx consolectx.Context) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		req := new(model.MCPDraftReq)
-		if err := bindMCPDraft(c, req); err != nil {
+		if err := bindMCPJSON(c, req); err != nil {
 			util.HandleArgumentError(c, err)
 			return
 		}
@@ -145,7 +145,7 @@ func ValidateMCPServer(ctx consolectx.Context) gin.HandlerFunc {
 func CreateMCPTool(ctx consolectx.Context) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		req := new(model.MCPToolReq)
-		if err := c.ShouldBindJSON(req); err != nil {
+		if err := bindMCPJSON(c, req); err != nil {
 			util.HandleArgumentError(c, err)
 			return
 		}
@@ -210,7 +210,7 @@ func ListMCPCredentials(ctx consolectx.Context) gin.HandlerFunc {
 func CreateMCPCredential(ctx consolectx.Context) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		req := new(model.MCPCredentialCreateReq)
-		if err := c.ShouldBindJSON(req); err != nil {
+		if err := bindMCPJSON(c, req); err != nil {
 			util.HandleArgumentError(c, err)
 			return
 		}
@@ -235,7 +235,7 @@ func RevokeMCPCredential(ctx consolectx.Context) gin.HandlerFunc {
 func UpdateMCPTool(ctx consolectx.Context) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		req := new(model.MCPToolReq)
-		if err := c.ShouldBindJSON(req); err != nil {
+		if err := bindMCPJSON(c, req); err != nil {
 			util.HandleArgumentError(c, err)
 			return
 		}

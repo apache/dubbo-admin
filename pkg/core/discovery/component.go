@@ -259,8 +259,13 @@ func (d *discoveryComponent) initInformers(cfg *discovery.Config, storeRouter st
 // Naming polls retry missing revisions. Compare against the stored result
 // so a failed write or normalization will be retried on the next poll.
 func (d *discoveryComponent) skipUnchangedNacosService(old, next coremodel.Resource) bool {
+	// Without synchronous normalization the raw object alone cannot confirm
+	// that the derived instances were persisted.
+	if !d.mcpEnabled {
+		return false
+	}
 	for _, sub := range d.normalizations {
-		if !sub.healthy(next.ResourceMesh()) {
+		if sub.failed(next.ResourceKey()) {
 			return false
 		}
 	}

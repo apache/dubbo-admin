@@ -23,6 +23,8 @@ import (
 	"sync"
 	"time"
 
+	"dubbo.apache.org/dubbo-go/v3/common"
+
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
 	"github.com/apache/dubbo-admin/pkg/core/discovery"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
@@ -217,7 +219,7 @@ func protocolEvidence(identity Identity, snapshot Snapshot) serviceExports {
 			continue
 		}
 		for _, export := range exports {
-			if !matchesExport(identity, export) {
+			if !matchesExport(identity, export, false) {
 				continue
 			}
 			result.Available = true
@@ -241,7 +243,7 @@ func protocolEvidence(identity Identity, snapshot Snapshot) serviceExports {
 			continue
 		}
 		for _, export := range registration.Spec.Services {
-			if !matchesExport(identity, export) {
+			if !matchesExport(identity, export, true) {
 				continue
 			}
 			result.Available = true
@@ -260,9 +262,20 @@ func protocolEvidence(identity Identity, snapshot Snapshot) serviceExports {
 	return result
 }
 
-func matchesExport(identity Identity, service *meshproto.ServiceInfo) bool {
-	return service != nil && service.Name == identity.ServiceName &&
-		service.Group == identity.Group && service.Version == identity.Version
+func matchesExport(id Identity, svc *meshproto.ServiceInfo, viaInterface bool) bool {
+	if svc == nil || svc.Name != id.ServiceName || svc.Group != id.Group {
+		return false
+	}
+	// Interface subscriptions use a literal version. Application directories
+	// use the SDK service key, which treats 0.0.0 as the default version.
+	if viaInterface {
+		return svc.Version == id.Version
+	}
+	if !meshresource.ProviderEnabled(svc.Params["enabled"], svc.Params["disabled"], svc.Params["weight"]) {
+		return false
+	}
+	return svc.Version == id.Version ||
+		common.ServiceKey(svc.Name, svc.Group, svc.Version) == common.ServiceKey(id.ServiceName, id.Group, id.Version)
 }
 
 func exportsForInstance(

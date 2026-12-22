@@ -239,6 +239,51 @@ func TestGormServerDeleteCascadesCredentials(t *testing.T) {
 	require.Error(t, credentials.AddWithParent(first, server, late))
 }
 
+func TestGormCascadeWithDamagedCredential(t *testing.T) {
+	servers := setupConditionalStore(t)
+	credentials := NewGormStore(meshresource.MCPCredentialKind, t.Name()+"-credentials", servers.pool)
+	require.NoError(t, credentials.Init(nil))
+	first := meshresource.NewMCPServerResourceWithAttributes("first", "mesh")
+	other := meshresource.NewMCPServerResourceWithAttributes("other", "mesh")
+	require.NoError(t, servers.Add(first))
+	require.NoError(t, servers.Add(other))
+	child := meshresource.NewMCPCredentialResourceWithAttributes("agent", "mesh")
+	child.Spec.ServerId = first.Name
+	require.NoError(t, credentials.AddWithParent(first, servers, child))
+	db := servers.pool.GetDB()
+	require.NoError(t, db.Scopes(TableScope(credentials.kind.ToString())).Model(&ResourceModel{}).
+		Where("resource_key = ?", child.ResourceKey()).Update("data", "{").Error)
+
+	remove := func(parent *meshresource.MCPServerResource) error {
+		return servers.CompareAndDeleteWithDependents(parent, parent.ResourceVersion, credentials, []index.IndexCondition{
+			{IndexName: index.ByMeshIndex, Value: parent.Mesh, Operator: index.Equals},
+			{IndexName: index.ByMCPCredentialServerID, Value: parent.Name, Operator: index.Equals},
+		})
+	}
+	// An unreadable credential must never be left behind for a replacement
+	// of its owner. Its last known owner must survive an index rebuild.
+	require.Error(t, remove(first))
+	require.NoError(t, credentials.backfillIndices())
+	ambiguous := &ResourceIndexModel{
+		ResourceKind: credentials.kind.ToString(), ResourceKey: child.ResourceKey(),
+		IndexName: index.ByMCPCredentialServerID, IndexValue: "third",
+	}
+	require.NoError(t, db.Create(ambiguous).Error)
+	require.Error(t, remove(other))
+	require.NoError(t, db.Delete(ambiguous).Error)
+	require.NoError(t, remove(other))
+	require.Error(t, remove(first))
+	require.NoError(t, db.Where("resource_kind = ? AND resource_key = ?",
+		credentials.kind.ToString(), child.ResourceKey()).Delete(&ResourceIndexModel{}).Error)
+	require.Error(t, remove(first))
+	require.NoError(t, db.Scopes(TableScope(credentials.kind.ToString())).Model(&ResourceModel{}).
+		Where("resource_key = ?", child.ResourceKey()).Update("data", "{}").Error)
+	require.Error(t, remove(first))
+	_, exists, err := servers.GetByKey(first.ResourceKey())
+	require.NoError(t, err)
+	require.True(t, exists)
+}
+
 func hasSQLiteColumn(t *testing.T, managed *GormStore, table, name string) bool {
 	t.Helper()
 	var columns []struct {

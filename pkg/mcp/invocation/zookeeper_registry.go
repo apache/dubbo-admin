@@ -38,10 +38,14 @@ import (
 	"github.com/apache/dubbo-admin/pkg/core/logger"
 )
 
-const zkDigestProtocol = "dubbo-admin-mcp-zookeeper"
+const (
+	zkDigestProtocol    = "dubbo-admin-mcp-zookeeper"
+	zkInterfaceProtocol = "dubbo-admin-mcp-zookeeper-interface"
+)
 
 func init() {
 	extension.SetRegistry(zkDigestProtocol, newDigestRegistry)
+	extension.SetRegistry(zkInterfaceProtocol, newZooKeeperInterfaceRegistry)
 }
 
 func newDigestRegistry(url *common.URL) (registry.Registry, error) {
@@ -67,10 +71,19 @@ func newDigestRegistry(url *common.URL) (registry.Registry, error) {
 	if native.GetParam(applicationNativeProtocol, "") == constant.ZookeeperKey {
 		return newApplicationRegistry(native)
 	}
+	return newZooKeeperInterfaceRegistry(native)
+}
+
+func newZooKeeperInterfaceRegistry(url *common.URL) (registry.Registry, error) {
+	native := url.Clone()
 	native.Protocol = constant.ZookeeperKey
 	native.SetParam(constant.RegistryKey, constant.ZookeeperKey)
 	native.SetParam(constant.RegistryNamespaceKey, url.GetParam(nativeRegistryNamespace, ""))
-	return extension.GetRegistry(constant.ZookeeperKey, native)
+	reg, err := extension.GetRegistry(constant.ZookeeperKey, native)
+	if err != nil {
+		return nil, err
+	}
+	return interfaceRegistry{reg}, nil
 }
 
 // The SDK's ZooKeeper metadata report opens a separate anonymous session.

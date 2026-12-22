@@ -18,6 +18,7 @@
 package dbcommon
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"math"
@@ -433,6 +434,12 @@ func (gs *GormStore) CompareAndDeleteWithDependents(obj model.Resource, expected
 	if len(conditions) != 2 || conditions[0].IndexName != index.ByMeshIndex || conditions[0].Value != obj.ResourceMesh() || conditions[1].IndexName != index.ByMCPCredentialServerID || conditions[1].Value != obj.ResourceMeta().Name {
 		return &store.PreconditionError{Reason: "dependent query must be scoped to server mesh and ID"}
 	}
+	var opts *sql.TxOptions
+	if gs.pool.storeType == storecfg.Postgres {
+		// A repeatable-read snapshot taken before waiting for the parent lock
+		// would miss credentials committed while the delete was blocked.
+		opts = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
 	return gs.pool.GetDB().Transaction(func(tx *gorm.DB) error {
 		row, _, err := gs.lockVersion(tx, obj, expectedVersion)
 		if err != nil {
@@ -452,15 +459,21 @@ func (gs *GormStore) CompareAndDeleteWithDependents(obj model.Resource, expected
 				if child.Mesh != row.Mesh {
 					continue
 				}
-				resource, err := child.ToResource()
-				if err != nil {
-					return err
+				resource, decodeErr := child.ToResource()
+				if decodeErr != nil {
+					if err := childStore.checkDamagedCredential(tx, child.ResourceKey, row.Name, decodeErr); err != nil {
+						return err
+					}
+					continue
 				}
 				ids, err := owner(resource)
 				if err != nil {
 					return err
 				}
-				if resource.ResourceMesh() == row.Mesh && slices.Contains(ids, row.Name) {
+				if len(ids) != 1 || resource.ResourceMesh() != row.Mesh || resource.ResourceKey() != child.ResourceKey {
+					return fmt.Errorf("invalid ownership for credential %q", child.ResourceKey)
+				}
+				if ids[0] == row.Name {
 					keys = append(keys, child.ResourceKey)
 				}
 			}
@@ -476,7 +489,24 @@ func (gs *GormStore) CompareAndDeleteWithDependents(obj model.Resource, expected
 			return err
 		}
 		return gs.deleteVersion(tx, row)
-	})
+	}, opts)
+}
+
+// A credential's server never changes. Only exclude an unreadable row
+// when its last known owner is unambiguously another server.
+func (gs *GormStore) checkDamagedCredential(tx *gorm.DB, key, server string, cause error) error {
+	var owners []ResourceIndexModel
+	if err := tx.Where("resource_kind = ? AND index_name = ? AND resource_key = ?",
+		gs.kind.ToString(), index.ByMCPCredentialServerID, key).Limit(2).Find(&owners).Error; err != nil {
+		return err
+	}
+	// The database collation may match keys that differ in case.
+	if len(owners) == 1 && owners[0].ResourceKind == gs.kind.ToString() &&
+		owners[0].IndexName == index.ByMCPCredentialServerID && owners[0].ResourceKey == key &&
+		owners[0].IndexValue != "" && owners[0].IndexValue != server {
+		return nil
+	}
+	return fmt.Errorf("cannot verify ownership of damaged credential %q: %w", key, cause)
 }
 
 // List returns all resources of the configured kind from the database
@@ -1004,17 +1034,25 @@ func (gs *GormStore) rebuildIndicesTx(tx *gorm.DB, rows []ResourceModel, keys []
 	if keys != nil {
 		stale = stale.Where("resource_key IN ?", keys)
 	}
-	if err := stale.Delete(&ResourceIndexModel{}).Error; err != nil {
-		return err
-	}
+	var unreadable []string
 	resources := make([]model.Resource, 0, len(rows))
 	for _, row := range rows {
 		resource, err := row.ToResource()
 		if err != nil {
 			logger.Warnf("backfillIndices: failed to deserialize resource %s: %v", row.ResourceKey, err)
+			if keys != nil {
+				unreadable = append(unreadable, row.ResourceKey)
+			}
 			continue
 		}
 		resources = append(resources, resource)
+	}
+	if len(unreadable) > 0 {
+		// Preserve only the last known ownership for cascade checks.
+		stale = stale.Where("NOT (index_name = ? AND resource_key IN ?)", index.ByMCPCredentialServerID, unreadable)
+	}
+	if err := stale.Delete(&ResourceIndexModel{}).Error; err != nil {
+		return err
 	}
 	return gs.insertIndexEntriesTx(tx, resources)
 }

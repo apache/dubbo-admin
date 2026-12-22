@@ -181,6 +181,26 @@ func startAttemptProvider(t *testing.T, serviceName, wire string) (*AttemptProvi
 	return provider, port
 }
 
+// Refresh the SDK directory after a Triple request reaches the provider but
+// before the generic response filter has finished using the selected invoker.
+func checkInFlightUpdate(t *testing.T, provider *AttemptProvider, call func() (any, error), update func()) {
+	t.Helper()
+	want := provider.attempts.Load() + 1
+	done := make(chan struct{})
+	var value any
+	var err error
+	go func() {
+		defer close(done)
+		value, err = call()
+	}()
+	require.Eventually(t, func() bool { return provider.attempts.Load() == want }, time.Second, time.Millisecond)
+	update()
+	<-done
+	require.NoError(t, err)
+	require.Equal(t, "ok slow", value)
+	require.Equal(t, want, provider.attempts.Load())
+}
+
 func TestRegistryBackedWireAttempts(t *testing.T) {
 	for _, wire := range []string{constant.DubboProtocol, constant.TriProtocol} {
 		t.Run(wire, func(t *testing.T) {
@@ -188,16 +208,17 @@ func TestRegistryBackedWireAttempts(t *testing.T) {
 			provider, port := startAttemptProvider(t, serviceName, wire)
 
 			registries := make(chan *registry.MockRegistry, 1)
-			t.Cleanup(func() { extension.SetRegistry(nacosInterfaceProtocol, newNacosInterfaceRegistry) })
-			extension.SetRegistry(nacosInterfaceProtocol, func(url *common.URL) (registry.Registry, error) {
+			t.Cleanup(func() { extension.SetRegistry(zkInterfaceProtocol, newZooKeeperInterfaceRegistry) })
+			extension.SetRegistry(zkInterfaceProtocol, func(url *common.URL) (registry.Registry, error) {
 				reg, err := registry.NewMockRegistry(url)
 				if err == nil {
 					registries <- reg.(*registry.MockRegistry)
+					reg = interfaceRegistry{reg}
 				}
 				return reg, err
 			})
-			config := &discovery.Config{ID: "wire-" + wire, Type: discovery.Nacos2, Address: discovery.AddressConfig{
-				Registry: fmt.Sprintf("nacos://127.0.0.1:%d", port),
+			config := &discovery.Config{ID: "wire-" + wire, Type: discovery.Zookeeper, Address: discovery.AddressConfig{
+				Registry: fmt.Sprintf("zookeeper://127.0.0.1:%d", port),
 			}}
 			op := &meshproto.MCPOperation{
 				ServiceName: serviceName, MethodName: "Call", Protocol: wire,
@@ -263,6 +284,16 @@ func TestRegistryBackedWireAttempts(t *testing.T) {
 				mode: constant.RegistryTypeInterface, service: serviceName, protocol: wire,
 			}].options.GetInvoker().(*safeInvoker)
 
+			// A request queued behind a directory refresh still has its own
+			// deadline. Releasing the writer must not cause a late dispatch.
+			safe.ready.mu.Lock()
+			_, blockedErr := consumer.Call(context.Background(), "wire-mesh", config, constant.RegistryTypeInterface, op, []any{"queued"}, 20*time.Millisecond)
+			safe.ready.mu.Unlock()
+			require.ErrorAs(t, blockedErr, &callErr)
+			require.Equal(t, NotExecuted, callErr.Outcome)
+			require.ErrorIs(t, blockedErr, context.DeadlineExceeded)
+			require.EqualValues(t, 1, provider.attempts.Load())
+
 			// A governance update may replace the reference's effective URL
 			// after its cluster has already been constructed.
 			referenceURL := safe.dir.GetURL().SubURL
@@ -292,6 +323,14 @@ func TestRegistryBackedWireAttempts(t *testing.T) {
 			_, err = consumer.Call(context.Background(), "wire-mesh", config, constant.RegistryTypeInterface, op, []any{"slow"}, 20*time.Millisecond)
 			if !errors.As(err, &callErr) || callErr.Outcome != UnknownOutcome || provider.attempts.Load() != 4 {
 				t.Fatalf("timed-out call error=%v attempts=%d", err, provider.attempts.Load())
+			}
+			if wire == constant.TriProtocol {
+				checkInFlightUpdate(t, provider, func() (any, error) {
+					return consumer.Call(context.Background(), "wire-mesh", config, constant.RegistryTypeInterface, op, []any{"slow"}, 2*time.Second)
+				}, func() {
+					reg.MockEvent(&registry.ServiceEvent{Action: remoting.EventTypeDel, Service: providerURL.Clone()})
+				})
+				require.Eventually(t, func() bool { return !safe.IsAvailable() }, time.Second, time.Millisecond)
 			}
 			if wire == constant.DubboProtocol && !testing.Short() {
 				value, err := consumer.Call(context.Background(), "wire-mesh", config, constant.RegistryTypeInterface, op, []any{"long"}, 6*time.Second)

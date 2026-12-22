@@ -466,7 +466,7 @@ func TestAvailabilityMetadataRequiresMCP(t *testing.T) {
 			}
 			// With MCP off, additions must not access the availability store.
 			if enabled {
-				kinds = append(kinds, meshresource.RPCInstanceMetadataKind)
+				kinds = append(kinds, meshresource.RPCInstanceMetadataKind, meshresource.ZKMetadataKind)
 			}
 			for _, kind := range kinds {
 				st := memory.NewMemoryResourceStore(kind)

@@ -338,10 +338,8 @@ func newReference(key referenceKey, config *discovery.Config) (_ *reference, err
 	if err != nil {
 		return nil, err
 	}
-	// A bare Nacos endpoint can use the SDK defaults. Prime scoped clients
-	// for all other configurations without forwarding credentials to SDK logs.
-	if config.Type == discovery.Nacos2 && (config.Properties.PlatformNacos != nil || registryURL.User != nil ||
-		registryURL.RawQuery != "" || registryURL.Path != "" || key.configCenter != "") {
+	// Bare endpoints need the same Config snapshot policy as scoped ones.
+	if config.Type == discovery.Nacos2 {
 		release, err := prepareNacos(config, key)
 		if err != nil {
 			return nil, err
@@ -387,6 +385,8 @@ func registryOptions(registryURL *url.URL, key referenceKey) ([]registry.Option,
 		scheme = applicationRegistryProtocol
 	} else if scheme == constant.NacosKey {
 		scheme = nacosInterfaceProtocol
+	} else {
+		scheme = zkInterfaceProtocol
 	}
 	opts := []registry.Option{
 		registry.WithAddress(scheme + "://" + registryURL.Host + registryURL.Path),
@@ -459,23 +459,14 @@ func registryOptions(registryURL *url.URL, key referenceKey) ([]registry.Option,
 		opts = append(opts, registry.WithGroup(group))
 	}
 	removeParams("group", constant.RegistryGroupKey)
-	if scheme == applicationRegistryProtocol || scheme == nacosInterfaceProtocol || scheme == zkDigestProtocol {
-		params[nativeRegistryNamespace] = namespace
-		delete(params, applicationNativeProtocol)
-		if key.mode == constant.RegistryTypeService {
-			params[applicationNativeProtocol] = registryURL.Scheme
-		}
-		namespace = key.registryScope()
+	// Scope SDK registry caches by mesh and wire protocol. Pass the
+	// configured namespace separately to the native registry.
+	params[nativeRegistryNamespace] = namespace
+	delete(params, applicationNativeProtocol)
+	if key.mode == constant.RegistryTypeService {
+		params[applicationNativeProtocol] = registryURL.Scheme
 	}
-	if scheme == constant.ZookeeperKey && key.mode == constant.RegistryTypeInterface {
-		// ZooKeeper subscriptions share a listener by service key, which omits
-		// the wire protocol. The SDK uses this field in its registry cache key;
-		// ZooKeeper itself uses Group, leaving the node paths unchanged.
-		namespace += "/dubbo-admin-mcp/" + url.PathEscape(key.mesh) + "/" + key.protocol
-	}
-	if namespace != "" {
-		opts = append(opts, registry.WithNamespace(namespace))
-	}
+	opts = append(opts, registry.WithNamespace(key.registryScope()))
 	removeParams("namespace", constant.RegistryNamespaceKey)
 
 	if value := queryValue("timeout", constant.RegistryTimeoutKey); value != "" {

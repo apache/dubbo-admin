@@ -54,3 +54,29 @@ func TestZKConfigResourcesAcceptOnlyGroupedRulePaths(t *testing.T) {
 		require.Nil(t, toDeleteZKConfigResource(mesh, path), path)
 	}
 }
+
+func TestZKApplicationRevisionPaths(t *testing.T) {
+	const data = `{"app":"orders","revision":"r1","services":{"demo.Orders:tri":{}}}`
+	for _, path := range []string{"/dubbo/metadata/orders/r1", "/dubbo/orders/r1"} {
+		added := toUpsertZKMetadataResource("mesh", path, data)
+		deleted := toDeleteZKMetadataResource("mesh", path)
+		require.NotNil(t, added, path)
+		require.NotNil(t, deleted, path)
+		require.Equal(t, added.ResourceKey(), deleted.ResourceKey())
+	}
+	for _, path := range []string{
+		"/dubbo/mapping/demo.Orders", "/dubbo/config/dubbo", "/dubbo/metadata/orders",
+		"/dubbo/demo.Orders/providers", "/dubbo/demo.Orders/consumers",
+		"/dubbo/demo.Orders/routers", "/dubbo/demo.Orders/configurators",
+		"/dubbo/orders/", "/other/orders/r1",
+	} {
+		require.Nil(t, toUpsertZKMetadataResource("mesh", path, data), path)
+		require.Nil(t, toDeleteZKMetadataResource("mesh", path), path)
+	}
+}
+
+func TestZKGoRevisionIgnoresUnrelatedData(t *testing.T) {
+	for _, data := range []string{"", "127.0.0.1", "{}", `{"name":"foo"}`, `{"services":"not metadata"}`} {
+		require.Nil(t, toUpsertZKMetadataResource("mesh", "/dubbo/orders/other", data), data)
+	}
+}

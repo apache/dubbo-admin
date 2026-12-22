@@ -966,7 +966,7 @@ func TestOlderDiscoveryReadCannotClearNewerConflict(t *testing.T) {
 	deleted := server.DeepCopyObject().(*meshresource.MCPServerResource)
 	deleted.UID = "previous-server"
 	_, err = second.compileTool(deleted, tool, &providerGroup{definitions: []*meshresource.ServiceProviderMetadataResource{original}}, state)
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "superseded")
 	_, err = first.compileTool(server, tool, &providerGroup{}, corediscovery.SyncState{})
 	require.Error(t, err)
 	require.NotErrorIs(t, err, business.ErrNoProviderDefinition)
@@ -1044,4 +1044,39 @@ func TestConflictObservedDuringPublicationSurvivesOutage(t *testing.T) {
 	ctx.syncState.Healthy = true
 	ctx.syncState.Generation += 2
 	require.Equal(t, []string{"echo"}, listedToolNames(t, engine, token))
+}
+
+func TestRetiredPublicationCannotBypassConflict(t *testing.T) {
+	ctx, key, _ := newRuntimeFixture(t, corediscovery.SyncState{Healthy: true, InitialSyncComplete: true, Generation: 2}, true)
+	inv := &captureInvoker{}
+	current, delayed := gin.New(), gin.New()
+	h := NewHandler(ctx, ctx.config.MCP, Options{Invoker: inv})
+	RegisterRoutes(current, h)
+	old, err := h.publishedServer("mesh-1", "server-1")
+	require.NoError(t, err)
+	providers := ctx.stores[meshresource.ServiceProviderMetadataKind]
+	good := providers.List()[0].(*meshresource.ServiceProviderMetadataResource)
+	bad := good.DeepCopyObject().(*meshresource.ServiceProviderMetadataResource)
+	bad.Spec.Methods[0].ParameterTypes = []string{"int"}
+	require.NoError(t, providers.Update(bad))
+	require.Empty(t, listedToolNames(t, current, key))
+	// Pause after the server read, during the credential check. Another
+	// replica republishes while this replica still observes the conflict.
+	var once sync.Once
+	RegisterRoutes(delayed, NewHandler(ctx, ctx.config.MCP, Options{Invoker: inv, Now: func() time.Time {
+		once.Do(func() {
+			next := old.DeepCopyObject().(*meshresource.MCPServerResource)
+			next.Spec.Published.Revision++
+			require.NoError(t, ctx.resourceManager.(manager.ConditionalResourceManager).CompareAndSwap(next, old.ResourceVersion))
+			require.Empty(t, listedToolNames(t, current, key))
+			ctx.syncState.Healthy = false
+			ctx.syncState.Generation += 2
+			require.NoError(t, providers.Update(good))
+			require.Empty(t, listedToolNames(t, current, key))
+		})
+		return time.Now()
+	}}))
+	call := postMCP(t, delayed, key, callEcho)
+	require.Zero(t, inv.count())
+	require.Contains(t, call.Body.String(), "not-executed")
 }

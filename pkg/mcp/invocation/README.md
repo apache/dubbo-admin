@@ -59,6 +59,8 @@ Without platform settings, discovery and invocation honor `nacos.namespaceId`
 and `nacos.group` in the registry URL. These take precedence over `namespace`
 and `group`, then `registry.namespace` and `registry.group`. A separate
 `configCenter` supplies the client settings for mappings and remote revisions.
+MCP invocation disables Config snapshot fallback because the SDK disk cache
+does not distinguish configuration centers with the same namespace.
 
 To verify isolation for both URL and platform settings, set `DUBBO_ADMIN_E2E_NACOS_ADDR` and
 `DUBBO_ADMIN_E2E_NACOS_NAMESPACE` to a disposable Nacos server and an

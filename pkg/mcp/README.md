@@ -15,6 +15,10 @@ when you create it. The next request after revocation will fail authentication.
 If the server changes while a key is being created, the Console may return
 HTTP 409. Reload the server and verify its identity before requesting a new key.
 
+Credential requests use `displayName` and optional `expiresAt`. Supply a
+future RFC 3339 timestamp, including fractional seconds if needed. Omit
+`expiresAt` for a key without an expiration.
+
 ## OAuth access
 
 Add the issuer and the external origin clients use to reach Admin.
@@ -57,9 +61,10 @@ of publication state. It omits server-specific scopes.
 
 Set required scopes on the draft, for example
 `{"draft":{"description":"Orders","required_oauth_scopes":["orders.read"]}}`.
-Use snake_case for snapshot fields. Create and replace reject unknown fields,
-including `requiredOauthScopes`, with `InvalidArgument`. Replacing a draft
-replaces the complete scope list.
+Use snake_case for snapshot and tool fields (such as `timeout_millis`).
+Creating a server or credential, replacing a draft, and creating or updating
+a tool reject unknown fields such as `requiredOauthScopes` with
+`InvalidArgument`. Replacing a draft replaces the complete scope list.
 
 ## Publishing a draft
 

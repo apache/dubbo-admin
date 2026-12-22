@@ -87,6 +87,13 @@ func TestPostgresMCPMutationsAcrossReplicas(t *testing.T) {
 	_, err = credentialsB.Authenticate(mesh, serverID, credential.Name, secret, time.Now())
 	require.ErrorContains(t, err, "invalid MCP credential")
 
+	// Pin the deleting replica to one session whose default snapshot is
+	// taken before its parent lock can be acquired.
+	deleter, err := poolB.GetDB().DB()
+	require.NoError(t, err)
+	deleter.SetMaxOpenConns(1)
+	require.NoError(t, poolB.GetDB().Exec("SET default_transaction_isolation = 'repeatable read'").Error)
+
 	// Pause a credential insert after the transaction has locked its parent.
 	// A delete on another connection must wait for it and cascade to the
 	// committed credential. PostgreSQL itself reports the blocking relation.
@@ -114,11 +121,14 @@ func TestPostgresMCPMutationsAcrossReplicas(t *testing.T) {
 		concurrent.Wait()
 		_ = poolA.GetDB().Callback().Create().Remove("test:hold_credential_insert")
 	}()
+	var issued *meshresource.MCPCredentialResource
+	var issuedToken string
 	created := make(chan error, 1)
 	concurrent.Add(1)
 	go func() {
 		defer concurrent.Done()
-		_, _, err := credentialsA.Create(mesh, serverID, "concurrent", time.Time{})
+		var err error
+		issued, issuedToken, err = credentialsA.Create(mesh, serverID, "concurrent", time.Time{})
 		created <- err
 	}()
 	var pid int
@@ -137,13 +147,20 @@ func TestPostgresMCPMutationsAcrossReplicas(t *testing.T) {
 	}()
 	require.Eventually(t, func() bool {
 		var waiting bool
-		err := poolB.GetDB().Raw("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid)))", pid).Scan(&waiting).Error
+		err := poolA.GetDB().Raw("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid)))", pid).Scan(&waiting).Error
 		return err == nil && waiting
 	}, 5*time.Second, 10*time.Millisecond, "server delete must wait for the credential transaction")
 	close(release)
 	release = nil
 	require.NoError(t, <-created)
 	require.NoError(t, <-deleted)
+	replacement, err := serversA.Create(mesh, serverID, &meshproto.MCPServerSnapshot{Description: "Replacement"})
+	require.NoError(t, err)
+	require.NotEqual(t, current.UID, replacement.UID)
+	_, secret, ok = strings.Cut(issuedToken, ".")
+	require.True(t, ok)
+	_, err = credentialsB.Authenticate(mesh, serverID, issued.Name, secret, time.Now())
+	require.ErrorIs(t, err, ErrInvalidCredential)
 	remaining, err := credentialsB.List(mesh, serverID)
 	require.NoError(t, err)
 	require.Empty(t, remaining)

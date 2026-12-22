@@ -18,6 +18,7 @@
 package business
 
 import (
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -45,13 +46,10 @@ func TestResolveOperationAndRestoreArguments(t *testing.T) {
 	require.NotEmpty(t, contract.InputFingerprint)
 	require.NotEmpty(t, contract.OutputFingerprint)
 
-	args, err := RestoreArguments(contract, map[string]any{
-		"request": map[string]any{
-			"id":    "9223372036854775807",
-			"items": []any{"1", "2"},
-		},
-		"tenantId": "tenant-a",
-	})
+	args, err := RestoreJSONArguments(contract, []byte(`{
+        "request":{"id":"9223372036854775807","items":["1","2"]},
+        "tenantId":"tenant-a"
+    }`))
 	require.NoError(t, err)
 	require.Equal(t, "tenant-a", args[0])
 	request := args[1].(map[string]any)
@@ -67,12 +65,12 @@ func TestRestoreArgumentsSharesContractAcrossConcurrentCalls(t *testing.T) {
 	for range 8 {
 		t.Run("restore", func(t *testing.T) {
 			t.Parallel()
-			input := map[string]any{"arg0": t.Name(), "arg1": map[string]any{"id": "42"}}
-			args, err := RestoreArguments(contract, input)
+			input := fmt.Sprintf(`{"arg0":%q,"arg1":{"id":"42"}}`, t.Name())
+			args, err := RestoreJSONArguments(contract, []byte(input))
 			require.NoError(t, err)
 			require.Equal(t, []any{t.Name(), map[string]any{"id": "42"}}, args)
-			input["unexpected"] = true
-			_, err = RestoreArguments(contract, input)
+			input = `{"arg0":"tenant","arg1":{"id":"42"},"unexpected":true}`
+			_, err = RestoreJSONArguments(contract, []byte(input))
 			require.ErrorContains(t, err, "arguments do not match input schema")
 		})
 	}
@@ -91,7 +89,7 @@ func TestRecursiveInputKeepsAnIndependentContract(t *testing.T) {
 	bindings[1].Alias = "renamed"
 	provider.Spec.Types[0].Properties["id"] = "int"
 	input := map[string]any{"child": map[string]any{"id": "9223372036854775807"}}
-	args, err := RestoreArguments(contract, map[string]any{"arg0": "tenant", "arg1": input})
+	args, err := RestoreJSONArguments(contract, []byte(`{"arg0":"tenant","arg1":{"child":{"id":"9223372036854775807"}}}`))
 	require.NoError(t, err)
 	require.Equal(t, input, args[1])
 }
@@ -103,10 +101,7 @@ func TestResolveOperationRejectsUnknownProperty(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = RestoreArguments(contract, map[string]any{
-		"arg0": "tenant-a",
-		"arg1": map[string]any{"unknown": true},
-	})
+	_, err = RestoreJSONArguments(contract, []byte(`{"arg0":"tenant-a","arg1":{"unknown": true}}`))
 	require.ErrorContains(t, err, "arguments do not match input schema")
 }
 
@@ -227,10 +222,7 @@ func TestRestoreArgumentsRejectsOutOfRangeNestedLong(t *testing.T) {
 		testProviderMetadata("provider-a", map[string]string{"id": "long"}),
 	})
 	require.NoError(t, err)
-	_, err = RestoreArguments(contract, map[string]any{
-		"arg0": "tenant-a",
-		"arg1": map[string]any{"id": "9223372036854775808"},
-	})
+	_, err = RestoreJSONArguments(contract, []byte(`{"arg0":"tenant-a","arg1":{"id": "9223372036854775808"}}`))
 	require.ErrorContains(t, err, "invalid long value")
 }
 

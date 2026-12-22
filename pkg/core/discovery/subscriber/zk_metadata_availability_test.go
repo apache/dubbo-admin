@@ -73,23 +73,25 @@ func zkMetadataEventResource(mesh, path, data string) *meshresource.ZKMetadataRe
 }
 
 func TestZKApplicationRevisionNormalizesAndRemovesMetadata(t *testing.T) {
-	router := newZKMetadataStoreRouter(t, meshresource.RPCInstanceMetadataKind)
+	router := newZKMetadataStoreRouter(t, meshresource.RPCInstanceMetadataKind, meshresource.ZKMetadataKind)
 	st := router[meshresource.RPCInstanceMetadataKind]
 	subscriber := NewZKMetadataEventSubscriber(&zkMetadataEmitter{}, router)
 	subscriber.CollectAvailability = true
-	resource := zkMetadataEventResource("mesh-1", "/dubbo/metadata/orders/rev-2",
-		`{"services":{"/com.example.OrderService::tri":{"port":50051}}}`)
-	require.NoError(t, subscriber.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, resource)))
-	raw, exists, err := st.GetByKey(coremodel.BuildResourceKey("mesh-1", "orders@rev-2"))
-	require.NoError(t, err)
-	require.True(t, exists)
-	normalized := raw.(*meshresource.RPCInstanceMetadataResource)
-	require.Equal(t, "tri", normalized.Spec.Services["/com.example.OrderService::tri"].Protocol)
+	for _, path := range []string{"/dubbo/metadata/orders/rev-2", "/dubbo/orders/rev-2"} {
+		resource := zkMetadataEventResource("mesh-1", path,
+			`{"services":{"/com.example.OrderService::tri":{"port":50051}}}`)
+		require.NoError(t, subscriber.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, resource)))
+		raw, exists, err := st.GetByKey(coremodel.BuildResourceKey("mesh-1", "orders@rev-2"))
+		require.NoError(t, err)
+		require.True(t, exists)
+		normalized := raw.(*meshresource.RPCInstanceMetadataResource)
+		require.Equal(t, "tri", normalized.Spec.Services["/com.example.OrderService::tri"].Protocol)
 
-	require.NoError(t, subscriber.ProcessEvent(events.NewResourceChangedEvent(cache.Deleted, resource, nil)))
-	_, exists, err = st.GetByKey(normalized.ResourceKey())
-	require.NoError(t, err)
-	require.False(t, exists)
+		require.NoError(t, subscriber.ProcessEvent(events.NewResourceChangedEvent(cache.Deleted, resource, nil)))
+		_, exists, err = st.GetByKey(normalized.ResourceKey())
+		require.NoError(t, err)
+		require.False(t, exists)
+	}
 }
 
 func TestZKProviderReplacementKeepsNewRegistration(t *testing.T) {
@@ -217,4 +219,31 @@ func TestZKProviderReplacementReconcilesChangedNormalizedKey(t *testing.T) {
 	require.NoError(t, subscriber.ProcessEvent(events.NewResourceChangedEvent(cache.Updated, current, updated)))
 	require.Len(t, st.List(), 1)
 	require.Equal(t, "payments", st.List()[0].(*meshresource.ServiceProviderMetadataResource).Spec.Group)
+}
+
+func TestZKJavaRevisionTakesPrecedenceOverGo(t *testing.T) {
+	router := newZKMetadataStoreRouter(t, meshresource.RPCInstanceMetadataKind, meshresource.ZKMetadataKind)
+	sub := NewZKMetadataEventSubscriber(&zkMetadataEmitter{}, router)
+	sub.CollectAvailability = true
+	raw := router[meshresource.ZKMetadataKind]
+	java := zkMetadataEventResource("mesh", "/dubbo/metadata/orders/r1", `{"services":{"demo.Orders:tri":{}}}`)
+	goNode := zkMetadataEventResource("mesh", "/dubbo/orders/r1", `{"services":{"demo.Orders:dubbo":{}}}`)
+	check := func(proto string) {
+		all := router[meshresource.RPCInstanceMetadataKind].List()
+		require.Len(t, all, 1)
+		require.Contains(t, all[0].(*meshresource.RPCInstanceMetadataResource).Spec.Services, "demo.Orders:"+proto)
+	}
+	for _, node := range []*meshresource.ZKMetadataResource{java, goNode} {
+		require.NoError(t, raw.Add(node))
+		require.NoError(t, sub.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, node)))
+		check("tri")
+	}
+	// Invocation only falls back on ErrNoNode, never on an empty Java value.
+	empty := zkMetadataEventResource("mesh", java.Spec.NodePath, "")
+	require.NoError(t, raw.Update(empty))
+	require.NoError(t, sub.ProcessEvent(events.NewResourceChangedEvent(cache.Updated, java, empty)))
+	require.Empty(t, router[meshresource.RPCInstanceMetadataKind].List())
+	require.NoError(t, raw.Delete(empty))
+	require.NoError(t, sub.ProcessEvent(events.NewResourceChangedEvent(cache.Deleted, empty, nil)))
+	check("dubbo")
 }

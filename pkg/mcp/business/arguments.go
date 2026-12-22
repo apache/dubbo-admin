@@ -34,14 +34,6 @@ func RestoreJSONArguments(contract *ResolvedContract, raw json.RawMessage) ([]an
 			return nil, fmt.Errorf("invalid tool arguments: %w", err)
 		}
 	}
-	return restoreArguments(contract, arguments, raw)
-}
-
-func RestoreArguments(contract *ResolvedContract, arguments map[string]any) ([]any, error) {
-	return restoreArguments(contract, arguments, nil)
-}
-
-func restoreArguments(contract *ResolvedContract, arguments map[string]any, raw json.RawMessage) ([]any, error) {
 	if contract == nil || contract.Operation == nil {
 		return nil, fmt.Errorf("resolved contract is required")
 	}

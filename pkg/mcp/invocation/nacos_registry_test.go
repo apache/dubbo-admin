@@ -263,4 +263,20 @@ func TestPlatformNacosInvocationScope(t *testing.T) {
 			require.Zero(t, other.Load(), mode)
 		}
 	}
+	// Same tenant, dataId and group, but a different, unavailable Config
+	// center. The last successful lookup must not route another RPC.
+	offline := *direct
+	offline.Address.ConfigCenter = "nacos://127.0.0.1:1?" + query.Encode()
+	_, err = consumer.Call(context.Background(), offline.ID, &offline, constant.RegistryTypeService, op, []any{"offline"}, 3*time.Second)
+	require.ErrorContains(t, err, "not-executed")
+	require.EqualValues(t, want, target.attempts.Load())
+	require.Zero(t, other.Load())
+}
+
+func TestNacosConfigDoesNotFallBackToSharedSnapshots(t *testing.T) {
+	for _, address := range []string{"nacos://127.0.0.1:8848", "nacos://127.0.0.1:8849?nacos.namespaceId=orders"} {
+		params, err := nacosParameters(&discovery.Config{}, address)
+		require.NoError(t, err)
+		require.True(t, params.ClientConfig.DisableUseSnapShot)
+	}
 }
