@@ -137,6 +137,7 @@
 <script setup lang="ts">
 import {
   computed,
+  inject,
   ref,
   shallowRef,
   watch,
@@ -146,6 +147,8 @@ import {
   provide
 } from 'vue'
 import { message } from 'ant-design-vue'
+import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
+import { isCompleted, reconcileHistory, type LocalAnswer } from './transcript'
 import { InvalidChatStream, readChatEvents, type TokenUsage } from './stream'
 import MarkdownIt from 'markdown-it'
 import hljs from 'highlight.js'
@@ -196,6 +199,7 @@ const props = withDefaults(
     open?: boolean
     service: ChatService<unknown>
     isContextInvalid?: () => boolean
+    matchesContext?: (context: unknown) => boolean
     streamIdleTimeoutMs?: number
     // Must return JSON-serializable data; the drawer snapshots it for retries.
     collectContext?: () => unknown
@@ -239,8 +243,12 @@ const messages = ref<ChatMessage[]>([])
 const isLoading = ref(false)
 const isAiThinking = ref(false) // AI是否正在思考（用于显示思考中的动画）
 const currentSessionId = ref('')
+const usingTools = ref(false)
+const localAnswers = new Map<string, LocalAnswer[]>()
+const checkingIdentity = inject(PROVIDE_INJECT_KEY.CHECKING_IDENTITY, ref(false))
 const messageLabels = computed(() => {
   const labels = resolvedLabels.value
+  if (usingTools.value) return { ...labels, thinking: labels.toolProgress }
   if (!currentSessionId.value || messages.value.length) return labels
   return { ...labels, welcomeMessage: labels.session + ' #' + currentSessionId.value.slice(-8) }
 })
@@ -256,11 +264,13 @@ interface PendingTurn {
   contextJSON?: string
   key: string
   accepted: boolean
+  draftRevision: number
   partial: string
   completedBefore: number
   question?: ChatMessage
   userMessageId?: string
   detached?: boolean
+  errorText?: string
 }
 
 const pendingTurn = shallowRef<PendingTurn>()
@@ -268,7 +278,7 @@ const lastUserMessage = computed(() => pendingTurn.value?.text ?? '')
 // Cache just the unresolved turn, never a snapshot of other tabs' completed history.
 const interrupted = new Map<
   string,
-  { turn: PendingTurn; failure: ChatMessage; context?: unknown }
+  { turn: PendingTurn; failure: ChatMessage; context?: unknown; ownsDraft: boolean }
 >()
 const usageInfo = ref<TokenUsage | null>(null)
 const lifetime = new AbortController()
@@ -283,6 +293,14 @@ onBeforeUnmount(() => {
 // 子组件引用
 const messageListRef = ref<InstanceType<typeof MessageList> | null>(null)
 const chatInputRef = ref<InstanceType<typeof ChatInput> | null>(null)
+let draftRevision = 0
+watch(
+  () => chatInputRef.value?.inputMessage,
+  () => {
+    draftRevision++
+  },
+  { flush: 'sync' }
+)
 
 // 节流滚动函数，避免频繁滚动影响性能
 let scrollTimeout: ReturnType<typeof setTimeout> | null = null
@@ -342,9 +360,9 @@ watch(localDrawerOpen, async (newVal) => {
 })
 
 // 创建新会话
-async function createNewSession() {
+async function createNewSession(key: string) {
   try {
-    const sessionId = await props.service.createSession(lifetime.signal)
+    const sessionId = await props.service.createSession(lifetime.signal, key)
     if (lifetime.signal.aborted) return ''
     currentSessionId.value = sessionId
     messages.value = []
@@ -360,7 +378,31 @@ function hasPendingDraft() {
   return turn && !turn.accepted && turn.text === chatInputRef.value?.inputMessage
 }
 
-function switchSession(sessionId: string, transcript: ChatMessage[]) {
+function failureText(turn: PendingTurn, fallback: string) {
+  const reason = turn.errorText ?? fallback
+  const match = turn.contextJSON ? JSON.parse(turn.contextJSON)?.matchContext : undefined
+  const selection = [match?.projectRef, match?.taskType].filter(Boolean).join(' / ')
+  if (!turn.detached && !selection) return reason
+  return [reason, resolvedLabels.value.retryTarget, turn.text, selection].filter(Boolean).join('\n')
+}
+
+function preserveReadingPosition() {
+  const restore = messageListRef.value?.captureReadingPosition?.()
+  if (restore) void nextTick(restore)
+}
+
+function mergeHistory(id: string, history: ChatMessage[], current = true) {
+  const { messages: rows, remaining } = reconcileHistory(
+    history,
+    current ? messages.value : [],
+    localAnswers.get(id) ?? []
+  )
+  if (remaining.length) localAnswers.set(id, remaining)
+  else localAnswers.delete(id)
+  return rows
+}
+
+function switchSession(sessionId: string, transcript: ChatMessage[], syncing = false) {
   const current = currentSessionId.value
   const pending = pendingTurn.value
   const failure = messages.value[messages.value.length - 1]
@@ -368,35 +410,40 @@ function switchSession(sessionId: string, transcript: ChatMessage[]) {
     interrupted.set(current, {
       turn: pending,
       failure,
-      context: hasPendingDraft()
-        ? props.isContextInvalid?.() && pending.contextJSON
-          ? JSON.parse(pending.contextJSON)
-          : props.collectContext?.()
-        : undefined
+      ownsDraft: pending.draftRevision === draftRevision,
+      context:
+        !syncing && hasPendingDraft()
+          ? props.isContextInvalid?.() && pending.contextJSON
+            ? JSON.parse(pending.contextJSON)
+            : props.collectContext?.()
+          : undefined
     })
   }
   const input = chatInputRef.value
-  if (input) {
+  if (input && !syncing) {
     if (input.inputMessage) drafts.set(current, input.inputMessage)
     input.inputMessage = drafts.get(sessionId) ?? ''
     drafts.delete(sessionId)
   }
   const saved = interrupted.get(sessionId)
   interrupted.delete(sessionId)
+  const sameSession = sessionId === current
+  const result = mergeHistory(sessionId, transcript, sameSession)
   currentSessionId.value = sessionId
-  messages.value = [...transcript]
-  if (saved) {
+  messages.value = result
+  if (sameSession) preserveReadingPosition()
+  pendingTurn.value = undefined
+  if (saved && !isCompleted(transcript, saved.turn.userMessageId)) {
     const { turn, failure } = saved
-    // The history endpoint omits request keys. When history advanced, the
-    // pending question might already be there. Keep its retry separate until
-    // replay confirms the authoritative order, even for identical questions.
-    turn.detached = turn.userMessageId
-      ? transcript.some((row) => row.id === turn.userMessageId)
-      : transcript.length > turn.completedBefore
+    if (saved.ownsDraft) turn.draftRevision = draftRevision
+    // A lost response before headers has no reliable ID. The error names
+    // its own question until replay tells us which pair was committed.
+    turn.detached = !turn.userMessageId && transcript.length > turn.completedBefore
     if (!turn.detached && turn.question) messages.value.push(turn.question)
-    messages.value.push(failure)
+    messages.value.push({ ...failure, content: failureText(turn, failure.content) })
+    pendingTurn.value = turn
   }
-  pendingTurn.value = saved?.turn
+  if (syncing) return
   usageInfo.value = null
   emit('restore-context', saved?.context)
   emit('session-changed')
@@ -408,21 +455,60 @@ function forgetSession() {
   switchSession('', [])
 }
 
+function unavailable(error: unknown) {
+  const err = error as
+    | { code?: string; status?: number; response?: { status?: number; data?: { code?: string } } }
+    | undefined
+  const status = err?.response?.status ?? err?.status
+  return (
+    (status === 404 || status === 400) &&
+    (err?.response?.data?.code ?? err?.code) === 'RESOURCE_NOT_ACCESSIBLE'
+  )
+}
+
+function retireSession(id: string, external: boolean, fallback = '') {
+  sessions.value = sessions.value.filter((row) => row.session_id !== id)
+  drafts.delete(id)
+  interrupted.delete(id)
+  localAnswers.delete(id)
+  if (currentSessionId.value !== id) return
+  const draft = chatInputRef.value?.inputMessage || fallback
+  forgetSession()
+  if (external) {
+    if (draft && chatInputRef.value) chatInputRef.value.inputMessage = draft
+    message.warning(resolvedLabels.value.unavailableSession)
+  }
+}
+
 async function deleteSession(sessionId: string, clearing = false) {
   if (isLoading.value || lifetime.signal.aborted || !props.service.deleteSession) return
   isLoading.value = true
   try {
     await props.service.deleteSession(sessionId, lifetime.signal)
     if (lifetime.signal.aborted) return
-    sessions.value = sessions.value.filter((item) => item.session_id !== sessionId)
-    drafts.delete(sessionId)
-    interrupted.delete(sessionId)
-    if (currentSessionId.value === sessionId) forgetSession()
+    retireSession(sessionId, false)
+    announceChange()
     message.success(
       clearing ? resolvedLabels.value.historyCleared : resolvedLabels.value.sessionDeleted
     )
-  } catch {
-    if (!lifetime.signal.aborted) message.error(resolvedLabels.value.deleteSessionFailed)
+  } catch (error) {
+    if (lifetime.signal.aborted) return
+    // An acknowledged delete may have lost its response. Keep the draft
+    // unless the service confirms that this session is no longer available.
+    let gone = unavailable(error)
+    if (!gone && props.service.getSessionInfo) {
+      try {
+        await props.service.getSessionInfo(sessionId, lifetime.signal)
+      } catch (check) {
+        gone = unavailable(check)
+      }
+    }
+    if (lifetime.signal.aborted) return
+    if (gone) {
+      retireSession(sessionId, false)
+      announceChange()
+      message.success(resolvedLabels.value.sessionDeleted)
+    } else message.error(resolvedLabels.value.deleteSessionFailed)
   } finally {
     isLoading.value = false
   }
@@ -455,6 +541,7 @@ function prepareTurn(text: string): PendingTurn {
     contextJSON,
     key: generateIdempotencyKey(),
     accepted: false,
+    draftRevision,
     partial: '',
     completedBefore:
       messages.value.filter(
@@ -474,10 +561,11 @@ async function refreshAfterReplay(turn: PendingTurn) {
       data.session_id === sessionId &&
       Array.isArray(data.messages) &&
       (turn.userMessageId
-        ? data.messages.some((row) => row.id === turn.userMessageId && row.role === 'user')
+        ? isCompleted(data.messages, turn.userMessageId)
         : data.messages.length >= turn.completedBefore + 2)
     ) {
-      messages.value = [...data.messages]
+      messages.value = mergeHistory(sessionId, data.messages)
+      preserveReadingPosition()
     }
   } catch {
     // Replaying succeeded. A separate history read failure must not turn
@@ -514,7 +602,7 @@ async function sendMessage(replay?: PendingTurn) {
   pendingTurn.value = turn
   isLoading.value = true
   if (!currentSessionId.value) {
-    const sessionId = await createNewSession()
+    const sessionId = await createNewSession(turn.key)
     if (lifetime.signal.aborted) return
     if (!sessionId) {
       addErrorMessage(resolvedLabels.value.createSessionUnavailable)
@@ -583,30 +671,40 @@ async function sendMessage(replay?: PendingTurn) {
     }
     resetWatchdog()
     if ('userMessageId' in response) turn.userMessageId = response.userMessageId
-    const alreadySaved =
-      retry && turn.userMessageId && messages.value.some((row) => row.id === turn.userMessageId)
+    const alreadySaved = retry && isCompleted(messages.value, turn.userMessageId)
+    if (turn.userMessageId && !alreadySaved) turn.question.serverId = turn.userMessageId
     if (turn.detached && !alreadySaved) {
       // Another tab may have written a different question while ours was
       // offline. Keep this pair together even if the next history read fails.
       messages.value.splice(-1, 0, turn.question)
       turn.detached = false
     }
+    // A replay must not consume a newly typed draft, even when the text
+    // matches. A rejected request still owns its untouched draft.
+    const ownsDraft =
+      !turn.accepted &&
+      (!replay || turn.draftRevision === draftRevision) &&
+      chatInputRef.value?.inputMessage === inputMsg &&
+      (!replay || !props.matchesContext || props.matchesContext(context))
     turn.accepted = true
-    emit('request-accepted', context)
-    // Clear only after the request is accepted; rejected sends keep the draft.
-    if (chatInputRef.value?.inputMessage === inputMsg) {
+    if (ownsDraft && chatInputRef.value) {
       chatInputRef.value.inputMessage = ''
+      emit('request-accepted', context)
     }
 
     for await (const event of readChatEvents(stream, reply.signal)) {
       reply.signal.throwIfAborted()
       resetWatchdog()
       switch (event.type) {
+        case 'tool_progress':
+          usingTools.value = true
+          break
         case 'content_block_start':
           if (aiMessage.content) aiMessage.content += '\n\n'
           break
         case 'content_block_delta':
           if (event.delta?.type !== 'text_delta' || typeof event.delta.text !== 'string') break
+          usingTools.value = false
           aiMessage.content += event.delta.text
           if (!turn.partial && !alreadySaved) {
             messages.value[messages.value.length - 1] = { ...aiMessage }
@@ -631,11 +729,23 @@ async function sendMessage(replay?: PendingTurn) {
     if (alreadySaved) {
       // The committed pair is already in the right place. Drop only our placeholder.
       messages.value.pop()
+      preserveReadingPosition()
     } else if (turn.partial) {
       messages.value[messages.value.length - 1] = aiMessage
       throttledScrollToBottom()
     }
+    if (!persisted && !alreadySaved) {
+      const id = currentSessionId.value
+      const retained = localAnswers.get(id) ?? []
+      retained.push({
+        question: turn.question,
+        answer: aiMessage,
+        position: messages.value.length - 2
+      })
+      localAnswers.set(id, retained)
+    }
     pendingTurn.value = undefined
+    announceChange()
     if (retry && persisted) {
       clearTimeout(idleTimer)
       activeReply.value = undefined
@@ -652,6 +762,10 @@ async function sendMessage(replay?: PendingTurn) {
       : error instanceof InvalidChatStream
         ? resolvedLabels.value.parseStreamError
         : props.formatError?.(error)
+    if (!reply.signal.aborted && unavailable(error)) {
+      retireSession(currentSessionId.value, true, inputMsg)
+      return
+    }
     let errorMessage = formattedError || resolvedLabels.value.requestFailed
     if (!formattedError && error?.response?.data) {
       // JSON 格式的错误响应，直接使用 message 字段
@@ -673,12 +787,14 @@ async function sendMessage(replay?: PendingTurn) {
     if (aiMessage.content.trim() && !turn.partial.startsWith(aiMessage.content)) {
       turn.partial = aiMessage.content
     }
+    turn.errorText = turn.partial ? errorMessage + '\n\n' + turn.partial : errorMessage
     messages.value[messages.value.length - 1] = {
       ...aiMessage,
       type: 'error',
-      content: turn.partial ? errorMessage + '\n\n' + turn.partial : errorMessage
+      content: failureText(turn, turn.errorText)
     }
   } finally {
+    usingTools.value = false
     clearTimeout(idleTimer)
     activeReply.value = undefined
     isLoading.value = false
@@ -701,6 +817,24 @@ provide(
 )
 
 const removal = ref<{ id: string; clearing: boolean; preview: string }>()
+
+// Until the confirmation has taken focus, Escape would otherwise close
+// the underlying history dialog and leave its destructive action active.
+watch(
+  removal,
+  (target, _, onCleanup) => {
+    if (!target) return
+    const dismiss = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing) return
+      event.preventDefault()
+      event.stopPropagation()
+      if (!isLoading.value) removal.value = undefined
+    }
+    document.addEventListener('keydown', dismiss, true)
+    onCleanup(() => document.removeEventListener('keydown', dismiss, true))
+  },
+  { flush: 'sync' }
+)
 
 function requestRemoval(id: string, clearing = false) {
   if (!id || isLoading.value || removal.value) return
@@ -761,6 +895,56 @@ async function readHistory(read: (signal: AbortSignal) => Promise<void>) {
     }
   }
 }
+
+// Signal only that history may have changed. Session identifiers, messages
+// and draft context never pass between tabs. Verify the server's view.
+const historyHint = 'dubbo-admin:chat-change'
+const needsSync = ref(false)
+function announceChange() {
+  if (!props.service.getSessionInfo) return
+  try {
+    localStorage.setItem(historyHint, 'refresh')
+    localStorage.removeItem(historyHint)
+  } catch {
+    // Returning to the tab also triggers reconciliation after verification.
+  }
+}
+function changedElsewhere(event: StorageEvent) {
+  if (event.key === historyHint && event.newValue === 'refresh' && currentSessionId.value)
+    needsSync.value = true
+}
+onMounted(() => window.addEventListener('storage', changedElsewhere))
+onBeforeUnmount(() => window.removeEventListener('storage', changedElsewhere))
+
+watch(
+  [checkingIdentity, isLoading, localDrawerOpen, historyModalVisible, removal, needsSync],
+  ([checking, busy, open], [wasChecking]) => {
+    if (wasChecking && !checking) needsSync.value = true
+    if (checking || busy || !open || !needsSync.value || removal.value || historyModalVisible.value)
+      return
+    needsSync.value = false
+    const id = currentSessionId.value
+    const get = props.service.getSessionInfo
+    if (!id || !get) return
+    void readHistory(async (signal) => {
+      try {
+        const { data } = await get(id, signal)
+        if (
+          signal.aborted ||
+          currentSessionId.value !== id ||
+          data.session_id !== id ||
+          !Array.isArray(data.messages)
+        )
+          return
+        switchSession(id, data.messages, true)
+      } catch (error) {
+        if (signal.aborted) return
+        if (unavailable(error)) retireSession(id, true)
+        else throw error
+      }
+    })
+  }
+)
 
 function handleViewHistory() {
   const { getSessions } = props.service

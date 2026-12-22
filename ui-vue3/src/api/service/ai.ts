@@ -26,8 +26,11 @@ const BASE_URL = '/api/v1'
 // AI 服务接口
 export const aiService: ChatService<AIChatRequestContext> = {
   // 创建新会话
-  async createSession(signal?: AbortSignal): Promise<string> {
-    const response = await aiClient.post('/sessions', undefined, { signal })
+  async createSession(signal?: AbortSignal, creationKey?: string): Promise<string> {
+    const response = await aiClient.post('/sessions', undefined, {
+      signal,
+      ...(creationKey ? { headers: { 'Idempotency-Key': creationKey } } : {})
+    })
     return response.data.data.session_id
   },
 

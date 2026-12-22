@@ -24,7 +24,9 @@ export interface Session {
 }
 
 export interface ChatMessage {
+  // The render key stays stable even when a local turn appears in history.
   id: string
+  serverId?: string
   content: string
   role: 'user' | 'assistant'
   timestamp: number
@@ -51,7 +53,7 @@ export type ChatReply =
  * Backend-specific URLs, headers, and payload formats belong in an adapter.
  */
 export interface ChatService<TContext = unknown> {
-  createSession(signal?: AbortSignal): Promise<string>
+  createSession(signal?: AbortSignal, creationKey?: string): Promise<string>
   getSessions?(signal?: AbortSignal): Promise<Session[]>
   getSessionInfo?(sessionId: string, signal?: AbortSignal): Promise<ChatResponse>
   deleteSession?(sessionId: string, signal?: AbortSignal): Promise<void>
@@ -107,6 +109,9 @@ export interface AIChatLabels {
   stopReply: string
   replyTimedOut: string
   replyStopped: string
+  retryTarget: string
+  toolProgress: string
+  unavailableSession: string
   retrySelection: string
   networkError: string
   serverError: string
@@ -151,9 +156,14 @@ export const DEFAULT_AI_CHAT_LABELS: AIChatLabels = {
   unknownStreamError: 'An unknown error occurred while processing the response',
   parseStreamError: 'Failed to parse the server response',
   requestFailed: 'Failed to send the message. Please try again later.',
-  stopReply: 'Stop generating',
+  stopReply: 'Stop receiving',
   replyTimedOut: 'The reply timed out. Please retry.',
-  replyStopped: 'Generation stopped.',
+  replyStopped:
+    'Stopped receiving. The assistant may still be running. Check history for the result.',
+  retryTarget: 'Retry original question',
+  toolProgress: 'Using tools…',
+  unavailableSession:
+    'The previous chat is unavailable. Review your draft before sending it in the new chat.',
   retrySelection:
     'The previous selection is unavailable. Retry the original request or choose a new context.',
   networkError: 'Network connection failed. Check your connection and retry.',

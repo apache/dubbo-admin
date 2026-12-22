@@ -397,3 +397,58 @@ it('does not mount the editor on an empty registry list and lets the user retry'
     wrapper.unmount()
   }
 })
+
+it('keeps the draft mounted and locked until sign-out succeeds in the other tab', async () => {
+  updateAuthState(true, 'admin', 'one')
+  const { wrapper, router } = await mountConsole()
+  const check = vi.spyOn(login, 'getUserInfo')
+  try {
+    await wrapper.get('button').trigger('click')
+    await wrapper.get('textarea').setValue('private')
+    otherTab('logout-pending')
+    await flushPromises()
+    expect(wrapper.get('textarea').isVisible()).toBe(false)
+    otherTab('logout-failed')
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(check).not.toHaveBeenCalled()
+    expect(wrapper.get('.session-status button').isVisible()).toBe(true)
+    expect(wrapper.get('textarea').element.value).toBe('private')
+    otherTab('logout')
+    await flushPromises()
+    expect(wrapper.find('textarea').exists()).toBe(false)
+    await wrapper.get('.session-status a').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.name).toBe('Login')
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it('allows retry after a failed logout without falsely broadcasting success', async () => {
+  updateAuthState(true, 'admin', 'one')
+  const { wrapper, router } = await mountConsole()
+  const signOut = vi
+    .spyOn(login, 'logout')
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValueOnce({})
+  const notify = vi.spyOn(Storage.prototype, 'setItem')
+  try {
+    otherTab('logout-pending')
+    otherTab('logout-failed')
+    await flushPromises()
+    await wrapper.get('.session-status button').trigger('click')
+    await flushPromises()
+    expect(authenticatedSubject.value).toBe('one')
+    expect(notify).not.toHaveBeenCalledWith(AUTH_CHANGE_KEY, 'logout')
+    expect(notify).toHaveBeenCalledWith(AUTH_CHANGE_KEY, 'logout-failed')
+    await wrapper.get('.session-status button').trigger('click')
+    await flushPromises()
+    expect(signOut).toHaveBeenCalledTimes(2)
+    expect(notify).toHaveBeenCalledWith(AUTH_CHANGE_KEY, 'logout')
+    expect(router.currentRoute.value.name).toBe('Login')
+    expect(wrapper.find('textarea').exists()).toBe(false)
+  } finally {
+    wrapper.unmount()
+  }
+})

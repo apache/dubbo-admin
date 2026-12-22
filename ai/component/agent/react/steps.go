@@ -230,7 +230,7 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 	if !forceAnswer {
 		if reqs := resp.ToolRequests(); len(reqs) > 0 {
 			runtime.GetLogger().Debug("react: model requested tools", "count", len(reqs))
-			agent.EmitProgress(chans, "🔍 分析问题并调用工具中...\n")
+			agent.EmitProgress(chans)
 			if ra.compiler != nil {
 				if err := ra.execCanonicalTools(ctx, state, s, reqs); err != nil {
 					return false, err

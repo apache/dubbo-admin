@@ -232,24 +232,7 @@ func (h *AgentHandler) StreamChat(c *gin.Context) {
 				channels.UserRespChan = nil
 				continue
 			}
-			rt.GetLogger().Info("Handler received feedback",
-				"session_id", sessionID,
-				"done", feedback.IsDone(),
-				"final", feedback.IsFinal(),
-				"final_nil", feedback.Final() == nil)
-			if feedback.IsFinal() {
-				rt.GetLogger().Info("MessageDelta called with output type", "type", fmt.Sprintf("%T", feedback.Final()))
-				h.MessageDelta(sseHandler, feedback.Final())
-			} else if feedback.IsDone() {
-				if err := sseHandler.HandleContentBlockStop(feedback.Index()); err != nil {
-					rt.GetLogger().Error("Failed to handle content block stop", "error_type", fmt.Sprintf("%T", err))
-				}
-			} else {
-				if err := sseHandler.HandleText(feedback.Text(), feedback.Index()); err != nil {
-					rt.GetLogger().Error("Failed to handle text", "error_type", fmt.Sprintf("%T", err))
-				}
-			}
-
+			h.writeFeedback(sseHandler, feedback)
 		case <-requestCtx.Done():
 			rt.GetLogger().Info("Client disconnected from stream")
 			go discardAgentOutput(channels)
@@ -366,7 +349,11 @@ func (h *AgentHandler) writeFeedback(sseHandler *sse.SSEHandler, feedback *schem
 	if feedback == nil {
 		return
 	}
-	if feedback.IsFinal() {
+	if feedback.IsProgress() {
+		if err := sseHandler.ToolProgress(); err != nil {
+			rt.GetLogger().Error("Failed to write tool progress", "error_type", fmt.Sprintf("%T", err))
+		}
+	} else if feedback.IsFinal() {
 		h.MessageDelta(sseHandler, feedback.Final())
 	} else if feedback.IsDone() {
 		if err := sseHandler.HandleContentBlockStop(feedback.Index()); err != nil {
@@ -398,7 +385,12 @@ func (h *AgentHandler) CreateSession(c *gin.Context) {
 	if provider, ok := h.agent.(interface{ TemplateReference() string }); ok && provider.TemplateReference() != "" {
 		templateRefs = append(templateRefs, provider.TemplateReference())
 	}
-	sessionObj, err := h.sessionMgr.CreateSession(c.Request.Context(), access, templateRefs...)
+	key := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
+	if key != "" && !validIdempotencyKey(key) {
+		c.JSON(http.StatusBadRequest, NewAPIErrorResponse("INVALID_REQUEST", "Invalid Idempotency-Key"))
+		return
+	}
+	sessionObj, err := h.sessionMgr.CreateSessionOnce(c.Request.Context(), access, key, templateRefs...)
 	if err != nil {
 		if errors.Is(err, conversationstore.ErrResourceExhausted) {
 			c.JSON(http.StatusTooManyRequests, NewAPIErrorResponse("RESOURCE_EXHAUSTED", "Conversation storage quota exhausted"))

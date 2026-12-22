@@ -39,6 +39,7 @@ const (
 	MessageStop       SSEType = "message_stop"
 	ErrorEvent        SSEType = "error"
 	Ping              SSEType = "ping"
+	ToolProgress      SSEType = "tool_progress"
 )
 
 type SSE struct {
@@ -276,6 +277,10 @@ func NewStreamHandler(writer *StreamWriter, sessionID string) *SSEHandler {
 		messageID:      messageID,
 		ContentStarted: false,
 	}
+}
+
+func (sh *SSEHandler) ToolProgress() error {
+	return sh.writer.WriteEvent(ToolProgress, nil)
 }
 
 // HandleText handles plain text messages (e.g., final answers)

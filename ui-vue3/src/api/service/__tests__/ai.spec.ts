@@ -17,6 +17,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { aiService } from '../ai'
+import { aiClient } from '../aiTransport'
 import type { AIChatRequestContext } from '../aiMemory'
 
 const context: AIChatRequestContext = {
@@ -100,4 +101,20 @@ describe('aiService.sendChatMessage', () => {
       'An idempotency key is required'
     )
   })
+})
+
+it('passes the logical key and abort signal on session creation', async () => {
+  const post = vi
+    .spyOn(aiClient, 'post')
+    .mockResolvedValue({ data: { data: { session_id: 'created' } } })
+  const { signal } = new AbortController()
+  try {
+    await expect(aiService.createSession(signal, 'first-attempt')).resolves.toBe('created')
+    expect(post).toHaveBeenCalledWith('/sessions', undefined, {
+      signal,
+      headers: { 'Idempotency-Key': 'first-attempt' }
+    })
+  } finally {
+    post.mockRestore()
+  }
 })

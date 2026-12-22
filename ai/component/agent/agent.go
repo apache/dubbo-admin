@@ -98,17 +98,16 @@ func (chans *Channels) TraceID() string { return chans.traceID }
 // its steps on a single goroutine), so the counter needs no locking and never
 // bleeds across sessions.
 func (chans *Channels) Send(sf *schema.StreamFeedback) {
-	sf.SetIndex(chans.nextIndex)
-	chans.nextIndex++
+	if !sf.IsProgress() {
+		sf.SetIndex(chans.nextIndex)
+		chans.nextIndex++
+	}
 	chans.UserRespChan <- sf
 }
 
-// EmitProgress streams a pre-rendered progress line to the consumer. A nil
-// Channels is a no-op, so steps can run without a consumer (e.g. tests). The
-// wording is owned by each strategy; this only handles delivery.
-func EmitProgress(chans *Channels, text string) {
-	if chans == nil {
-		return
+// EmitProgress lets clients localize the transient tool status.
+func EmitProgress(chans *Channels) {
+	if chans != nil {
+		chans.Send(schema.StreamProgress())
 	}
-	chans.Send(schema.NewStreamFeedback(text))
 }

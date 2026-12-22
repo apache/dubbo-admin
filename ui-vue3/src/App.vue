@@ -25,7 +25,8 @@ import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
 import { PRIMARY_COLOR } from '@/base/constants'
 import { i18n, localeConfig } from '@/base/i18n'
 import { useChatIdentity } from '@/auth/useChatIdentity'
-import { authenticatedSubject } from '@/utils/AuthUtil'
+import { useLogout } from '@/auth/session'
+import { authenticatedSubject, logoutState } from '@/utils/AuthUtil'
 import AgentDrawer from '@/components/AgentDrawer.vue'
 
 dayjs.locale('en')
@@ -49,7 +50,13 @@ function globalQuestion() {
 const localeGlobal = reactive(i18n.global.locale)
 
 const route = useRoute()
-const checkingIdentity = useChatIdentity()
+const signOut = useLogout()
+const verifying = useChatIdentity()
+const checkingIdentity = computed(() => verifying.value || logoutState.value !== 'idle')
+const signedOut = computed(
+  () =>
+    route.name && route.name !== 'Login' && !authenticatedSubject.value && !checkingIdentity.value
+)
 provide(PROVIDE_INJECT_KEY.CHECKING_IDENTITY, checkingIdentity)
 const chatPortals = ref<HTMLElement>()
 const chatContainer = () => chatPortals.value ?? document.body
@@ -75,7 +82,24 @@ const openAgentDrawer = () => {
       }
     }"
   >
-    <RouterView />
+    <a-config-provider :get-popup-container="chatContainer">
+      <div v-show="logoutState === 'idle' && !signedOut" class="console-root">
+        <RouterView />
+      </div>
+    </a-config-provider>
+    <section v-if="logoutState !== 'idle' || signedOut" class="session-status" role="status">
+      <template v-if="logoutState === 'pending'">{{ i18n.global.t('signingOut') }}</template>
+      <template v-else-if="logoutState === 'failed'">
+        {{ i18n.global.t('signOutFailed') }}
+        <button type="button" @click="signOut">{{ i18n.global.t('retrySignOut') }}</button>
+      </template>
+      <template v-else>
+        {{ i18n.global.t('signedOut') }}
+        <RouterLink :to="{ path: '/login', query: { redirect: route.fullPath } }">{{
+          i18n.global.t('signInAgain')
+        }}</RouterLink>
+      </template>
+    </section>
 
     <a-float-button
       v-if="chatOwner && !checkingIdentity"
@@ -98,7 +122,7 @@ const openAgentDrawer = () => {
 
     <!-- Cover teleported dialogs as well as the drawer while verifying the
          shared login cookie. A same-account tab switch retains the draft. -->
-    <div ref="chatPortals" v-show="!checkingIdentity">
+    <div ref="chatPortals" v-show="!checkingIdentity && !signedOut">
       <a-config-provider :get-popup-container="chatContainer">
         <AgentDrawer v-if="chatOwner" :key="chatOwner" v-model:agentDrawerOpen="agentDrawerOpen" />
       </a-config-provider>
@@ -109,6 +133,27 @@ const openAgentDrawer = () => {
 <style lang="less">
 .__global_float_button_question {
   right: 24px;
+}
+
+.console-root {
+  display: contents;
+}
+.session-status {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  background: white;
+  button,
+  a {
+    color: v-bind('PRIMARY_COLOR');
+    cursor: pointer;
+    text-decoration: underline;
+  }
 }
 
 #nprogress .bar {

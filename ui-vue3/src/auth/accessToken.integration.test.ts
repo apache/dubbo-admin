@@ -24,7 +24,13 @@ import router from '@/router'
 import request from '@/base/http/request'
 import { useMeshStore } from '@/stores/mesh'
 import { aiService } from '@/api/service/ai'
-import { getAuthState, removeAuthState, updateAuthState } from '@/utils/AuthUtil'
+import {
+  getAuthState,
+  identityPending,
+  logoutState,
+  removeAuthState,
+  updateAuthState
+} from '@/utils/AuthUtil'
 import { accessTokenManager } from './accessToken'
 
 vi.mock('@/router', async () => {
@@ -75,6 +81,25 @@ afterEach(() => {
 })
 
 describe('Admin access token requests', () => {
+  it.each(['verification', 'pending', 'failed'] as const)(
+    'blocks a pending rule deletion during %s',
+    async (phase) => {
+      const adapter = vi.fn()
+      request.defaults.adapter = adapter
+      if (phase === 'verification') identityPending.value = true
+      else logoutState.value = phase
+      try {
+        await expect(request.delete('/tag-rule/order')).rejects.toMatchObject({
+          code: 'ERR_CANCELED'
+        })
+        expect(adapter).not.toHaveBeenCalled()
+      } finally {
+        identityPending.value = false
+        logoutState.value = 'idle'
+      }
+    }
+  )
+
   it('binds a rule write to the initiating mesh and cancels it when the account changes', async () => {
     const store = useMeshStore()
     store.mesh = 'B'

@@ -19,6 +19,7 @@ import { defineComponent, h, reactive, ref } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { message } from 'ant-design-vue'
+import MessageList from '../MessageList.vue'
 import AiChatDrawer from '../AiChatDrawer.vue'
 import { AIAPIError } from '@/api/service/aiMemory'
 import { chatErrorKey } from '../errors'
@@ -1478,3 +1479,422 @@ it.each([true, false])(
     }
   }
 )
+
+describe('Reconcile deletion after a lost response', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+  it.each([true, false])(
+    'does not use a confirmed absent conversation (absent=%s)',
+    async (absent) => {
+      vi.spyOn(message, 'error').mockImplementation(vi.fn())
+      vi.spyOn(message, 'success').mockImplementation(vi.fn())
+      const service = historyService()
+      const detail = () => ({ data: { session_id: 'first', messages: [] } })
+      const notFound = Object.assign(new Error('not accessible'), {
+        response: { status: 404, data: { code: 'RESOURCE_NOT_ACCESSIBLE' } }
+      })
+      service.deleteSession
+        .mockRejectedValueOnce(new Error('response lost'))
+        .mockRejectedValueOnce(absent ? notFound : new Error('offline'))
+      service.getSessions.mockResolvedValue(absent ? [] : [{ session_id: 'first' }])
+      service.getSessionInfo.mockImplementation(async () => {
+        if (absent) throw notFound
+        return detail()
+      })
+      const wrapper = mountConversation(service)
+      try {
+        await send(wrapper, 'first question')
+        const remove = async () => {
+          await wrapper.get('[data-testid="clear-chat"]').trigger('click')
+          await wrapper.get('[data-testid="confirm-action"]').trigger('click')
+          await flushPromises()
+        }
+        await remove()
+        if (wrapper.findComponent(MessageListStub).props('messages').length) await remove()
+        await send(wrapper, 'next question')
+        const later = service.sendChatMessage.mock.calls.slice(1).map((args) => args[1])
+        if (absent) expect(later).not.toContain('first')
+        else expect(later).toEqual(['first'])
+      } finally {
+        wrapper.unmount()
+      }
+    }
+  )
+})
+
+describe('Interrupted and concurrent conversations', () => {
+  const pair = (id: number, q: string, a: string) => [
+    { id: id + '-user', role: 'user', content: q, timestamp: id },
+    { id: id + '-assistant', role: 'assistant', content: a, timestamp: id }
+  ]
+  const read = (wrapper: ReturnType<typeof mountConversation>) =>
+    wrapper.findComponent(MessageListStub).props('messages') as {
+      role: string
+      content: string
+      type?: string
+    }[]
+  const reopen = async (wrapper: ReturnType<typeof mountConversation>) => {
+    wrapper.findComponent(SessionHistoryModalStub).vm.$emit('loadSession', 'first')
+    await flushPromises()
+  }
+  it('identifies what the retry button will send when another tab added a different question', async () => {
+    const service = historyService()
+    service.sendChatMessage.mockRejectedValueOnce(new Error('offline'))
+    const wrapper = mountConversation(service)
+    try {
+      await send(wrapper, 'Q1 offline')
+      await wrapper.get('textarea').setValue('Q3 draft')
+      service.getSessionInfo.mockResolvedValueOnce({
+        data: { session_id: 'first', messages: pair(2, 'Q2 other tab', 'A2') }
+      })
+      await reopen(wrapper)
+      const rows = read(wrapper)
+      expect(rows.at(-1)?.type).toBe('error')
+      expect(rows.slice(-2).some((row) => row.content.includes('Q1 offline'))).toBe(true)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('retires the interrupted state once history contains the exact completed pair', async () => {
+    const service = historyService()
+    const wrapper = mountConversation(service)
+    try {
+      service.sendChatMessage.mockResolvedValueOnce({
+        userMessageId: '1-user',
+        stream: new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                'event: content_block_delta\ndata: {"delta":{"type":"text_delta","text":"part"}}\n\n'
+              )
+            )
+            controller.close()
+          }
+        })
+      })
+      await send(wrapper, 'Q1')
+      expect(read(wrapper).at(-1)?.type).toBe('error')
+      const messages = [...pair(1, 'Q1', 'A1 full'), ...pair(2, 'Q2', 'A2')]
+      service.getSessionInfo.mockResolvedValueOnce({ data: { session_id: 'first', messages } })
+      await reopen(wrapper)
+      expect(read(wrapper).map((row) => row.content)).toEqual(['Q1', 'A1 full', 'Q2', 'A2'])
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it.each([true, false])(
+    'retains an earlier response across a later replay, degraded=%s',
+    async (degraded) => {
+      const service = historyService()
+      const wrapper = mountConversation(service)
+      try {
+        service.sendChatMessage.mockResolvedValueOnce({
+          userMessageId: '1-user',
+          stream: createMessageStream(
+            'A1 only copy',
+            degraded
+              ? {
+                  degraded: true,
+                  degradation_reason: 'PERSISTENCE_UNAVAILABLE'
+                }
+              : undefined
+          )
+        })
+        await send(wrapper, 'Q1')
+        expect(read(wrapper).at(-1)?.content).toBe('A1 only copy')
+        service.sendChatMessage.mockRejectedValueOnce(new Error('response lost'))
+        await send(wrapper, 'Q2')
+        service.sendChatMessage.mockResolvedValueOnce({
+          userMessageId: '2-user',
+          stream: createMessageStream('A2')
+        })
+        const messages = [
+          ...(degraded ? [] : pair(1, 'Q1', 'A1 only copy')),
+          ...pair(2, 'Q2', 'A2')
+        ]
+        service.getSessionInfo.mockResolvedValueOnce({ data: { session_id: 'first', messages } })
+        await wrapper.get('.retry-message').trigger('click')
+        await flushPromises()
+        expect(read(wrapper).map((row) => row.content)).toEqual(['Q1', 'A1 only copy', 'Q2', 'A2'])
+      } finally {
+        wrapper.unmount()
+      }
+    }
+  )
+
+  it.each(['Check latency', 'Check errors'])(
+    'retains the independent B draft %s while retrying A',
+    async (draft) => {
+      const service = historyService()
+      const wrapper = mountConversation(service)
+      try {
+        let current = 'A'
+        await wrapper.setProps({
+          collectContext: () => ({ matchContext: { projectRef: current } })
+        })
+        service.sendChatMessage.mockResolvedValueOnce(createEmptyStream())
+        await send(wrapper, 'Check latency')
+        expect(wrapper.get('textarea').element.value).toBe('')
+        current = 'B'
+        await wrapper.get('textarea').setValue(draft)
+        await wrapper.get('.retry-message').trigger('click')
+        await flushPromises()
+        expect(service.sendChatMessage.mock.calls[1][2]).toEqual({
+          matchContext: { projectRef: 'A' }
+        })
+        expect(wrapper.get('textarea').element.value).toBe(draft)
+      } finally {
+        wrapper.unmount()
+      }
+    }
+  )
+})
+describe('Same session history after retry', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+  for (const refresh of ['same session', 'failed read']) {
+    it('preserves the reader and earlier message nodes on ' + refresh, async () => {
+      vi.spyOn(message, 'warning').mockImplementation(vi.fn())
+      vi.spyOn(message, 'error').mockImplementation(vi.fn())
+      const service = historyService()
+      const list = '1. Check config\n2. Confirm hosts\n3. Reload service'
+      const rows = ['Review release', list, 'Check latency', 'ok'].map((content, index) => {
+        const role = index % 2 ? 'assistant' : 'user'
+        return { content, role, id: 1 + Math.floor(index / 2) + '-' + role, timestamp: index }
+      })
+      let release!: () => void
+      const paused = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      service.sendChatMessage
+        .mockResolvedValueOnce({ stream: createMessageStream(list), userMessageId: '1-user' })
+        .mockRejectedValueOnce(new Error('offline'))
+        .mockResolvedValueOnce({ stream: createMessageStream('ok'), userMessageId: '2-user' })
+      service.getSessionInfo.mockImplementationOnce(async () => {
+        await paused
+        if (refresh === 'failed read') throw new Error('offline')
+        return { data: { session_id: 'first', messages: rows } }
+      })
+      const wrapper = mount(AiChatDrawer, {
+        props: { open: true, service },
+        global: {
+          stubs: {
+            'a-drawer': DrawerStub,
+            'a-modal': true,
+            'a-button': { template: '<button><slot /></button>' },
+            SessionHistoryModal: SessionHistoryModalStub
+          }
+        }
+      })
+      try {
+        const ask = async (question: string) => {
+          const field = wrapper.get('textarea')
+          await field.setValue(question)
+          await field.trigger('keydown', { key: 'Enter' })
+          await flushPromises()
+        }
+        await ask('Review release')
+        const firstAnswer = wrapper.get('.markdown-body').element
+        await ask('Check latency')
+        await wrapper
+          .findAll('button')
+          .find((btn) => btn.text().trim() === DEFAULT_AI_CHAT_LABELS.retry)!
+          .trigger('click')
+        await flushPromises()
+        expect(service.getSessionInfo).toHaveBeenCalledTimes(1)
+        expect(wrapper.get('.markdown-body').element).toBe(firstAnswer)
+        const scroller = wrapper.getComponent(MessageList)
+        Object.defineProperties(scroller.element, {
+          scrollHeight: { value: 800 },
+          clientHeight: { value: 300 }
+        })
+        scroller.element.scrollTop = 50
+        await scroller.trigger('scroll')
+        release()
+        await flushPromises()
+        expect(scroller.props('messages')).toHaveLength(4)
+        expect(wrapper.text()).toContain('ok')
+        expect(scroller.element.scrollTop).toBe(50)
+        expect(wrapper.get('.markdown-body').element).toBe(firstAnswer)
+      } finally {
+        release()
+        wrapper.unmount()
+      }
+    })
+  }
+})
+
+describe('Conversation state boundaries', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+  it('reuses the first creation key if the create response was lost', async () => {
+    vi.spyOn(message, 'error').mockImplementation(vi.fn())
+    const service = historyService()
+    service.createSession
+      .mockReset()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue('first')
+    const wrapper = mountConversation(service)
+    try {
+      await send(wrapper)
+      await wrapper.get('.retry-message').trigger('click')
+      await flushPromises()
+      const keys = service.createSession.mock.calls.map((call) => call[1])
+      expect(keys[0]).toBeTruthy()
+      expect(keys).toEqual([keys[0], keys[0]])
+      expect(service.sendChatMessage).toHaveBeenCalledOnce()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('dismisses a removal before the confirmation has taken focus, leaving history open', async () => {
+    const service = historyService()
+    service.getSessions.mockResolvedValue([{ session_id: 'first', title: 'Delete me' }])
+    const wrapper = mountConversation(service)
+    try {
+      await send(wrapper)
+      await clickAction(wrapper, DEFAULT_AI_CHAT_LABELS.history)
+      const history = wrapper.findComponent(SessionHistoryModalStub)
+      history.vm.$emit('deleteSession', 'first')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="confirm-action"]').exists()).toBe(true)
+      const escape = new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true
+      })
+      document.dispatchEvent(escape)
+      await flushPromises()
+      expect(escape.defaultPrevented).toBe(true)
+      expect(wrapper.find('[data-testid="confirm-action"]').exists()).toBe(false)
+      expect(history.props('visible')).toBe(true)
+      expect(service.deleteSession).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('keeps tool progress out of a JSON answer, even when the answer contains progress-like text', async () => {
+    const answer = JSON.stringify({ text: '正在调用工具…' })
+    const service = historyService()
+    const stream = createMessageStream(answer)
+    service.sendChatMessage.mockResolvedValueOnce(
+      new ReadableStream({
+        async start(controller) {
+          controller.enqueue(new TextEncoder().encode('event: tool_progress\ndata: {}\n\n'))
+          const reader = stream.getReader()
+          for (;;) {
+            const { value, done } = await reader.read()
+            if (done) break
+            controller.enqueue(value)
+          }
+          controller.close()
+        }
+      })
+    )
+    const wrapper = mountConversation(service)
+    try {
+      await send(wrapper)
+      expect(wrapper.findComponent(MessageListStub).props('messages').at(-1).content).toEqual(
+        answer
+      )
+    } finally {
+      wrapper.unmount()
+    }
+  })
+})
+
+describe('Other tabs changing the active conversation', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+  const notify = () =>
+    window.dispatchEvent(
+      new StorageEvent('storage', {
+        key: 'dubbo-admin:chat-change',
+        newValue: 'refresh'
+      })
+    )
+  it('refreshes the current transcript without consuming the composer or publishing data', async () => {
+    const service = historyService()
+    const publish = vi.spyOn(Storage.prototype, 'setItem')
+    const wrapper = mountConversation(service)
+    try {
+      await send(wrapper, 'first')
+      expect(publish).toHaveBeenCalledWith('dubbo-admin:chat-change', 'refresh')
+      const draft = wrapper.get('textarea')
+      await draft.setValue('third')
+      const before = wrapper.emitted('restore-context')?.length ?? 0
+      const messages = ['first', 'answer', 'second', 'other reply'].map((content, i) => ({
+        id: String(i),
+        role: i % 2 ? 'assistant' : 'user',
+        content,
+        timestamp: i
+      }))
+      service.getSessionInfo.mockResolvedValueOnce({ data: { session_id: 'first', messages } })
+      notify()
+      await flushPromises()
+      expect(wrapper.findComponent(MessageListStub).props('messages')).toEqual(messages)
+      expect(draft.element.value).toBe('third')
+      expect(wrapper.emitted('restore-context')?.length ?? 0).toBe(before)
+      expect(service.sendChatMessage).toHaveBeenCalledOnce()
+    } finally {
+      wrapper.unmount()
+    }
+    notify()
+    expect(service.getSessionInfo).toHaveBeenCalledOnce()
+  })
+  it.each(['notification', 'failed send'])(
+    'keeps a draft for manual resubmission after deletion via %s',
+    async (mode) => {
+      vi.spyOn(message, 'warning').mockImplementation(vi.fn())
+      const service = historyService()
+      const wrapper = mountConversation(service)
+      try {
+        await send(wrapper)
+        const draft = wrapper.get('textarea')
+        await draft.setValue('unsent')
+        if (mode === 'notification') {
+          service.getSessionInfo.mockRejectedValueOnce(
+            new AIAPIError('RESOURCE_NOT_ACCESSIBLE', 404)
+          )
+          notify()
+        } else {
+          service.sendChatMessage.mockRejectedValueOnce(
+            new AIAPIError('RESOURCE_NOT_ACCESSIBLE', 400)
+          )
+          await draft.trigger('keydown', { key: 'Enter' })
+        }
+        await flushPromises()
+        expect(wrapper.findComponent(MessageListStub).props('messages')).toEqual([])
+        expect(draft.element.value).toBe('unsent')
+        expect(service.createSession).toHaveBeenCalledOnce()
+        await draft.trigger('keydown', { key: 'Enter' })
+        await flushPromises()
+        expect(service.sendChatMessage.mock.calls.at(-1)?.slice(0, 2)).toEqual(['unsent', 'next'])
+      } finally {
+        wrapper.unmount()
+      }
+    }
+  )
+  it('does not discard a valid transcript on a gateway 404', async () => {
+    const service = historyService()
+    const wrapper = mountConversation(service)
+    try {
+      await send(wrapper)
+      service.sendChatMessage.mockRejectedValueOnce(new AIAPIError('REQUEST_FAILED', 404))
+      await send(wrapper, 'next')
+      const rows = wrapper.findComponent(MessageListStub).props('messages')
+      expect(rows[1].content).toBe('answer')
+      expect(rows.at(-1).type).toBe('error')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+})

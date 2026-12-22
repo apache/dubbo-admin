@@ -133,9 +133,14 @@ const words: I18nType = {
     unknownStreamError: 'An unknown error occurred while processing the response',
     parseStreamError: 'The response was interrupted or incomplete. Please retry.',
     requestFailed: 'Failed to send the message. Please try again later.',
-    stopReply: 'Stop generating',
+    stopReply: 'Stop receiving',
     replyTimedOut: 'The reply timed out. Please retry.',
-    replyStopped: 'Generation stopped.',
+    replyStopped:
+      'Stopped receiving. The assistant may still be running. Check history for the result.',
+    retryTarget: 'Retry original question',
+    toolProgress: 'Using tools…',
+    unavailableSession:
+      'The previous chat is unavailable. Review your draft before sending it in the new chat.',
     retrySelection:
       'The previous selection is unavailable. Retry the original request or choose a new context.',
     networkError: 'Network connection failed. Check your connection and retry.',
@@ -661,6 +666,11 @@ const words: I18nType = {
   },
   authFailed: 'Authorized failed,please login.',
 
+  signingOut: 'Signing out…',
+  signOutFailed: 'Sign-out could not be confirmed. Your content is locked.',
+  retrySignOut: 'Retry sign-out',
+  signedOut: 'Your session has ended. Please sign in again.',
+  signInAgain: 'Sign in again',
   retryMeshes: 'Retry loading registries',
   registryCenter: 'Registry',
   ruleList: 'Rule List',

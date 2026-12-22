@@ -126,7 +126,21 @@ const handleSuggestionClick = (suggestion: string) => {
 }
 
 // 定义暴露给父组件的方法
+// Snapshot before Vue patches the list. Reconciling this conversation
+// may add a row from another tab or remove a retry placeholder.
+function captureReadingPosition() {
+  const el = messagesScrollContainer.value
+  if (!el || followLatest) return
+  const top = el.scrollTop
+  return () => {
+    if (messagesScrollContainer.value !== el) return
+    followLatest = false
+    el.scrollTop = top
+  }
+}
+
 defineExpose({
+  captureReadingPosition,
   scrollToBottom
 })
 </script>

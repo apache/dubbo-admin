@@ -23,6 +23,14 @@ const principal = shallowRef<{ subject: string; username: string }>()
 export const authenticatedSubject = computed(() => principal.value?.subject ?? '')
 export const authenticatedUsername = computed(() => principal.value?.username ?? '')
 export const AUTH_CHANGE_KEY = 'dubbo-admin:auth-change'
+export const identityPending = shallowRef(false)
+export const logoutState = shallowRef<'idle' | 'pending' | 'failed'>('idle')
+
+export function announceLogout(state: 'pending' | 'failed') {
+  logoutState.value = state
+  notifyTabs(state === 'pending' ? 'logout-pending' : 'logout-failed')
+}
+
 let lifetime = new AbortController()
 
 export function principalSignal() {
@@ -31,7 +39,7 @@ export function principalSignal() {
 
 // A storage event is an invalidation hint, never proof of identity. Do not
 // share a subject, credentials or conversation data between tabs.
-function notifyTabs(event: 'login' | 'logout' | 'check') {
+function notifyTabs(event: 'login' | 'logout' | 'check' | 'logout-pending' | 'logout-failed') {
   try {
     localStorage.setItem(AUTH_CHANGE_KEY, event)
     localStorage.removeItem(AUTH_CHANGE_KEY)
@@ -66,6 +74,7 @@ export function getAuthState() {
 }
 
 export function removeAuthState() {
+  logoutState.value = 'idle'
   const signedIn = authenticatedSubject.value || Cookies.get('auth-state')
   invalidatePrincipal()
   Cookies.remove('auth-state')

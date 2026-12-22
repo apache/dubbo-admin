@@ -83,10 +83,15 @@ paths:
       responses:
         "200":
           description: |-
+            tool_progress 是临时的工具调用状态，不属于回答正文。
             文本通过 content_block_delta 事件中的 delta.text 分段返回，message_stop 表示流结束。
             message_delta 包含停止原因和用量。仅当回答生成后保存失败时，才会像下例一样返回
             final.degraded 和 final.degradation_reason。此时应保留已收到的回答并提示用户检查历史记录。
           headers:
+            X-Interaction-ID:
+              description: Stable interaction ID reused by idempotent retries
+              schema:
+                type: string
             X-Chat-Message-ID:
               description: 与会话历史中本轮用户消息的 id 一致，重放同一轮时保持不变。未启用交互存储时省略。
               schema: { type: string }
@@ -95,6 +100,9 @@ paths:
               schema:
                 type: string
               example: |+
+                event: tool_progress
+                data: {"type":"tool_progress"}
+
                 event: message_start
                 data: {"type":"message_start","message":{"id":"msg_123","role":"assistant","type":"message","content":[]}}
 
@@ -116,11 +124,6 @@ paths:
                 event: message_stop
                 data: {"type":"message_stop"}
 
-          headers:
-            X-Interaction-ID:
-              description: Stable interaction ID reused by idempotent retries
-              schema:
-                type: string
         "409":
           description: Idempotency conflict or active Session interaction
         "429":
@@ -162,7 +165,15 @@ paths:
       operationId: createSession
       tags:
         - 会话管理
-      parameters: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: 同一租户和用户重试创建请求时复用此键，返回原有的活动会话。新会话使用新键。
+          schema:
+            type: string
+            maxLength: 128
+            pattern: '^[!-~]+$'
       responses:
         "200":
           description: 会话创建成功
@@ -181,6 +192,10 @@ paths:
                 request_id: req_20240118143022_efgh56
                 timestamp: 1642512185
           headers: {}
+        "400":
+          description: 创建请求的 Idempotency-Key 格式不正确
+        "429":
+          description: 会话存储配额已耗尽
         "500":
           description: 服务器内部错误
           content:

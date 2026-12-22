@@ -22,8 +22,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -42,6 +44,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+	"gopkg.in/yaml.v3"
 )
 
 type captureAgent struct {
@@ -634,5 +637,136 @@ func TestGetSessionReturnsOnlyPublicMessages(t *testing.T) {
 	messages := load()
 	if len(messages) != 2 || messages[0].Content != "question" || messages[0].Role != "user" || messages[1].Role != "assistant" || messages[1].Content != "answer" || messages[0].ID == messages[1].ID || messages[0].Timestamp <= 0 {
 		t.Fatalf("messages = %#v", messages)
+	}
+}
+
+func TestCreateSessionRetryAfterLostResponse(t *testing.T) {
+	base := memorystore.NewMemoryStore(10)
+	manager := session.NewManager(base, base)
+	t.Cleanup(func() { _ = manager.Close() })
+	h := NewAgentHandler(&captureAgent{}, manager)
+	create := func(key string, want int) string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		req := httptest.NewRequest(http.MethodPost, "/sessions", nil)
+		req.Header.Set("Idempotency-Key", key)
+		c.Request = req.WithContext(testutils.ContextWithTestAccess(req.Context()))
+		h.CreateSession(c)
+		if w.Code != want {
+			t.Fatalf("status %d, expected %d", w.Code, want)
+		}
+		if want != 200 {
+			return ""
+		}
+		var body struct {
+			Data struct {
+				ID string `json:"session_id"`
+			}
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || body.Data.ID == "" {
+			t.Fatal("missing session", err)
+		}
+		return body.Data.ID
+	}
+	create("invalid key", 400)
+	id := create("first", 200)
+	if create("first", 200) != id {
+		t.Fatal("retry created a second session")
+	}
+	if rows, err := manager.ListSessions(context.Background(), testutils.TestAccess()); err != nil || len(rows) != 1 {
+		t.Fatalf("sessions = %d, err=%v", len(rows), err)
+	}
+	if create("second", 200) == id || create("", 200) == create("", 200) {
+		t.Fatal("independent creations reused an ID")
+	}
+}
+
+func TestToolProgressIsNotAnswerText(t *testing.T) {
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/chat", nil)
+	writer, err := sse.NewStreamWriter(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := sse.NewStreamHandler(writer, "test")
+	channels := agent.NewChannels(3)
+	agent.EmitProgress(channels)
+	channels.Send(schema.NewStreamFeedback("answer"))
+	h := &AgentHandler{}
+	h.writeFeedback(stream, <-channels.UserRespChan)
+	if stream.ContentStarted || !strings.Contains(w.Body.String(), "event: tool_progress") {
+		t.Fatal(w.Body.String())
+	}
+	msg := <-channels.UserRespChan
+	if msg.Index() != 0 {
+		t.Fatal("progress consumed a content index")
+	}
+	h.writeFeedback(stream, msg)
+	if strings.Count(w.Body.String(), "event: content_block_delta") != 1 || !strings.Contains(w.Body.String(), `"text":"answer"`) {
+		t.Fatal(w.Body.String())
+	}
+}
+
+// An unbuffered channel requires the live loop to handle both events before
+// Close, independently of how pending output is drained after Close.
+type progressAgent struct{}
+
+func (*progressAgent) Interact(context.Context, *schema.UserInput, string) *agent.Channels {
+	channels := agent.NewChannels(0)
+	go func() {
+		defer channels.Close()
+		agent.EmitProgress(channels)
+		channels.Send(schema.NewStreamFeedback("answer"))
+	}()
+	return channels
+}
+
+func TestProgressDuringLiveChat(t *testing.T) {
+	store := memorystore.NewMemoryStore(2)
+	manager := session.NewManager(store, store)
+	t.Cleanup(func() { _ = manager.Close() })
+	created, err := manager.CreateSession(context.Background(), testutils.TestAccess())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	payload := fmt.Sprintf("{\"message\":\"hello\",\"sessionID\":%q}", created.ID)
+	r := httptest.NewRequest(http.MethodPost, "/chat/stream", strings.NewReader(payload))
+	r.Header.Set("Content-Type", "application/json")
+	c.Request = r.WithContext(testutils.ContextWithTestAccess(r.Context()))
+	NewAgentHandler(&progressAgent{}, manager).StreamChat(c)
+	stream := w.Body.String()
+	if strings.Count(stream, "event: tool_progress") != 1 ||
+		strings.Count(stream, "event: content_block_delta") != 1 ||
+		!strings.Contains(stream, "\"text\":\"answer\"") || !strings.Contains(stream, "event: message_stop") {
+		t.Fatal(stream)
+	}
+}
+
+func TestOpenAPIChatResponseHeaders(t *testing.T) {
+	data, err := os.ReadFile("docs/openapi.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type response struct {
+		Headers map[string]any
+	}
+	type operation struct {
+		Responses map[string]response
+	}
+	var doc struct {
+		Paths map[string]struct{ Post operation }
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	headers := doc.Paths["/ai/chat/stream"].Post.Responses["200"].Headers
+	for _, name := range []string{"X-Chat-Message-ID", "X-Interaction-ID"} {
+		if _, ok := headers[name]; !ok {
+			t.Errorf("streaming response missing %s", name)
+		}
 	}
 }

@@ -24,7 +24,7 @@ import type {
 } from 'axios'
 import axios from 'axios'
 import NProgress from 'nprogress'
-import { principalSignal, removeAuthState } from '@/utils/AuthUtil'
+import { identityPending, logoutState, principalSignal, removeAuthState } from '@/utils/AuthUtil'
 import router from '@/router'
 import { useMeshStore } from '@/stores/mesh'
 import { message } from 'ant-design-vue'
@@ -65,7 +65,15 @@ request.use(
     }
     // Capture the initiating account and mesh before Axios yields to other work.
     // A late 401 from an old page must not invalidate a newer login.
-    if (!config.url?.startsWith('/auth/')) config.signal ??= principalSignal()
+    if (!config.url?.startsWith('/auth/')) {
+      if (
+        (identityPending.value || logoutState.value !== 'idle') &&
+        ['post', 'put', 'patch', 'delete'].includes(config.method ?? '')
+      ) {
+        throw new axios.CanceledError('Waiting for identity verification')
+      }
+      config.signal ??= principalSignal()
+    }
     const { mesh } = useMeshStore()
     config.params['mesh'] = mesh
     // NProgress.start()

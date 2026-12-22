@@ -15,12 +15,14 @@
  * limitations under the License.
  */
 
-import { onMounted, onUnmounted, ref, watch } from 'vue'
+import { onMounted, onUnmounted, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { getUserInfo } from '@/api/service/login'
 import {
   AUTH_CHANGE_KEY,
   authenticatedSubject,
+  identityPending,
+  logoutState,
   invalidatePrincipal,
   principalSignal,
   setVerifiedPrincipal
@@ -29,7 +31,9 @@ import { accessTokenManager } from './accessToken'
 
 export function useChatIdentity() {
   const route = useRoute()
-  const checking = ref(document.hidden)
+  const checking = identityPending
+  checking.value = document.hidden
+  let logoutTimeout: ReturnType<typeof setTimeout> | undefined
   let revision = 0
   let retry: ReturnType<typeof setTimeout> | undefined
   let delay = 1000
@@ -61,7 +65,27 @@ export function useChatIdentity() {
     checking.value = false
   }
 
+  // A tab can close while its request is pending. Leave a way to retry.
+  watch(
+    logoutState,
+    (state) => {
+      clearTimeout(logoutTimeout)
+      if (state !== 'idle') {
+        revision++
+        stopRetry()
+        checking.value = false
+      }
+      if (state === 'pending') {
+        logoutTimeout = setTimeout(() => {
+          logoutState.value = 'failed'
+        }, 35000)
+      }
+    },
+    { flush: 'sync' }
+  )
+
   async function verify() {
+    if (logoutState.value !== 'idle') return
     stopRetry()
     const current = ++revision
     checking.value = true
@@ -95,7 +119,13 @@ export function useChatIdentity() {
 
   function changed(event: StorageEvent) {
     if (event.key !== AUTH_CHANGE_KEY) return
-    if (event.newValue === 'logout' || event.newValue === 'login') invalidate()
+    if (event.newValue === 'logout-pending') logoutState.value = 'pending'
+    if (event.newValue === 'logout-failed' && logoutState.value === 'pending')
+      logoutState.value = 'failed'
+    if (event.newValue === 'logout' || event.newValue === 'login') {
+      logoutState.value = 'idle'
+      invalidate()
+    }
     if (event.newValue === 'login' || event.newValue === 'check') void verify()
   }
 
@@ -110,6 +140,8 @@ export function useChatIdentity() {
     document.addEventListener('visibilitychange', verify)
   })
   onUnmounted(() => {
+    clearTimeout(logoutTimeout)
+    checking.value = false
     revision++
     stopRetry()
     window.removeEventListener('online', online)

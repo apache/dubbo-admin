@@ -141,14 +141,9 @@ import type { SelectOption } from '@/types/common.ts'
 import { searchApplications } from '@/api/service/app'
 import { searchInstances } from '@/api/service/instance'
 import { searchService } from '@/api/service/service'
-import { useRoute, useRouter } from 'vue-router'
-import {
-  authenticatedSubject,
-  authenticatedUsername,
-  principalSignal,
-  removeAuthState
-} from '@/utils/AuthUtil'
-import { logout } from '@/api/service/login'
+import { useRouter } from 'vue-router'
+import { authenticatedSubject, authenticatedUsername, principalSignal } from '@/utils/AuthUtil'
+import { useLogout } from '@/auth/session'
 import { useMeshStore } from '@/stores/mesh'
 import { meshesSearch } from '@/api/service/globalSearch'
 
@@ -171,12 +166,7 @@ function resetTheme() {
   localStorage.removeItem(LOCAL_STORAGE_THEME)
   PRIMARY_COLOR.value = PRIMARY_COLOR_DEFAULT
 }
-function logoutHandle() {
-  removeAuthState()
-  logout().then(() => {
-    router.replace(`/login?redirect=${route.path}`)
-  })
-}
+const logoutHandle = useLogout()
 
 const emit = defineEmits<{ (event: 'mesh-ready', ready: boolean): void }>()
 const meshFailed = ref(false)
@@ -300,7 +290,6 @@ watch(
   { immediate: true, flush: 'sync' }
 )
 const router = useRouter()
-const route = useRoute()
 const globalSearch = () => {
   router.replace(`/resources/${searchType.value}/list?query=${keywords.value}`)
 }

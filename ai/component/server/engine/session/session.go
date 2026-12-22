@@ -19,6 +19,8 @@ package session
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"sync"
 	"time"
@@ -85,13 +87,27 @@ func NewManagerWithLifecycle(sessionStore conversationstore.SessionStore, mainte
 
 // CreateSession creates a new active session in the configured Store.
 func (m *Manager) CreateSession(ctx context.Context, access security.AccessContext, templateRefs ...string) (*Session, error) {
+	return m.CreateSessionOnce(ctx, access, "", templateRefs...)
+}
+
+// CreateSessionOnce scopes a logical creation to the tenant and user. The primary
+// key also serializes concurrent retries across server replicas, without a cache.
+func (m *Manager) CreateSessionOnce(ctx context.Context, access security.AccessContext, key string, templateRefs ...string) (*Session, error) {
 	if err := m.requireStore(); err != nil {
 		return nil, err
+	}
+	id := generateSessionID()
+	if key != "" {
+		identity, err := json.Marshal([4]string{"chat-session-v1", access.Subject.TenantID, access.Subject.UserID, key})
+		if err != nil {
+			return nil, err
+		}
+		id = "session_" + uuid.NewHash(sha256.New(), uuid.NameSpaceOID, identity, 8).String()
 	}
 	now := time.Now()
 	expiresAt := now.Add(m.lifecycle.Retention)
 	session := &Session{
-		ID:        generateSessionID(),
+		ID:        id,
 		TenantID:  access.Subject.TenantID,
 		OwnerID:   access.Subject.UserID,
 		Version:   1,
@@ -113,6 +129,13 @@ func (m *Manager) CreateSession(ctx context.Context, access security.AccessConte
 		return nil, err
 	}
 	if err := m.store.Create(ctx, access, session); err != nil {
+		// Even a quota error can be a retry of the last available slot.
+		if key != "" {
+			if existing, readErr := m.GetSession(ctx, access, id); readErr == nil &&
+				existing.OwnerID == session.OwnerID && existing.TenantID == session.TenantID {
+				return existing, nil
+			}
+		}
 		return nil, err
 	}
 	rt.GetLogger().Info("Session created", "session_id", session.ID)

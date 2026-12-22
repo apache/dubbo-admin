@@ -45,6 +45,12 @@ func VisibleChatTurn(id uint64, created time.Time, messages []*ai.Message, inter
 	// turns ended with a model answer following any intermediate messages.
 	if interactionID == "" && len(messages) > 0 {
 		if last := messages[len(messages)-1]; last != nil && last.Role == ai.RoleModel {
+			// A tool request can contain a preamble, but is not a final answer.
+			for _, part := range last.Content {
+				if part != nil && part.IsToolRequest() {
+					return turn, false
+				}
+			}
 			turn.Answer = chatText(last)
 		}
 	}

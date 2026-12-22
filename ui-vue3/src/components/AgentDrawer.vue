@@ -20,6 +20,7 @@
     v-model:open="localOpen"
     :service="aiService"
     :collect-context="collectMatchContext"
+    :matches-context="matchesContext"
     :is-context-invalid="() => contextInvalidated"
     :format-error="formatError"
     :labels="labels"
@@ -120,15 +121,16 @@ function setMatchContext(value: MatchContext) {
 function restoreMatchContext(context?: unknown) {
   setMatchContext((context as AIChatRequestContext | undefined)?.matchContext ?? {})
 }
-const consumeAcceptedMatchContext = (context: unknown) => {
+function matchesContext(context: unknown) {
   const accepted = (context as AIChatRequestContext | undefined)?.matchContext
-  if (!accepted) return
-  if (
+  return (
+    !!accepted &&
     accepted.projectRef === matchContext.value.projectRef &&
     accepted.taskType === matchContext.value.taskType
-  ) {
-    matchContext.value = {}
-  }
+  )
+}
+const consumeAcceptedMatchContext = (context: unknown) => {
+  if (matchesContext(context)) matchContext.value = {}
 }
 
 watch(

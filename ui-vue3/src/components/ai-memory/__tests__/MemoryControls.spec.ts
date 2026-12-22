@@ -649,3 +649,100 @@ describe('Matching selection', () => {
     expect(wrapper.findComponent(Select).props('disabled')).toBe(true)
   })
 })
+
+describe('Memory edits retain scope and expiry', () => {
+  it.each([
+    ['background', true],
+    ['priority', true],
+    ['background', false],
+    ['priority', false]
+  ] as const)(
+    'keeps a cleared optional scope for %s after a version conflict (reopen=%s)',
+    async (kind, reopen) => {
+      const memory: ExplicitMemory = {
+        ...record,
+        ...(kind === 'background'
+          ? { memory_type: 'task_context' as const, fact_key: 'project.background' }
+          : { memory_type: 'diagnostic_constraint' as const, fact_key: 'diagnostic.priority' }),
+        applicability: { projectRef: 'project-a', taskType: 'diagnosis' },
+        expires_at: null,
+        value: 'Original'
+      }
+      const latest = { ...memory, version: 5, value: 'Changed elsewhere' }
+      vi.mocked(aiMemoryService.list)
+        .mockResolvedValueOnce({ ...settings, records: [memory] })
+        .mockResolvedValue({ ...settings, records: [latest] })
+      const write = vi
+        .mocked(aiMemoryService.save)
+        .mockReset()
+        .mockRejectedValueOnce(new AIAPIError('MEMORY_VERSION_CONFLICT', 409))
+        .mockResolvedValue(latest)
+      wrapper = mount(MemoryPanel, {
+        props: { open: true, options: options as never },
+        global: globalOptions()
+      })
+      await flushPromises()
+      const edit = async () => {
+        await wrapper.get('[data-testid="memory-edit"]').trigger('click')
+        await flushPromises()
+      }
+      await edit()
+      const scope = kind === 'background' ? { projectRef: 'project-a' } : { taskType: 'diagnosis' }
+      wrapper
+        .findComponent(MemoryEditor)
+        .findAllComponents(Select)
+        [kind === 'background' ? 2 : 1].vm.$emit('update:value', undefined)
+      await wrapper.get('textarea').setValue('My edit')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(write.mock.calls[0][0].applicability).toEqual(scope)
+      if (reopen) {
+        const cancel = wrapper
+          .findComponent(MemoryEditor)
+          .findAll('button')
+          .find((btn) => btn.text() === 'Cancel')
+        await cancel!.trigger('click')
+        await edit()
+      }
+      await wrapper.get('[data-testid="memory-retry-latest"]').trigger('click')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(write.mock.calls[1][0]).toMatchObject({ value: 'My edit', version: 5 })
+      expect(write.mock.calls[1][0].applicability).toEqual(scope)
+    }
+  )
+  it.each([47, 0])(
+    'retains the exact expiry on a value-only edit (seconds=%i)',
+    async (seconds) => {
+      const expires_at = new Date(Date.UTC(2099, 3, 1, 3, 20, seconds)).toISOString()
+      const write = vi.mocked(aiMemoryService.save).mockReset().mockResolvedValue(record)
+      wrapper = mount(MemoryEditor, {
+        props: { record: { ...record, expires_at }, settings, options: options as never },
+        global: globalOptions()
+      })
+      await wrapper.get('textarea').setValue('New text only')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(Date.parse(write.mock.calls[0][0].expires_at!)).toBe(Date.parse(expires_at))
+    }
+  )
+})
+
+it('uses the original seconds to validate an unchanged expiry within the current minute', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    vi.setSystemTime(new Date('2099-04-01T03:20:10Z'))
+    const expires_at = '2099-04-01T03:20:47Z'
+    const write = vi.mocked(aiMemoryService.save).mockReset().mockResolvedValue(record)
+    wrapper = mount(MemoryEditor, {
+      props: { record: { ...record, expires_at }, settings, options: options as never },
+      global: globalOptions()
+    })
+    await wrapper.get('textarea').setValue('Still valid')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(write.mock.calls[0][0].expires_at).toBe(expires_at)
+  } finally {
+    vi.useRealTimers()
+  }
+})
