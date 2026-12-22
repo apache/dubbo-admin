@@ -82,7 +82,7 @@
       "status-success": {
         "role": "semantic",
         "displayName": "Status Success",
-        "canonical": "#16a34a",
+        "canonical": "#15803d",
         "tonalRamp": [
           "#052e16",
           "#14532d",
@@ -97,7 +97,7 @@
       "status-warning": {
         "role": "semantic",
         "displayName": "Status Warning",
-        "canonical": "#d97706",
+        "canonical": "#b45309",
         "tonalRamp": [
           "#451a03",
           "#78350f",
@@ -112,7 +112,7 @@
       "status-danger": {
         "role": "semantic",
         "displayName": "Status Danger",
-        "canonical": "#dc2626",
+        "canonical": "#b91c1c",
         "tonalRamp": [
           "#450a0a",
           "#7f1d1d",
@@ -203,7 +203,7 @@
       "refersTo": "status-badge-active",
       "description": "Soft semantic status pill with a 6px leading dot for enabled, disabled, warning, or error states.",
       "html": "<span class=\"ds-status-active\">Enabled</span>",
-      "css": ".ds-status-active { display: inline-flex; align-items: center; gap: 6px; padding: 1px 9px; border-radius: 999px; background: #f0fdf4; border: 1px solid #bbf7d0; color: #16a34a; font-size: 12px; font-weight: 500; line-height: 20px; } .ds-status-active::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: #16a34a; }"
+      "css": ".ds-status-active { display: inline-flex; align-items: center; gap: 6px; padding: 1px 9px; border-radius: 999px; background: #f0fdf4; border: 1px solid #bbf7d0; color: #15803d; font-size: 12px; font-weight: 500; line-height: 20px; } .ds-status-active::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: #15803d; }"
     },
     {
       "name": "Metadata Chip",

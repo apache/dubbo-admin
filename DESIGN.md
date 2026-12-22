@@ -15,13 +15,13 @@ colors:
   ink-secondary: "#475569"
   ink-muted: "#64748b"
   ink-faint: "#94a3b8"
-  status-success: "#16a34a"
+  status-success: "#15803d"
   status-success-bg: "#f0fdf4"
-  status-warning: "#d97706"
+  status-warning: "#b45309"
   status-warning-bg: "#fffbeb"
-  status-danger: "#dc2626"
+  status-danger: "#b91c1c"
   status-danger-bg: "#fef2f2"
-  status-info: "#2563eb"
+  status-info: "#1d4ed8"
   status-info-bg: "#eff6ff"
 typography:
   display:
@@ -154,10 +154,10 @@ The palette is built on cool Slate neutrals and a single dynamic Dubbo Teal acce
 - **Ink Faint** (`#94a3b8`): Empty cell placeholders (`—`), footer copyright, and subtle chrome icons.
 
 ### Semantic Status
-- **Status Success** (`#16a34a` on `#f0fdf4`): Enabled rules, registered instances, active probes, and latest recorded version cards.
-- **Status Warning** (`#d97706` on `#fffbeb`): Starting/draining states and unconfigured dashboard notices.
-- **Status Danger** (`#dc2626` on `#fef2f2`): Destructive actions (delete, logout), failed invocations, and error states.
-- **Status Info** (`#2563eb` on `#eff6ff`): Informational banners and version badges.
+- **Status Success** (`#15803d` on `#f0fdf4`): Enabled rules, registered instances, active probes, and latest recorded version cards.
+- **Status Warning** (`#b45309` on `#fffbeb`): Starting/draining states and unconfigured dashboard notices.
+- **Status Danger** (`#b91c1c` on `#fef2f2`): Destructive actions (delete, logout), failed invocations, and error states.
+- **Status Info** (`#1d4ed8` on `#eff6ff`): Informational banners and version badges.
 
 ### Named Rules
 **The One-Accent Restraint Rule.** The primary accent (`--da-primary`) never appears as solid-filled decoration on cluster tags, labels, or inactive badges. Metadata tags use neutral `Hover Slate`; high-saturation accent stays reserved for primary CTAs, active selection, and entity links.

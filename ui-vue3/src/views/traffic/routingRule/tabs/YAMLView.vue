@@ -59,7 +59,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { message } from 'ant-design-vue'
@@ -78,9 +78,16 @@ const isReadonly = ref(true)
 const isHistoryOpen = ref(false)
 const latestRecordedVersionNo = ref<number | undefined>(undefined)
 const YAMLValue = ref('')
+let detailRequestSeq = 0
+let disposed = false
 
 async function getRoutingRuleDetail() {
-  let res = await getConditionRuleDetailAPI(ruleName.value)
+  const seq = ++detailRequestSeq
+  const targetRuleName = ruleName.value
+  const res = await getConditionRuleDetailAPI(targetRuleName)
+  if (disposed || seq !== detailRequestSeq || targetRuleName !== ruleName.value) {
+    return
+  }
   if (res?.code === HTTP_STATUS.SUCCESS && res.data) {
     YAMLValue.value = yaml.dump(res?.data)
   }
@@ -97,5 +104,10 @@ async function copyYaml() {
 
 onMounted(() => {
   getRoutingRuleDetail()
+})
+
+onBeforeUnmount(() => {
+  disposed = true
+  detailRequestSeq++
 })
 </script>

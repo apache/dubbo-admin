@@ -754,6 +754,7 @@ const words: I18nType = {
     view: '查看',
     diffCurrent: '对比当前',
     diffPrevious: '对比上一版',
+    noPreviousVersion: '当前是最早的版本记录，没有上一版本可对比',
     compareTarget: '对比基准',
     layoutSideBySide: '并排',
     layoutInline: '内联',

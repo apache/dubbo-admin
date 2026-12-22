@@ -105,6 +105,8 @@ const detailError = ref('')
 const detailData = shallowRef<Record<string, unknown>>({})
 const currentDetailKey = ref('')
 const selectedNodeId = ref('')
+let detailRequestSeq = 0
+let disposed = false
 
 // Clear selection when the drawer closes to avoid stale highlight
 const clearSelectedNode = () => {
@@ -117,6 +119,8 @@ const clearSelectedNode = () => {
 
 watch(detailDrawerOpen, (open) => {
   if (!open) {
+    detailRequestSeq++
+    detailLoading.value = false
     clearSelectedNode()
     currentDetailKey.value = ''
   }
@@ -404,14 +408,17 @@ const renderTopology = (graphData: any) => {
     const appName = rawId == null ? '' : String(rawId)
     if (!appName) return
 
+    const seq = ++detailRequestSeq
     selectedNodeId.value = appName
     detailDrawerOpen.value = true
     currentDetailKey.value = appName
     detailError.value = ''
+    detailData.value = {}
 
     detailLoading.value = true
     try {
       const res = await getApplicationDetail(appName)
+      if (disposed || seq !== detailRequestSeq) return
       if (res?.code !== HTTP_STATUS.SUCCESS) {
         detailError.value = String(res?.message ?? t('topologyDomain.requestFailed'))
         detailData.value = {}
@@ -421,10 +428,13 @@ const renderTopology = (graphData: any) => {
       const data = (res?.data ?? {}) as Record<string, unknown>
       detailData.value = data
     } catch {
+      if (disposed || seq !== detailRequestSeq) return
       detailError.value = t('topologyDomain.requestFailed')
       detailData.value = {}
     } finally {
-      detailLoading.value = false
+      if (!disposed && seq === detailRequestSeq) {
+        detailLoading.value = false
+      }
     }
   }
   graph.on(NodeEvent.CLICK, handleNodeClick)
@@ -468,6 +478,8 @@ const fitGraph = () => {
 }
 
 onBeforeUnmount(() => {
+  disposed = true
+  detailRequestSeq++
   if (resizeHandler) window.removeEventListener('resize', resizeHandler)
   // Destroy Graph on unmount to release events/resources
   graphRef.value?.destroy()

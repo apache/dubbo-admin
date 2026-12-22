@@ -99,22 +99,33 @@ const version = (
 
 const drawerStub = defineComponent({
   props: ['items'],
-  emits: ['rollback'],
+  emits: ['rollback', 'diff-current'],
   setup(props, { emit }) {
     return () =>
       h(
         'div',
         { 'data-test': 'history-drawer' },
         (props.items as RuleVersion[]).map((item) =>
-          h(
-            'button',
-            {
-              type: 'button',
-              'data-test': `rollback-${item.versionNo}`,
-              onClick: () => emit('rollback', item)
-            },
-            `rollback-${item.versionNo}`
-          )
+          h('div', [
+            h(
+              'button',
+              {
+                type: 'button',
+                'data-test': `diff-${item.versionNo}`,
+                onClick: () => emit('diff-current', item)
+              },
+              `diff-${item.versionNo}`
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                'data-test': `rollback-${item.versionNo}`,
+                onClick: () => emit('rollback', item)
+              },
+              `rollback-${item.versionNo}`
+            )
+          ])
         )
       )
   }
@@ -122,7 +133,7 @@ const drawerStub = defineComponent({
 
 const modalStub = defineComponent({
   props: ['open'],
-  emits: ['ok'],
+  emits: ['ok', 'update:open'],
   setup(props, { emit, slots }) {
     return () =>
       props.open
@@ -132,6 +143,15 @@ const modalStub = defineComponent({
               'button',
               { type: 'button', 'data-test': 'modal-ok', onClick: () => emit('ok') },
               'ok'
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                'data-test': 'modal-close',
+                onClick: () => emit('update:open', false)
+              },
+              'close'
             )
           ])
         : null
@@ -172,6 +192,8 @@ const mountPanel = (props: Partial<InstanceType<typeof RuleHistoryPanelType>['$p
         'a-alert': { template: '<div />' },
         ATypographyText: { template: '<span><slot /></span>' },
         'a-typography-text': { template: '<span><slot /></span>' },
+        ATooltip: { template: '<span><slot /></span>' },
+        'a-tooltip': { template: '<span><slot /></span>' },
         AForm: { template: '<form><slot /></form>' },
         'a-form': { template: '<form><slot /></form>' },
         AFormItem: { template: '<label><slot /></label>' },
@@ -386,5 +408,98 @@ describe('RuleHistoryPanel', () => {
     await flushPromises()
 
     expect(message.error).toHaveBeenCalledWith('cannot roll back to a version identical to current')
+  })
+
+  it('disables Diff previous when viewing the earliest recorded version', async () => {
+    mocks.listRuleVersionsAPI.mockResolvedValue({
+      code: HTTP_STATUS.SUCCESS,
+      data: {
+        items: [version(2, true), version(1, false)],
+        total: 2,
+        latestRecordedVersionNo: 2,
+        latestRecordedDeleted: false
+      }
+    })
+    mocks.diffRuleVersionAPI.mockResolvedValue({
+      code: HTTP_STATUS.SUCCESS,
+      data: {
+        left: { versionNo: 1, specJson: '{"enabled":false}' },
+        right: { versionNo: 2, specJson: '{"enabled":true}' }
+      }
+    })
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.get('[data-test="diff-1"]').trigger('click')
+    await flushPromises()
+
+    const diffButtons = wrapper.findAll('.diff-pill')
+    expect(diffButtons[1].attributes('disabled')).toBeDefined()
+    await diffButtons[1].trigger('click')
+    expect(mocks.diffRuleVersionAPI).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not reopen closed diff modal and cancels in-flight previous switch when returning to current', async () => {
+    mocks.listRuleVersionsAPI.mockResolvedValue({
+      code: HTTP_STATUS.SUCCESS,
+      data: {
+        items: [version(2, true), version(1, false)],
+        total: 2,
+        latestRecordedVersionNo: 2,
+        latestRecordedDeleted: false
+      }
+    })
+    let resolvePrev1: (value: unknown) => void = () => undefined
+    let resolvePrev2: (value: unknown) => void = () => undefined
+    mocks.diffRuleVersionAPI
+      .mockResolvedValueOnce({
+        code: HTTP_STATUS.SUCCESS,
+        data: {
+          left: { versionNo: 2, specJson: '{"v":2}' },
+          right: { versionNo: 2, specJson: '{"v":2}' }
+        }
+      })
+      .mockReturnValueOnce(new Promise((resolve) => (resolvePrev1 = resolve)))
+      .mockReturnValueOnce(new Promise((resolve) => (resolvePrev2 = resolve)))
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.get('[data-test="diff-2"]').trigger('click')
+    await flushPromises()
+
+    // Click Previous, then immediately click back to Current before Previous resolves.
+    const diffButtons = wrapper.findAll('.diff-pill')
+    expect(diffButtons[1].attributes('disabled')).toBeUndefined()
+    await diffButtons[1].trigger('click')
+    await diffButtons[0].trigger('click')
+
+    resolvePrev1({
+      code: HTTP_STATUS.SUCCESS,
+      data: {
+        left: { versionNo: 2, specJson: '{"v":2}' },
+        right: { versionNo: 1, specJson: '{"v":1}' }
+      }
+    })
+    await flushPromises()
+
+    expect(wrapper.findAll('.diff-pill')[0].classes()).toContain('active')
+    expect(wrapper.findAll('.diff-pill')[1].classes()).not.toContain('active')
+
+    // Start Previous switch again, then close the modal before it resolves.
+    await wrapper.findAll('.diff-pill')[1].trigger('click')
+    await wrapper.get('[data-test="modal-close"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-test="modal"]').exists()).toBe(false)
+
+    resolvePrev2({
+      code: HTTP_STATUS.SUCCESS,
+      data: {
+        left: { versionNo: 2, specJson: '{"v":2}' },
+        right: { versionNo: 1, specJson: '{"v":1}' }
+      }
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="modal"]').exists()).toBe(false)
   })
 })

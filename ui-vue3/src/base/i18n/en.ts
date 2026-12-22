@@ -783,6 +783,7 @@ const words: I18nType = {
     view: 'View',
     diffCurrent: 'Diff current',
     diffPrevious: 'Diff previous',
+    noPreviousVersion: 'This is the earliest recorded version with no previous version to compare',
     compareTarget: 'Compare with',
     layoutSideBySide: 'Split',
     layoutInline: 'Inline',

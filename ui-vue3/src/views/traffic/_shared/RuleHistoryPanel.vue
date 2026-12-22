@@ -60,18 +60,23 @@
           type="button"
           class="diff-pill"
           :class="{ active: diffAgainst === 'current' }"
+          :aria-pressed="diffAgainst === 'current'"
           @click="switchDiffAgainst('current')"
         >
           {{ t('ruleVersionDomain.diffCurrent') }}
         </button>
-        <button
-          type="button"
-          class="diff-pill"
-          :class="{ active: diffAgainst === 'previous' }"
-          @click="switchDiffAgainst('previous')"
-        >
-          {{ t('ruleVersionDomain.diffPrevious') }}
-        </button>
+        <a-tooltip :title="!hasPreviousVersion ? t('ruleVersionDomain.noPreviousVersion') : ''">
+          <button
+            type="button"
+            class="diff-pill"
+            :class="{ active: diffAgainst === 'previous' }"
+            :aria-pressed="diffAgainst === 'previous'"
+            :disabled="!hasPreviousVersion"
+            @click="switchDiffAgainst('previous')"
+          >
+            {{ t('ruleVersionDomain.diffPrevious') }}
+          </button>
+        </a-tooltip>
       </div>
 
       <div class="diff-toolbar-right">
@@ -80,6 +85,7 @@
             type="button"
             class="diff-pill"
             :class="{ active: diffFormat === 'yaml' }"
+            :aria-pressed="diffFormat === 'yaml'"
             @click="diffFormat = 'yaml'"
           >
             {{ t('ruleVersionDomain.formatYaml') }}
@@ -88,6 +94,7 @@
             type="button"
             class="diff-pill"
             :class="{ active: diffFormat === 'json' }"
+            :aria-pressed="diffFormat === 'json'"
             @click="diffFormat = 'json'"
           >
             {{ t('ruleVersionDomain.formatJson') }}
@@ -99,6 +106,7 @@
             type="button"
             class="diff-pill"
             :class="{ active: diffSideBySide }"
+            :aria-pressed="diffSideBySide"
             @click="diffSideBySide = true"
           >
             {{ t('ruleVersionDomain.layoutSideBySide') }}
@@ -107,6 +115,7 @@
             type="button"
             class="diff-pill"
             :class="{ active: !diffSideBySide }"
+            :aria-pressed="!diffSideBySide"
             @click="diffSideBySide = false"
           >
             {{ t('ruleVersionDomain.layoutInline') }}
@@ -235,6 +244,7 @@ const versionDiffLeftLabel = ref(t('ruleVersionDomain.targetVersion'))
 const versionDiffRightLabel = ref(t('ruleVersionDomain.currentRule'))
 const activeDiffItem = ref<RuleVersion | null>(null)
 const diffAgainst = ref<'current' | 'previous'>('current')
+const requestedDiffAgainst = ref<'current' | 'previous' | null>(null)
 const diffFormat = ref<'yaml' | 'json'>('yaml')
 const diffSideBySide = ref(typeof window === 'undefined' ? true : window.innerWidth >= 960)
 const rollbackConfirmOpen = ref(false)
@@ -243,7 +253,14 @@ const rollbackReason = ref('')
 const rollbackLoading = ref(false)
 let requestSeq = 0
 let operationSeq = 0
+let diffSeq = 0
 let disposed = false
+
+const hasPreviousVersion = computed(
+  () =>
+    activeDiffItem.value != null &&
+    items.value.some((v) => v.versionNo < activeDiffItem.value!.versionNo)
+)
 
 const formatSpecForView = (raw: string, format: 'yaml' | 'json') => {
   if (!raw) return ''
@@ -345,14 +362,37 @@ const openVersionJson = (item: RuleVersion) => {
   versionJsonOpen.value = true
 }
 
-const loadVersionDiff = async (item: RuleVersion, against: 'current' | 'previous') => {
-  const token = nextOperationToken(item.versionNo)
+const nextDiffToken = (targetVersionNo: number): OperationToken => ({
+  seq: ++diffSeq,
+  open: props.open,
+  kind: props.kind,
+  ruleName: props.ruleName,
+  targetVersionNo
+})
+
+const isLatestDiffOperation = (token: OperationToken, requireOpenModal: boolean) =>
+  !disposed &&
+  token.seq === diffSeq &&
+  token.open &&
+  props.open &&
+  token.kind === props.kind &&
+  token.ruleName === props.ruleName &&
+  activeDiffItem.value?.versionNo === token.targetVersionNo &&
+  (!requireOpenModal || versionDiffOpen.value)
+
+const loadVersionDiff = async (
+  item: RuleVersion,
+  against: 'current' | 'previous',
+  openModal: boolean
+) => {
+  requestedDiffAgainst.value = against
+  const token = nextDiffToken(item.versionNo)
   try {
     const res =
       against === 'current'
         ? await diffRuleVersionAPI(token.kind, token.ruleName, item.versionNo)
         : await diffRuleVersionAPI(token.kind, token.ruleName, item.versionNo, against)
-    if (!isLatestRecordedOperation(token, item.versionNo)) {
+    if (!isLatestDiffOperation(token, !openModal)) {
       return
     }
     if (res?.code === HTTP_STATUS.SUCCESS) {
@@ -382,10 +422,16 @@ const loadVersionDiff = async (item: RuleVersion, against: 'current' | 'previous
         )
       }
       diffAgainst.value = against
-      versionDiffOpen.value = true
+      requestedDiffAgainst.value = null
+      if (openModal) {
+        versionDiffOpen.value = true
+      }
+    } else {
+      requestedDiffAgainst.value = null
     }
   } catch (e: any) {
-    if (isLatestRecordedOperation(token, item.versionNo)) {
+    if (isLatestDiffOperation(token, !openModal)) {
+      requestedDiffAgainst.value = null
       message.error(e?.message || t('ruleVersionDomain.diffFailed'))
     }
   }
@@ -393,12 +439,22 @@ const loadVersionDiff = async (item: RuleVersion, against: 'current' | 'previous
 
 const openVersionDiff = async (item: RuleVersion) => {
   activeDiffItem.value = item
-  await loadVersionDiff(item, 'current')
+  await loadVersionDiff(item, 'current', true)
 }
 
 const switchDiffAgainst = async (target: 'current' | 'previous') => {
-  if (diffAgainst.value === target || !activeDiffItem.value) return
-  await loadVersionDiff(activeDiffItem.value, target)
+  if (!activeDiffItem.value) return
+  if (target === 'previous' && !hasPreviousVersion.value) return
+  if (target === diffAgainst.value) {
+    // Cancel any in-flight switch back to the already-displayed target.
+    if (requestedDiffAgainst.value !== null) {
+      diffSeq++
+      requestedDiffAgainst.value = null
+    }
+    return
+  }
+  if (requestedDiffAgainst.value === target) return
+  await loadVersionDiff(activeDiffItem.value, target, false)
 }
 
 const openRollbackConfirm = (item: RuleVersion) => {
@@ -456,6 +512,13 @@ const handleRollbackConfirm = async () => {
   }
 }
 
+watch(versionDiffOpen, (open) => {
+  if (!open) {
+    diffSeq++
+    requestedDiffAgainst.value = null
+  }
+})
+
 watch(
   () => [props.open, props.kind, props.ruleName] as const,
   ([open]) => {
@@ -466,6 +529,8 @@ watch(
       // responses so they cannot update a later open cycle.
       requestSeq++
       operationSeq++
+      diffSeq++
+      requestedDiffAgainst.value = null
       loading.value = false
     }
   },
@@ -476,6 +541,8 @@ onBeforeUnmount(() => {
   disposed = true
   requestSeq++
   operationSeq++
+  diffSeq++
+  requestedDiffAgainst.value = null
 })
 </script>
 
@@ -519,8 +586,13 @@ onBeforeUnmount(() => {
     background-color var(--da-duration-fast) ease,
     color var(--da-duration-fast) ease;
 
-  &:hover:not(.active) {
+  &:hover:not(.active):not(:disabled) {
     color: var(--da-text-primary);
+  }
+
+  &:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   &.active {

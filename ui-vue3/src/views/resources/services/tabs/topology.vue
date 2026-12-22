@@ -121,6 +121,8 @@ const detailCache = new Map<string, Record<string, unknown>>()
 const currentDetailKey = ref('')
 const currentDetailType = ref('')
 const selectedNodeId = ref('')
+let detailRequestSeq = 0
+let disposed = false
 
 // Clear selection when the drawer closes to avoid stale highlight
 const clearSelectedNode = () => {
@@ -133,6 +135,8 @@ const clearSelectedNode = () => {
 
 watch(detailDrawerOpen, (open) => {
   if (!open) {
+    detailRequestSeq++
+    detailLoading.value = false
     clearSelectedNode()
     currentDetailKey.value = ''
     currentDetailType.value = ''
@@ -463,6 +467,7 @@ const renderTopology = (graphData: any) => {
 
     if (!serviceName) return
 
+    const seq = ++detailRequestSeq
     selectedNodeId.value = serviceName
     detailDrawerOpen.value = true
     currentDetailKey.value = serviceName
@@ -482,6 +487,7 @@ const renderTopology = (graphData: any) => {
       return
     }
 
+    detailData.value = {}
     detailLoading.value = true
     try {
       let res
@@ -496,7 +502,7 @@ const renderTopology = (graphData: any) => {
           group: splitParams[2]
         })
       }
-      console.log('res', res)
+      if (disposed || seq !== detailRequestSeq) return
       if (res?.code !== HTTP_STATUS.SUCCESS) {
         detailError.value = String(res?.message ?? t('topologyDomain.requestFailed'))
         detailData.value = {}
@@ -507,10 +513,13 @@ const renderTopology = (graphData: any) => {
       detailCache.set(cacheKey, data)
       detailData.value = data
     } catch {
+      if (disposed || seq !== detailRequestSeq) return
       detailError.value = t('topologyDomain.requestFailed')
       detailData.value = {}
     } finally {
-      detailLoading.value = false
+      if (!disposed && seq === detailRequestSeq) {
+        detailLoading.value = false
+      }
     }
   }
 
@@ -559,6 +568,8 @@ const fitGraph = () => {
 }
 
 onBeforeUnmount(() => {
+  disposed = true
+  detailRequestSeq++
   if (resizeHandler) window.removeEventListener('resize', resizeHandler)
   // Destroy Graph on unmount to release events/resources
   graphRef.value?.destroy()
