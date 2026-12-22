@@ -35,7 +35,7 @@ type groupProbe struct {
 
 func (p *groupProbe) GetAllServicesInfo(param vo.GetAllServiceInfoParam) (model.ServiceList, error) {
 	p.groups = append(p.groups, param.GroupName)
-	return model.ServiceList{Doms: []string{"orders"}}, nil
+	return model.ServiceList{Count: 1, Doms: []string{"orders"}}, nil
 }
 func (p *groupProbe) GetService(param vo.GetServiceParam) (model.Service, error) {
 	p.groups = append(p.groups, param.GroupName)

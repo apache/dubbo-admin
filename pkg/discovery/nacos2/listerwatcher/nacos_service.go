@@ -104,7 +104,7 @@ func (lw *NacosServiceListerWatcher) List(_ metav1.ListOptions) (k8sruntime.Obje
 	}
 	nacosServiceList := meshresource.NewNacosServiceResourceListWithItems()
 	resList := make([]*meshresource.NacosServiceResource, 0)
-	for _, serviceName := range serviceNames {
+	for serviceName := range serviceNames {
 		resource, err := lw.getService(serviceName)
 		if err != nil {
 			logger.Errorf("get instances of service %s failed in nacos %s, cause: %v", serviceName, lw.nacosAddress(), err)
@@ -137,23 +137,36 @@ func (lw *NacosServiceListerWatcher) Watch(_ metav1.ListOptions) (watch.Interfac
 	return lw, nil
 }
 
-func (lw *NacosServiceListerWatcher) fetchAllServiceNames() ([]string, error) {
-	serviceNameList := make([]string, 0)
-	var pageNum uint32 = 1
-	var pageSize uint32 = 100
-	// If the number of serviceInfos is less than the page size, it means that the last page has been reached
-	for {
-		serviceNames, err := lw.listPage(pageNum, pageSize)
+func (lw *NacosServiceListerWatcher) fetchAllServiceNames() (map[string]bool, error) {
+	const pageSize = 100
+	names := make(map[string]bool)
+	var total int64
+	for page := uint32(1); ; page++ {
+		list, err := lw.namingClient.GetAllServicesInfo(nacosvo.GetAllServiceInfoParam{
+			GroupName: lw.namingGroup, PageSize: pageSize, PageNo: page,
+		})
 		if err != nil {
-			return nil, err
+			return nil, bizerror.Wrap(err, bizerror.NacosError, fmt.Sprintf("get Nacos service page %d in mesh %s", page, lw.mesh()))
 		}
-		serviceNameList = append(serviceNameList, serviceNames...)
-		if len(serviceNames) < int(pageSize) {
-			break
+		if page == 1 {
+			total = list.Count
 		}
-		pageNum++
+		if list.Count != total {
+			return nil, fmt.Errorf("Nacos service count changed during scan")
+		}
+		for _, name := range list.Doms {
+			if names[name] {
+				return nil, fmt.Errorf("duplicate Nacos service %s during scan", name)
+			}
+			names[name] = true
+		}
+		if len(list.Doms) < pageSize || int64(len(names)) >= total {
+			if int64(len(names)) != total {
+				return nil, fmt.Errorf("incomplete Nacos service scan: got %d of %d", len(names), total)
+			}
+			return names, nil
+		}
 	}
-	return serviceNameList, nil
 }
 
 func (lw *NacosServiceListerWatcher) fetchAndProcessService() error {
@@ -163,16 +176,14 @@ func (lw *NacosServiceListerWatcher) fetchAndProcessService() error {
 		// An incomplete listing cannot confirm removals.
 		return err
 	}
-	seen := make(map[string]bool, len(names))
 	var failures []error
-	for _, name := range names {
-		seen[name] = true
+	for name := range names {
 		if err := lw.processNacosService(name, started); err != nil {
 			failures = append(failures, err)
 		}
 	}
 	for name, sub := range lw.watchingServices {
-		if seen[name] {
+		if names[name] {
 			continue
 		}
 		// Serialize the final deletion with already dispatched callbacks.
@@ -221,22 +232,6 @@ func (lw *NacosServiceListerWatcher) processNacosService(name string, started ti
 		lw.send(watch.Modified, resource)
 	}
 	return nil
-}
-
-func (lw *NacosServiceListerWatcher) listPage(pageNo, pageSize uint32) ([]string, error) {
-	serviceNames := make([]string, 0, pageSize)
-	serviceInfos, err := lw.namingClient.GetAllServicesInfo(nacosvo.GetAllServiceInfoParam{GroupName: lw.namingGroup,
-		PageSize: pageSize,
-		PageNo:   pageNo,
-	})
-
-	if err != nil {
-		return nil, bizerror.Wrap(err, bizerror.NacosError,
-			fmt.Sprintf("get service names failed in nacos %s failed, page size: %d, page num: %d", lw.nacosAddress(), pageSize, pageNo))
-	}
-	serviceNames = append(serviceNames, serviceInfos.Doms...)
-
-	return serviceNames, nil
 }
 
 func (lw *NacosServiceListerWatcher) subscribeService(serviceName string) error {

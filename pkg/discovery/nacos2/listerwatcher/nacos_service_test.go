@@ -46,7 +46,7 @@ func (n *pollingNaming) GetAllServicesInfo(vo.GetAllServiceInfoParam) (model.Ser
 	if n.beforeList != nil {
 		n.beforeList()
 	}
-	return model.ServiceList{Doms: n.names}, n.listErr
+	return model.ServiceList{Count: int64(len(n.names)), Doms: n.names}, n.listErr
 }
 func (n *pollingNaming) GetService(p vo.GetServiceParam) (model.Service, error) {
 	if n.beforeReturn != nil {
@@ -179,4 +179,25 @@ func TestFailedSubscriptionCleansUpEarlyPush(t *testing.T) {
 	require.NoError(t, lw.fetchAndProcessService())
 	require.Len(t, lw.resultChan, 1)
 	require.Equal(t, watch.Event{Type: watch.Deleted, Object: pushed.Object}, <-lw.resultChan)
+}
+
+type shortNamingPage struct{ pollingNaming }
+
+func (n *shortNamingPage) GetAllServicesInfo(vo.GetAllServiceInfoParam) (model.ServiceList, error) {
+	return model.ServiceList{Count: 1, Doms: n.names}, nil
+}
+
+func TestNamingIncompletePageKeepsSubscription(t *testing.T) {
+	naming := &shortNamingPage{pollingNaming{names: []string{"orders"}, subs: map[string]*vo.SubscribeParam{}}}
+	lw := NewNacosServiceListerWatcher(&discovery.Config{ID: "mesh"}, naming)
+	lw.resultChan = make(chan watch.Event, 2)
+	require.NoError(t, lw.fetchAndProcessService())
+	require.Len(t, lw.resultChan, 1)
+	<-lw.resultChan
+	naming.names = nil
+	require.Error(t, lw.fetchAndProcessService())
+	require.Empty(t, lw.resultChan)
+	require.Contains(t, naming.subs, "orders")
+	_, err := lw.List(metav1.ListOptions{})
+	require.Error(t, err)
 }

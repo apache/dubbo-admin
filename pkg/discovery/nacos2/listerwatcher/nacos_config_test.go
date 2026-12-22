@@ -80,12 +80,12 @@ func TestConfigScanContinuesAfterInvalidProvider(t *testing.T) {
 	require.Empty(t, lw.resultChan)
 
 	bad.Content = "{"
-	client.pages = []model.ConfigPage{{TotalCount: 51, PageItems: []model.ConfigItem{bad}}}
+	client.pages = []model.ConfigPage{{TotalCount: 2, PagesAvailable: 2, PageItems: []model.ConfigItem{bad}}}
 	err = lw.fetchAndProcessConfigs()
 	require.ErrorContains(t, err, "broken")
 	require.ErrorContains(t, err, "page unavailable")
 	require.Empty(t, lw.resultChan, "an incomplete listing cannot confirm deletions")
-	client.pages = append(client.pages, model.ConfigPage{TotalCount: 51, PageItems: []model.ConfigItem{next}})
+	client.pages = append(client.pages, model.ConfigPage{TotalCount: 2, PagesAvailable: 2, PageItems: []model.ConfigItem{next}})
 	require.ErrorContains(t, lw.fetchAndProcessConfigs(), "broken")
 	require.Contains(t, client.listeners, "new")
 	require.Contains(t, client.listeners, "broken")
@@ -169,4 +169,60 @@ func TestConfigDisappearsBetweenListAndWatch(t *testing.T) {
 	require.NoError(t, lw.fetchAndProcessConfigs())
 	require.Len(t, lw.resultChan, 1)
 	require.Equal(t, watch.Event{Type: watch.Deleted, Object: list.(*meshresource.ServiceProviderMetadataResourceList).Items[0]}, <-lw.resultChan)
+}
+
+func TestConfigIncompletePageKeepsMissingProvider(t *testing.T) {
+	item := model.ConfigItem{DataId: "orders", Group: "dubbo", Content: `{"canonicalName":"Orders"}`}
+	client := &configPages{listeners: map[string]vo.ConfigParam{}, pages: []model.ConfigPage{{TotalCount: 1, PageItems: []model.ConfigItem{item}}}}
+	lw, err := NewConfigListerWatcher(meshresource.ServiceProviderMetadataKind, &discovery.Config{ID: "mesh"}, client, meshresource.ToServiceProviderMetadataResource, true, "*", "dubbo")
+	require.NoError(t, err)
+	lw.resultChan = make(chan watch.Event, 4)
+	require.NoError(t, lw.fetchAndProcessConfigs())
+	require.Len(t, lw.resultChan, 1)
+	<-lw.resultChan
+	client.pages = []model.ConfigPage{{TotalCount: 1}}
+	require.Error(t, lw.fetchAndProcessConfigs())
+	require.Empty(t, lw.resultChan)
+	require.Contains(t, client.listeners, "orders")
+	_, err = lw.List(metav1.ListOptions{})
+	require.Error(t, err)
+}
+
+func TestConfigDataIDReplacementKeepsResource(t *testing.T) {
+	item := model.ConfigItem{DataId: "old", Group: "dubbo", Content: `{"canonicalName":"Orders"}`}
+	client := &configPages{listeners: map[string]vo.ConfigParam{}, pages: []model.ConfigPage{{TotalCount: 1, PageItems: []model.ConfigItem{item}}}}
+	lw, err := NewConfigListerWatcher(meshresource.ServiceProviderMetadataKind, &discovery.Config{ID: "mesh"}, client, meshresource.ToServiceProviderMetadataResource, true, "*", "dubbo")
+	require.NoError(t, err)
+	lw.resultChan = make(chan watch.Event, 4)
+	require.NoError(t, lw.fetchAndProcessConfigs())
+	require.Len(t, lw.resultChan, 1)
+	first := <-lw.resultChan
+	item.DataId = "new"
+	client.pages[0].PageItems[0] = item
+	require.NoError(t, lw.fetchAndProcessConfigs())
+	require.Contains(t, client.listeners, "new")
+	require.NotContains(t, client.listeners, "old")
+	require.Len(t, lw.resultChan, 1, "the old data ID must not delete the replacement")
+	require.Equal(t, first, <-lw.resultChan)
+}
+
+func TestConfigDeletionPushKeepsOtherDataID(t *testing.T) {
+	item := model.ConfigItem{DataId: "old", Group: "dubbo", Content: `{"canonicalName":"Orders"}`}
+	replacement := item
+	replacement.DataId = "new"
+	client := &configPages{listeners: map[string]vo.ConfigParam{}, pages: []model.ConfigPage{{TotalCount: 2, PageItems: []model.ConfigItem{item, replacement}}}}
+	lw, err := NewConfigListerWatcher(meshresource.ServiceProviderMetadataKind, &discovery.Config{ID: "mesh"}, client, meshresource.ToServiceProviderMetadataResource, true, "*", "dubbo")
+	require.NoError(t, err)
+	lw.resultChan = make(chan watch.Event, 4)
+	_, err = lw.List(metav1.ListOptions{})
+	require.NoError(t, err)
+	require.NoError(t, lw.fetchAndProcessConfigs())
+	require.Len(t, lw.resultChan, 2)
+	<-lw.resultChan
+	current := <-lw.resultChan
+	client.listeners["old"].OnChange("", "dubbo", "old", "")
+	require.Empty(t, lw.resultChan)
+	client.listeners["new"].OnChange("", "dubbo", "new", "")
+	require.Len(t, lw.resultChan, 1)
+	require.Equal(t, watch.Event{Type: watch.Deleted, Object: current.Object}, <-lw.resultChan)
 }
