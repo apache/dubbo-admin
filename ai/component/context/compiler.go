@@ -703,10 +703,10 @@ func renderEvents(events []Event, kinds []string) ([]Message, bool, bool, error)
 				}
 				ids[call.ID] = true
 				var input, output any
-				if err := json.Unmarshal(call.Input, &input); err != nil {
+				if err := store.DecodeJSONValue(call.Input, &input); err != nil {
 					return nil, false, false, err
 				}
-				if err := json.Unmarshal(call.Output, &output); err != nil {
+				if err := store.DecodeJSONValue(call.Output, &output); err != nil {
 					return nil, false, false, err
 				}
 				cleanInput := security.DefaultSanitizer().SanitizeStructured(input)
@@ -749,13 +749,13 @@ func boundedBatchEvidence(b store.ToolBatch) (store.ToolBatch, bool, bool, error
 		}
 		var input any
 		if len(call.Input) > 0 {
-			if err := json.Unmarshal(call.Input, &input); err != nil {
+			if err := store.DecodeJSONValue(call.Input, &input); err != nil {
 				return b, false, false, err
 			}
 		}
 		var output any
 		if len(call.Output) > 0 {
-			if err := json.Unmarshal(call.Output, &output); err != nil {
+			if err := store.DecodeJSONValue(call.Output, &output); err != nil {
 				return b, false, false, err
 			}
 		}

@@ -19,6 +19,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -73,5 +74,21 @@ func TestSummaryPayloadRejectsTruncatedPrivateKeysAndCertificates(t *testing.T) 
 		if err := ValidateSummaryPayload(payload, []string{"user:turn:s:1:record:0:offset:0"}); !errors.Is(err, security.ErrSensitiveDerivedData) {
 			t.Fatalf("ValidateSummaryPayload(%q) error = %v", text, err)
 		}
+	}
+}
+
+func TestSummaryToolEvidencePreservesLargeIntegerIdentifiers(t *testing.T) {
+	const identifier = "9007199254740993"
+	const rounded = "9007199254740992"
+	data, err := SummaryToolEvidence(ToolBatch{Calls: []ToolCall{{
+		ID: "call-1", Name: "lookup", Status: "succeeded",
+		Input:  json.RawMessage(`{"resource_id":` + identifier + `}`),
+		Output: json.RawMessage(`{"resource_id":` + identifier + `}`),
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), identifier) || strings.Contains(string(data), rounded) {
+		t.Fatalf("summary tool evidence changed large identifier: %s", data)
 	}
 }

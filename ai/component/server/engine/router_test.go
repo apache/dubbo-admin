@@ -245,3 +245,107 @@ func TestRouterAccessLogOmitsQueryValues(t *testing.T) {
 		t.Fatalf("access log leaked query data: %s", logs)
 	}
 }
+
+func TestRouterDebugModeTrailingSlashRedirectOmitsQueryValues(t *testing.T) {
+	previousMode := gin.Mode()
+	previousWriter := gin.DefaultWriter
+	var output bytes.Buffer
+	gin.SetMode(gin.DebugMode)
+	gin.DefaultWriter = &output
+	t.Cleanup(func() {
+		gin.SetMode(previousMode)
+		gin.DefaultWriter = previousWriter
+	})
+
+	store := memorystore.NewMemoryStore()
+	authenticator, err := security.NewStaticAuthenticator(security.Subject{
+		TenantID: "tenant-a", UserID: "owner-a", AuthMethod: security.AuthMethodStatic,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router, err := NewRouter(nil, store, store, authenticator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = router.Close() })
+
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/ai/sessions/?access_token=debug-redirect-secret&q=private", nil)
+	response := httptest.NewRecorder()
+	router.GetEngine().ServeHTTP(response, request)
+	if response.Code != http.StatusMovedPermanently {
+		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+	}
+	location := response.Header().Get("Location")
+	if location != "/api/v1/ai/sessions?access_token=debug-redirect-secret&q=private" {
+		t.Fatalf("redirect location = %q", location)
+	}
+	logs := output.String()
+	if strings.Contains(logs, "debug-redirect-secret") || strings.Contains(logs, "private") || strings.Contains(logs, "access_token") || strings.Contains(logs, "?") {
+		t.Fatalf("debug redirect log leaked query data: %s", logs)
+	}
+	if !strings.Contains(logs, "GET") || !strings.Contains(logs, "301") || !strings.Contains(logs, "/api/v1/ai/sessions") {
+		t.Fatalf("access log is missing route metadata: %s", logs)
+	}
+}
+
+func TestRouterTrailingSlashRedirectPreservesForwardedPrefix(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store := memorystore.NewMemoryStore()
+	authenticator, err := security.NewStaticAuthenticator(security.Subject{
+		TenantID: "tenant-a", UserID: "owner-a", AuthMethod: security.AuthMethodStatic,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router, err := NewRouter(nil, store, store, authenticator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = router.Close() })
+
+	for _, prefix := range []string{"/api", "/api/", "../../api#?"} {
+		request := httptest.NewRequest(http.MethodGet, "/api/v1/ai/sessions/?access_token=redirect-secret", nil)
+		request.Header.Set("X-Forwarded-Prefix", prefix)
+		response := httptest.NewRecorder()
+		router.GetEngine().ServeHTTP(response, request)
+		if response.Code != http.StatusMovedPermanently {
+			t.Fatalf("prefix %q: status = %d, body = %s", prefix, response.Code, response.Body.String())
+		}
+		if location := response.Header().Get("Location"); location != "/api/api/v1/ai/sessions?access_token=redirect-secret" {
+			t.Fatalf("prefix %q: redirect location = %q", prefix, location)
+		}
+	}
+}
+
+func TestRouterTrailingSlashRedirectMatchesGinWildcardSemantics(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store := memorystore.NewMemoryStore()
+	authenticator, err := security.NewStaticAuthenticator(security.Subject{
+		TenantID: "tenant-a", UserID: "owner-a", AuthMethod: security.AuthMethodStatic,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router, err := NewRouter(nil, store, store, authenticator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = router.Close() })
+	router.GetEngine().GET("/wild/*rest", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+
+	redirect := httptest.NewRequest(http.MethodGet, "/wild", nil)
+	redirectResponse := httptest.NewRecorder()
+	router.GetEngine().ServeHTTP(redirectResponse, redirect)
+	if redirectResponse.Code != http.StatusMovedPermanently || redirectResponse.Header().Get("Location") != "/wild/" {
+		t.Fatalf("wildcard redirect = %d %q", redirectResponse.Code, redirectResponse.Header().Get("Location"))
+	}
+	for _, target := range []string{"/wild/", "/wild/x"} {
+		request := httptest.NewRequest(http.MethodGet, target, nil)
+		response := httptest.NewRecorder()
+		router.GetEngine().ServeHTTP(response, request)
+		if response.Code != http.StatusNoContent {
+			t.Fatalf("%s status = %d, body = %s", target, response.Code, response.Body.String())
+		}
+	}
+}
