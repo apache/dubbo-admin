@@ -166,15 +166,20 @@ func (s *informer) SetObjectType(objectType runtime.Object) error {
 
 func (s *informer) Run(stopCh <-chan struct{}) {
 	defer utilruntime.HandleCrash()
+	if !s.tryStart() {
+		klog.Warningf("The informer has started, run more than once is not allowed")
+		return
+	}
 	defer func() {
 		s.startedLock.Lock()
 		defer s.startedLock.Unlock()
 		s.stopped = true // Don't want any new listeners
 	}()
 
-	if s.HasStarted() {
-		klog.Warningf("The informer has started, run more than once is not allowed")
-		return
+	// Individual watches can be replaced on a relist. The informer owns
+	// the shared connection until its controller actually exits.
+	if closer, ok := s.listerWatcher.(interface{ Close() }); ok {
+		defer closer.Close()
 	}
 
 	func() {
@@ -201,16 +206,19 @@ func (s *informer) Run(stopCh <-chan struct{}) {
 		}
 
 		s.controller = cache.New(cfg)
-		s.started = true
 	}()
 
 	s.controller.Run(stopCh)
 }
 
-func (s *informer) HasStarted() bool {
+func (s *informer) tryStart() bool {
 	s.startedLock.Lock()
 	defer s.startedLock.Unlock()
-	return s.started
+	if s.started {
+		return false
+	}
+	s.started = true
+	return true
 }
 
 // ShouldResync if the informer's resyncPeriod is non-zero, resync will be periodically triggered.
