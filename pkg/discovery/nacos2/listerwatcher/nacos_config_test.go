@@ -226,3 +226,37 @@ func TestConfigDeletionPushKeepsOtherDataID(t *testing.T) {
 	require.Len(t, lw.resultChan, 1)
 	require.Equal(t, watch.Event{Type: watch.Deleted, Object: current.Object}, <-lw.resultChan)
 }
+
+func TestDeletingActiveDefinitionRestoresOtherDataID(t *testing.T) {
+	a := model.ConfigItem{DataId: "a", Group: "dubbo", Content: `{"canonicalName":"Orders","methods":[{"name":"read"}]}`}
+	b := model.ConfigItem{DataId: "b", Group: "dubbo", Content: `{"canonicalName":"Orders","methods":[{"name":"write"}]}`}
+	c := &configPages{listeners: map[string]vo.ConfigParam{}, pages: []model.ConfigPage{{TotalCount: 2, PageItems: []model.ConfigItem{a, b}}}}
+	lw, err := NewConfigListerWatcher(meshresource.ServiceProviderMetadataKind, &discovery.Config{ID: "mesh"}, c, meshresource.ToServiceProviderMetadataResource, true, "*", "dubbo")
+	require.NoError(t, err)
+	lw.resultChan = make(chan watch.Event, 4)
+	require.NoError(t, lw.fetchAndProcessConfigs())
+	require.Len(t, lw.resultChan, 2)
+	first, second := <-lw.resultChan, <-lw.resultChan
+	require.NotEqual(t, first, second)
+	c.listeners["b"].OnChange("", "dubbo", "b", "")
+	require.Len(t, lw.resultChan, 1)
+	require.Equal(t, first, <-lw.resultChan)
+	c.listeners["a"].OnChange("", "dubbo", "a", "")
+	require.Len(t, lw.resultChan, 1)
+	require.Equal(t, watch.Event{Type: watch.Deleted, Object: first.Object}, <-lw.resultChan)
+}
+
+func TestConfigRelistIgnoresPreviousListener(t *testing.T) {
+	item := model.ConfigItem{DataId: "a", Group: "dubbo", Content: `{"canonicalName":"Orders"}`}
+	client := &configPages{listeners: map[string]vo.ConfigParam{}, pages: []model.ConfigPage{{TotalCount: 1, PageItems: []model.ConfigItem{item}}}}
+	lw, err := NewConfigListerWatcher(meshresource.ServiceProviderMetadataKind, &discovery.Config{ID: "mesh"}, client, meshresource.ToServiceProviderMetadataResource, true, "*", "dubbo")
+	require.NoError(t, err)
+	lw.resultChan = make(chan watch.Event, 2)
+	require.NoError(t, lw.fetchAndProcessConfigs())
+	<-lw.resultChan
+	late := client.listeners[item.DataId].OnChange
+	_, err = lw.fetchAllConfigs()
+	require.NoError(t, err)
+	late("", item.Group, item.DataId, "")
+	require.Empty(t, lw.resultChan)
+}

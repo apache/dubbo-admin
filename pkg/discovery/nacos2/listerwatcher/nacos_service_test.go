@@ -27,9 +27,14 @@ import (
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/tools/cache"
 
 	"github.com/apache/dubbo-admin/pkg/config/discovery"
+	"github.com/apache/dubbo-admin/pkg/core/controller"
+	"github.com/apache/dubbo-admin/pkg/core/events"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
+	"github.com/apache/dubbo-admin/pkg/core/store"
+	"github.com/apache/dubbo-admin/pkg/store/memory"
 )
 
 type pollingNaming struct {
@@ -69,8 +74,64 @@ func (n *pollingNaming) Unsubscribe(p *vo.SubscribeParam) error {
 	return nil
 }
 
+func TestServiceListRejectsPartialSnapshot(t *testing.T) {
+	naming := &pollingNaming{names: []string{"orders", "users"}, broken: "orders"}
+	lw := NewNacosServiceListerWatcher(&discovery.Config{ID: "mesh"}, naming)
+	// A successful partial List would let DeltaFIFO delete the missing service.
+	list, err := lw.List(metav1.ListOptions{})
+	require.ErrorContains(t, err, "service unavailable")
+	require.Nil(t, list)
+	require.Empty(t, lw.watchingServices)
+	naming.broken = ""
+	list, err = lw.List(metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, list.(*meshresource.NacosServiceResourceList).Items, 2)
+}
+
+type failFirstAdd struct {
+	store.ResourceStore
+	failed bool
+}
+
+func (s *failFirstAdd) Add(obj interface{}) error {
+	if !s.failed {
+		s.failed = true
+		return errors.New("temporary write failure")
+	}
+	return s.ResourceStore.Add(obj)
+}
+
+type namingEvents chan events.Event
+
+func (c namingEvents) Send(e events.Event) { c <- e }
+
+func (*pollingNaming) CloseClient() {}
+
+func TestNamingRetriesUnchangedServiceAfterFailedAdd(t *testing.T) {
+	n := &pollingNaming{names: []string{"orders"}, subs: map[string]*vo.SubscribeParam{}}
+	lw := NewNacosServiceListerWatcher(&discovery.Config{ID: "mesh", Properties: discovery.Properties{ServiceWatchPeriod: 1}}, n)
+	st := memory.NewMemoryResourceStore(lw.ResourceKind())
+	require.NoError(t, st.Init(nil))
+	out := make(namingEvents, 8)
+	inf := controller.NewInformerWithOptions(lw, out, &failFirstAdd{ResourceStore: st}, controller.ResourceKeyFunc, controller.Options{})
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() { defer close(done); inf.Run(stop) }()
+	defer func() { close(stop); <-done }()
+	select {
+	case event := <-out:
+		require.Equal(t, cache.Added, event.Type())
+		require.Equal(t, "mesh/orders", event.NewObj().ResourceKey())
+		// Once persisted, the same poll must not produce an update.
+		handler := inf.(interface{ HandleDeltas(interface{}, bool) error })
+		require.NoError(t, handler.HandleDeltas(cache.Deltas{{Type: cache.Updated, Object: event.NewObj()}}, false))
+		require.Empty(t, out)
+	case <-time.After(4 * time.Second):
+		t.Fatal("unchanged service was never retried after a failed store write")
+	}
+}
+
 func TestServicePollIsolatesFailuresAndRemovesOnlyMissingSubscriptions(t *testing.T) {
-	naming := &pollingNaming{names: []string{"broken", "before-watch"}, broken: "broken", subs: make(map[string]*vo.SubscribeParam)}
+	naming := &pollingNaming{names: []string{"before-watch"}, broken: "broken", subs: make(map[string]*vo.SubscribeParam)}
 	lw := NewNacosServiceListerWatcher(&discovery.Config{ID: "mesh"}, naming)
 	lw.resultChan = make(chan watch.Event, 10)
 	list, err := lw.List(metav1.ListOptions{})
@@ -100,10 +161,11 @@ func TestServicePollIsolatesFailuresAndRemovesOnlyMissingSubscriptions(t *testin
 	require.Equal(t, watch.Deleted, (<-lw.resultChan).Type)
 	naming.broken = ""
 	require.NoError(t, lw.fetchAndProcessService())
-	require.Len(t, lw.resultChan, 1)
-	require.Equal(t, "broken", (<-lw.resultChan).Object.(*meshresource.NacosServiceResource).Name)
-	require.NoError(t, lw.fetchAndProcessService())
-	require.Empty(t, lw.resultChan, "unchanged snapshots must not trigger a store write")
+	require.Len(t, lw.resultChan, 2)
+	require.ElementsMatch(t, []string{"broken", "new"}, []string{
+		(<-lw.resultChan).Object.(*meshresource.NacosServiceResource).Name,
+		(<-lw.resultChan).Object.(*meshresource.NacosServiceResource).Name,
+	})
 }
 
 type slowNaming struct {

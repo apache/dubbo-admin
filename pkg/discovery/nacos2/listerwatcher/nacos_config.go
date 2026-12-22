@@ -20,6 +20,7 @@ package listerwatcher
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -46,7 +47,7 @@ type ConfigListerWatcher[T coremodel.Resource] struct {
 	resultChan     chan watch.Event
 	watchingCfg    map[string]*configWatch
 	mu             sync.Mutex
-	owners         map[string]int
+	owners         map[string][]*configWatch
 	scheduler      *gocron.Scheduler
 	newResListFunc coremodel.NewResourceListFunc
 	toResourceFunc meshresource.ToRuleResourceFunc
@@ -86,7 +87,7 @@ func NewConfigListerWatcher(
 		configClient:   configClient,
 		resultChan:     make(chan watch.Event),
 		watchingCfg:    make(map[string]*configWatch),
-		owners:         make(map[string]int),
+		owners:         make(map[string][]*configWatch),
 		scheduler:      gocron.NewScheduler(time.UTC),
 		newResListFunc: listFunc,
 		toResourceFunc: toResourceFunc,
@@ -163,7 +164,7 @@ func (lw *ConfigListerWatcher[T]) scanConfigs(pageSize int, visit func(nacosmode
 func (lw *ConfigListerWatcher[T]) fetchAllConfigs() ([]coremodel.Resource, error) {
 	var configs []coremodel.Resource
 	initial := make(map[string]*configWatch)
-	owners := make(map[string]int)
+	owners := make(map[string][]*configWatch)
 	_, err := lw.scanConfigs(100, func(item nacosmodel.ConfigItem) {
 		r := lw.toResourceFunc(lw.mesh(), item.DataId, item.Content)
 		if r == nil {
@@ -171,13 +172,18 @@ func (lw *ConfigListerWatcher[T]) fetchAllConfigs() ([]coremodel.Resource, error
 			return
 		}
 		initial[item.DataId] = &configWatch{last: r}
-		owners[r.ResourceKey()]++
+		key := r.ResourceKey()
+		owners[key] = append(owners[key], initial[item.DataId])
 		configs = append(configs, r)
 	})
 	if err != nil {
 		return nil, err
 	}
 	lw.mu.Lock()
+	// A delayed callback from the previous list no longer owns any key.
+	for _, state := range lw.watchingCfg {
+		state.closed = true
+	}
 	lw.watchingCfg, lw.owners = initial, owners
 	lw.mu.Unlock()
 	return configs, nil
@@ -249,22 +255,29 @@ func (lw *ConfigListerWatcher[T]) listPage(pageNum int, pageSize int) (*nacosmod
 	return configPage, nil
 }
 
-// Different data IDs can normalize to the same provider. Only remove the
-// resource when its last definition disappears. Callers hold lw.mu.
+// Owners are ordered by their last publication. If the current definition
+// disappears or changes keys, restore the most recent survivor. Callers hold lw.mu.
 func (lw *ConfigListerWatcher[T]) replaceConfig(state *configWatch, res coremodel.Resource) {
-	if res != nil {
-		lw.owners[res.ResourceKey()]++
-	}
 	if state.last != nil {
 		key := state.last.ResourceKey()
-		lw.owners[key]--
-		if lw.owners[key] == 0 {
-			delete(lw.owners, key)
-			lw.send(watch.Deleted, state.last)
+		owners := lw.owners[key]
+		i := slices.Index(owners, state)
+		active := i == len(owners)-1
+		owners = slices.Delete(owners, i, i+1)
+		lw.owners[key] = owners
+		if active && (res == nil || res.ResourceKey() != key) {
+			if len(owners) == 0 {
+				delete(lw.owners, key)
+				lw.send(watch.Deleted, state.last)
+			} else {
+				lw.send(watch.Modified, owners[len(owners)-1].last)
+			}
 		}
 	}
 	state.last = res
 	if res != nil {
+		key := res.ResourceKey()
+		lw.owners[key] = append(lw.owners[key], state)
 		lw.send(watch.Modified, res)
 	}
 }

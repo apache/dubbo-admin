@@ -32,7 +32,6 @@ import (
 	nacosnamingclient "github.com/nacos-group/nacos-sdk-go/v2/clients/naming_client"
 	nacosmodel "github.com/nacos-group/nacos-sdk-go/v2/model"
 	nacosvo "github.com/nacos-group/nacos-sdk-go/v2/vo"
-	"google.golang.org/protobuf/proto"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
@@ -102,20 +101,19 @@ func (lw *NacosServiceListerWatcher) List(_ metav1.ListOptions) (k8sruntime.Obje
 	if err != nil {
 		return nil, err
 	}
-	nacosServiceList := meshresource.NewNacosServiceResourceListWithItems()
-	resList := make([]*meshresource.NacosServiceResource, 0)
-	for serviceName := range serviceNames {
-		resource, err := lw.getService(serviceName)
+	// List replaces the entire store. An unreadable service is not a deletion.
+	initial := make(map[string]*serviceSubscription, len(serviceNames))
+	items := make([]*meshresource.NacosServiceResource, 0, len(serviceNames))
+	for name := range serviceNames {
+		resource, err := lw.getService(name)
 		if err != nil {
-			logger.Errorf("get instances of service %s failed in nacos %s, cause: %v", serviceName, lw.nacosAddress(), err)
-			continue
+			return nil, fmt.Errorf("get service %s: %w", name, err)
 		}
-		// The service can disappear before the first subscription.
-		lw.watchingServices[serviceName] = &serviceSubscription{last: resource}
-		resList = append(resList, resource)
+		initial[name] = &serviceSubscription{last: resource}
+		items = append(items, resource)
 	}
-	nacosServiceList.Items = resList
-	return nacosServiceList, nil
+	lw.watchingServices = initial
+	return meshresource.NewNacosServiceResourceListWithItems(items...), nil
 }
 
 func (lw *NacosServiceListerWatcher) Watch(_ metav1.ListOptions) (watch.Interface, error) {
@@ -227,10 +225,8 @@ func (lw *NacosServiceListerWatcher) processNacosService(name string, started ti
 	if err != nil {
 		return fmt.Errorf("get service %s: %w", name, err)
 	}
-	if sub.last == nil || !proto.Equal(sub.last.Spec, resource.Spec) {
-		sub.last = resource
-		lw.send(watch.Modified, resource)
-	}
+	sub.last = resource
+	lw.send(watch.Modified, resource)
 	return nil
 }
 
@@ -290,6 +286,10 @@ func (lw *NacosServiceListerWatcher) toNacosServiceResource(serviceName string, 
 		Instances:  nacosInstances,
 	}
 	return resource
+}
+
+func (lw *NacosServiceListerWatcher) SkipUnchanged(delta cache.DeltaType) bool {
+	return delta == cache.Updated
 }
 
 func (lw *NacosServiceListerWatcher) ResourceKind() coremodel.ResourceKind {

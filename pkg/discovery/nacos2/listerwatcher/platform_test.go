@@ -24,6 +24,7 @@ import (
 	"github.com/nacos-group/nacos-sdk-go/v2/model"
 	"github.com/nacos-group/nacos-sdk-go/v2/vo"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/watch"
 
 	"github.com/apache/dubbo-admin/pkg/config/discovery"
 )
@@ -86,6 +87,7 @@ func TestRegistryNacosGroups(t *testing.T) {
 			cfg := &discovery.Config{ID: "mesh", Address: discovery.AddressConfig{Registry: "nacos://localhost:8848" + tc.query}}
 			probe := &groupProbe{}
 			lw := NewNacosServiceListerWatcher(cfg, probe)
+			lw.resultChan = make(chan watch.Event, 1)
 			if _, err := lw.List(metav1.ListOptions{}); err != nil {
 				t.Fatal(err)
 			}
