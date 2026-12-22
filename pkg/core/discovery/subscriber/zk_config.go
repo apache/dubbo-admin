@@ -169,7 +169,7 @@ func processConfigUpsert[T coremodel.Resource](
 	newRuleRes := toRuleRes(configRes.Mesh, configRes.Name, configRes.Spec.NodeData)
 	if newRuleRes == nil {
 		logger.Errorf("cannot unmarshal config in zk %s, raw content: %s", configRes.Mesh, configRes.Spec.NodeData)
-		return bizerror.New(bizerror.ZKError, "cannot unmarshal rule")
+		return fmt.Errorf("%w: cannot unmarshal rule", events.ErrInvalidData)
 	}
 	st, err := router.ResourceKindRoute(newRuleRes.ResourceKind())
 	if err != nil {

@@ -83,13 +83,24 @@ func (s InstanceEventSubscriber) ProcessEvent(event events.Event) error {
 		return err
 	}
 
+	count := int64(len(instanceResList))
+	if events.IsInitial(event) && event.Type() == cache.Deleted {
+		// Initial deletes retain the instance until this count is persisted.
+		for _, item := range instanceResList {
+			if item.ResourceKey() == instanceRes.ResourceKey() {
+				count--
+				break
+			}
+		}
+	}
+
 	appResKey := coremodel.BuildResourceKey(instanceRes.Mesh, instanceRes.Spec.AppName)
 	res, exists, err := s.appStore.GetByKey(appResKey)
 	if err != nil {
 		return err
 	}
 	if !exists {
-		appRes := BuildAppResource(instanceRes.Mesh, instanceRes.Spec.AppName, int64(len(instanceResList)))
+		appRes := BuildAppResource(instanceRes.Mesh, instanceRes.Spec.AppName, count)
 		err := s.appStore.Add(appRes)
 		if err != nil {
 			logger.Errorf("add app resource failed, app: %s, err: %s", appResKey, err.Error())
@@ -102,7 +113,8 @@ func (s InstanceEventSubscriber) ProcessEvent(event events.Event) error {
 	if !ok {
 		return bizerror.NewAssertionError(meshresource.ApplicationKind, res)
 	}
-	appRes.Spec.InstanceCount = int64(len(instanceResList))
+	appRes = appRes.DeepCopyObject().(*meshresource.ApplicationResource)
+	appRes.Spec.InstanceCount = count
 	err = s.appStore.Update(appRes)
 	if err != nil {
 		logger.Errorf("update app resource failed, app: %s, err: %s", appResKey, err.Error())

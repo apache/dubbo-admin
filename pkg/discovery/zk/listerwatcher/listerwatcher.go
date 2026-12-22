@@ -19,6 +19,7 @@ package listerwatcher
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/dubbogo/go-zookeeper/zk"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -50,6 +51,7 @@ type ListerWatcher[T coremodel.Resource] struct {
 	newResourceFunc      coremodel.NewResourceFunc
 	newResListFunc       coremodel.NewResourceListFunc
 	watcher              *zkwatcher.RecursiveWatcher
+	stopOnce             sync.Once
 	resultChan           chan watch.Event
 	stopChan             chan struct{}
 }
@@ -181,9 +183,12 @@ func (lw *ListerWatcher[T]) handleEvent(event zkwatcher.ZookeeperEvent) {
 			return
 		}
 		logger.Infof("%s added, rsKey: %s", lw.rk, res.ResourceKey())
-		lw.resultChan <- watch.Event{
+		select {
+		case lw.resultChan <- watch.Event{
 			Type:   watch.Added,
 			Object: res,
+		}:
+		case <-lw.stopChan:
 		}
 	case zkwatcher.NodeChanged:
 		res := lw.toUpsertResourceFunc(lw.mesh(), event.Path, event.Data)
@@ -193,9 +198,12 @@ func (lw *ListerWatcher[T]) handleEvent(event zkwatcher.ZookeeperEvent) {
 			return
 		}
 		logger.Infof("%s modified, rsKey: %s", lw.rk, res.ResourceKey())
-		lw.resultChan <- watch.Event{
+		select {
+		case lw.resultChan <- watch.Event{
 			Type:   watch.Modified,
 			Object: res,
+		}:
+		case <-lw.stopChan:
 		}
 	case zkwatcher.NodeDeleted:
 		res := lw.toDeleteResourceFunc(lw.mesh(), event.Path)
@@ -205,9 +213,12 @@ func (lw *ListerWatcher[T]) handleEvent(event zkwatcher.ZookeeperEvent) {
 			return
 		}
 		logger.Infof("%s deleted, rsKey: %s", lw.rk, res.ResourceKey())
-		lw.resultChan <- watch.Event{
+		select {
+		case lw.resultChan <- watch.Event{
 			Type:   watch.Deleted,
 			Object: res,
+		}:
+		case <-lw.stopChan:
 		}
 	default:
 		logger.Warnf("unknown event type, event: %v", event)
@@ -234,12 +245,13 @@ func (lw *ListerWatcher[T]) TransformFunc() cache.TransformFunc {
 }
 
 func (lw *ListerWatcher[T]) Stop() {
-	if lw.watcher != nil {
-		lw.watcher.Stop()
-	}
-	close(lw.stopChan)
-	close(lw.resultChan)
-	lw.conn.Close()
+	lw.stopOnce.Do(func() {
+		close(lw.stopChan)
+		if lw.watcher != nil {
+			lw.watcher.Stop()
+		}
+		lw.conn.Close()
+	})
 }
 
 func (lw *ListerWatcher[T]) ResultChan() <-chan watch.Event {

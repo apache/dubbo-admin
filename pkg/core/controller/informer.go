@@ -111,6 +111,7 @@ type informer struct {
 
 	started, stopped bool
 	synced           bool
+	pending          map[string]bool
 	stopCh           <-chan struct{}
 	startedLock      sync.Mutex
 	// blockDeltas gives a way to stop all event distribution so that a late event handler
@@ -137,6 +138,7 @@ func NewInformerWithOptions(
 		keyFunc:            keyFunc,
 		resyncCheckPeriod:  options.ResyncPeriod,
 		requireInitialSync: options.RequireInitialSync,
+		pending:            make(map[string]bool),
 	}
 }
 
@@ -241,7 +243,7 @@ func (s *informer) HasSynced() bool {
 	case <-s.stopCh:
 		return false
 	default:
-		return s.synced && !s.stopped
+		return s.synced && len(s.pending) == 0 && !s.stopped
 	}
 }
 
@@ -266,41 +268,79 @@ func (s *informer) HandleDeltas(obj interface{}, isInInitialList bool) error {
 		return errors.New("object given as Process argument is not Deltas")
 	}
 	ctx := wait.ContextForChannel(s.stopCh)
-	initial := isInInitialList && s.requireInitialSync
 	for _, delta := range deltas {
-		if err := s.processDelta(ctx, delta, initial); err != nil {
+		key := ""
+		if s.requireInitialSync {
+			switch obj := delta.Object.(type) {
+			case cache.DeletedFinalStateUnknown:
+				key = obj.Key
+			case model.Resource:
+				key = obj.ResourceKey()
+			}
+		}
+		initial := s.requireInitialSync && (isInInitialList || s.isPending(key))
+		err := s.processDelta(ctx, delta, initial)
+		if initial && errors.Is(err, events.ErrInvalidData) {
+			// Release Pop's queue lock. Only a new value or deletion for
+			// this key can repair the initial list, possibly in this batch.
+			s.startedLock.Lock()
+			s.pending[key] = true
+			s.startedLock.Unlock()
+			continue
+		}
+		if err != nil {
 			return err
+		}
+		if initial {
+			s.startedLock.Lock()
+			delete(s.pending, key)
+			s.startedLock.Unlock()
 		}
 	}
 	return nil
 }
 
-// DeltaFIFO counts a key as popped even on error. Keep an initial delta
-// inside Pop until both stages succeed, or the term ends. A delivery retry
-// must not repeat a successful store write.
+func (s *informer) isPending(key string) bool {
+	s.startedLock.Lock()
+	defer s.startedLock.Unlock()
+	return s.pending[key]
+}
+
+// Keep transient retries on the failed stage. For initial deletion the
+// stored source row is the next leader's replay record until all derived
+// changes are acknowledged.
 func (s *informer) processDelta(ctx context.Context, delta cache.Delta, initial bool) error {
+	emitter, acknowledged := s.emitter.(events.InitialEmitter)
+	deferDelete := initial && acknowledged && delta.Type == cache.Deleted
 	var event events.Event
-	var err error
+	delivered := false
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		var err error
 		if event == nil {
-			event, err = s.applyDelta(delta)
+			event, err = s.applyDelta(delta, deferDelete)
 		}
-		if event != nil {
-			emitter, ok := s.emitter.(events.InitialEmitter)
-			if !initial || !ok {
+		if event != nil && !delivered {
+			if !initial || !acknowledged {
 				s.emitter.Send(event)
 				return nil
 			}
 			err = emitter.SendInitial(ctx, event)
+			delivered = err == nil
+		}
+		if delivered && deferDelete {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			err = events.DeleteInitial(s.indexer, event.OldObj())
 		}
 		if err == nil {
 			return nil
 		}
 		logger.Errorf("failed to process informer delta %s: %v", delta.Type, err)
-		if !initial {
+		if !initial || errors.Is(err, events.ErrInvalidData) {
 			return err
 		}
 		select {
@@ -311,9 +351,9 @@ func (s *informer) processDelta(ctx context.Context, delta cache.Delta, initial 
 	}
 }
 
-func (s *informer) applyDelta(delta cache.Delta) (events.Event, error) {
+func (s *informer) applyDelta(delta cache.Delta, deferDelete bool) (events.Event, error) {
 	resource, err := s.toResource(delta.Object)
-	if err != nil {
+	if err != nil || resource == nil {
 		return nil, err
 	}
 	switch delta.Type {
@@ -333,8 +373,10 @@ func (s *informer) applyDelta(delta cache.Delta) (events.Event, error) {
 		}
 		return events.NewResourceChangedEvent(cache.Added, nil, resource), nil
 	case cache.Deleted:
-		if err := s.indexer.Delete(resource); err != nil {
-			return nil, err
+		if !deferDelete {
+			if err := s.indexer.Delete(resource); err != nil {
+				return nil, err
+			}
 		}
 		return events.NewResourceChangedEvent(cache.Deleted, resource, nil), nil
 	}
@@ -346,6 +388,15 @@ func (s *informer) toResource(obj interface{}) (model.Resource, error) {
 	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
 		logger.Debugf("informer resolved tombstone object during delete handling, key: %s", tombstone.Key)
 		object = tombstone.Obj
+		if object == nil {
+			// Replace can lose the object on a transient KnownObjects read
+			// failure. Re-read by key on each retry. Absence is success.
+			current, exists, err := s.indexer.GetByKey(tombstone.Key)
+			if err != nil || !exists {
+				return nil, err
+			}
+			object = current
+		}
 	}
 	if resource, ok := object.(model.Resource); ok {
 		return resource, nil

@@ -175,11 +175,9 @@ func reconcileNacosResources[T coremodel.Resource](emitter events.Emitter, st st
 func deleteNacosResources[T coremodel.Resource](emitter events.Emitter, st store.ResourceStore, items []T) error {
 	var err error
 	for _, item := range items {
-		if writeErr := events.RetryInitialWrite(emitter, func() error { return st.Delete(item) }); writeErr != nil {
+		if writeErr := events.DeleteAndNotify(emitter, st, item); writeErr != nil {
 			err = errors.Join(err, writeErr)
-			continue
 		}
-		emitter.Send(events.NewResourceChangedEvent(cache.Deleted, item, nil))
 	}
 	return err
 }

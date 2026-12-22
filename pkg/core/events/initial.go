@@ -23,8 +23,15 @@ import (
 	"slices"
 	"time"
 
+	"k8s.io/client-go/tools/cache"
+
 	"github.com/apache/dubbo-admin/pkg/core/logger"
+	"github.com/apache/dubbo-admin/pkg/core/resource/model"
 )
+
+// ErrInvalidData requires a replacement or deletion from the registry.
+// Retrying the same payload would prevent the watch from delivering it.
+var ErrInvalidData = errors.New("invalid registry data")
 
 // InitialEmitter provides acknowledged delivery for the initial discovery list.
 // Live watch events continue to use the best-effort Send path.
@@ -34,9 +41,16 @@ type InitialEmitter interface {
 
 type initialEvent struct {
 	Event
-	ctx      context.Context
-	done     chan error
-	children []Event
+	ctx           context.Context
+	done          chan error
+	children      []Event
+	afterChildren []func() error
+}
+
+// IsInitial reports whether the event participates in acknowledged discovery sync.
+func IsInitial(event Event) bool {
+	_, ok := event.(*initialEvent)
+	return ok
 }
 
 // DerivedEmitter keeps events produced by a subscriber in the same initial
@@ -50,6 +64,34 @@ func DerivedEmitter(parent Event, fallback Emitter) Emitter {
 
 func (e *initialEvent) Send(child Event) {
 	e.children = append(e.children, child)
+}
+
+// DeleteInitial treats a lost commit acknowledgement as success only when
+// the store confirms that the source row is gone.
+func DeleteInitial(st cache.Store, resource model.Resource) error {
+	err := st.Delete(resource)
+	if err != nil {
+		if _, exists, readErr := st.GetByKey(resource.ResourceKey()); readErr == nil && !exists {
+			return nil
+		}
+	}
+	return err
+}
+
+// DeleteAndNotify keeps a derived source row available for the next leader
+// until its subscribers have completed the initial deletion.
+func DeleteAndNotify(emitter Emitter, st cache.Store, resource model.Resource) error {
+	event := NewResourceChangedEvent(cache.Deleted, resource, nil)
+	if initial, ok := emitter.(*initialEvent); ok {
+		initial.Send(event)
+		initial.afterChildren = append(initial.afterChildren, func() error { return DeleteInitial(st, resource) })
+		return nil
+	}
+	if err := st.Delete(resource); err != nil {
+		return err
+	}
+	emitter.Send(event)
+	return nil
 }
 
 // RetryInitialWrite lets a batch subscriber retry just the failed write,
@@ -96,6 +138,14 @@ func (b *eventBus) SendInitial(ctx context.Context, event Event) error {
 				if childErr := b.SendInitial(ctx, child); childErr != nil {
 					return childErr
 				}
+			}
+			for _, remove := range initial.afterChildren {
+				if removeErr := RetryInitialWrite(initial, remove); removeErr != nil {
+					return removeErr
+				}
+			}
+			if errors.Is(err, ErrInvalidData) {
+				return err
 			}
 			if err == nil {
 				break

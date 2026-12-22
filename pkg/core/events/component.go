@@ -30,7 +30,12 @@ import (
 )
 
 func init() {
-	runtime.RegisterComponent(&eventBus{})
+	runtime.RegisterComponent(NewEventBus())
+}
+
+// NewEventBus creates a bus with an independent subscription lifecycle.
+func NewEventBus() EventBusComponent {
+	return &eventBus{}
 }
 
 type EventBusComponent interface {

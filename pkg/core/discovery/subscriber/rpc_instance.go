@@ -85,7 +85,7 @@ func (s RPCInstanceEventSubscriber) ProcessEvent(event events.Event) error {
 			logger.Errorf(errStr)
 			return bizerror.New(bizerror.EventError, errStr)
 		}
-		processErr = s.processUpsert(newObj)
+		processErr = s.processUpsert(newObj, events.IsInitial(event))
 	case cache.Deleted:
 		if oldObj == nil {
 			errStr := "process rpc instance delete event, but old obj is nil, skipped processing"
@@ -102,7 +102,7 @@ func (s RPCInstanceEventSubscriber) ProcessEvent(event events.Event) error {
 	return nil
 }
 
-func (s *RPCInstanceEventSubscriber) processUpsert(rpcInstanceRes *meshresource.RPCInstanceResource) error {
+func (s *RPCInstanceEventSubscriber) processUpsert(rpcInstanceRes *meshresource.RPCInstanceResource, initial bool) error {
 	// If the conditions follow are not met, we cannot identify it as a dubbo instance, so we skip it
 	if !s.checkAttributeEnough(rpcInstanceRes) {
 		logger.Warnf("cannot identify rpc instance %s as a dubbo instance, skipped updating instance", rpcInstanceRes.Name)
@@ -115,9 +115,16 @@ func (s *RPCInstanceEventSubscriber) processUpsert(rpcInstanceRes *meshresource.
 	// if instance resource exists, that is to say the runtime instance exists and has been watched by engine
 	// We should merge the rpc info into it
 	if instanceRes != nil {
+		old := instanceRes
+		instanceRes = old.DeepCopyObject().(*meshresource.InstanceResource)
 		meshresource.MergeRPCInstanceIntoInstance(rpcInstanceRes, instanceRes)
 		if err := s.instanceStore.Update(instanceRes); err != nil {
 			return err
+		}
+		if initial {
+			// A previous term may have adjusted the count before an
+			// interrupted deletion, and the instance has since returned.
+			s.eventEmitter.Send(events.NewResourceChangedEvent(cache.Updated, old, instanceRes))
 		}
 		logger.Infof("instance lifecycle merged rpc source, instance: %s, rpc: %s, registerState: registered, deployState: %s",
 			instanceRes.ResourceKey(), rpcInstanceRes.ResourceKey(), instanceRes.Spec.DeployState)
@@ -148,8 +155,9 @@ func (s *RPCInstanceEventSubscriber) processDelete(rpcInstanceRes *meshresource.
 		logger.Warnf("cannot find instance resource for rpc instance %s, skipped deleting instance", rpcInstanceRes.Name)
 		return nil
 	}
-	meshresource.ClearRPCInstanceFromInstance(instanceRes)
 	if meshresource.HasRuntimeInstanceSource(instanceRes) {
+		instanceRes = instanceRes.DeepCopyObject().(*meshresource.InstanceResource)
+		meshresource.ClearRPCInstanceFromInstance(instanceRes)
 		if err := s.instanceStore.Update(instanceRes); err != nil {
 			logger.Errorf("update instance resource failed after rpc delete, instance: %s, err: %s",
 				instanceRes.ResourceKey(), err.Error())
@@ -162,16 +170,7 @@ func (s *RPCInstanceEventSubscriber) processDelete(rpcInstanceRes *meshresource.
 		logger.Debugf("rpc instance delete trigger instance update event, event: %s", instanceUpdateEvent.String())
 		return nil
 	}
-	if err := s.instanceStore.Delete(instanceRes); err != nil {
-		logger.Errorf("delete instance resource failed, instance: %s, err: %s", instanceRes.ResourceKey(), err.Error())
-		return err
-	}
-	logger.Infof("instance lifecycle rpc source removed and no runtime source remains, deleted instance: %s, rpc: %s",
-		instanceRes.ResourceKey(), rpcInstanceRes.ResourceKey())
-	instanceDeleteEvent := events.NewResourceChangedEvent(cache.Deleted, instanceRes, nil)
-	s.eventEmitter.Send(instanceDeleteEvent)
-	logger.Debugf("rpc instance delete trigger instance delete event, event: %s", instanceDeleteEvent.String())
-	return nil
+	return events.DeleteAndNotify(s.eventEmitter, s.instanceStore, instanceRes)
 }
 
 func (s *RPCInstanceEventSubscriber) checkAttributeEnough(rpcInstanceRes *meshresource.RPCInstanceResource) bool {

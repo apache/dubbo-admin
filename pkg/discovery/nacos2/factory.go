@@ -19,6 +19,7 @@ package nacos2
 
 import (
 	"fmt"
+	"sync/atomic"
 
 	dubbogocom "dubbo.apache.org/dubbo-go/v3/common"
 	dubbogonacos "dubbo.apache.org/dubbo-go/v3/remoting/nacos"
@@ -50,6 +51,18 @@ type Factory struct {
 
 func (f *Factory) Support(d discoverycfg.Type) bool {
 	return d == discoverycfg.Nacos2
+}
+
+// The rule watchers of one mesh share one SDK client.
+type sharedConfigClient struct {
+	nacosconfigclient.IConfigClient
+	remaining atomic.Int32
+}
+
+func (c *sharedConfigClient) CloseClient() {
+	if c.remaining.Add(-1) == 0 {
+		c.IConfigClient.CloseClient()
+	}
 }
 
 func (f *Factory) NewListWatchers(
@@ -111,9 +124,10 @@ func nacosParams(address string) (vo.NacosClientParam, error) {
 
 func (f *Factory) initListerWatchers(
 	cfg *discoverycfg.Config,
-	nacosConfigClient nacosconfigclient.IConfigClient,
+	configClient nacosconfigclient.IConfigClient,
 	namingClient nacosnamingclient.INamingClient) ([]controller.ResourceListerWatcher, error) {
 	nacosServiceLW := listerwatcher.NewNacosServiceListerWatcher(cfg, namingClient)
+	nacosConfigClient := &sharedConfigClient{IConfigClient: configClient}
 	dynamicConfigLW, err := listerwatcher.NewConfigListerWatcher(
 		meshresource.DynamicConfigKind,
 		cfg,
@@ -198,8 +212,7 @@ func (f *Factory) initListerWatchers(
 	if err != nil {
 		return nil, err
 	}
-	return []controller.ResourceListerWatcher{
-		nacosServiceLW,
+	configWatchers := []controller.ResourceListerWatcher{
 		dynamicConfigLW,
 		conditionRouteLW,
 		tagRouteLW,
@@ -207,5 +220,7 @@ func (f *Factory) initListerWatchers(
 		scriptRouteLW,
 		serviceProviderMetadataLW,
 		serviceProviderMappingLW,
-	}, nil
+	}
+	nacosConfigClient.remaining.Store(int32(len(configWatchers)))
+	return append([]controller.ResourceListerWatcher{nacosServiceLW}, configWatchers...), nil
 }

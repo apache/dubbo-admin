@@ -99,7 +99,7 @@ func (s ServiceProviderMetadataEventSubscriber) ProcessEvent(event events.Event)
 			logger.Errorf(errStr)
 			return bizerror.New(bizerror.EventError, errStr)
 		}
-		processErr = s.processDelete(oldObj)
+		processErr = s.processDelete(oldObj, events.IsInitial(event))
 	}
 	if processErr != nil {
 		logger.Errorf("process provider metadata resource event failed, cause: %s, event: %s", processErr.Error(), event.String())
@@ -116,14 +116,18 @@ func (s *ServiceProviderMetadataEventSubscriber) processUpsert(r *meshresource.S
 	if err := s.ensureApplication(r); err != nil {
 		return err
 	}
-	return s.syncService(r.Mesh, r.Spec.ServiceName, r.Spec.Version, r.Spec.Group)
+	return s.syncService(r.Mesh, r.Spec.ServiceName, r.Spec.Version, r.Spec.Group, "")
 }
 
-func (s *ServiceProviderMetadataEventSubscriber) processDelete(r *meshresource.ServiceProviderMetadataResource) error {
+func (s *ServiceProviderMetadataEventSubscriber) processDelete(r *meshresource.ServiceProviderMetadataResource, initial bool) error {
 	if r.Spec == nil {
 		return bizerror.New(bizerror.UnknownError, "provider metadata resource spec is nil")
 	}
-	return s.syncService(r.Mesh, r.Spec.ServiceName, r.Spec.Version, r.Spec.Group)
+	var deletingKey string
+	if initial {
+		deletingKey = r.ResourceKey()
+	}
+	return s.syncService(r.Mesh, r.Spec.ServiceName, r.Spec.Version, r.Spec.Group, deletingKey)
 }
 
 func (s *ServiceProviderMetadataEventSubscriber) processUpdate(newRes *meshresource.ServiceProviderMetadataResource) error {
@@ -133,7 +137,7 @@ func (s *ServiceProviderMetadataEventSubscriber) processUpdate(newRes *meshresou
 	if err := s.ensureApplication(newRes); err != nil {
 		return err
 	}
-	return s.syncService(newRes.Mesh, newRes.Spec.ServiceName, newRes.Spec.Version, newRes.Spec.Group)
+	return s.syncService(newRes.Mesh, newRes.Spec.ServiceName, newRes.Spec.Version, newRes.Spec.Group, "")
 }
 
 func (s *ServiceProviderMetadataEventSubscriber) ensureApplication(r *meshresource.ServiceProviderMetadataResource) error {
@@ -162,7 +166,7 @@ func (s *ServiceProviderMetadataEventSubscriber) ensureApplication(r *meshresour
 	return nil
 }
 
-func (s *ServiceProviderMetadataEventSubscriber) syncService(mesh, serviceName, version, group string) error {
+func (s *ServiceProviderMetadataEventSubscriber) syncService(mesh, serviceName, version, group, deletingKey string) error {
 	serviceKey := meshresource.BuildServiceIdentityKey(serviceName, version, group)
 	resources, err := s.providerStore.ListByIndexes(
 		[]index.IndexCondition{{IndexName: index.ByMeshIndex, Value: mesh, Operator: index.Equals},
@@ -178,7 +182,10 @@ func (s *ServiceProviderMetadataEventSubscriber) syncService(mesh, serviceName, 
 		if !ok {
 			return bizerror.NewAssertionError(meshresource.ServiceProviderMetadataKind, reflect.TypeOf(item).Name())
 		}
-		providers = append(providers, res)
+		// Initial deletion keeps the source row until this sync succeeds.
+		if res.ResourceKey() != deletingKey {
+			providers = append(providers, res)
+		}
 	}
 
 	rawOldRes, exists, err := s.serviceStore.GetByKey(coremodel.BuildResourceKey(mesh, serviceKey))

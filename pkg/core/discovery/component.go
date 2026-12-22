@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -55,6 +56,33 @@ type Component interface {
 var _ Component = &discoveryComponent{}
 
 type Informers []controller.Informer
+
+// The reflector stops successful watches. An informer that never reaches
+// Watch (including a failed initial List) still owns its registry client.
+type ownedInformer struct {
+	controller.Informer
+	stop     func()
+	stopOnce sync.Once
+}
+
+func (i *ownedInformer) Run(stop <-chan struct{}) {
+	defer i.close()
+	i.Informer.Run(stop)
+}
+
+func (i *ownedInformer) close() {
+	i.stopOnce.Do(i.stop)
+}
+
+func releaseInformers(groups map[string]Informers) {
+	for _, group := range groups {
+		for _, informer := range group {
+			if owned, ok := informer.(*ownedInformer); ok {
+				owned.close()
+			}
+		}
+	}
+}
 
 type discoveryTerm struct {
 	stop      chan struct{}
@@ -124,7 +152,11 @@ func (d *discoveryComponent) Init(ctx runtime.BuilderContext) error {
 		return err
 	}
 	if ctx.Config().Store.Type == storecfg.Memory {
-		return d.buildInformers(d.informers)
+		if err := d.buildInformers(d.informers); err != nil {
+			releaseInformers(d.informers)
+			return err
+		}
+		return nil
 	}
 
 	// A database-backed discovery instance must participate in election.
@@ -156,6 +188,7 @@ func (d *discoveryComponent) Start(_ runtime.Runtime, ch <-chan struct{}) error 
 	d.started.Store(true)
 	if !d.needsLeaderElection {
 		if err := d.subscribe(); err != nil {
+			releaseInformers(d.informers)
 			return err
 		}
 		runInformers(d.informers, ch)
@@ -184,6 +217,11 @@ func (d *discoveryComponent) startTerm() {
 	// Registry initialization may block. Keep renewals independent and
 	// publish each term's informers only to that term.
 	go func() {
+		defer func() {
+			if !term.started.Load() {
+				releaseInformers(term.informers)
+			}
+		}()
 		for {
 			if err := d.buildInformers(term.informers); err == nil {
 				break
@@ -297,10 +335,18 @@ func (d *discoveryComponent) initInformers(cfg *discovery.Config, storeRouter st
 	for i, lw := range lwList {
 		resourceStore, err := storeRouter.ResourceKindRoute(lw.ResourceKind())
 		if err != nil {
+			for _, watcher := range lwList {
+				if closer, ok := watcher.(interface{ Stop() }); ok {
+					closer.Stop()
+				}
+			}
 			return nil, fmt.Errorf("cannot find store for resource kind %s", lw.ResourceKind())
 		}
 		informerStore := &meshScopedStore{ResourceStore: resourceStore, mesh: cfg.ID}
 		informer := controller.NewInformerWithOptions(lw, eventBus, informerStore, keyFunc, controller.Options{RequireInitialSync: true})
+		if closer, ok := lw.(interface{ Stop() }); ok {
+			informer = &ownedInformer{Informer: informer, stop: closer.Stop}
+		}
 		informers[i] = informer
 	}
 	return informers, nil
