@@ -26,11 +26,15 @@ import (
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 
+	"github.com/apache/dubbo-admin/pkg/core/discovery/subscriber"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
+	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
+	"github.com/apache/dubbo-admin/pkg/core/store"
 	"github.com/apache/dubbo-admin/pkg/core/store/index"
 )
 
-func TestPostgresZKMetadataRollback(t *testing.T) {
+func postgresZKTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
 	dsn := os.Getenv("DUBBO_ADMIN_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("set DUBBO_ADMIN_TEST_POSTGRES_DSN for PostgreSQL integration tests")
@@ -39,13 +43,18 @@ func TestPostgresZKMetadataRollback(t *testing.T) {
 	require.NoError(t, err)
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
-	defer sqlDB.Close()
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	tx := db.Begin()
 	require.NoError(t, tx.Error)
-	defer tx.Rollback()
+	t.Cleanup(func() { tx.Rollback() })
 	require.NoError(t, tx.Exec("CREATE SCHEMA dubbo_long_key_test").Error)
 	require.NoError(t, tx.Exec("SET LOCAL search_path TO dubbo_long_key_test").Error)
 
+	return tx
+}
+
+func TestPostgresZKMetadataRollback(t *testing.T) {
+	tx := postgresZKTestDB(t)
 	openStore := func() *GormStore {
 		t.Helper()
 		store := NewGormStore(meshresource.ZKMetadataKind, "", &ConnectionPool{db: tx})
@@ -97,4 +106,41 @@ func TestPostgresZKMetadataRollback(t *testing.T) {
 	keys, err := store.IndexKeys(index.ByMeshIndex, mesh)
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{old.ResourceKey(), second.ResourceKey()}, keys)
+}
+
+type eventStoreRouter struct {
+	store.Router
+	events *GormStore
+}
+
+func (r eventStoreRouter) ResourceKindRoute(coremodel.ResourceKind) (store.ResourceStore, error) {
+	return r.events, nil
+}
+
+func TestPostgresZKMetadataEventIndex(t *testing.T) {
+	tx := postgresZKTestDB(t)
+	openStore := func() *GormStore {
+		t.Helper()
+		events := NewGormStore(meshresource.LifecycleEventKind, "", &ConnectionPool{db: tx})
+		require.NoError(t, events.Init(nil))
+		return events
+	}
+	router := eventStoreRouter{events: openStore()}
+	app := strings.Repeat("a", 220)
+	service := strings.Repeat("订", 34)
+	for _, suffix := range []string{"", "甲", "乙"} {
+		subscriber.RecordRegistryEvent(router, subscriber.RegistryEventInput{
+			Mesh: "test", SourceType: "zookeeper", Category: "metadata", Action: "added",
+			AppName: app, ServiceName: service + suffix, Message: "added " + service + suffix,
+		})
+	}
+	// On rollback the old store rebuilds the same varchar(255) index from the stored objects.
+	for _, events := range []*GormStore{router.events, openStore()} {
+		results, err := events.ListByIndexes([]index.IndexCondition{
+			{IndexName: index.ByMeshIndex, Value: "test", Operator: index.Equals},
+			{IndexName: index.ByLifecycleEventInvolvedObjName, Value: app + "/" + service, Operator: index.HasPrefix},
+		})
+		require.NoError(t, err)
+		require.Len(t, results, 3)
+	}
 }

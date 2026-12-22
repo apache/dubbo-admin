@@ -41,3 +41,16 @@ func ToZKMetadataResource(mesh, nodePath, nodeData string) *ZKMetadataResource {
 	res.Spec.NodeData = nodeData
 	return res
 }
+
+// ZKMetadataEventObject keeps the original app/service when a registry event
+// needs a shorter InvolvedObjName for the legacy SQL index.
+const ZKMetadataEventObject = "dubbo.apache.org/zk-metadata-event-object"
+
+// EventObjectIndexPrefix keeps prefix queries working across store versions.
+// The old store rebuilds the index directly from InvolvedObjName on startup.
+func EventObjectIndexPrefix(name string) string {
+	if utf8.RuneCountInString(name) <= 255 {
+		return name
+	}
+	return string([]rune(name)[:255])
+}

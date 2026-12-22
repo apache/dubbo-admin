@@ -96,18 +96,14 @@ func RecordRegistryEvent(storeRouter store.Router, input RegistryEventInput) {
 	}
 	prefix := fmt.Sprintf("%d-", now.UnixNano())
 	eventName := prefix + sanitized
-	if input.SourceType == "zookeeper" && input.Category == "metadata" {
+	zkMetadata := input.SourceType == "zookeeper" && input.Category == "metadata"
+	if zkMetadata {
 		eventName = meshresource.ZKMetadataName(input.Mesh, prefix, sanitized)
 	}
 
 	eventType := "normal"
 	if strings.EqualFold(input.Type, "warning") {
 		eventType = "warning"
-	}
-
-	source := input.Source
-	if source == "" {
-		source = input.SourceType
 	}
 
 	res := meshresource.NewLifecycleEventResourceWithAttributes(eventName, input.Mesh)
@@ -122,6 +118,13 @@ func RecordRegistryEvent(storeRouter store.Router, input RegistryEventInput) {
 		EventSource:     "REGISTRY",
 		LastTimestamp:   now.Format(constants.TimeFormatStr),
 		FirstTimestamp:  now.Format(constants.TimeFormatStr),
+	}
+
+	if zkMetadata {
+		if key := meshresource.EventObjectIndexPrefix(involvedObjName); key != involvedObjName {
+			res.Annotations = map[string]string{meshresource.ZKMetadataEventObject: involvedObjName}
+			res.Spec.InvolvedObjName = key
+		}
 	}
 
 	if err := eventStore.Add(res); err != nil {
