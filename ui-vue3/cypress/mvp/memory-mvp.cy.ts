@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-// Except for the lost-response test, assertions inspect requests received
+// The memory tests inspect requests received
 // by the actual Provider fixture after HTTP -> ReAct -> Compiler -> SDK conversion.
 const api = '/api/v1/ai'
 const testID = (id: string) => `[data-testid="${id}"]`
@@ -355,6 +355,88 @@ describe('MVP real HTTP and Provider user flows', () => {
     cy.request(`${api}/__test/state`).then(({ body }) =>
       expect(body.requests.length).to.equal(count)
     )
+  })
+
+  it('uses the original session after a lost creation response and a trip through history', () => {
+    const field = '.ant-drawer textarea'
+    send('existing conversation').then((id) => {
+      cy.get(testID('new-chat')).click()
+      let created = ''
+      cy.intercept({ method: 'POST', url: api + '/sessions', times: 1 }, (request) => {
+        request.continue((response) => {
+          expect(response.statusCode).to.equal(200)
+          created = response.body.data.session_id
+          response.send({ statusCode: 502, body: { code: 'REQUEST_FAILED' } })
+        })
+      }).as('lostCreation')
+      select('chat-project', 'project-a')
+      select('chat-task', 'Diagnosis')
+      cy.get(field).type('first attempt{enter}')
+      cy.wait('@lostCreation').then(({ request }) => {
+        const key = request.headers['idempotency-key']
+        expect(key).to.be.a('string').and.not.be.empty
+        cy.contains('.ant-drawer', 'first attempt').should('contain.text', 'project-a')
+        cy.get(testID('chat-history')).click()
+        cy.get('[data-session-id="' + id + '"]').click()
+        cy.get(field).should('have.value', '')
+        cy.get(testID('new-chat')).click()
+        cy.get(testID('chat-project')).should('contain.text', 'project-a')
+        cy.get(testID('chat-task')).should('contain.text', 'Diagnosis')
+        cy.intercept('POST', api + '/sessions').as('createAgain')
+        cy.get(field).should('have.value', 'first attempt').type('{enter}')
+        cy.wait('@createAgain').then(({ request, response }) => {
+          expect(request.headers['idempotency-key']).to.equal(key)
+          expect(response?.body.data.session_id).to.equal(created)
+        })
+        cy.wait('@chat').then(({ request }) => {
+          expect(request.body.sessionID).to.equal(created)
+          expect(request.body.matchContext).to.deep.equal({
+            projectRef: 'project-a',
+            taskType: 'diagnosis'
+          })
+          expect(request.headers['idempotency-key']).to.equal(key)
+        })
+        cy.get(field).should('be.enabled').and('have.value', '')
+        cy.request(api + '/sessions/' + created)
+          .its('body.data.messages')
+          .should('have.length', 2)
+      })
+    })
+  })
+
+  it('keeps keyboard focus while another tab triggers a history refresh', () => {
+    const field = '.ant-drawer textarea'
+    send('earlier question').then((id) => {
+      let started!: () => void
+      let release!: () => void
+      const requested = new Promise<void>((done) => {
+        started = done
+      })
+      const delay = new Promise<void>((done) => {
+        release = done
+      })
+      cy.intercept('GET', api + '/sessions/' + id, () => {
+        started()
+        return delay
+      }).as('background')
+      cy.get(field).type('typing')
+      cy.window().then((win) => {
+        win.dispatchEvent(
+          new win.StorageEvent('storage', {
+            key: 'dubbo-admin:chat-change',
+            newValue: 'refresh'
+          })
+        )
+        return requested
+      })
+      cy.get(field)
+        .should('have.focus')
+        .and('be.enabled')
+        .type(' during')
+        .then(() => release())
+      cy.wait('@background')
+      cy.get(field).should('have.focus').type(' after').should('have.value', 'typing during after')
+    })
   })
 
   it('replays the same turn on Enter when the response is lost after the server completes it', () => {

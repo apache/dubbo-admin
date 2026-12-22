@@ -110,6 +110,8 @@ export interface AIChatLabels {
   replyTimedOut: string
   replyStopped: string
   retryTarget: string
+  noRetryContext: string
+  anotherDraft: string
   toolProgress: string
   unavailableSession: string
   retrySelection: string
@@ -160,6 +162,9 @@ export const DEFAULT_AI_CHAT_LABELS: AIChatLabels = {
   replyTimedOut: 'The reply timed out. Please retry.',
   replyStopped:
     'Stopped receiving. The assistant may still be running. Check history for the result.',
+  noRetryContext: 'No project or task selected',
+  anotherDraft:
+    'The chat is unavailable. Your draft is safe. Select New chat to switch to your other draft.',
   retryTarget: 'Retry original question',
   toolProgress: 'Using tools…',
   unavailableSession:

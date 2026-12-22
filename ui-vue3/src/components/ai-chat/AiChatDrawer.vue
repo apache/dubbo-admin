@@ -139,6 +139,7 @@ import {
   computed,
   inject,
   ref,
+  shallowReactive,
   shallowRef,
   watch,
   onMounted,
@@ -252,8 +253,6 @@ const messageLabels = computed(() => {
   if (!currentSessionId.value || messages.value.length) return labels
   return { ...labels, welcomeMessage: labels.session + ' #' + currentSessionId.value.slice(-8) }
 })
-// Only inactive drafts live here. The drawer is scoped to the signed-in user.
-const drafts = new Map<string, string>()
 let nextMessageId = 0
 const sessions = ref<Session[]>([])
 const historyModalVisible = ref(false)
@@ -275,11 +274,14 @@ interface PendingTurn {
 
 const pendingTurn = shallowRef<PendingTurn>()
 const lastUserMessage = computed(() => pendingTurn.value?.text ?? '')
-// Cache just the unresolved turn, never a snapshot of other tabs' completed history.
-const interrupted = new Map<
-  string,
-  { turn: PendingTurn; failure: ChatMessage; context?: unknown; ownsDraft: boolean }
->()
+// Cache only the draft and its unresolved turn, never other tabs' completed history.
+interface ConversationDraft {
+  text: string
+  retry?: { turn: PendingTurn; failure: ChatMessage; context?: unknown; ownsDraft: boolean }
+}
+const drafts = new Map<string, ConversationDraft>()
+// A remote deletion can return another draft while a new chat is already parked.
+const newDrafts = shallowReactive<ConversationDraft[]>([])
 const usageInfo = ref<TokenUsage | null>(null)
 const lifetime = new AbortController()
 const activeReply = shallowRef<AbortController>()
@@ -382,8 +384,13 @@ function failureText(turn: PendingTurn, fallback: string) {
   const reason = turn.errorText ?? fallback
   const match = turn.contextJSON ? JSON.parse(turn.contextJSON)?.matchContext : undefined
   const selection = [match?.projectRef, match?.taskType].filter(Boolean).join(' / ')
-  if (!turn.detached && !selection) return reason
-  return [reason, resolvedLabels.value.retryTarget, turn.text, selection].filter(Boolean).join('\n')
+  if (turn.question && !turn.detached && !selection) return reason
+  return [
+    reason,
+    resolvedLabels.value.retryTarget,
+    turn.text,
+    selection || resolvedLabels.value.noRetryContext
+  ].join('\n')
 }
 
 function preserveReadingPosition() {
@@ -402,32 +409,44 @@ function mergeHistory(id: string, history: ChatMessage[], current = true) {
   return rows
 }
 
-function switchSession(sessionId: string, transcript: ChatMessage[], syncing = false) {
-  const current = currentSessionId.value
-  const pending = pendingTurn.value
+function captureDraft(syncing: boolean): ConversationDraft {
+  const draft: ConversationDraft = { text: chatInputRef.value?.inputMessage ?? '' }
+  const turn = pendingTurn.value
   const failure = messages.value[messages.value.length - 1]
-  if (current && pending && failure?.type === 'error') {
-    interrupted.set(current, {
-      turn: pending,
-      failure,
-      ownsDraft: pending.draftRevision === draftRevision,
-      context:
-        !syncing && hasPendingDraft()
-          ? props.isContextInvalid?.() && pending.contextJSON
-            ? JSON.parse(pending.contextJSON)
-            : props.collectContext?.()
-          : undefined
-    })
+  if (turn && failure?.type === 'error') {
+    draft.retry = { turn, failure, ownsDraft: turn.draftRevision === draftRevision }
+    if (!syncing && hasPendingDraft()) {
+      draft.retry.context =
+        props.isContextInvalid?.() && turn.contextJSON
+          ? JSON.parse(turn.contextJSON)
+          : props.collectContext?.()
+    }
   }
-  const input = chatInputRef.value
-  if (input && !syncing) {
-    if (input.inputMessage) drafts.set(current, input.inputMessage)
-    input.inputMessage = drafts.get(sessionId) ?? ''
-    drafts.delete(sessionId)
+  return draft
+}
+
+function exchangeDraft(sessionId: string, syncing: boolean) {
+  const current = currentSessionId.value
+  const leaving = captureDraft(syncing)
+  if (current && current === sessionId) return leaving
+
+  const entering = sessionId ? drafts.get(sessionId) : newDrafts.shift()
+  if (sessionId) drafts.delete(sessionId)
+  if (leaving.text || leaving.retry) {
+    if (current) drafts.set(current, leaving)
+    // Visiting history parks the active draft first. Switching between
+    // unsent chats rotates them so neither has to be sent to see the other.
+    else if (sessionId) newDrafts.unshift(leaving)
+    else newDrafts.push(leaving)
   }
-  const saved = interrupted.get(sessionId)
-  interrupted.delete(sessionId)
-  const sameSession = sessionId === current
+  return entering
+}
+
+function switchSession(sessionId: string, transcript: ChatMessage[], syncing = false) {
+  const sameSession = sessionId === currentSessionId.value
+  const draft = exchangeDraft(sessionId, syncing)
+  if (!syncing && chatInputRef.value) chatInputRef.value.inputMessage = draft?.text ?? ''
+  const saved = draft?.retry
   const result = mergeHistory(sessionId, transcript, sameSession)
   currentSessionId.value = sessionId
   messages.value = result
@@ -449,9 +468,10 @@ function switchSession(sessionId: string, transcript: ChatMessage[], syncing = f
   emit('session-changed')
 }
 
-function forgetSession() {
+function forgetSession(recovered = '') {
   pendingTurn.value = undefined
   if (chatInputRef.value) chatInputRef.value.inputMessage = ''
+  if (recovered) newDrafts.unshift({ text: recovered })
   switchSession('', [])
 }
 
@@ -469,14 +489,14 @@ function unavailable(error: unknown) {
 function retireSession(id: string, external: boolean, fallback = '') {
   sessions.value = sessions.value.filter((row) => row.session_id !== id)
   drafts.delete(id)
-  interrupted.delete(id)
   localAnswers.delete(id)
   if (currentSessionId.value !== id) return
   const draft = chatInputRef.value?.inputMessage || fallback
-  forgetSession()
+  forgetSession(external ? draft : '')
   if (external) {
-    if (draft && chatInputRef.value) chatInputRef.value.inputMessage = draft
-    message.warning(resolvedLabels.value.unavailableSession)
+    message.warning(
+      newDrafts.length ? resolvedLabels.value.anotherDraft : resolvedLabels.value.unavailableSession
+    )
   }
 }
 
@@ -536,6 +556,11 @@ function prepareTurn(text: string): PendingTurn {
   ) {
     return previous
   }
+  // An answer retained after a failed write may never reach server history.
+  const visiblePairs = messages.value.filter(
+    (row) => row.role === 'assistant' && (!row.type || row.type === 'normal')
+  ).length
+  const localPairs = localAnswers.get(currentSessionId.value)?.length ?? 0
   return {
     text,
     contextJSON,
@@ -543,10 +568,7 @@ function prepareTurn(text: string): PendingTurn {
     accepted: false,
     draftRevision,
     partial: '',
-    completedBefore:
-      messages.value.filter(
-        (row) => row.role === 'assistant' && (!row.type || row.type === 'normal')
-      ).length * 2
+    completedBefore: (visiblePairs - localPairs) * 2
   }
 }
 
@@ -605,7 +627,8 @@ async function sendMessage(replay?: PendingTurn) {
     const sessionId = await createNewSession(turn.key)
     if (lifetime.signal.aborted) return
     if (!sessionId) {
-      addErrorMessage(resolvedLabels.value.createSessionUnavailable)
+      turn.errorText = resolvedLabels.value.createSessionUnavailable
+      addErrorMessage(failureText(turn, turn.errorText))
       isLoading.value = false
       return
     }
@@ -672,6 +695,11 @@ async function sendMessage(replay?: PendingTurn) {
     resetWatchdog()
     if ('userMessageId' in response) turn.userMessageId = response.userMessageId
     const alreadySaved = retry && isCompleted(messages.value, turn.userMessageId)
+    if (alreadySaved && messages.value[messages.value.length - 2]?.id === turn.question.id) {
+      // A replay can identify an optimistic question even if the follow-up GET fails.
+      messages.value.splice(-2, 1)
+      turn.detached = true
+    }
     if (turn.userMessageId && !alreadySaved) turn.question.serverId = turn.userMessageId
     if (turn.detached && !alreadySaved) {
       // Another tab may have written a different question while ours was
@@ -806,7 +834,10 @@ async function sendMessage(replay?: PendingTurn) {
 // distinct from the unsent draft in a brand new chat.
 provide(
   'aiChatNewChatDisabled',
-  computed(() => isLoading.value || (!currentSessionId.value && !messages.value.length))
+  computed(
+    () =>
+      isLoading.value || (!currentSessionId.value && !messages.value.length && !newDrafts.length)
+  )
 )
 
 provide(
@@ -899,7 +930,11 @@ async function readHistory(read: (signal: AbortSignal) => Promise<void>) {
 // Signal only that history may have changed. Session identifiers, messages
 // and draft context never pass between tabs. Verify the server's view.
 const historyHint = 'dubbo-admin:chat-change'
-const needsSync = ref(false)
+const refreshTarget = shallowRef<{ id: string }>()
+function scheduleRefresh() {
+  const id = currentSessionId.value
+  if (id && props.service.getSessionInfo) refreshTarget.value = { id }
+}
 function announceChange() {
   if (!props.service.getSessionInfo) return
   try {
@@ -910,40 +945,52 @@ function announceChange() {
   }
 }
 function changedElsewhere(event: StorageEvent) {
-  if (event.key === historyHint && event.newValue === 'refresh' && currentSessionId.value)
-    needsSync.value = true
+  if (event.key === historyHint && event.newValue === 'refresh') scheduleRefresh()
 }
 onMounted(() => window.addEventListener('storage', changedElsewhere))
 onBeforeUnmount(() => window.removeEventListener('storage', changedElsewhere))
 
+watch(checkingIdentity, (checking) => {
+  if (!checking && !refreshTarget.value) scheduleRefresh()
+})
+
+// Never disable the composer for a background read. Invalidate its result
+// when a foreground action starts, then refresh the same session once idle.
 watch(
-  [checkingIdentity, isLoading, localDrawerOpen, historyModalVisible, removal, needsSync],
-  ([checking, busy, open], [wasChecking]) => {
-    if (wasChecking && !checking) needsSync.value = true
-    if (checking || busy || !open || !needsSync.value || removal.value || historyModalVisible.value)
+  [
+    refreshTarget,
+    currentSessionId,
+    checkingIdentity,
+    isLoading,
+    localDrawerOpen,
+    historyModalVisible,
+    removal
+  ],
+  async ([target, id, checking, busy, open, historyOpen, deleting], _, onCleanup) => {
+    if (!target) return
+    if (target.id !== id) {
+      refreshTarget.value = undefined
       return
-    needsSync.value = false
-    const id = currentSessionId.value
+    }
     const get = props.service.getSessionInfo
-    if (!id || !get) return
-    void readHistory(async (signal) => {
-      try {
-        const { data } = await get(id, signal)
-        if (
-          signal.aborted ||
-          currentSessionId.value !== id ||
-          data.session_id !== id ||
-          !Array.isArray(data.messages)
-        )
-          return
+    if (!get || checking || busy || !open || historyOpen || deleting) return
+    const lookup = new AbortController()
+    const { signal } = lookup
+    onCleanup(() => lookup.abort())
+    try {
+      const { data } = await get(id, signal)
+      if (!signal.aborted && data.session_id === id && Array.isArray(data.messages)) {
         switchSession(id, data.messages, true)
-      } catch (error) {
-        if (signal.aborted) return
-        if (unavailable(error)) retireSession(id, true)
-        else throw error
       }
-    })
-  }
+    } catch (error) {
+      if (signal.aborted) return
+      if (unavailable(error)) retireSession(id, true)
+      else message.error(resolvedLabels.value.loadSessionFailed)
+    } finally {
+      if (!signal.aborted) refreshTarget.value = undefined
+    }
+  },
+  { flush: 'sync' }
 )
 
 function handleViewHistory() {
