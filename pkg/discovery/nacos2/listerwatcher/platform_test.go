@@ -73,3 +73,30 @@ func TestPlatformNacosGroups(t *testing.T) {
 		t.Fatal("changed existing discovery")
 	}
 }
+
+func TestRegistryNacosGroups(t *testing.T) {
+	for _, tc := range []struct{ query, want string }{
+		{"", "DEFAULT_GROUP"},
+		{"?registry.group=REG", "REG"},
+		{", b:8848?group=MULTI", "MULTI"},
+		{"?group=ORDERS&registry.group=REG", "ORDERS"},
+		{"?nacos.group=NATIVE&group=ORDERS", "NATIVE"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			cfg := &discovery.Config{ID: "mesh", Address: discovery.AddressConfig{Registry: "nacos://localhost:8848" + tc.query}}
+			probe := &groupProbe{}
+			lw := NewNacosServiceListerWatcher(cfg, probe)
+			if _, err := lw.List(metav1.ListOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := lw.fetchAndProcessService(); err != nil {
+				t.Fatal(err)
+			}
+			for _, group := range probe.groups {
+				if group != tc.want {
+					t.Fatalf("expected %q for list, get and subscribe, got %v", tc.want, probe.groups)
+				}
+			}
+		})
+	}
+}
