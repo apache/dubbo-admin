@@ -797,7 +797,8 @@ func isArgumentRoute(condition string) bool {
 }
 
 func GetServiceDetail(ctx consolectx.Context, req *model.ServiceDetailReq) (*model.ServiceDetailResp, error) {
-	serviceKey := coremodel.BuildResourceKey(req.Mesh, meshresource.BuildServiceIdentityKey(req.ServiceName, req.Version, req.Group))
+	identity := meshresource.BuildServiceIdentityKey(req.ServiceName, req.Version, req.Group)
+	serviceKey := coremodel.BuildResourceKey(req.Mesh, meshresource.ZKMetadataName(req.Mesh, "", identity))
 	serviceRes, exists, err := manager.GetByKey[*meshresource.ServiceResource](
 		ctx.ResourceManager(),
 		meshresource.ServiceKind,

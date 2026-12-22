@@ -18,15 +18,20 @@
 package dbcommon
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"k8s.io/client-go/tools/cache"
 
 	"github.com/apache/dubbo-admin/pkg/core/discovery/subscriber"
+	"github.com/apache/dubbo-admin/pkg/core/events"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
 	"github.com/apache/dubbo-admin/pkg/core/store"
@@ -142,5 +147,78 @@ func TestPostgresZKMetadataEventIndex(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Len(t, results, 3)
+	}
+}
+
+type discardServiceEvents struct{}
+
+func (discardServiceEvents) Send(events.Event) {}
+
+func TestPostgresZKServiceIdentity(t *testing.T) {
+	// The service key includes the mesh. The metadata index omits the mesh
+	// but includes both version and group.
+	for _, size := range []int{239, 240, 244, 246, 260} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			tx := postgresZKTestDB(t)
+			open := func(kind coremodel.ResourceKind) *GormStore {
+				s := NewGormStore(kind, "", &ConnectionPool{db: tx})
+				require.NoError(t, s.Init(nil))
+				return s
+			}
+			providers := open(meshresource.ServiceProviderMetadataKind)
+			consumers := open(meshresource.ServiceConsumerMetadataKind)
+			services := open(meshresource.ServiceKind)
+			sub := subscriber.NewServiceProviderMetadataEventSubscriber(open(meshresource.ApplicationKind), services, providers, discardServiceEvents{})
+			const mesh = "test"
+			name := strings.Repeat("订", size-1) + "A"
+			key := meshresource.BuildServiceIdentityKey(name, "1.0", "retail")
+			params := fmt.Sprintf(`{"interface":%q,"application":"orders","version":"1.0","group":"retail"}`, name)
+			provider := meshresource.ToServiceProviderMetadataRes(mesh, fmt.Sprintf(`{"canonicalName":%q,"parameters":%s}`, name, params))
+			consumer := meshresource.ToServiceConsumerMetadataByRawData(mesh, params)
+			require.NoError(t, providers.Add(provider))
+			require.NoError(t, sub.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, provider)))
+			require.NoError(t, consumers.Add(consumer))
+			for _, kind := range []coremodel.ResourceKind{meshresource.ServiceProviderMetadataKind, meshresource.ServiceConsumerMetadataKind, meshresource.ServiceKind} {
+				reopened := open(kind)
+				// An old binary rebuilds indexes from the stored JSON on rollback.
+				var row ResourceModel
+				require.NoError(t, tx.Scopes(TableScope(kind.ToString())).First(&row).Error)
+				newResource, err := coremodel.ResourceSchemaRegistry().NewResourceFunc(kind)
+				require.NoError(t, err)
+				legacy := newResource()
+				require.NoError(t, json.Unmarshal(row.Data, legacy))
+				for _, fn := range reopened.GetIndexers() {
+					values, err := fn(legacy)
+					require.NoError(t, err)
+					for _, v := range values {
+						require.LessOrEqual(t, utf8.RuneCountInString(v), 255)
+					}
+				}
+				if kind == meshresource.ServiceKind {
+					rows, err := reopened.ListByIndexes([]index.IndexCondition{{IndexName: index.ByServiceName, Operator: index.HasPrefix, Value: name}})
+					require.NoError(t, err)
+					require.Len(t, rows, 1)
+					require.Equal(t, name, rows[0].(*meshresource.ServiceResource).Spec.Name)
+					continue
+				}
+				idx, want := index.ByServiceProviderServiceKey, provider
+				if kind == meshresource.ServiceConsumerMetadataKind {
+					idx, want = index.ByServiceConsumerServiceKey, consumer
+				}
+				rows, err := reopened.ByIndex(idx, key)
+				require.NoError(t, err)
+				require.Len(t, rows, 1)
+				require.Equal(t, want.ResourceKey(), rows[0].(coremodel.Resource).ResourceKey())
+				require.JSONEq(t, want.String(), rows[0].(coremodel.Resource).String())
+				others, err := reopened.ByIndex(idx, key+"x")
+				require.NoError(t, err)
+				require.Empty(t, others)
+			}
+			require.NoError(t, sub.ProcessEvent(events.NewResourceChangedEvent(cache.Updated, provider, provider)))
+			require.Len(t, services.List(), 1)
+			require.NoError(t, providers.Delete(provider))
+			require.NoError(t, sub.ProcessEvent(events.NewResourceChangedEvent(cache.Deleted, provider, nil)))
+			require.Empty(t, services.List())
+		})
 	}
 }

@@ -34,6 +34,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 
 	storecfg "github.com/apache/dubbo-admin/pkg/config/store"
+	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	"github.com/apache/dubbo-admin/pkg/core/resource/model"
 	"github.com/apache/dubbo-admin/pkg/core/store/index"
 )
@@ -1774,4 +1775,33 @@ func TestGormStore_UpdateIndex_UpdatesInDB(t *testing.T) {
 		Count(&count).Error
 	assert.NoError(t, err)
 	assert.Equal(t, int64(1), count, "New index entry should exist")
+}
+
+func TestServiceIndexSharedPrefix(t *testing.T) {
+	base, cleanup := setupTestStore(t)
+	defer cleanup()
+	services := NewGormStore(meshresource.ServiceKind, "", base.pool)
+	require.NoError(t, services.Init(nil))
+	prefix := strings.Repeat("订", 255)
+	var input []interface{}
+	for _, name := range []string{prefix, prefix + "AB", prefix + "AC"} {
+		key := meshresource.BuildServiceIdentityKey(name, "v1", "retail")
+		r := meshresource.NewServiceResourceWithAttributes(meshresource.ZKMetadataName("mesh", "", key), "mesh")
+		r.Spec.Name, r.Spec.Version, r.Spec.Group = name, "v1", "retail"
+		input = append(input, r)
+	}
+	require.NoError(t, services.Replace(input, ""))
+	require.ElementsMatch(t, []string{prefix, prefix + "AB", prefix + "AC"}, services.ListIndexFuncValues(index.ByServiceName))
+	for _, obj := range input {
+		want := obj.(*meshresource.ServiceResource)
+		rows, err := services.ByIndex(index.ByServiceName, want.Spec.Name)
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		require.JSONEq(t, want.String(), rows[0].(*meshresource.ServiceResource).String())
+	}
+	for query, count := range map[string]int{prefix: 3, prefix + "A": 2, prefix + "AB": 1, prefix + "X": 0} {
+		rows, err := services.ListByIndexes([]index.IndexCondition{{IndexName: index.ByServiceName, Operator: index.HasPrefix, Value: query}})
+		require.NoError(t, err)
+		require.Len(t, rows, count)
+	}
 }

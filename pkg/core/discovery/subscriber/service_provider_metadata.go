@@ -180,7 +180,8 @@ func (s *ServiceProviderMetadataEventSubscriber) syncService(mesh, serviceName, 
 		providers = append(providers, res)
 	}
 
-	rawOldRes, exists, err := s.serviceStore.GetByKey(coremodel.BuildResourceKey(mesh, serviceKey))
+	name := meshresource.ZKMetadataName(mesh, "", serviceKey)
+	rawOldRes, exists, err := s.serviceStore.GetByKey(coremodel.BuildResourceKey(mesh, name))
 	if err != nil {
 		return err
 	}
@@ -205,7 +206,7 @@ func (s *ServiceProviderMetadataEventSubscriber) syncService(mesh, serviceName, 
 		return nil
 	}
 
-	newRes := meshresource.NewServiceResourceWithAttributes(serviceKey, mesh)
+	newRes := meshresource.NewServiceResourceWithAttributes(name, mesh)
 	newRes.Spec = buildServiceSpec(serviceName, version, group, providers)
 	if !exists {
 		if err := s.serviceStore.Add(newRes); err != nil {

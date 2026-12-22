@@ -22,9 +22,12 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"gorm.io/gorm"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	"github.com/apache/dubbo-admin/pkg/core/resource/model"
 )
 
@@ -93,6 +96,54 @@ func toSnakeCase(s string) string {
 	return result.String()
 }
 
+// Older binaries rebuild their indexes from spec at startup. Only the stored
+// copy needs a short identity. Keep all three fields for lossless reads.
+const longServiceIdentity = "dubbo.apache.org/long-service-identity"
+
+func serviceFields(r model.Resource) (name, version, group *string) {
+	switch res := r.(type) {
+	case *meshresource.ServiceProviderMetadataResource:
+		if spec := res.Spec; spec != nil {
+			return &spec.ServiceName, &spec.Version, &spec.Group
+		}
+	case *meshresource.ServiceConsumerMetadataResource:
+		if spec := res.Spec; spec != nil {
+			return &spec.ServiceName, &spec.Version, &spec.Group
+		}
+	case *meshresource.ServiceResource:
+		if spec := res.Spec; spec != nil {
+			return &spec.Name, &spec.Version, &spec.Group
+		}
+	}
+	return nil, nil, nil
+}
+
+func serviceForStorage(r model.Resource) model.Resource {
+	name, version, group := serviceFields(r)
+	if name == nil {
+		return r
+	}
+	value := *name
+	if r.ResourceKind() != meshresource.ServiceKind {
+		value = meshresource.BuildServiceIdentityKey(*name, *version, *group)
+	}
+	if utf8.RuneCountInString(value) <= 255 {
+		return r
+	}
+	r = r.DeepCopyObject().(model.Resource)
+	name, version, group = serviceFields(r)
+	full, _ := json.Marshal([3]string{*name, *version, *group})
+	meta := r.(metav1.Object)
+	annotations := meta.GetAnnotations()
+	if annotations == nil {
+		annotations = make(map[string]string)
+		meta.SetAnnotations(annotations)
+	}
+	annotations[longServiceIdentity] = string(full)
+	*name, *version, *group = meshresource.ZKMetadataName("", "", value), "", ""
+	return r
+}
+
 // ToResource converts the database model back to a Resource object
 // Unmarshals the JSON data and returns the typed resource
 func (rm *ResourceModel) ToResource() (model.Resource, error) {
@@ -104,13 +155,24 @@ func (rm *ResourceModel) ToResource() (model.Resource, error) {
 	if err := json.Unmarshal(rm.Data, resource); err != nil {
 		return nil, err
 	}
+	annotations := resource.ResourceMeta().Annotations
+	if full, ok := annotations[longServiceIdentity]; ok {
+		if name, version, group := serviceFields(resource); name != nil && strings.HasPrefix(*name, "zk:") {
+			var fields [3]string
+			if err := json.Unmarshal([]byte(full), &fields); err != nil {
+				return nil, err
+			}
+			*name, *version, *group = fields[0], fields[1], fields[2]
+			delete(annotations, longServiceIdentity)
+		}
+	}
 	return resource, nil
 }
 
 // FromResource converts a Resource object to a database model
 // Marshals the resource to JSON and populates the model fields
 func FromResource(resource model.Resource) (*ResourceModel, error) {
-	data, err := json.Marshal(resource)
+	data, err := json.Marshal(serviceForStorage(resource))
 	if err != nil {
 		return nil, err
 	}
