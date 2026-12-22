@@ -95,7 +95,9 @@ func (lw *ListerWatcher[T]) List(_ metav1.ListOptions) (k8sruntime.Object, error
 	lw.listMu.Lock()
 	defer lw.listMu.Unlock()
 	lw.Stop()
+	lw.mu.Lock()
 	if lw.conn == nil {
+		lw.mu.Unlock()
 		return nil, fmt.Errorf("zookeeper connection closed")
 	}
 
@@ -106,7 +108,6 @@ func (lw *ListerWatcher[T]) List(_ metav1.ListOptions) (k8sruntime.Object, error
 		doneChan:   make(chan struct{}),
 		toEvent:    lw.toWatchEvent,
 	}
-	lw.mu.Lock()
 	lw.stream, lw.pending = stream, nil
 	lw.mu.Unlock()
 	go stream.run()
@@ -129,8 +130,11 @@ func (lw *ListerWatcher[T]) List(_ metav1.ListOptions) (k8sruntime.Object, error
 	list := lw.newResListFunc()
 	list.SetItems(items)
 	lw.mu.Lock()
+	defer lw.mu.Unlock()
+	if lw.conn == nil {
+		return nil, fmt.Errorf("zookeeper connection closed")
+	}
 	lw.pending = stream
-	lw.mu.Unlock()
 	return list, nil
 }
 
@@ -188,12 +192,18 @@ func (lw *ListerWatcher[T]) Stop() {
 
 // Close releases the shared connection after the informer has stopped.
 func (lw *ListerWatcher[T]) Close() {
-	lw.listMu.Lock()
-	defer lw.listMu.Unlock()
-	lw.Stop()
-	if lw.conn != nil {
-		lw.conn.Close()
-		lw.conn = nil
+	// The reflector can exit during List. Cancel that traversal without
+	// waiting for listMu, then let all RemoveWatcher calls finish before
+	// closing the shared connection.
+	lw.mu.Lock()
+	conn, stream := lw.conn, lw.stream
+	lw.conn, lw.stream, lw.pending = nil, nil, nil
+	lw.mu.Unlock()
+	if stream != nil {
+		stream.Stop()
+	}
+	if conn != nil {
+		conn.Close()
 	}
 }
 

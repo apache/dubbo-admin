@@ -41,6 +41,7 @@ type fakeNode struct {
 	data     string
 	children []string
 	cversion int32
+	czxid    int64
 }
 
 type fakeConnection struct {
@@ -83,7 +84,7 @@ func (c *fakeConnection) GetW(path string) ([]byte, *zk.Stat, *zk.Watcher, error
 		return nil, nil, nil, zk.ErrNoNode
 	}
 	w := c.addWatch(path, zk.WatchTypeData)
-	return []byte(node.data), &zk.Stat{NumChildren: int32(len(node.children))}, w, nil
+	return []byte(node.data), &zk.Stat{Czxid: node.czxid, NumChildren: int32(len(node.children))}, w, nil
 }
 
 func (c *fakeConnection) ChildrenW(path string) ([]string, *zk.Stat, *zk.Watcher, error) {
@@ -96,7 +97,7 @@ func (c *fakeConnection) ChildrenW(path string) ([]string, *zk.Stat, *zk.Watcher
 	if !ok {
 		return nil, nil, nil, zk.ErrNoNode
 	}
-	return append([]string(nil), node.children...), &zk.Stat{Cversion: node.cversion}, c.addWatch(path, zk.WatchTypeChild), nil
+	return append([]string(nil), node.children...), &zk.Stat{Czxid: node.czxid, Cversion: node.cversion}, c.addWatch(path, zk.WatchTypeChild), nil
 }
 
 func (c *fakeConnection) ExistsW(path string) (bool, *zk.Stat, *zk.Watcher, error) {
@@ -343,6 +344,53 @@ func TestListFailureRequiresFreshList(t *testing.T) {
 	}
 }
 
+type recreatedNode struct{ *fakeConnection }
+
+func (c recreatedNode) ChildrenW(path string) ([]string, *zk.Stat, *zk.Watcher, error) {
+	if path == "/dubbo/kept" {
+		c.mu.Lock()
+		c.nodes[path] = fakeNode{data: "recreated", czxid: 2}
+		c.mu.Unlock()
+	}
+	return c.fakeConnection.ChildrenW(path)
+}
+
+func TestListRejectsRecreatedNodeBetweenReads(t *testing.T) {
+	conn := newFakeConnection()
+	lw := newTestListerWatcher(conn)
+	lw.conn = recreatedNode{conn}
+	t.Cleanup(lw.Close)
+	_, err := lw.List(metav1.ListOptions{})
+	require.Error(t, err)
+	require.Empty(t, conn.watches)
+	_, err = lw.Watch(metav1.ListOptions{})
+	require.True(t, apierrors.IsResourceExpired(err))
+	obj, err := lw.List(metav1.ListOptions{})
+	require.NoError(t, err)
+	items := obj.(*meshresource.ZKMetadataResourceList).Items
+	require.Len(t, items, 2)
+	require.Equal(t, "recreated", items[1].Annotations["data"])
+}
+
+func TestRecreatedNodeDuringDataRearmExpiresWatch(t *testing.T) {
+	conn := newFakeConnection()
+	lw := newTestListerWatcher(conn)
+	t.Cleanup(lw.Close)
+	_, err := lw.List(metav1.ListOptions{})
+	require.NoError(t, err)
+	stream, err := lw.Watch(metav1.ListOptions{})
+	require.NoError(t, err)
+	conn.mu.Lock()
+	conn.nodes["/dubbo/kept"] = fakeNode{data: "recreated", czxid: 2}
+	conn.mu.Unlock()
+	conn.fire("/dubbo/kept", zk.WatchTypeData, &zk.Event{Type: zk.EventNodeDataChanged})
+	event := receive(t, stream.ResultChan())
+	require.Equal(t, watch.Error, event.Type)
+	require.True(t, apierrors.IsResourceExpired(apierrors.FromObject(event.Object)))
+	stream.Stop()
+	require.Empty(t, conn.watches)
+}
+
 func TestDataChangeRearmsBothOneShotWatches(t *testing.T) {
 	conn := newFakeConnection()
 	lw := newTestListerWatcher(conn)
@@ -520,6 +568,15 @@ func TestStopWithFullResultChannel(t *testing.T) {
 }
 
 func TestStopDuringSnapshotWaitsForProducerAndAllowsRecovery(t *testing.T) {
+	testShutdownDuringSnapshot(t, false)
+}
+
+func TestCloseCancelsInFlightSnapshot(t *testing.T) {
+	testShutdownDuringSnapshot(t, true)
+}
+
+func testShutdownDuringSnapshot(t *testing.T, closeConnection bool) {
+	t.Helper()
 	conn := newFakeConnection()
 	lw := newTestListerWatcher(conn)
 	t.Cleanup(lw.Stop)
@@ -543,11 +600,20 @@ func TestStopDuringSnapshotWaitsForProducerAndAllowsRecovery(t *testing.T) {
 		t.Fatal("snapshot did not begin")
 	}
 	stopped := make(chan bool, 1)
+	active := lw.stream.watcher
 	go func() {
-		lw.Stop()
+		if closeConnection {
+			lw.Close()
+		} else {
+			lw.Stop()
+		}
 		stopped <- true
 	}()
-	require.Eventually(t, func() bool { return lw.stream.watcher.Err() != nil }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return active.Err() != nil }, time.Second, time.Millisecond)
+	conn.mu.Lock()
+	closed := conn.closed
+	conn.mu.Unlock()
+	require.Zero(t, closed, "the producer still needs the connection to remove its watches")
 	resumeOnce.Do(func() { close(resume) })
 	require.Error(t, receive(t, listed))
 	require.True(t, receive(t, stopped))
@@ -555,6 +621,13 @@ func TestStopDuringSnapshotWaitsForProducerAndAllowsRecovery(t *testing.T) {
 	require.Empty(t, conn.watches)
 	conn.readHook = nil
 	conn.mu.Unlock()
+	if closeConnection {
+		lw.Close()
+		require.Equal(t, 1, conn.closed)
+		_, err := lw.List(metav1.ListOptions{})
+		require.Error(t, err)
+		return
+	}
 	_, err := lw.List(metav1.ListOptions{})
 	require.NoError(t, err)
 	stream, err := lw.Watch(metav1.ListOptions{})

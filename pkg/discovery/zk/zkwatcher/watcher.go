@@ -200,7 +200,7 @@ func (rw *RecursiveWatcher) watchPathRecursively(path string) error {
 		LeafNode: stat.NumChildren == 0,
 	})
 	rw.workers.Add(1)
-	go rw.watchDataChanges(path, dataWatch)
+	go rw.watchDataChanges(path, dataWatch, stat.Czxid)
 
 	if err := rw.Err(); err != nil {
 		return err
@@ -208,6 +208,12 @@ func (rw *RecursiveWatcher) watchPathRecursively(path string) error {
 	children, childStat, childWatch, err := rw.conn.ChildrenW(path)
 	if err != nil {
 		return fmt.Errorf("ChildrenW %s: %w", path, err)
+	}
+	// A path can be deleted and recreated between GetW and ChildrenW.
+	// Never combine data and children from different znodes.
+	if stat.Czxid != childStat.Czxid {
+		rw.conn.RemoveWatcher(childWatch)
+		return fmt.Errorf("zookeeper node recreated while listing %s", path)
 	}
 	rw.workers.Add(1)
 	go rw.watchTopologyChanges(path, childWatch, childStat)
@@ -219,7 +225,7 @@ func (rw *RecursiveWatcher) watchPathRecursively(path string) error {
 	return nil
 }
 
-func (rw *RecursiveWatcher) watchDataChanges(path string, watcher *zk.Watcher) {
+func (rw *RecursiveWatcher) watchDataChanges(path string, watcher *zk.Watcher, czxid int64) {
 	defer rw.workers.Done()
 	for {
 		select {
@@ -235,6 +241,11 @@ func (rw *RecursiveWatcher) watchDataChanges(path string, watcher *zk.Watcher) {
 		data, stat, next, err := rw.conn.GetW(path)
 		if err != nil {
 			rw.cancel(fmt.Errorf("GetW %s: %w", path, err))
+			return
+		}
+		if stat.Czxid != czxid {
+			rw.conn.RemoveWatcher(next)
+			rw.cancel(fmt.Errorf("zookeeper node recreated while rearming %s", path))
 			return
 		}
 		watcher = next
