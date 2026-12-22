@@ -20,6 +20,7 @@ package controller
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"sync"
 	"time"
@@ -227,7 +228,7 @@ func (s *informer) ShouldResync() bool {
 }
 
 // HandleDeltas is called for each delta when pop out from queue.
-func (s *informer) HandleDeltas(obj interface{}, _ bool) error {
+func (s *informer) HandleDeltas(obj interface{}, initial bool) error {
 	s.blockDeltas.Lock()
 	defer s.blockDeltas.Unlock()
 
@@ -245,11 +246,21 @@ func (s *informer) HandleDeltas(obj interface{}, _ bool) error {
 		switch d.Type {
 		case cache.Sync, cache.Replaced, cache.Added, cache.Updated:
 			if old, exists, err := s.indexer.Get(resource); err == nil && exists {
+				// Only suppress a repeat once the store contains the desired state.
+				// Initial delivery still rebuilds downstream resources on restart.
+				previous := old.(model.Resource)
+				if filter, ok := s.listerWatcher.(interface{ SkipUnchanged(cache.DeltaType) bool }); ok &&
+					!initial && filter.SkipUnchanged(d.Type) &&
+					model.Equal(previous.ResourceSpec(), resource.ResourceSpec()) &&
+					maps.Equal(previous.ResourceMeta().Labels, resource.ResourceMeta().Labels) &&
+					maps.Equal(previous.ResourceMeta().Annotations, resource.ResourceMeta().Annotations) {
+					continue
+				}
 				if err := s.indexer.Update(resource); err != nil {
 					logger.Errorf("failed to update resource in informer, cause: %v, resource: %s,", err, resource.String())
 					return err
 				}
-				s.EmitEvent(cache.Updated, old.(model.Resource), resource)
+				s.EmitEvent(cache.Updated, previous, resource)
 			} else {
 				if err := s.indexer.Add(resource); err != nil {
 					logger.Errorf("failed to add resource to informer, cause %v, resource: %s,", err, resource.String())

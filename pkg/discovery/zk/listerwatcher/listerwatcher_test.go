@@ -660,3 +660,58 @@ func TestRecursiveListPropagatesDescendantFailure(t *testing.T) {
 		})
 	}
 }
+
+func startTestInformer(t *testing.T, lw *ListerWatcher[coremodel.Resource]) (cache.Store, changes) {
+	t.Helper()
+	store := memory.NewMemoryResourceStore(lw.ResourceKind())
+	require.NoError(t, store.Init(nil))
+	updates := make(changes, 16)
+	informer := controller.NewInformerWithOptions(lw, updates, store, controller.ResourceKeyFunc, controller.Options{})
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		informer.Run(stop)
+	}()
+	t.Cleanup(func() { close(stop); <-done })
+	require.Equal(t, cache.Added, receive(t, updates).Type())
+	require.Equal(t, cache.Added, receive(t, updates).Type())
+	return store, updates
+}
+
+func TestInstanceKeyChangeRemovesOldEndpoint(t *testing.T) {
+	conn := newFakeConnection()
+	lw := newTestListerWatcher(conn)
+	lw.rk = meshresource.RPCInstanceKind
+	lw.newResListFunc = meshresource.NewRPCInstanceResourceList
+	lw.toUpsertResourceFunc = func(mesh, path, data string) coremodel.Resource {
+		if path == "/dubbo" {
+			return nil
+		}
+		return meshresource.NewRPCInstanceResourceWithAttributes(data, mesh)
+	}
+	store, updates := startTestInformer(t, lw)
+	conn.mu.Lock()
+	conn.nodes["/dubbo/kept"] = fakeNode{data: "after"}
+	conn.mu.Unlock()
+	conn.fire("/dubbo/kept", zk.WatchTypeData, &zk.Event{Type: zk.EventNodeDataChanged})
+
+	require.ElementsMatch(t, []cache.DeltaType{cache.Added, cache.Deleted},
+		[]cache.DeltaType{receive(t, updates).Type(), receive(t, updates).Type()})
+	require.ElementsMatch(t, []string{"test/old-data", "test/after"}, store.ListKeys())
+}
+
+func TestTopologyRelistSkipsUnchangedResources(t *testing.T) {
+	conn := newFakeConnection()
+	lw := newTestListerWatcher(conn)
+	store, updates := startTestInformer(t, lw)
+	conn.mu.Lock()
+	conn.nodes["/dubbo"] = fakeNode{children: []string{"old", "kept", "fresh"}}
+	conn.nodes["/dubbo/fresh"] = fakeNode{data: "new"}
+	conn.mu.Unlock()
+	conn.fire("/dubbo", zk.WatchTypeChild, &zk.Event{Type: zk.EventNodeChildrenChanged})
+
+	added := receive(t, updates)
+	require.Equal(t, cache.Added, added.Type())
+	require.Equal(t, "/dubbo/fresh", added.NewObj().ResourceMeta().Name)
+	require.Len(t, store.ListKeys(), 3)
+}

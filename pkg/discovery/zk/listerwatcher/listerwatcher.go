@@ -29,6 +29,7 @@ import (
 
 	discoverycfg "github.com/apache/dubbo-admin/pkg/config/discovery"
 	"github.com/apache/dubbo-admin/pkg/core/clients"
+	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
 	"github.com/apache/dubbo-admin/pkg/discovery/zk/zkwatcher"
 )
@@ -110,19 +111,27 @@ func (lw *ListerWatcher[T]) List(_ metav1.ListOptions) (k8sruntime.Object, error
 	}
 	lw.stream, lw.pending = stream, nil
 	lw.mu.Unlock()
-	go stream.run()
 	if err := stream.watcher.StartAsync(); err != nil {
-		stream.Stop()
+		stream.watcher.Stop()
+		close(stream.doneChan)
 		return nil, err
 	}
 
 	snapshot := stream.watcher.TakeSnapshot()
+	// Only RPC instances derive their identity from mutable znode data.
+	if lw.rk == meshresource.RPCInstanceKind {
+		stream.instanceKeys = make(map[string]string)
+	}
 	items := make([]coremodel.Resource, 0, len(snapshot))
 	for _, event := range snapshot {
 		if res := lw.toUpsertResourceFunc(lw.cfg.ID, event.Path, event.Data); res != nil {
 			items = append(items, res)
+			if stream.instanceKeys != nil {
+				stream.instanceKeys[event.Path] = res.ResourceKey()
+			}
 		}
 	}
+	go stream.run()
 	if err := stream.watcher.Err(); err != nil {
 		stream.Stop()
 		return nil, err
@@ -172,6 +181,10 @@ func (lw *ListerWatcher[T]) toWatchEvent(event zkwatcher.ZookeeperEvent) *watch.
 	return &watch.Event{Type: typ, Object: res}
 }
 
+func (lw *ListerWatcher[T]) SkipUnchanged(delta cache.DeltaType) bool {
+	return delta == cache.Replaced
+}
+
 func (lw *ListerWatcher[T]) ResourceKind() coremodel.ResourceKind {
 	return lw.rk
 }
@@ -209,12 +222,13 @@ func (lw *ListerWatcher[T]) Close() {
 
 // resourceWatch is a single watch generation. Only run sends to/closes resultChan.
 type resourceWatch struct {
-	watcher    *zkwatcher.RecursiveWatcher
-	resultChan chan watch.Event
-	stopChan   chan struct{}
-	doneChan   chan struct{}
-	stopOnce   sync.Once
-	toEvent    func(zkwatcher.ZookeeperEvent) *watch.Event
+	watcher      *zkwatcher.RecursiveWatcher
+	resultChan   chan watch.Event
+	stopChan     chan struct{}
+	doneChan     chan struct{}
+	stopOnce     sync.Once
+	toEvent      func(zkwatcher.ZookeeperEvent) *watch.Event
+	instanceKeys map[string]string
 }
 
 func (w *resourceWatch) Stop() {
@@ -237,14 +251,26 @@ func (w *resourceWatch) run() {
 		case <-w.stopChan:
 			return
 		case <-w.watcher.Done():
-			w.invalidate()
+			w.invalidate(w.watcher.Err())
 			return
 		case event, ok := <-w.watcher.EventChan():
 			if !ok || w.watcher.Err() != nil {
-				w.invalidate()
+				w.invalidate(w.watcher.Err())
 				return
 			}
-			if result := w.toEvent(event); result != nil {
+			result := w.toEvent(event)
+			if w.instanceKeys != nil {
+				var key string
+				if result != nil {
+					key = result.Object.(coremodel.Resource).ResourceKey()
+				}
+				// Relist so an old endpoint is removed only if no other znode owns it.
+				if key != w.instanceKeys[event.Path] {
+					w.invalidate(fmt.Errorf("instance key changed at %s", event.Path))
+					return
+				}
+			}
+			if result != nil {
 				select {
 				case w.resultChan <- *result:
 				case <-w.stopChan:
@@ -255,7 +281,7 @@ func (w *resourceWatch) run() {
 	}
 }
 
-func (w *resourceWatch) invalidate() {
+func (w *resourceWatch) invalidate(err error) {
 	select {
 	case <-w.stopChan:
 		return
@@ -263,7 +289,7 @@ func (w *resourceWatch) invalidate() {
 	}
 	// A plain close can restart Watch without List in client-go. Expired forces
 	// a new List/Replace, including deletions missed while disconnected.
-	status := apierrors.NewResourceExpired(w.watcher.Err().Error()).ErrStatus
+	status := apierrors.NewResourceExpired(err.Error()).ErrStatus
 	select {
 	case w.resultChan <- watch.Event{Type: watch.Error, Object: &status}:
 	case <-w.stopChan:
