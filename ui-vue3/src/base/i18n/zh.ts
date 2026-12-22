@@ -126,6 +126,8 @@ const words: I18nType = {
     stopReply: '停止接收',
     replyTimedOut: '等待回复超时，请重试。',
     replyStopped: '已停止接收。后台可能仍在生成，可从对话历史查看结果。',
+    noRetryContext: '未选择项目或任务',
+    anotherDraft: '原会话已不可用。当前草稿已保留，点击“新对话”可切换到另一份草稿。',
     retryTarget: '重试原问题',
     toolProgress: '正在调用工具…',
     unavailableSession: '原会话已不可用。已切换到新对话，请检查草稿后再发送。',

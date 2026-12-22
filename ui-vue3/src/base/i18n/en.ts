@@ -138,6 +138,9 @@ const words: I18nType = {
     replyTimedOut: 'The reply timed out. Please retry.',
     replyStopped:
       'Stopped receiving. The assistant may still be running. Check history for the result.',
+    noRetryContext: 'No project or task selected',
+    anotherDraft:
+      'The chat is unavailable. Your draft is safe. Select New chat to switch to your other draft.',
     retryTarget: 'Retry original question',
     toolProgress: 'Using tools…',
     unavailableSession:
