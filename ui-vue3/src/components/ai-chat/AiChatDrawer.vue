@@ -78,6 +78,7 @@
         @retry-last-message="retryLastMessage"
         @suggestion-click="handleSuggestionClick"
       />
+
       <footer class="chat-footer">
         <ChatInput
           ref="chatInputRef"

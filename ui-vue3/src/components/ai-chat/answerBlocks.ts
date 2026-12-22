@@ -59,7 +59,11 @@ export function answerBlocks(md: MarkdownIt, source: string): AnswerBlock[] {
       start = i + 1
       continue
     }
-    if (token.level === 0 && token.type === 'ordered_list_open' && !token.attrGet('start')) {
+    if (
+      token.level === 0 &&
+      token.type === 'ordered_list_open' &&
+      token.attrGet('start') === null
+    ) {
       // Only simple one-paragraph rows can be turned into checklist items.
       // Preserve complex lists, nested blocks and deliberate numbering as-is.
       const items: string[] = []
