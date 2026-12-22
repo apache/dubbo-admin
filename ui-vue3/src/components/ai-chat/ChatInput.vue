@@ -280,4 +280,15 @@ defineExpose({
     margin-top: 0;
   }
 }
+@media (max-height: 340px) {
+  .composer {
+    padding-block: 4px;
+    textarea {
+      max-height: 10dvh;
+    }
+  }
+  .composer-tools {
+    margin-top: 2px;
+  }
+}
 </style>

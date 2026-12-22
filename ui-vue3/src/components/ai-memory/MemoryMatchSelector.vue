@@ -270,4 +270,15 @@ async function load() {
     padding-left: 7px;
   }
 }
+@media (max-height: 340px) {
+  .memory-toolbar .ant-alert {
+    margin-bottom: 2px;
+    padding: 2px 4px;
+    font-size: 11px;
+    line-height: 1.2;
+    :deep(.ant-alert-action) {
+      margin-inline-start: 4px;
+    }
+  }
+}
 </style>
