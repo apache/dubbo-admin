@@ -18,6 +18,7 @@
 package subscriber
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -148,12 +149,13 @@ func (n *NacosServiceEventSubscriber) processConsumerMetadata(
 			oldConsumers[oldConsumer.ResourceKey()] = oldConsumer
 		}
 	}
+	var writeErr error
 	// Find offline consumers and delete them
 	offlineConsumers := maputil.Minus(oldConsumers, newConsumers)
 	slice.ForEach(maputil.Values(offlineConsumers), func(_ int, item *meshresource.ServiceConsumerMetadataResource) {
 		err := st.Delete(item)
 		if err != nil {
-			logger.Errorf("delete service consumer metadata %s failed, cause: %v", item.ResourceKey(), err)
+			writeErr = errors.Join(writeErr, fmt.Errorf("delete service consumer metadata %s: %w", item.ResourceKey(), err))
 			return
 		}
 		n.emitter.Send(events.NewResourceChangedEvent(cache.Deleted, item, nil))
@@ -163,7 +165,7 @@ func (n *NacosServiceEventSubscriber) processConsumerMetadata(
 	slice.ForEach(maputil.Values(addConsumers), func(_ int, item *meshresource.ServiceConsumerMetadataResource) {
 		err := st.Add(item)
 		if err != nil {
-			logger.Errorf("add service consumer metadata %s failed, cause: %v", item.ResourceKey(), err)
+			writeErr = errors.Join(writeErr, fmt.Errorf("add service consumer metadata %s: %w", item.ResourceKey(), err))
 			return
 		}
 		n.emitter.Send(events.NewResourceChangedEvent(cache.Added, nil, item))
@@ -178,14 +180,14 @@ func (n *NacosServiceEventSubscriber) processConsumerMetadata(
 	slice.ForEach(updateConsumers, func(_ int, item *meshresource.ServiceConsumerMetadataResource) {
 		err := st.Update(item)
 		if err != nil {
-			logger.Errorf("update service consumer metadata %s failed, cause: %v", item.ResourceKey(), err)
+			writeErr = errors.Join(writeErr, fmt.Errorf("update service consumer metadata %s: %w", item.ResourceKey(), err))
 			return
 		}
 		n.emitter.Send(events.NewResourceChangedEvent(cache.Updated, item, item))
 	})
 
 	n.recordNacosConsumerEvents(oldServiceRes, serviceRes, eventType, serviceName)
-	return nil
+	return writeErr
 }
 
 func (n *NacosServiceEventSubscriber) processRPCInstanceUpsert(
@@ -223,12 +225,13 @@ func (n *NacosServiceEventSubscriber) processRPCInstanceUpsert(
 		}
 		oldInstances[oldInstance.ResourceKey()] = oldInstance
 	}
+	var writeErr error
 	// find offline instances and delete them
 	offlineInstances := maputil.Minus(oldInstances, newInstances)
 	slice.ForEach(maputil.Values(offlineInstances), func(_ int, item *meshresource.RPCInstanceResource) {
 		err := st.Delete(item)
 		if err != nil {
-			logger.Errorf("delete rpc instance %s failed, cause: %v", item.ResourceKey(), err)
+			writeErr = errors.Join(writeErr, fmt.Errorf("delete rpc instance %s: %w", item.ResourceKey(), err))
 			return
 		}
 		n.emitter.Send(events.NewResourceChangedEvent(cache.Deleted, item, nil))
@@ -238,7 +241,7 @@ func (n *NacosServiceEventSubscriber) processRPCInstanceUpsert(
 	slice.ForEach(maputil.Values(addInstances), func(_ int, item *meshresource.RPCInstanceResource) {
 		err := st.Add(item)
 		if err != nil {
-			logger.Errorf("add rpc instance %s failed, cause: %v", item.ResourceKey(), err)
+			writeErr = errors.Join(writeErr, fmt.Errorf("add rpc instance %s: %w", item.ResourceKey(), err))
 			return
 		}
 		n.emitter.Send(events.NewResourceChangedEvent(cache.Added, nil, item))
@@ -253,7 +256,7 @@ func (n *NacosServiceEventSubscriber) processRPCInstanceUpsert(
 	slice.ForEach(updateInstances, func(_ int, item *meshresource.RPCInstanceResource) {
 		err := st.Update(item)
 		if err != nil {
-			logger.Errorf("update rpc instance %s failed, cause: %v", item.ResourceKey(), err)
+			writeErr = errors.Join(writeErr, fmt.Errorf("update rpc instance %s: %w", item.ResourceKey(), err))
 			return
 		}
 		n.emitter.Send(events.NewResourceChangedEvent(cache.Updated, item, item))
@@ -261,7 +264,7 @@ func (n *NacosServiceEventSubscriber) processRPCInstanceUpsert(
 	logger.Debugf("process rpc instance upsert event, oldInstances: %s, newInstances: %s, offlineInstances: %s, addInstances: %s, updateInstances: %s",
 		maputil.Keys(oldInstances), maputil.Keys(newInstances), maputil.Keys(offlineInstances), maputil.Keys(addInstances), updateInstances)
 	n.recordNacosInstanceEvents(oldServiceRes, serviceRes, eventType)
-	return n.reconcileNacosMetadata(serviceRes)
+	return errors.Join(writeErr, n.reconcileNacosMetadata(serviceRes))
 }
 
 func (n *NacosServiceEventSubscriber) processDelete(serviceRes *meshresource.NacosServiceResource, eventType cache.DeltaType) error {

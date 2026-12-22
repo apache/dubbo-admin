@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -84,14 +85,26 @@ func TestRegistryReferenceUsesSafeCluster(t *testing.T) {
 					t.Fatalf("no-provider call returned %v, want not-executed", err)
 				}
 				consumer.mu.Lock()
-				defer consumer.mu.Unlock()
 				if len(consumer.refs) != 1 {
 					t.Fatalf("created %d references, want one", len(consumer.refs))
 				}
-				for _, ref := range consumer.refs {
-					if _, ok := ref.options.GetInvoker().(*safeInvoker); !ok {
-						t.Fatalf("effective invoker is %T", ref.options.GetInvoker())
+				probe := NewClient()
+				service := &hessianService{}
+				for key, ref := range consumer.refs {
+					probe.refs[key] = &reference{service: service, options: ref.options}
+					require.IsType(t, (*safeInvoker)(nil), ref.options.GetInvoker())
+				}
+				consumer.mu.Unlock()
+				for _, want := range []Outcome{NotExecuted, UnknownOutcome} {
+					service.invoke = func(ctx context.Context, _ string, _ []string, _ []hessian.Object) (any, error) {
+						if want == UnknownOutcome {
+							ctx.Value(dispatchStateKey{}).(*atomic.Uint32).Store(dispatchStarted)
+						}
+						panic("SDK extension failed")
 					}
+					_, err := probe.Call(context.Background(), "test-mesh", config, mode, operation, nil, time.Second)
+					require.ErrorAs(t, err, &callErr)
+					require.Equal(t, want, callErr.Outcome)
 				}
 			})
 		}
@@ -149,7 +162,7 @@ func TestRegistryOptionsPreserveAddressConfiguration(t *testing.T) {
 	}
 	config := registry.NewOptions(opts...).Registry
 	if config.Address != applicationRegistryProtocol+"://127.0.0.1:8848" ||
-		config.Username != "admin" || config.Password != "secret" ||
+		config.Username != "" || config.Password != "" ||
 		config.Namespace == "" || config.Namespace == "public" || config.Group != "APP" ||
 		config.Timeout != "7s" || config.TTL != "2m0s" ||
 		!config.Simplified || !config.Preferred ||
@@ -157,11 +170,17 @@ func TestRegistryOptionsPreserveAddressConfiguration(t *testing.T) {
 		config.RegistryType != constant.RegistryTypeInterface ||
 		config.Params[applicationNativeProtocol] != constant.NacosKey ||
 		config.Params[nativeRegistryNamespace] != "public" ||
-		config.Params[constant.RegistryAccessKey] != "ak" ||
-		config.Params[constant.RegistrySecretKey] != "sk" ||
+		config.Params[constant.RegistryAccessKey] != "" ||
+		config.Params[constant.RegistrySecretKey] != "" ||
 		config.Params["custom"] != "value" {
 		t.Fatalf("registry configuration lost: %+v", config)
 	}
+	params, err := nacosParameters(&discovery.Config{}, registryURL.String())
+	require.NoError(t, err)
+	require.Equal(t, "admin", params.ClientConfig.Username)
+	require.Equal(t, "secret", params.ClientConfig.Password)
+	require.Equal(t, "ak", params.ClientConfig.AccessKey)
+	require.Equal(t, "sk", params.ClientConfig.SecretKey)
 	key.mesh = "mesh-b"
 	other, err := registryOptions(registryURL, key)
 	if err != nil {
@@ -190,6 +209,27 @@ func TestNacosInterfaceSubscriptionScope(t *testing.T) {
 	require.Equal(t, first, scope("a", "Member", "dubbo"))
 	require.NotEqual(t, first, scope("a", "Order", "tri"))
 	require.NotEqual(t, first, scope("b", "Order", "dubbo"))
+}
+
+func TestNativeNacosParametersTakePrecedenceInBothModes(t *testing.T) {
+	addr, err := url.Parse("nacos://127.0.0.1:8848?nacos.namespaceId=retail&namespace=public&nacos.group=orders&group=other&nacos.username=test&nacos.password=a%2Bb%26c")
+	require.NoError(t, err)
+	params, err := nacosParameters(&discovery.Config{}, addr.String())
+	require.NoError(t, err)
+	require.Equal(t, "retail", params.ClientConfig.NamespaceId)
+	require.Equal(t, "test", params.ClientConfig.Username)
+	require.Equal(t, "a+b&c", params.ClientConfig.Password)
+	for _, mode := range []string{constant.RegistryTypeInterface, constant.RegistryTypeService} {
+		opts, err := registryOptions(addr, referenceKey{mode: mode})
+		require.NoError(t, err)
+		cfg := registry.NewOptions(opts...).Registry
+		require.Equal(t, params.ClientConfig.NamespaceId, cfg.Params[nativeRegistryNamespace])
+		require.Equal(t, "orders", cfg.Group)
+		require.NotContains(t, cfg.Params, constant.NacosPassword)
+	}
+	addr.RawQuery = "nacos.namespaceId=%xx"
+	_, err = registryOptions(addr, referenceKey{})
+	require.Error(t, err)
 }
 
 func TestZooKeeperInterfaceCacheSeparatesWireProtocols(t *testing.T) {

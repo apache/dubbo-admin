@@ -227,9 +227,7 @@ func (z *ZKMetadataEventSubscriber) processDelete(resource *meshresource.ZKMetad
 		}
 		return nil
 	}
-	if !z.CollectAvailability {
-		return nil
-	}
+	// Retire persisted registrations even if MCP was disabled after they were added.
 	if registration := zkInterfaceRegistration(resource.Mesh, path); registration != nil {
 		return z.deleteMetadata(registration)
 	}
@@ -251,6 +249,9 @@ func (z *ZKMetadataEventSubscriber) deleteMetadata(resource coremodel.Resource) 
 	previous, ok := old.(coremodel.Resource)
 	if !ok {
 		return bizerror.NewAssertionError(reflect.TypeOf(previous), old)
+	}
+	if previous.ResourceKey() != resource.ResourceKey() {
+		return nil
 	}
 	if err := st.Delete(previous); err != nil {
 		return err

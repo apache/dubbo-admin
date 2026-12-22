@@ -28,7 +28,6 @@ import (
 	"time"
 
 	"dubbo.apache.org/dubbo-go/v3/cluster/cluster"
-	clusterbase "dubbo.apache.org/dubbo-go/v3/cluster/cluster/base"
 	"dubbo.apache.org/dubbo-go/v3/cluster/directory"
 	"dubbo.apache.org/dubbo-go/v3/cluster/router"
 	"dubbo.apache.org/dubbo-go/v3/common"
@@ -58,7 +57,7 @@ func (referenceReadyFactory) NewPriorityRouter(url *common.URL) (router.Priority
 		return nil, nil
 	}
 	ready := &referenceReadyRouter{url: url, done: make(chan struct{})}
-	url.SetAttribute(referenceReadyAttribute, ready.done)
+	url.SetAttribute(referenceReadyAttribute, ready)
 	return ready, nil
 }
 
@@ -68,6 +67,9 @@ type referenceReadyRouter struct {
 	url  *common.URL
 	done chan struct{}
 	once sync.Once
+	// RouterChain.Route reads the invoker slice without taking the SDK's
+	// SetInvokers lock. Serialize snapshot reads with application updates.
+	mu sync.RWMutex
 }
 
 func (r *referenceReadyRouter) URL() *common.URL { return r.url }
@@ -84,18 +86,31 @@ func (r *referenceReadyRouter) Notify(invokers []base.Invoker) {
 
 type safeCluster struct{}
 
-func (safeCluster) Join(dir directory.Directory) base.Invoker {
-	var ready chan struct{}
-	if url := dir.GetURL(); url != nil {
-		value, _ := url.GetAttribute(referenceReadyAttribute)
-		ready, _ = value.(chan struct{})
+func referenceRouter(dir directory.Directory) *referenceReadyRouter {
+	if dir == nil || dir.GetURL() == nil {
+		return nil
 	}
-	return &safeInvoker{dir: dir, ready: ready}
+	value, _ := dir.GetURL().GetAttribute(referenceReadyAttribute)
+	ready, _ := value.(*referenceReadyRouter)
+	return ready
+}
+
+func (safeCluster) Join(dir directory.Directory) base.Invoker {
+	return &safeInvoker{dir: dir, ready: referenceRouter(dir)}
 }
 
 type safeInvoker struct {
 	dir   directory.Directory
-	ready <-chan struct{}
+	ready *referenceReadyRouter
+}
+
+// Do not hold the directory lock while waiting for readiness or invoking a provider.
+func (s *safeInvoker) list(invocation base.Invocation) []base.Invoker {
+	if s.ready != nil {
+		s.ready.mu.RLock()
+		defer s.ready.mu.RUnlock()
+	}
+	return s.dir.List(invocation)
 }
 
 type dispatchStateKey struct{}
@@ -117,14 +132,14 @@ func (s *safeInvoker) Invoke(ctx context.Context, invocation base.Invocation) re
 	}
 	if s.ready != nil {
 		select {
-		case <-s.ready:
+		case <-s.ready.done:
 		case <-ctx.Done():
 			return &result.RPCResult{Err: ctx.Err()}
 		}
 	}
 	// Directory.List uses the SDK router chain. Check every candidate, because
 	// its load balancer may choose any one of them after this preflight.
-	routed := s.dir.List(invocation)
+	routed := s.list(invocation)
 	// The SDK can retain disabled registrations in its shared directory.
 	// Never modify its slice or let those addresses reach the load balancer.
 	candidates := make([]base.Invoker, 0, len(routed))
@@ -149,7 +164,14 @@ func (s *safeInvoker) Invoke(ctx context.Context, invocation base.Invocation) re
 	}
 	// Use dubbo-go's load balancer directly. Cluster interceptors can wrap
 	// failfast with another dispatch, so the selected Provider is invoked once.
-	loadBalance := clusterbase.GetLoadBalance(candidates[0], invocation.ActualMethodName())
+	// The SDK panics on unknown extensions. Match its method-over-service
+	// precedence before resolving the strategy.
+	first := candidates[0].GetURL()
+	name := first.GetMethodParam(invocation.ActualMethodName(), constant.LoadbalanceKey, first.GetParam(constant.LoadbalanceKey, constant.DefaultLoadBalance))
+	if !slices.Contains(extension.GetAllLoadbalanceNames(), name) {
+		return &result.RPCResult{Err: errUnsafeGovernance}
+	}
+	loadBalance := extension.GetLoadbalance(name)
 	selected := loadBalance.Select(candidates, invocation)
 	if selected == nil || !selected.IsAvailable() {
 		return &result.RPCResult{Err: errNoProvider}

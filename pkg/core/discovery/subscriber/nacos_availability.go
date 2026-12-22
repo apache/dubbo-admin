@@ -34,9 +34,13 @@ import (
 
 func nacosRPCInstance(service *meshresource.NacosServiceResource, instance *meshproto.NacosInstance) *meshresource.RPCInstanceResource {
 	res := meshresource.ToRPCInstance(service.Mesh, service.Name, instance.Ip, instance.Port, instance.Metadata)
-	available := instance.Healthy && instance.Enabled && instance.Weight > 0
+	available := nacosInstanceAvailable(instance)
 	res.Spec.Available = &available
 	return res
+}
+
+func nacosInstanceAvailable(instance *meshproto.NacosInstance) bool {
+	return instance.Healthy && instance.Enabled && instance.Weight > 0
 }
 
 func (n *NacosServiceEventSubscriber) reconcileNacosMetadata(service *meshresource.NacosServiceResource) error {
@@ -66,9 +70,7 @@ func (n *NacosServiceEventSubscriber) reconcileNacosMetadata(service *meshresour
 }
 
 func (n *NacosServiceEventSubscriber) deleteNacosMetadata(service *meshresource.NacosServiceResource) error {
-	if !n.CollectAvailability {
-		return nil
-	}
+	// The raw service is gone. A later MCP startup cannot replay this deletion.
 	prefix := service.Name + "@"
 	if strings.HasPrefix(service.Name, "providers:") {
 		prefix = "interface:" + service.Name + ":"
@@ -90,7 +92,7 @@ func (n *NacosServiceEventSubscriber) syncNacosMetadata(mesh, namePrefix string,
 		if !ok {
 			return fmt.Errorf("unexpected metadata resource %T", item)
 		}
-		if !strings.HasPrefix(old.Name, namePrefix) {
+		if old.Mesh != mesh || !strings.HasPrefix(old.Name, namePrefix) {
 			continue
 		}
 		newItem, exists := next[old.ResourceKey()]
@@ -138,6 +140,11 @@ func nacosInterfaceExports(service *meshresource.NacosServiceResource) (map[stri
 		if instance == nil {
 			continue
 		}
+		// Match dubbo-go's interface listener. URLParamsKey describes the metadata service.
+		protocol := instance.Metadata[constants.ProtocolKey]
+		if protocol == "" || (instance.Metadata["path"] == "" && instance.Metadata[constants.InterfaceKey] == "") {
+			continue
+		}
 		app := instance.Metadata[constants.Application]
 		if app == "" {
 			var params map[string]string
@@ -145,15 +152,11 @@ func nacosInterfaceExports(service *meshresource.NacosServiceResource) (map[stri
 				app = params[constants.Application]
 			}
 		}
-		rpc := nacosRPCInstance(service, instance)
+		available := nacosInstanceAvailable(instance)
 		name := fmt.Sprintf("interface:%s:%s:%s:%d", service.Name, app, instance.Ip, instance.Port)
 		resource := meshresource.NewRPCInstanceMetadataResourceWithAttributes(name, service.Mesh)
-		protocol := rpc.Spec.Protocol
-		if protocol == "" {
-			protocol = instance.Metadata[constants.ProtocolKey]
-		}
 		resource.Spec = &meshproto.RPCInstanceMetadata{
-			App: app, InstanceName: rpc.Name, Available: rpc.Spec.Available,
+			App: app, InstanceName: meshresource.BuildInstanceResName(service.Name, instance.Ip, instance.Port), Available: &available,
 			Services: map[string]*meshproto.ServiceInfo{
 				meshresource.BuildServiceIdentityKey(parts[0], version, group): {
 					Name: parts[0], Version: version, Group: group, Protocol: protocol, Port: instance.Port,

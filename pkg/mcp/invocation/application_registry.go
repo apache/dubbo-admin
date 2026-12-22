@@ -28,6 +28,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"dubbo.apache.org/dubbo-go/v3/cluster/directory"
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
@@ -35,7 +36,6 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/metadata/info"
 	"dubbo.apache.org/dubbo-go/v3/metadata/report"
 	"dubbo.apache.org/dubbo-go/v3/registry"
-	"dubbo.apache.org/dubbo-go/v3/registry/servicediscovery"
 	"dubbo.apache.org/dubbo-go/v3/remoting"
 	"github.com/dubbogo/go-zookeeper/zk"
 	gxset "github.com/dubbogo/gost/container/set"
@@ -58,28 +58,30 @@ func init() {
 	extension.SetRegistry(applicationRegistryProtocol, newApplicationRegistry)
 }
 
+// The SDK reads its listener map without locking. Bind each application
+// directly to the native watch and reuse SDK discovery for snapshots.
+type instanceWatch func(app string, refresh func()) (stop func(), err error)
+
 // applicationRegistry adapts the pinned SDK's application discovery and metadata
 // readers to the standard SDK directory. The stock application registry reads
 // mappings and remote revisions through a process-wide default metadata report.
 // Both reads here use the registry configured for this reference.
 type applicationRegistry struct {
-	url       *common.URL
-	discovery registry.ServiceDiscovery
-	report    report.MetadataReport
-	zk        *gxzk.ZookeeperClient
-	zkRoot    string
-	destroyed atomic.Bool
-	mu        sync.Mutex
-	subs      map[registry.NotifyListener]*applicationSubscription
+	url            *common.URL
+	discovery      registry.ServiceDiscovery
+	watchInstances instanceWatch
+	report         report.MetadataReport
+	zk             *gxzk.ZookeeperClient
+	zkRoot         string
+	destroyed      atomic.Bool
+	mu             sync.Mutex
+	subs           map[registry.NotifyListener]*applicationSubscription
 }
 
 func newApplicationRegistry(url *common.URL) (registry.Registry, error) {
 	native := url.Clone()
 	native.Protocol = url.GetParam(applicationNativeProtocol, "")
 	native.SetParam(constant.RegistryKey, native.Protocol)
-	if native.Protocol == constant.NacosKey {
-		native.SetParam(constant.ClientNameKey, nacosClientName(url.GetParam(constant.RegistryNamespaceKey, "")))
-	}
 	native.SetParam(constant.RegistryNamespaceKey, url.GetParam(nativeRegistryNamespace, ""))
 	native.SetParam(constant.MetadataReportNamespaceKey, native.GetParam(constant.RegistryNamespaceKey, ""))
 	if group := native.GetParam(constant.RegistryGroupKey, ""); group != "" {
@@ -88,21 +90,21 @@ func newApplicationRegistry(url *common.URL) (registry.Registry, error) {
 		}
 	}
 	native.SetParam(constant.TimeoutKey, native.GetParam(constant.RegistryTimeoutKey, constant.DefaultRegTimeout))
+	result := &applicationRegistry{url: url, subs: make(map[registry.NotifyListener]*applicationSubscription)}
 	if native.Protocol == constant.NacosKey {
-		release, err := prepareProviderNaming(native, nil)
+		native.SetParam(constant.ClientNameKey, nacosClientName(url.GetParam(constant.RegistryNamespaceKey, "")))
+		naming, err := prepareProviderNaming(native, nil)
 		if err != nil {
 			return nil, err
 		}
-		defer release()
+		defer naming.Close()
+		result.watchInstances = nacosInstanceWatch(naming.Client(), native.GetParam(constant.RegistryGroupKey, constant.ServiceDiscoveryDefaultGroup))
 	}
 	discovery, err := extension.GetServiceDiscovery(native)
 	if err != nil {
 		return nil, err
 	}
-	result := &applicationRegistry{
-		url: url, discovery: discovery,
-		subs: make(map[registry.NotifyListener]*applicationSubscription),
-	}
+	result.discovery = discovery
 	if native.Protocol == constant.ZookeeperKey {
 		provider, ok := discovery.(interface{ ZkClient() *gxzk.ZookeeperClient })
 		if !ok || provider.ZkClient() == nil {
@@ -110,6 +112,7 @@ func newApplicationRegistry(url *common.URL) (registry.Registry, error) {
 			return nil, errors.New("ZooKeeper discovery session is unavailable")
 		}
 		result.zk = provider.ZkClient()
+		result.watchInstances = zkInstanceWatch(result.zk, native.GetParam(constant.RegistryGroupKey, "services"))
 		result.zkRoot = path.Join("/", native.GetParam(constant.MetadataReportGroupKey, "dubbo"))
 	} else {
 		if factory := extension.GetMetadataReportFactory(native.Protocol); factory != nil {
@@ -152,6 +155,9 @@ func (*applicationRegistry) LoadSubscribeInstances(*common.URL, registry.NotifyL
 }
 
 func (r *applicationRegistry) Subscribe(url *common.URL, listener registry.NotifyListener) error {
+	if r.watchInstances == nil {
+		return errors.New("unsupported application discovery")
+	}
 	sub := &applicationSubscription{
 		registry: r, listener: listener, done: make(chan struct{}), service: url.Service(), matchKey: url.ServiceKey() + ":" + url.Protocol,
 		listeners: make(map[string]*applicationInstanceListener), providers: make(map[string]applicationProviders),
@@ -287,14 +293,7 @@ func (s *applicationSubscription) OnEvent(event observer.Event) error {
 func (s *applicationSubscription) Stop() {
 	s.mappingMu.Lock()
 	defer s.mappingMu.Unlock()
-	for _, listener := range s.listeners {
-		if listener.retry != nil {
-			listener.retry.Stop()
-		}
-	}
-	clear(s.listeners)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.done != nil && !s.stopped {
 		close(s.done)
 	}
@@ -305,6 +304,11 @@ func (s *applicationSubscription) Stop() {
 		}
 	}
 	clear(s.providers)
+	s.mu.Unlock()
+	for _, l := range s.listeners {
+		l.stop()
+	}
+	clear(s.listeners)
 }
 
 func (s *applicationSubscription) updateApps(names *gxset.HashSet, initial bool) error {
@@ -332,10 +336,6 @@ func (s *applicationSubscription) updateApps(names *gxset.HashSet, initial bool)
 			if group.retry != nil {
 				group.retry.Stop()
 			}
-			if l := s.listeners[app]; l != nil && l.retry != nil {
-				l.retry.Stop()
-				l.retry = nil
-			}
 			delete(s.providers, app)
 		}
 	}
@@ -347,6 +347,13 @@ func (s *applicationSubscription) updateApps(names *gxset.HashSet, initial bool)
 	s.notifyLocked()
 	s.mu.Unlock()
 
+	// Closing a native watch can wait for a callback that needs s.mu.
+	for app, l := range s.listeners {
+		if _, active := apps[app]; !active {
+			l.stop()
+			delete(s.listeners, app)
+		}
+	}
 	var errs []error
 	for app := range apps {
 		if err := s.watchApp(app, time.Second); err != nil {
@@ -359,53 +366,35 @@ func (s *applicationSubscription) updateApps(names *gxset.HashSet, initial bool)
 // mappingMu serializes installation with mapping changes. A failed subscription
 // receives no instance events, so retry just that listener, never the RPC.
 func (s *applicationSubscription) watchApp(app string, delay time.Duration) error {
-	l := s.listeners[app]
-	if l == nil {
-		l = &applicationInstanceListener{
-			ServiceInstancesChangedListener: servicediscovery.NewServiceInstancesChangedListener("", gxset.NewSet(app)),
-			sub:                             s,
-		}
-		s.listeners[app] = l
-	}
-	if l.retry != nil {
+	if s.listeners[app] != nil {
 		return nil
 	}
-	if !l.installed {
-		// Nacos retains the listener pointer even when Subscribe fails.
-		// Reuse it on retry to avoid accumulating duplicate callbacks.
-		if err := s.registry.discovery.AddListener(l); err != nil {
-			var timer *time.Timer
-			timer = time.AfterFunc(delay, func() {
-				s.mappingMu.Lock()
-				defer s.mappingMu.Unlock()
-				if s.listeners[app] != l || l.retry != timer {
-					return
-				}
-				l.retry = nil
-				_ = s.watchApp(app, min(2*delay, 30*time.Second))
-			})
-			l.retry = timer
-			return err
-		}
-		l.installed = true
+	l := &applicationInstanceListener{}
+	s.listeners[app] = l
+	refresh := func() error {
+		observedAt := time.Now()
+		return s.updateInstances(app, s.registry.discovery.GetInstances(app), observedAt)
 	}
-	observedAt := time.Now()
-	return s.updateInstances(app, s.registry.discovery.GetInstances(app), observedAt)
+	stop, err := s.registry.watchInstances(app, func() { _ = refresh() })
+	if err != nil {
+		timer := time.AfterFunc(delay, func() {
+			s.mappingMu.Lock()
+			defer s.mappingMu.Unlock()
+			if s.listeners[app] != l {
+				return
+			}
+			delete(s.listeners, app)
+			_ = s.watchApp(app, min(2*delay, 30*time.Second))
+		})
+		l.stop = func() { timer.Stop() }
+		return err
+	}
+	l.stop = stop
+	return refresh()
 }
 
 type applicationInstanceListener struct {
-	registry.ServiceInstancesChangedListener
-	sub       *applicationSubscription
-	installed bool
-	retry     *time.Timer
-}
-
-func (l *applicationInstanceListener) OnEvent(event observer.Event) error {
-	change, ok := event.(*registry.ServiceInstancesChangedEvent)
-	if !ok {
-		return nil
-	}
-	return l.sub.updateInstances(change.ServiceName, change.Instances, change.Timestamp)
+	stop func()
 }
 
 func (s *applicationSubscription) updateInstances(app string, instances []registry.ServiceInstance, observedAt time.Time) error {
@@ -451,7 +440,8 @@ func (s *applicationSubscription) resolveLocked(app string, instances []registry
 			service = matchingService(resolved.Services, s.matchKey)
 			services[revision] = service
 		}
-		if service != nil {
+		// ToURLs overwrites the export's weight with the instance weight.
+		if service != nil && meshresource.ProviderEnabled(service.Params[constant.EnabledKey], service.Params["disabled"], service.Params[constant.WeightKey]) {
 			providers = append(providers, instance.ToURLs(service)...)
 		}
 	}
@@ -498,8 +488,17 @@ func (s *applicationSubscription) notifyLocked() {
 	var events []*registry.ServiceEvent
 	for _, group := range s.providers {
 		for _, provider := range group.urls {
-			events = append(events, &registry.ServiceEvent{Action: remoting.EventTypeAdd, Service: provider})
+			// NotifyAll only replaces invokers whose keys changed. Include the
+			// effective export parameters even when the address is unchanged.
+			events = append(events, &registry.ServiceEvent{
+				Action: remoting.EventTypeAdd, Service: provider, KeyFunc: (*common.URL).String,
+			})
 		}
+	}
+	dir, _ := s.listener.(directory.Directory)
+	if ready := referenceRouter(dir); ready != nil {
+		ready.mu.Lock()
+		defer ready.mu.Unlock()
 	}
 	s.listener.NotifyAll(events, func() {})
 }

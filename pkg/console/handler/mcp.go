@@ -18,11 +18,13 @@
 package handler
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 	consoleauth "github.com/apache/dubbo-admin/pkg/console/auth"
@@ -54,10 +56,21 @@ func ListMCPServers(ctx consolectx.Context) gin.HandlerFunc {
 	}
 }
 
+// Draft snapshots use the generated Go JSON tags. Reject unknown fields
+// here so a misspelled required_oauth_scopes cannot silently remove access checks.
+func bindMCPDraft(c *gin.Context, req any) error {
+	decoder := json.NewDecoder(c.Request.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(req); err != nil {
+		return err
+	}
+	return binding.Validator.ValidateStruct(req)
+}
+
 func CreateMCPServer(ctx consolectx.Context) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		req := new(model.MCPServerCreateReq)
-		if err := c.ShouldBindJSON(req); err != nil {
+		if err := bindMCPDraft(c, req); err != nil {
 			util.HandleArgumentError(c, err)
 			return
 		}
@@ -106,7 +119,7 @@ func DeleteMCPServer(ctx consolectx.Context) gin.HandlerFunc {
 func ReplaceMCPDraft(ctx consolectx.Context) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		req := new(model.MCPDraftReq)
-		if err := c.ShouldBindJSON(req); err != nil {
+		if err := bindMCPDraft(c, req); err != nil {
 			util.HandleArgumentError(c, err)
 			return
 		}

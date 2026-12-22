@@ -18,7 +18,9 @@
 package business
 
 import (
+	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -287,4 +289,28 @@ func testProviderMetadata(name string, requestProperties map[string]string) *mes
 		},
 	}
 	return resource
+}
+
+func TestRestoreJSONArgumentsKeepsExactNestedIntegers(t *testing.T) {
+	const list = "java.util.List<java.lang.Integer>"
+	provider := testProviderMetadata("orders", map[string]string{"items": list, "price": "double"})
+	provider.Spec.Types = append(provider.Spec.Types, &meshproto.Type{Type: list, Items: []string{"java.lang.Integer"}})
+	contract, err := ResolveOperation("mesh-1", testOperation(), nil, []*meshresource.ServiceProviderMetadataResource{provider})
+	require.NoError(t, err)
+	_, err = RestoreJSONArguments(contract, []byte(`{"arg0":"orders","arg1":{"items":[1000000000.00000001],"price":3.5}}`))
+	require.ErrorContains(t, err, "not an integer")
+	args, err := RestoreJSONArguments(contract, []byte(`{"arg0":"orders","arg1":{"items":[2.0,3e1],"price":3.5}}`))
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"items": []any{int32(2), int32(30)}, "price": 3.5}, args[1])
+}
+
+func TestToolTimeoutMustFitDuration(t *testing.T) {
+	tool := &meshproto.MCPToolBinding{ToolId: NewToolID(), ToolName: "query", Description: "Query", TimeoutEnabled: true}
+	draft := &meshproto.MCPServerSnapshot{Tools: []*meshproto.MCPToolBinding{tool}}
+	tool.TimeoutMillis = math.MaxInt64 / int64(time.Millisecond)
+	require.NoError(t, ValidateToolIdentity(draft))
+	tool.TimeoutMillis++
+	require.ErrorContains(t, ValidateToolIdentity(draft), "timeoutMillis")
+	tool.TimeoutEnabled = false
+	require.NoError(t, ValidateToolIdentity(draft))
 }

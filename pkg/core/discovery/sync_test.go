@@ -60,10 +60,12 @@ func TestSyncStateWaitsForNormalizationAndRecoversAfterReconciliation(t *testing
 	}
 	entered, release := make(chan struct{}), make(chan struct{})
 	var failed atomic.Bool
+	var processed atomic.Int32
 	failed.Store(true)
 	d := newDiscoveryComponent().(*discoveryComponent)
 	d.mcpEnabled = true
 	normalization := d.trackNormalization(normalizationStub{process: func(events.Event) error {
+		processed.Add(1)
 		if failed.Load() {
 			close(entered)
 			<-release
@@ -76,7 +78,7 @@ func TestSyncStateWaitsForNormalizationAndRecoversAfterReconciliation(t *testing
 	item.health.Store(true)
 	item.informer = controller.NewInformerWithOptions(list,
 		trackedEmitter{Emitter: emitterFunc(func(e events.Event) { _ = normalization.ProcessEvent(e) }), generation: &item.generation},
-		st, keyFunc, controller.Options{})
+		st, keyFunc, controller.Options{SkipUpdate: d.skipUnchangedNacosService})
 	d.watched = map[string][]*watchedInformer{"mesh-1": {item}}
 	require.False(t, d.SyncState("mesh-1").InitialSyncComplete)
 	stop := make(chan struct{})
@@ -108,6 +110,20 @@ func TestSyncStateWaitsForNormalizationAndRecoversAfterReconciliation(t *testing
 	stream.Modify(resource)
 	require.Eventually(t, func() bool { return d.SyncState("mesh-1").Healthy }, 3*time.Second, time.Millisecond)
 	require.Greater(t, d.SyncState("mesh-1").Generation, state.Generation)
+
+	// Three unchanged Naming polls after a successful retry must not write
+	// again. A subsequent change serves as a barrier for the watch queue.
+	for range 3 {
+		stream.Modify(resource.DeepCopyObject())
+	}
+	changed := resource.DeepCopyObject().(*meshresource.NacosServiceResource)
+	changed.Spec.ServiceKey = "orders"
+	stream.Modify(changed)
+	require.Eventually(t, func() bool {
+		got, found, err := st.GetByKey(resource.ResourceKey())
+		return err == nil && found && got.(*meshresource.NacosServiceResource).Spec.ServiceKey == "orders" && d.SyncState("mesh-1").Healthy
+	}, 3*time.Second, time.Millisecond)
+	require.EqualValues(t, 3, processed.Load(), "failed initial event, retry and actual change")
 	item.health.Store(false)
 	require.False(t, d.SyncState("mesh-1").Healthy)
 	item.health.Store(true)

@@ -28,6 +28,8 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	"dubbo.apache.org/dubbo-go/v3/registry"
+	"dubbo.apache.org/dubbo-go/v3/remoting"
+	"dubbo.apache.org/dubbo-go/v3/remoting/zookeeper"
 	"github.com/dubbogo/go-zookeeper/zk"
 	gxset "github.com/dubbogo/gost/container/set"
 	gxzk "github.com/dubbogo/gost/database/kv/zk"
@@ -108,5 +110,23 @@ func (s *applicationSubscription) watchZKMapping() {
 			return
 		case <-watcher.EvtCh:
 		}
+	}
+}
+
+type zkInstanceChange func()
+
+func (refresh zkInstanceChange) DataChange(remoting.Event) bool {
+	refresh()
+	return true
+}
+
+func zkInstanceWatch(client *gxzk.ZookeeperClient, group string) instanceWatch {
+	return func(app string, refresh func()) (func(), error) {
+		listener := zookeeper.NewZkEventListener(client)
+		// The SDK takes its provider-filter branch when any part of the
+		// path contains "providers", even an application name. A non-nil
+		// empty URL matches plain instance IDs without a service filter.
+		listener.ListenServiceEvent(common.NewURLWithOptions(), path.Join("/", group, app), zkInstanceChange(refresh))
+		return listener.Close, nil
 	}
 }

@@ -204,6 +204,17 @@ func (rm *resourcesManager) DeleteByKey(rk model.ResourceKind, mesh string, key 
 	return gov.DeleteRule(r)
 }
 
+func (rm *resourcesManager) ValidateUpdateSize(r store.VersionedResource) error {
+	rs, err := rm.storeRouter.ResourceRoute(r)
+	if err != nil {
+		return err
+	}
+	if validator, ok := rs.(store.UpdateSizeValidator); ok {
+		return validator.ValidateUpdateSize(r)
+	}
+	return nil
+}
+
 func (rm *resourcesManager) CompareAndSwap(r model.Resource, expectedVersion string) error {
 	if !store.IsVersionedResourceKind(r.ResourceKind()) {
 		return bizerror.New(bizerror.InvalidArgument, "resource does not support conditional mutations")

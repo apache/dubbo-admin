@@ -128,7 +128,13 @@ func ValidateMCPServer(ctx consolectx.Context, mesh, serverID string) (*model.MC
 	}
 	prepared := proto.Clone(server.Spec.Draft).(*meshproto.MCPServerSnapshot)
 	result, _, err := validateMCPDraft(ctx, mesh, prepared)
-	return result, err
+	if err != nil || !result.Valid {
+		return result, err
+	}
+	if err := repository.ValidatePublicationSize(ctx.ResourceManager(), server, prepared); err != nil {
+		return mcpValidationResult(err, "")
+	}
+	return result, nil
 }
 
 func CreateMCPTool(ctx consolectx.Context, mesh, serverID string, req *model.MCPToolReq) (*meshresource.MCPServerResource, *meshproto.MCPToolBinding, error) {

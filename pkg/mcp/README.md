@@ -55,6 +55,12 @@ the next OAuth request after five seconds retries it. API keys remain usable.
 Public discovery metadata describes the requested URL and issuer regardless
 of publication state. It omits server-specific scopes.
 
+Set required scopes on the draft, for example
+`{"draft":{"description":"Orders","required_oauth_scopes":["orders.read"]}}`.
+Use snake_case for snapshot fields. Create and replace reject unknown fields,
+including `requiredOauthScopes`, with `InvalidArgument`. Replacing a draft
+replaces the complete scope list.
+
 ## Publishing a draft
 
 When creating a tool or changing its method, supply one parameter binding per
@@ -71,6 +77,11 @@ successful validation. Draft edits, tool edits and publication check for a
 stale version before resolving tools or reading provider metadata. If you get
 HTTP 409, reload the server and reconcile your changes before retrying. A
 version conflict or an invalid draft leaves the previous publication intact.
+
+On MySQL the server record includes both the draft and the published
+snapshot. Validate and Publish check the 65,535-byte TEXT limit on the
+encoded record. If the limit is exceeded, reduce the draft size or split
+tools across servers. The previous publication stays active.
 
 A successful response includes the server and a `data.warnings` array. This
 example shows the relevant fields when the last provider went offline after

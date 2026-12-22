@@ -40,7 +40,8 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/registry"
 
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
-	discovery "github.com/apache/dubbo-admin/pkg/config/discovery"
+	"github.com/apache/dubbo-admin/pkg/config/discovery"
+	"github.com/apache/dubbo-admin/pkg/core/clients"
 )
 
 type Outcome string
@@ -75,9 +76,9 @@ type Client struct {
 }
 
 type referenceKey struct {
-	mesh, registryID, registryURL, mode, service, group, version, protocol string
-	platform                                                               discovery.PlatformNacos
-	zkAuth                                                                 bool
+	mesh, registryID, registryURL, configCenter, mode, service, group, version, protocol string
+	platform                                                                             discovery.PlatformNacos
+	zkAuth                                                                               bool
 }
 
 func (key referenceKey) registryScope() string {
@@ -146,6 +147,9 @@ func (c *Client) Call(
 		mode: mode, service: operation.ServiceName, group: operation.Group,
 		version: operation.Version, protocol: protocol, zkAuth: config.Properties.ZookeeperAuth,
 	}
+	if config.Type == discovery.Nacos2 && mode == constant.RegistryTypeService && config.Address.ConfigCenter != config.Address.Registry {
+		key.configCenter = config.Address.ConfigCenter
+	}
 	if platform := config.Properties.PlatformNacos; platform != nil {
 		key.platform = *platform
 	}
@@ -180,8 +184,16 @@ func (c *Client) Call(
 	}
 	completed := make(chan reply, 1)
 	go func() {
-		value, err := ref.service.invoke(callCtx, operation.MethodName, wireParameterTypes(operation.ParameterTypes), params)
-		completed <- reply{value: value, err: err}
+		var result reply
+		defer func() {
+			// The request handler cannot recover a panic on this goroutine.
+			// Keep dispatch state so a late failure is never safe to retry.
+			if recover() != nil {
+				result.err = errors.New("MCP registry invocation panicked")
+			}
+			completed <- result
+		}()
+		result.value, result.err = ref.service.invoke(callCtx, operation.MethodName, wireParameterTypes(operation.ParameterTypes), params)
 	}()
 	var response reply
 	select {
@@ -322,16 +334,19 @@ func newReference(key referenceKey, config *discovery.Config) (_ *reference, err
 		config.Type == discovery.Zookeeper && registryURL.Scheme != constant.ZookeeperKey {
 		return nil, fmt.Errorf("discovery registry scheme does not match %s", config.Type)
 	}
-	if config.Properties.PlatformNacos != nil {
-		release, err := preparePlatformNacos(config, key)
+	registryOpts, err := registryOptions(registryURL, key)
+	if err != nil {
+		return nil, err
+	}
+	// A bare Nacos endpoint can use the SDK defaults. Prime scoped clients
+	// for all other configurations without forwarding credentials to SDK logs.
+	if config.Type == discovery.Nacos2 && (config.Properties.PlatformNacos != nil || registryURL.User != nil ||
+		registryURL.RawQuery != "" || registryURL.Path != "" || key.configCenter != "") {
+		release, err := prepareNacos(config, key)
 		if err != nil {
 			return nil, err
 		}
 		defer release()
-	}
-	registryOpts, err := registryOptions(registryURL, key)
-	if err != nil {
-		return nil, err
 	}
 	// NewInstance resets the process-wide logger while other clients are active.
 	clientOpts := []client.ClientOption{
@@ -380,6 +395,17 @@ func registryOptions(registryURL *url.URL, key referenceKey) ([]registry.Option,
 		registry.WithoutUseAsMetaReport(),
 	}
 	query := registryURL.Query()
+	if registryURL.Scheme == constant.NacosKey {
+		native, err := clients.NacosURL(registryURL.String())
+		if err != nil {
+			return nil, err
+		}
+		query = native.GetParams()
+		for _, secret := range []string{constant.NacosUsername, constant.NacosPassword, constant.NacosAccessKey, constant.NacosSecretKey,
+			"username", "password", "accesskey", "secretkey", constant.RegistryAccessKey, constant.RegistrySecretKey} {
+			query.Del(secret)
+		}
+	}
 	params := make(map[string]string)
 	for key, values := range query {
 		if len(values) > 0 && values[0] != "" {
@@ -402,7 +428,7 @@ func registryOptions(registryURL *url.URL, key referenceKey) ([]registry.Option,
 
 	username := queryValue("username")
 	password := queryValue("password")
-	if registryURL.User != nil {
+	if registryURL.Scheme != constant.NacosKey && registryURL.User != nil {
 		if username == "" {
 			username = registryURL.User.Username()
 		}
@@ -420,6 +446,11 @@ func registryOptions(registryURL *url.URL, key referenceKey) ([]registry.Option,
 
 	group := queryValue("group", constant.RegistryGroupKey)
 	namespace := queryValue("namespace", constant.RegistryNamespaceKey)
+	if registryURL.Scheme == constant.NacosKey {
+		group = query.Get(constant.NacosGroupKey)
+		namespace = query.Get(constant.NacosNamespaceID)
+		removeParams(constant.NacosGroupKey, constant.NacosNamespaceID, platformNacosKey)
+	}
 	if key.platform.Group != "" {
 		group, namespace = key.platform.Group, key.platform.Namespace
 		params[platformNacosKey] = "true"

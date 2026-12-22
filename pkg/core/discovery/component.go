@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 
 	"github.com/duke-git/lancet/v2/slice"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 	"github.com/apache/dubbo-admin/pkg/config/discovery"
@@ -237,7 +238,11 @@ func (d *discoveryComponent) initInformers(cfg *discovery.Config, storeRouter st
 		item := &watchedInformer{}
 		tracked := &trackedListerWatcher{ResourceListerWatcher: lw, health: &item.health}
 		emitter := trackedEmitter{Emitter: eventBus, generation: &item.generation}
-		informer := controller.NewInformerWithOptions(tracked, emitter, informerStore, keyFunc, controller.Options{ResyncPeriod: 0})
+		options := controller.Options{}
+		if lw.ResourceKind() == meshresource.NacosServiceKind {
+			options.SkipUpdate = d.skipUnchangedNacosService
+		}
+		informer := controller.NewInformerWithOptions(tracked, emitter, informerStore, keyFunc, options)
 		if err := informer.SetWatchErrorHandler(d.markWatchError(item)); err != nil {
 			return nil, err
 		}
@@ -249,6 +254,17 @@ func (d *discoveryComponent) initInformers(cfg *discovery.Config, storeRouter st
 		informers[i] = informer
 	}
 	return informers, nil
+}
+
+// Naming polls retry missing revisions. Compare against the stored result
+// so a failed write or normalization will be retried on the next poll.
+func (d *discoveryComponent) skipUnchangedNacosService(old, next coremodel.Resource) bool {
+	for _, sub := range d.normalizations {
+		if !sub.healthy(next.ResourceMesh()) {
+			return false
+		}
+	}
+	return proto.Equal(old.(*meshresource.NacosServiceResource).Spec, next.(*meshresource.NacosServiceResource).Spec)
 }
 
 // Each discovery list covers one mesh, although resource stores contain all meshes.

@@ -19,8 +19,10 @@ package business
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
@@ -93,8 +95,9 @@ func ValidateToolIdentity(snapshot *meshproto.MCPServerSnapshot) error {
 		if strings.TrimSpace(tool.Description) == "" {
 			return fmt.Errorf("tool %q description is required", tool.ToolName)
 		}
-		if tool.TimeoutEnabled && tool.TimeoutMillis <= 0 {
-			return fmt.Errorf("tool %q timeoutMillis must be positive when timeout is enabled", tool.ToolName)
+		const maxTimeoutMillis = math.MaxInt64 / int64(time.Millisecond)
+		if tool.TimeoutEnabled && (tool.TimeoutMillis <= 0 || tool.TimeoutMillis > maxTimeoutMillis) {
+			return fmt.Errorf("tool %q timeoutMillis must be between 1 and %d when timeout is enabled", tool.ToolName, maxTimeoutMillis)
 		}
 	}
 	return nil

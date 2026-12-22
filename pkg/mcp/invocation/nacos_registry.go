@@ -83,26 +83,45 @@ func nacosClientName(scope string) string {
 	return nacosInterfaceProtocol + "-" + scope
 }
 
+func nacosParameters(cfg *discovery.Config, address string) (vo.NacosClientParam, error) {
+	if cfg.Properties.PlatformNacos != nil {
+		return clients.PlatformNacosParameters(cfg)
+	}
+	u, err := clients.NacosURL(address)
+	if err != nil {
+		return vo.NacosClientParam{}, err
+	}
+	servers, client, err := nacos.GetNacosConfig(u)
+	return vo.NacosClientParam{ServerConfigs: servers, ClientConfig: &client}, err
+}
+
 // The SDK logs registry URLs. Open the same shared clients its Nacos builders
-// use without putting platform credentials in those URLs. Only the naming
+// use without putting credentials in those URLs. Only the naming
 // builder appends the namespace. Release our references after SDK initialization.
-func preparePlatformNacos(cfg *discovery.Config, key referenceKey) (func(), error) {
-	params, err := clients.PlatformNacosParameters(cfg)
+func prepareNacos(cfg *discovery.Config, key referenceKey) (func(), error) {
+	params, err := nacosParameters(cfg, cfg.Address.Registry)
 	if err != nil {
 		return nil, err
 	}
 	name := nacosClientName(key.registryScope())
 	naming, err := gxnacos.NewNacosNamingClient(name+params.ClientConfig.NamespaceId, true, params.ServerConfigs, *params.ClientConfig)
 	if err != nil {
-		return nil, errors.New("cannot start platform Nacos naming client")
+		return nil, errors.New("cannot start Nacos naming client")
 	}
 	if key.mode != constant.RegistryTypeService {
 		return naming.Close, nil
 	}
+	if key.configCenter != "" {
+		params, err = nacosParameters(cfg, key.configCenter)
+		if err != nil {
+			naming.Close()
+			return nil, err
+		}
+	}
 	config, err := gxnacos.NewNacosConfigClient(name, true, params.ServerConfigs, *params.ClientConfig)
 	if err != nil {
 		naming.Close()
-		return nil, errors.New("cannot start platform Nacos configuration client")
+		return nil, errors.New("cannot start Nacos configuration client")
 	}
 	return func() {
 		config.Close()
@@ -152,7 +171,7 @@ func (c *providerNamingClient) Subscribe(param *vo.SubscribeParam) error {
 
 // The SDK builders share a naming client by name and namespace. Install the
 // filter once on our own scoped client before handing it to either builder.
-func prepareProviderNaming(native *common.URL, interfaceDone <-chan struct{}) (func(), error) {
+func prepareProviderNaming(native *common.URL, interfaceDone <-chan struct{}) (*gxnacos.NacosNamingClient, error) {
 	native.SetParam(constant.NacosNamespaceID, native.GetParam(constant.RegistryNamespaceKey, ""))
 	native.SetParam(constant.NacosUsername, native.Username)
 	native.SetParam(constant.NacosPassword, native.Password)
@@ -166,7 +185,7 @@ func prepareProviderNaming(native *common.URL, interfaceDone <-chan struct{}) (f
 	if _, ok := naming.Client().(*providerNamingClient); !ok {
 		naming.SetClient(&providerNamingClient{INamingClient: naming.Client(), platform: native.GetParamBool(platformNacosKey, false), interfaceDone: interfaceDone})
 	}
-	return naming.Close, nil
+	return naming, nil
 }
 
 func newNacosInterfaceRegistry(url *common.URL) (registry.Registry, error) {
@@ -176,11 +195,11 @@ func newNacosInterfaceRegistry(url *common.URL) (registry.Registry, error) {
 	native.SetParam(constant.ClientNameKey, nacosClientName(url.GetParam(constant.RegistryNamespaceKey, "")))
 	native.SetParam(constant.RegistryNamespaceKey, url.GetParam(nativeRegistryNamespace, ""))
 	done := make(chan struct{})
-	release, err := prepareProviderNaming(native, done)
+	naming, err := prepareProviderNaming(native, done)
 	if err != nil {
 		return nil, err
 	}
-	defer release()
+	defer naming.Close()
 	reg, err := extension.GetRegistry(constant.NacosKey, native)
 	if err != nil {
 		return nil, err
@@ -193,4 +212,30 @@ func newNacosInterfaceRegistry(url *common.URL) (registry.Registry, error) {
 // also reaches the directory. Remove this workaround after dubbo-go#3479.
 func (*nacosInterfaceRegistry) LoadSubscribeInstances(*common.URL, registry.NotifyListener) error {
 	return nil
+}
+
+func nacosInstanceWatch(client naming_client.INamingClient, group string) instanceWatch {
+	return func(app string, refresh func()) (func(), error) {
+		// Nacos updates its cache before this callback. Read the current SDK
+		// snapshot and unsubscribe with the exact same callback address.
+		var mu sync.Mutex
+		param := &vo.SubscribeParam{GroupName: group, ServiceName: app}
+		param.SubscribeCallback = func(_ []model.Instance, err error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if refresh != nil && err == nil {
+				refresh()
+			}
+		}
+		if err := client.Subscribe(param); err != nil {
+			return nil, err
+		}
+		return func() {
+			// Drain in-flight callbacks before the shared client is released.
+			mu.Lock()
+			refresh = nil
+			mu.Unlock()
+			_ = client.Unsubscribe(param)
+		}, nil
+	}
 }

@@ -24,6 +24,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -91,10 +92,13 @@ func (r *Credentials) Create(mesh, serverID, displayName string, expiresAt time.
 }
 
 func (r *Credentials) List(mesh, serverID string) ([]*meshresource.MCPCredentialResource, error) {
-	return manager.ListByIndexes[*meshresource.MCPCredentialResource](r.resources, meshresource.MCPCredentialKind, []index.IndexCondition{
+	credentials, err := manager.ListByIndexes[*meshresource.MCPCredentialResource](r.resources, meshresource.MCPCredentialKind, []index.IndexCondition{
 		{IndexName: index.ByMeshIndex, Value: mesh, Operator: index.Equals},
 		{IndexName: index.ByMCPCredentialServerID, Value: serverID, Operator: index.Equals},
 	})
+	return slices.DeleteFunc(credentials, func(c *meshresource.MCPCredentialResource) bool {
+		return c.Mesh != mesh || c.Spec == nil || c.Spec.ServerId != serverID
+	}), err
 }
 
 func (r *Credentials) Revoke(mesh, serverID, credentialID, expectedVersion string) (*meshresource.MCPCredentialResource, error) {
@@ -103,11 +107,14 @@ func (r *Credentials) Revoke(mesh, serverID, credentialID, expectedVersion strin
 	if err != nil {
 		return nil, err
 	}
-	if !exists || credential.Spec == nil || credential.Spec.ServerId != serverID {
+	if !exists || credential.Mesh != mesh || credential.Name != credentialID || credential.Spec == nil || credential.Spec.ServerId != serverID {
 		return nil, bizerror.New(bizerror.NotFoundError, fmt.Sprintf("MCP credential %q not found", credentialID))
 	}
 	updated := credential.DeepCopyObject().(*meshresource.MCPCredentialResource)
 	updated.Spec.Status = "revoked"
+	// Discard the verifier on revocation. This also lets an active row at
+	// the MySQL TEXT limit accommodate the longer status.
+	updated.Spec.SecretHash = ""
 	if err := r.conditional.CompareAndSwap(updated, expectedVersion); err != nil {
 		return nil, err
 	}

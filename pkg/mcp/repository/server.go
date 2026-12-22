@@ -71,8 +71,10 @@ func (r *Servers) Create(mesh, name string, draft *meshproto.MCPServerSnapshot) 
 }
 
 func ListServers(resources manager.ResourceManager, mesh string) ([]*meshresource.MCPServerResource, error) {
-	return manager.ListByIndexes[*meshresource.MCPServerResource](resources, meshresource.MCPServerKind,
+	servers, err := manager.ListByIndexes[*meshresource.MCPServerResource](resources, meshresource.MCPServerKind,
 		[]index.IndexCondition{{IndexName: index.ByMeshIndex, Value: mesh, Operator: index.Equals}})
+	// A case-insensitive SQL collation can return other meshes.
+	return slices.DeleteFunc(servers, func(s *meshresource.MCPServerResource) bool { return s.Mesh != mesh }), err
 }
 
 // ListToolProviders reads one snapshot for all bindings. Narrow it by service
@@ -151,20 +153,35 @@ func (r *Servers) Publish(mesh, name, expectedVersion string, validate func(*mes
 	if err := validate(snapshot); err != nil {
 		return nil, err
 	}
+	updated := publication(server, snapshot)
+	if err := r.conditional.CompareAndSwap(updated, expectedVersion); err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+// ValidatePublicationSize includes the draft and the newly compiled snapshot.
+func ValidatePublicationSize(resources manager.ResourceManager, server *meshresource.MCPServerResource, snapshot *meshproto.MCPServerSnapshot) error {
+	if validator, ok := resources.(store.UpdateSizeValidator); ok {
+		return validator.ValidateUpdateSize(publication(server, snapshot))
+	}
+	return nil
+}
+
+func publication(server *meshresource.MCPServerResource, snapshot *meshproto.MCPServerSnapshot) *meshresource.MCPServerResource {
 	updated := server.DeepCopyObject().(*meshresource.MCPServerResource)
 	var revision int64 = 1
 	if updated.Spec.Published != nil {
 		revision = updated.Spec.Published.Revision + 1
 	}
+	// Use a fixed-width RFC3339 timestamp so a size check and the actual
+	// publish always reserve the same number of bytes.
 	updated.Spec.Published = &meshproto.MCPPublishedSnapshot{
 		Revision:    revision,
-		PublishedAt: time.Now().UTC().Format(time.RFC3339Nano),
+		PublishedAt: time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z"),
 		Snapshot:    snapshot,
 	}
-	if err := r.conditional.CompareAndSwap(updated, expectedVersion); err != nil {
-		return nil, err
-	}
-	return updated, nil
+	return updated
 }
 
 func (r *Servers) Delete(mesh, name, expectedVersion string) error {

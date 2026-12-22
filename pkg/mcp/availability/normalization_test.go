@@ -101,7 +101,7 @@ func TestNacosConsumerWithGroupAndVersionDoesNotChangeProviderEvidence(t *testin
 	provider := meshresource.NewNacosServiceResourceWithAttributes("providers:demo.Orders::", "mesh")
 	provider.Spec.Instances = []*meshproto.NacosInstance{{
 		Ip: "127.0.0.1", Port: 12345, Healthy: true, Enabled: true, Weight: 1,
-		Metadata: map[string]string{"application": "orders", "protocol": "tri"},
+		Metadata: map[string]string{"application": "orders", "protocol": "tri", "interface": "demo.Orders"},
 	}}
 	require.NoError(t, sub.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, provider)))
 	identity := availability.Identity{Mesh: "mesh", ServiceName: "demo.Orders"}
@@ -136,7 +136,9 @@ func TestNormalizedInterfaceRegistrationsHaveEquivalentEvidence(t *testing.T) {
 		Ip: "10.0.0.1", Port: 50051, Healthy: true, Enabled: true, Weight: 1,
 		Metadata: map[string]string{
 			constants.Application:  "orders",
-			constants.URLParamsKey: `{"protocol":"tri"}`,
+			constants.InterfaceKey: name,
+			constants.ProtocolKey:  "tri",
+			constants.URLParamsKey: `{"protocol":"dubbo"}`,
 		},
 	}}
 	encoded := url.PathEscape("tri://10.0.0.1:50051/" + name +
@@ -206,4 +208,51 @@ func TestNormalizedApplicationRegistrationsHaveEquivalentEvidence(t *testing.T) 
 	require.Equal(t, availability.Inactive, availability.Evaluate(down, identity, "tri").State)
 	require.False(t, availability.ConfirmedProtocolIncompatibility(availability.Evaluate(down, identity, "dubbo")))
 	assertEquivalentEvidence(t, down, registrationSnapshot(t, zkRouter), identity)
+}
+
+func TestInterfaceRemovedWhileMCPDisabled(t *testing.T) {
+	for _, registry := range []string{"nacos", "zookeeper"} {
+		t.Run(registry, func(t *testing.T) {
+			router := newRegistrationRouter(t)
+			const mesh = "demo"
+			registration := func(service string) model.Resource {
+				if registry == "nacos" {
+					res := meshresource.NewNacosServiceResourceWithAttributes("providers:"+service+"::", mesh)
+					res.Spec.Instances = []*meshproto.NacosInstance{{
+						Ip: "127.0.0.1", Port: 20880, Healthy: true, Enabled: true, Weight: 1,
+						Metadata: map[string]string{"interface": service, "protocol": "dubbo"},
+					}}
+					return res
+				}
+				path := "/dubbo/" + service + "/providers/" + url.PathEscape("dubbo://127.0.0.1:20880/"+service)
+				res := meshresource.NewZKMetadataResourceWithAttributes(path, mesh)
+				res.Spec.NodePath = path
+				return res
+			}
+			newSubscriber := func(enabled bool) events.Subscriber {
+				if registry == "nacos" {
+					sub := subscriber.NewNacosServiceEventSubscriber(registrationEmitter{}, router)
+					sub.CollectAvailability = enabled
+					return sub
+				}
+				sub := subscriber.NewZKMetadataEventSubscriber(registrationEmitter{}, router)
+				sub.CollectAvailability = enabled
+				return sub
+			}
+			active := newSubscriber(true)
+			orders, users := registration("demo.Orders"), registration("demo.Users")
+			require.NoError(t, active.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, orders)))
+			require.NoError(t, active.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, users)))
+			require.Len(t, registrationSnapshot(t, router).Metadata, 2)
+			require.NoError(t, newSubscriber(false).ProcessEvent(events.NewResourceChangedEvent(cache.Deleted, orders, nil)))
+			// Only Users will be relisted after MCP is enabled again.
+			require.NoError(t, newSubscriber(true).ProcessEvent(events.NewResourceChangedEvent(cache.Updated, users, users)))
+			snapshot := registrationSnapshot(t, router)
+			state := func(name string) availability.State {
+				return availability.Evaluate(snapshot, availability.Identity{Mesh: mesh, ServiceName: name}, "dubbo").State
+			}
+			require.Equal(t, availability.Inactive, state("demo.Orders"))
+			require.Equal(t, availability.Active, state("demo.Users"))
+		})
+	}
 }

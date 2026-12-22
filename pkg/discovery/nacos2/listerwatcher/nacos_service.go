@@ -21,10 +21,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"github.com/duke-git/lancet/v2/slice"
 	"github.com/go-co-op/gocron"
 	nacosconfigclient "github.com/nacos-group/nacos-sdk-go/v2/clients/config_client"
@@ -40,12 +42,14 @@ import (
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 	"github.com/apache/dubbo-admin/pkg/common/constants"
 	discoverycfg "github.com/apache/dubbo-admin/pkg/config/discovery"
+	"github.com/apache/dubbo-admin/pkg/core/clients"
 	"github.com/apache/dubbo-admin/pkg/core/logger"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
 )
 
 type NacosServiceListerWatcher struct {
+	namingGroup     string
 	cfg             *discoverycfg.Config
 	namingClient    nacosnamingclient.INamingClient
 	configClient    nacosconfigclient.IConfigClient
@@ -70,7 +74,14 @@ type serviceSubscription struct {
 }
 
 func NewNacosServiceListerWatcher(cfg *discoverycfg.Config, namingClient nacosnamingclient.INamingClient, configClient nacosconfigclient.IConfigClient) *NacosServiceListerWatcher {
+	group := constant.ServiceDiscoveryDefaultGroup
+	if p := cfg.Properties.PlatformNacos; p != nil {
+		group = p.Group
+	} else if u, err := clients.NacosURL(cfg.Address.Registry); err == nil {
+		group = u.GetParam(constant.NacosGroupKey, group)
+	}
 	return &NacosServiceListerWatcher{
+		namingGroup:      group,
 		cfg:              cfg,
 		namingClient:     namingClient,
 		configClient:     configClient,
@@ -88,19 +99,12 @@ func (lw *NacosServiceListerWatcher) SetAvailabilityMetadataEnabled(enabled bool
 
 func (lw *NacosServiceListerWatcher) getService(name string) (*meshresource.NacosServiceResource, error) {
 	service, err := lw.namingClient.GetService(nacosvo.GetServiceParam{
-		GroupName: lw.group(), ServiceName: name,
+		GroupName: lw.namingGroup, ServiceName: name,
 	})
 	if err != nil {
 		return nil, err
 	}
 	return lw.toNacosServiceResource(name, service.Hosts), nil
-}
-
-func (lw *NacosServiceListerWatcher) group() string {
-	if p := lw.cfg.Properties.PlatformNacos; p != nil {
-		return p.Group
-	}
-	return "DEFAULT_GROUP"
 }
 
 func (lw *NacosServiceListerWatcher) List(_ metav1.ListOptions) (k8sruntime.Object, error) {
@@ -232,7 +236,7 @@ func (lw *NacosServiceListerWatcher) processNacosService(serviceName string) err
 
 func (lw *NacosServiceListerWatcher) listPage(pageNo, pageSize uint32) ([]string, error) {
 	serviceNames := make([]string, 0, pageSize)
-	serviceInfos, err := lw.namingClient.GetAllServicesInfo(nacosvo.GetAllServiceInfoParam{GroupName: lw.group(),
+	serviceInfos, err := lw.namingClient.GetAllServicesInfo(nacosvo.GetAllServiceInfoParam{GroupName: lw.namingGroup,
 		PageSize: pageSize,
 		PageNo:   pageNo,
 	})
@@ -249,7 +253,7 @@ func (lw *NacosServiceListerWatcher) listPage(pageNo, pageSize uint32) ([]string
 func (lw *NacosServiceListerWatcher) subscribeService(serviceName string) error {
 	sub := &serviceSubscription{}
 	sub.param = nacosvo.SubscribeParam{
-		GroupName: lw.group(), ServiceName: serviceName,
+		GroupName: lw.namingGroup, ServiceName: serviceName,
 		SubscribeCallback: func(instances []nacosmodel.Instance, err error) {
 			sub.mu.Lock()
 			defer sub.mu.Unlock()
@@ -349,6 +353,13 @@ func (lw *NacosServiceListerWatcher) resolveRevisions(resource *meshresource.Nac
 			resource.Spec.Revisions = append(resource.Spec.Revisions, metadata.Spec)
 		}
 	}
+	// Stable ordering avoids spurious updates from map iteration.
+	slices.SortFunc(resource.Spec.Revisions, func(a, b *meshproto.RPCInstanceMetadata) int {
+		if a.App != b.App {
+			return strings.Compare(a.App, b.App)
+		}
+		return strings.Compare(a.Revision, b.Revision)
+	})
 	return errors.Join(failures...)
 }
 

@@ -201,20 +201,32 @@ func TestGormServerDeleteCascadesCredentials(t *testing.T) {
 	other := meshresource.NewMCPServerResourceWithAttributes("other", "mesh-1")
 	require.NoError(t, server.Add(first))
 	require.NoError(t, server.Add(other))
-	for _, id := range []string{"one", "two"} {
-		credential := meshresource.NewMCPCredentialResourceWithAttributes(id, "mesh-1")
+	// Cross the batch boundary during both index rebuild and deletion.
+	for i := range 101 {
+		credential := meshresource.NewMCPCredentialResourceWithAttributes(fmt.Sprint(i), "mesh-1")
 		credential.Spec.ServerId = "first"
 		require.NoError(t, credentials.AddWithParent(first, server, credential))
 	}
 	kept := meshresource.NewMCPCredentialResourceWithAttributes("kept", "mesh-1")
 	kept.Spec.ServerId = "other"
 	require.NoError(t, credentials.AddWithParent(other, server, kept))
+	require.NoError(t, credentials.backfillIndices())
 	conditions := []index.IndexCondition{
 		{IndexName: index.ByMeshIndex, Value: "mesh-1", Operator: index.Equals},
 		{IndexName: index.ByMCPCredentialServerID, Value: "first", Operator: index.Equals},
 	}
+	before, err := credentials.ListByIndexes(conditions)
+	require.NoError(t, err)
+	require.Len(t, before, 101)
 	require.ErrorIs(t, server.CompareAndDeleteWithDependents(first, "2", credentials, conditions), store.ErrorResourceConflict("", "", ""))
+	// Simulate a previously interrupted index rebuild. The primary row
+	// remains valid and must be included in the cascade.
+	require.NoError(t, server.pool.GetDB().Where("resource_kind = ? AND resource_key = ?",
+		meshresource.MCPCredentialKind.ToString(), "mesh-1/0").Delete(&ResourceIndexModel{}).Error)
 	require.NoError(t, server.CompareAndDeleteWithDependents(first, first.ResourceVersion, credentials, conditions))
+	_, exists, err := credentials.GetByKey("mesh-1/0")
+	require.NoError(t, err)
+	require.False(t, exists)
 	removed, err := credentials.ListByIndexes(conditions)
 	require.NoError(t, err)
 	require.Empty(t, removed)

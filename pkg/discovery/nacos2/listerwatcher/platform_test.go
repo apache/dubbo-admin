@@ -176,5 +176,9 @@ func TestNacosRevisionFailureDoesNotBlockNaming(t *testing.T) {
 	config.broken = false
 	require.NoError(t, lw.processNacosService("orders"))
 	require.Len(t, lw.resultChan, 1)
-	require.Len(t, (<-lw.resultChan).Object.(*meshresource.NacosServiceResource).Spec.Revisions, 3)
+	revisions := (<-lw.resultChan).Object.(*meshresource.NacosServiceResource).Spec.Revisions
+	require.Len(t, revisions, 3)
+	for i, want := range []string{"broken", "invalid", "working"} {
+		require.Equal(t, want, revisions[i].Revision)
+	}
 }

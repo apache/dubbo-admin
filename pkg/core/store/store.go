@@ -69,6 +69,12 @@ type ConditionalResourceStore interface {
 	CompareAndDelete(obj model.Resource, expectedVersion string) error
 }
 
+// UpdateSizeValidator checks the encoded size of a prospective update on
+// backends with bounded storage. Writes always enforce the limit themselves.
+type UpdateSizeValidator interface {
+	ValidateUpdateSize(r VersionedResource) error
+}
+
 // CascadingResourceStore removes a versioned parent and its indexed dependent
 // resources as one store mutation. Both stores must use the same backend.
 type CascadingResourceStore interface {

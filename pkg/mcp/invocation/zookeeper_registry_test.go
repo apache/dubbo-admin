@@ -18,6 +18,7 @@
 package invocation
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -29,6 +30,7 @@ import (
 
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/metadata/info"
+	"dubbo.apache.org/dubbo-go/v3/protocol/invocation"
 	"github.com/dubbogo/go-zookeeper/zk"
 	"github.com/stretchr/testify/require"
 
@@ -67,7 +69,7 @@ func TestZooKeeperDigestInvocation(t *testing.T) {
 		create(root, nil, false)
 	}
 	service := fmt.Sprintf("demo.Digest%d", time.Now().UnixNano())
-	app, rev := "app-"+service, "r1"
+	app, rev := "providers-"+service, "r1"
 	target, port := startAttemptProvider(t, service, constant.TriProtocol)
 	address := fmt.Sprintf("tri://127.0.0.1:%d/%s?interface=%s&methods=Call&side=provider", port, service, service)
 	create("/dubbo/"+service, nil, true)
@@ -107,4 +109,33 @@ func TestZooKeeperDigestInvocation(t *testing.T) {
 		require.ErrorContains(t, err, "not-executed", mode)
 		require.EqualValues(t, i+1, target.attempts.Load(), mode)
 	}
+
+	// The app name contains "providers". The SDK must still watch instance
+	// data changes without treating this node as an interface registration.
+	inactive, err := json.Marshal(info.NewMetadataInfoWithParams(app, "r2", map[string]*info.ServiceInfo{}))
+	require.NoError(t, err)
+	create("/dubbo/metadata/"+app+"/r2", inactive, true)
+	var dir *safeInvoker
+	for key, ref := range client.refs {
+		if key.mode == constant.RegistryTypeService && key.zkAuth {
+			dir = ref.options.GetInvoker().(*safeInvoker)
+		}
+	}
+	require.NotNil(t, dir)
+	waitForSize := func(data []byte, count int) {
+		t.Helper()
+		_, err := conn.Set("/services/"+app+"/one", data, -1)
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			return len(dir.list(invocation.NewRPCInvocation("Call", nil, nil))) == count
+		}, 5*time.Second, 50*time.Millisecond)
+	}
+	waitForSize(bytes.Replace(instance, []byte(`"r1"`), []byte(`"r2"`), 1), 0)
+	_, err = client.Call(context.Background(), cfg.ID, cfg, constant.RegistryTypeService, op, []any{"hello"}, time.Second)
+	require.ErrorContains(t, err, "not-executed")
+	require.EqualValues(t, 2, target.attempts.Load())
+	waitForSize(instance, 1)
+	_, err = client.Call(context.Background(), cfg.ID, cfg, constant.RegistryTypeService, op, []any{"hello"}, time.Second)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, target.attempts.Load())
 }

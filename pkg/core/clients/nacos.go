@@ -18,10 +18,12 @@
 package clients
 
 import (
+	"cmp"
 	"fmt"
+	"net/url"
 
-	dubbogocom "dubbo.apache.org/dubbo-go/v3/common"
-	dubbogoconstant "dubbo.apache.org/dubbo-go/v3/common/constant"
+	"dubbo.apache.org/dubbo-go/v3/common"
+	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	dubbogonacos "dubbo.apache.org/dubbo-go/v3/remoting/nacos"
 	nacosconfigclient "github.com/nacos-group/nacos-sdk-go/v2/clients/config_client"
 	nacosnamingclient "github.com/nacos-group/nacos-sdk-go/v2/clients/naming_client"
@@ -29,14 +31,48 @@ import (
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 )
 
+// NacosURL resolves native Nacos keys before their registry/short aliases.
+// Parse the query once so an escaped credential is not decoded twice by
+// dubbo-go and a malformed namespace cannot silently select the default.
+func NacosURL(address string) (*common.URL, error) {
+	endpoint, err := url.Parse(address)
+	if err != nil {
+		return nil, fmt.Errorf("invalid Nacos address")
+	}
+	q, err := url.ParseQuery(endpoint.RawQuery)
+	if err != nil {
+		return nil, fmt.Errorf("invalid Nacos query parameters")
+	}
+	password, _ := endpoint.User.Password()
+	alias := func(key string, values ...string) {
+		if value := cmp.Or(values...); q.Get(key) == "" && value != "" {
+			q.Set(key, value)
+		}
+	}
+	alias(constant.NacosNamespaceID, q.Get("namespace"), q.Get(constant.RegistryNamespaceKey))
+	alias(constant.NacosGroupKey, q.Get("group"), q.Get(constant.RegistryGroupKey))
+	alias(constant.NacosUsername, q.Get("username"), endpoint.User.Username())
+	alias(constant.NacosPassword, q.Get("password"), password)
+	alias(constant.NacosAccessKey, q.Get("accesskey"), q.Get(constant.RegistryAccessKey))
+	alias(constant.NacosSecretKey, q.Get("secretkey"), q.Get(constant.RegistrySecretKey))
+	alias(constant.NacosTimeout, q.Get("timeout"), q.Get(constant.RegistryTimeoutKey))
+	endpoint.User, endpoint.RawQuery = nil, ""
+	u, err := common.NewURL(endpoint.String())
+	if err != nil {
+		return nil, err
+	}
+	u.SetParams(q)
+	return u, nil
+}
+
 // CreateNacosClients creates nacos clients by url
 // format: nacos://host:port?username=${uname}&password=${pwd}
 func CreateNacosClients(url string) (nacosconfigclient.IConfigClient, nacosnamingclient.INamingClient, error) {
-	nacosUrl, err := dubbogocom.NewURL(url)
+	nacosUrl, err := common.NewURL(url)
 	if err != nil {
 		return nil, nil, err
 	}
-	nacosUrl.AddParam(dubbogoconstant.ClientNameKey, url)
+	nacosUrl.AddParam(constant.ClientNameKey, url)
 	configClient, err := dubbogonacos.NewNacosConfigClientByUrl(nacosUrl)
 	if err != nil {
 		return nil, nil, bizerror.Wrap(err, bizerror.NacosError,

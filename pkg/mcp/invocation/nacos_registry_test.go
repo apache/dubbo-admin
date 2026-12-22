@@ -38,10 +38,14 @@ import (
 	"github.com/nacos-group/nacos-sdk-go/v2/model"
 	"github.com/nacos-group/nacos-sdk-go/v2/vo"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
 	"github.com/apache/dubbo-admin/pkg/config/discovery"
 	"github.com/apache/dubbo-admin/pkg/core/clients"
+	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
+	"github.com/apache/dubbo-admin/pkg/discovery/nacos2"
+	"github.com/apache/dubbo-admin/pkg/discovery/nacos2/listerwatcher"
 )
 
 type namingSnapshot struct {
@@ -216,11 +220,47 @@ func TestPlatformNacosInvocationScope(t *testing.T) {
 			ref.options.GetInvoker().Destroy()
 		}
 	})
-	for i, mode := range []string{constant.RegistryTypeInterface, constant.RegistryTypeService} {
-		value, err := consumer.Call(context.Background(), "platform", cfg, mode, op, []any{"hello"}, 6*time.Second)
-		require.NoError(t, err, mode)
-		require.Equal(t, "ok hello", value)
-		require.EqualValues(t, i+1, target.attempts.Load(), mode)
-		require.Zero(t, other.Load(), mode)
+	query := url.Values{constant.NacosNamespaceID: {namespace}, constant.NacosGroupKey: {scope.Group}}
+	if scope.Auth {
+		query.Set(constant.NacosUsername, os.Getenv("NACOS_USERNAME"))
+		query.Set(constant.NacosPassword, os.Getenv("NACOS_PASSWORD"))
+	}
+	direct := &discovery.Config{ID: service, Type: discovery.Nacos2, Address: discovery.AddressConfig{
+		Registry: cfg.Address.Registry + "?" + query.Encode(),
+	}}
+	require.NoError(t, direct.PreProcess())
+	lws, err := (&nacos2.Factory{}).NewListWatchers(direct)
+	require.NoError(t, err)
+	lw := lws[0].(*listerwatcher.NacosServiceListerWatcher)
+	t.Cleanup(lw.Stop)
+	t.Cleanup(lws[1].(interface{ Stop() }).Stop)
+	lw.SetAvailabilityMetadataEnabled(true)
+	require.Eventually(t, func() bool {
+		list, err := lw.List(metav1.ListOptions{})
+		if err != nil {
+			return false
+		}
+		found := 0
+		for _, resource := range list.(*meshresource.NacosServiceResourceList).Items {
+			if resource.Name == app || resource.Name == "providers:"+service+"::" {
+				if len(resource.Spec.Instances) != 1 || resource.Spec.Instances[0].Port != int64(port) ||
+					(resource.Name == app && len(resource.Spec.Revisions) != 1) {
+					return false
+				}
+				found++
+			}
+		}
+		return found == 2
+	}, 8*time.Second, 200*time.Millisecond)
+	want := 0
+	for _, registryConfig := range []*discovery.Config{cfg, direct} {
+		for _, mode := range []string{constant.RegistryTypeInterface, constant.RegistryTypeService} {
+			value, err := consumer.Call(context.Background(), registryConfig.ID, registryConfig, mode, op, []any{"hello"}, 6*time.Second)
+			require.NoError(t, err, mode)
+			require.Equal(t, "ok hello", value)
+			want++
+			require.EqualValues(t, want, target.attempts.Load(), mode)
+			require.Zero(t, other.Load(), mode)
+		}
 	}
 }

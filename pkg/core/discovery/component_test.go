@@ -464,7 +464,7 @@ func TestAvailabilityMetadataRequiresMCP(t *testing.T) {
 				meshresource.ServiceKind, meshresource.ServiceProviderMetadataKind, meshresource.RPCInstanceKind,
 				meshresource.LifecycleEventKind,
 			}
-			// With MCP off, even looking up the availability store is an error.
+			// With MCP off, additions must not access the availability store.
 			if enabled {
 				kinds = append(kinds, meshresource.RPCInstanceMetadataKind)
 			}
@@ -483,7 +483,10 @@ func TestAvailabilityMetadataRequiresMCP(t *testing.T) {
 			require.Equal(t, !enabled, zk.AsyncEnabled())
 
 			registration := meshresource.NewNacosServiceResourceWithAttributes("providers:com.example.OrderService:v1:", "mesh")
-			registration.Spec.Instances = []*meshproto.NacosInstance{{Ip: "127.0.0.1", Port: 20880, Healthy: true, Enabled: true, Weight: 1}}
+			registration.Spec.Instances = []*meshproto.NacosInstance{{
+				Ip: "127.0.0.1", Port: 20880, Healthy: true, Enabled: true, Weight: 1,
+				Metadata: map[string]string{"interface": "com.example.OrderService", "protocol": "dubbo"},
+			}}
 			app := meshresource.NewNacosServiceResourceWithAttributes("orders", "mesh")
 			app.Spec.Instances = registration.Spec.Instances
 			for _, service := range []*meshresource.NacosServiceResource{registration, app} {
@@ -496,6 +499,11 @@ func TestAvailabilityMetadataRequiresMCP(t *testing.T) {
 			require.NoError(t, zk.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, revision)))
 			if enabled {
 				require.Len(t, router[meshresource.RPCInstanceMetadataKind].List(), 2)
+			} else {
+				// A previous run with MCP enabled can leave records to remove.
+				st := memory.NewMemoryResourceStore(meshresource.RPCInstanceMetadataKind)
+				require.NoError(t, st.Init(nil))
+				router[meshresource.RPCInstanceMetadataKind] = st
 			}
 			require.NoError(t, zk.ProcessEvent(events.NewResourceChangedEvent(cache.Deleted, revision, nil)))
 			for _, service := range []*meshresource.NacosServiceResource{registration, app} {

@@ -144,9 +144,9 @@ func TestMCPHTTPPublishWarningsAndVersionConflicts(t *testing.T) {
 		consoleauth.PutPrincipalInContext(c, consoleauth.LocalPrincipal("owner"))
 	}, consoleauth.RequireLogin())
 	registerMCPRoutes(router, group, ctx)
-	post := func(path, body string, status int) json.RawMessage {
+	request := func(method, path, body string, status int, code string) json.RawMessage {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/mcp/servers"+path, strings.NewReader(body))
+		req := httptest.NewRequest(method, "/api/v1/mcp/servers"+path, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, req)
@@ -156,16 +156,30 @@ func TestMCPHTTPPublishWarningsAndVersionConflicts(t *testing.T) {
 			Data json.RawMessage
 		}
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
-		if status == http.StatusOK {
-			require.Equal(t, "Success", resp.Code, w.Body.String())
+		if code != "" {
+			require.Equal(t, code, resp.Code, w.Body.String())
 		}
 		return resp.Data
 	}
 
+	post := func(path, body string) json.RawMessage {
+		t.Helper()
+		return request(http.MethodPost, path, body, http.StatusOK, "Success")
+	}
+	// Reject an unsupported scope spelling rather than publishing without a scope.
+	request(http.MethodPost, "", `{"mesh":"orders","name":"support","draft":{"description":"Orders","requiredOauthScopes":["orders.read"]}}`, http.StatusOK, "InvalidArgument")
 	var created meshresource.MCPServerResource
-	raw := post("", `{"mesh":"orders","name":"support","draft":{"description":"Orders"}}`, http.StatusOK)
+	raw := post("", `{"mesh":"orders","name":"support","draft":{"description":"Orders","required_oauth_scopes":["orders.read"]}}`)
 	require.NoError(t, json.Unmarshal(raw, &created))
 	require.NotEmpty(t, created.ResourceVersion)
+	require.Equal(t, []string{"orders.read"}, created.Spec.Draft.RequiredOauthScopes)
+	replace := func(field, code string) json.RawMessage {
+		return request(http.MethodPut, "/support/draft?mesh=orders", fmt.Sprintf(
+			`{"expectedResourceVersion":%q,"draft":{"description":"Orders",%q:["orders.write"]}}`, created.ResourceVersion, field), http.StatusOK, code)
+	}
+	replace("requiredOauthScopes", "InvalidArgument")
+	require.NoError(t, json.Unmarshal(replace("required_oauth_scopes", "Success"), &created))
+	require.Equal(t, []string{"orders.write"}, created.Spec.Draft.RequiredOauthScopes)
 	body := fmt.Sprintf(`{"expectedResourceVersion":%q,"tool":{
 		"tool_name":"query_order","description":"Look up an order",
 		"operation":{"service_name":"OrderService","method_name":"lookup","parameter_types":["java.lang.String"],"protocol":"tri"},
@@ -174,17 +188,18 @@ func TestMCPHTTPPublishWarningsAndVersionConflicts(t *testing.T) {
 		Server meshresource.MCPServerResource
 		Tool   meshproto.MCPToolBinding
 	}
-	require.NoError(t, json.Unmarshal(post("/support/tools?mesh=orders", body, http.StatusOK), &edited))
+	require.NoError(t, json.Unmarshal(post("/support/tools?mesh=orders", body), &edited))
 	require.NotEmpty(t, edited.Tool.ToolId)
 	require.NotEqual(t, created.ResourceVersion, edited.Server.ResourceVersion)
 
 	const path = "/support/publish?mesh=orders"
 	version := func(v string) string { return fmt.Sprintf(`{"expectedResourceVersion":%q}`, v) }
-	post(path, version(created.ResourceVersion), http.StatusConflict)
+	request(http.MethodPost, path, version(created.ResourceVersion), http.StatusConflict, "")
 	var published model.MCPPublishResult
-	require.NoError(t, json.Unmarshal(post(path, version(edited.Server.ResourceVersion), http.StatusOK), &published))
+	require.NoError(t, json.Unmarshal(post(path, version(edited.Server.ResourceVersion)), &published))
 	require.NotEmpty(t, published.ResourceVersion)
 	require.Equal(t, int64(1), published.Spec.Published.Revision)
+	require.Equal(t, []string{"orders.write"}, published.Spec.Published.Snapshot.RequiredOauthScopes)
 	require.Len(t, published.Warnings, 1)
 	require.Equal(t, "NoAvailableProvider", published.Warnings[0].Code)
 	require.Equal(t, edited.Tool.ToolId, published.Warnings[0].ToolID)
@@ -195,5 +210,5 @@ func TestMCPHTTPPublishWarningsAndVersionConflicts(t *testing.T) {
 
 	// Stale requests still report a conflict if the method has disappeared.
 	require.NoError(t, stores[meshresource.ServiceProviderMetadataKind].Delete(provider))
-	post(path, version(edited.Server.ResourceVersion), http.StatusConflict)
+	request(http.MethodPost, path, version(edited.Server.ResourceVersion), http.StatusConflict, "")
 }

@@ -20,7 +20,6 @@ package nacos2
 import (
 	"fmt"
 
-	dubbogocom "dubbo.apache.org/dubbo-go/v3/common"
 	dubbogoconstant "dubbo.apache.org/dubbo-go/v3/common/constant"
 	dubbogonacos "dubbo.apache.org/dubbo-go/v3/remoting/nacos"
 	nacosconfigclient "github.com/nacos-group/nacos-sdk-go/v2/clients/config_client"
@@ -70,25 +69,25 @@ func (f *Factory) initNacosClients(
 	if cfg.Properties.PlatformNacos != nil {
 		return clients.PlatformNacosClients(cfg)
 	}
-	cfgCenterUrl, err := dubbogocom.NewURL(cfg.Address.ConfigCenter)
+	cfgCenterUrl, err := clients.NacosURL(cfg.Address.ConfigCenter)
 	if err != nil {
 		return nil, nil, err
 	}
-	cfgCenterUrl.AddParam(dubbogoconstant.ClientNameKey, cfg.ID)
+	cfgCenterUrl.SetParam(dubbogoconstant.ClientNameKey, cfg.ID)
 	nacosConfigClient, err := dubbogonacos.NewNacosConfigClientByUrl(cfgCenterUrl)
 	if err != nil {
 		return nil, nil, bizerror.Wrap(err, bizerror.NacosError,
-			fmt.Sprintf("cannot create nacos config client for %s %s", cfg.ID, cfg.Address))
+			fmt.Sprintf("cannot create nacos config client for %s", cfg.ID))
 	}
-	registryUrl, err := dubbogocom.NewURL(cfg.Address.Registry)
+	registryUrl, err := clients.NacosURL(cfg.Address.Registry)
 	if err != nil {
 		return nil, nil, err
 	}
-	registryUrl.AddParam(dubbogoconstant.ClientNameKey, cfg.ID)
+	registryUrl.SetParam(dubbogoconstant.ClientNameKey, cfg.ID)
 	namingClient, err := dubbogonacos.NewNacosClientByURL(registryUrl)
 	if err != nil {
 		return nil, nil, bizerror.Wrap(err, bizerror.NacosError,
-			fmt.Sprintf("cannot create nacos naming client for %s %s", cfg.ID, cfg.Address))
+			fmt.Sprintf("cannot create nacos naming client for %s", cfg.ID))
 	}
 	return nacosConfigClient.Client(), namingClient.Client(), nil
 }

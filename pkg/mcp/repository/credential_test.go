@@ -99,6 +99,7 @@ func TestCredentialLifecycle(t *testing.T) {
 	revoked, err := repo.Revoke("mesh-1", "server-1", first.Name, first.ResourceVersion)
 	require.NoError(t, err)
 	require.Equal(t, "revoked", revoked.Spec.Status)
+	require.Empty(t, revoked.Spec.SecretHash)
 	require.NotEqual(t, first.ResourceVersion, revoked.ResourceVersion)
 	_, err = repo.Authenticate("mesh-1", "server-1", first.Name, secret, time.Now())
 	require.Error(t, err)

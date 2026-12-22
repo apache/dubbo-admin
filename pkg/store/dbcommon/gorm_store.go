@@ -20,7 +20,9 @@ package dbcommon
 import (
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"sync"
 
@@ -29,6 +31,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
+	storecfg "github.com/apache/dubbo-admin/pkg/config/store"
 	"github.com/apache/dubbo-admin/pkg/core/logger"
 	"github.com/apache/dubbo-admin/pkg/core/resource/model"
 	"github.com/apache/dubbo-admin/pkg/core/runtime"
@@ -124,6 +127,34 @@ func (gs *GormStore) Start(_ runtime.Runtime, stopCh <-chan struct{}) error {
 	return nil
 }
 
+func (gs *GormStore) encodeResource(resource model.Resource) (*ResourceModel, error) {
+	row, err := FromResource(resource)
+	if err != nil {
+		return nil, err
+	}
+	// MySQL TEXT limits bytes, including metadata and both MCP snapshots.
+	if _, versioned := resource.(store.VersionedResource); versioned && gs.pool.storeType == storecfg.MySQL && len(row.Data) > math.MaxUint16 {
+		return nil, bizerror.New(bizerror.InvalidArgument, fmt.Sprintf("%s requires %d bytes, exceeding the MySQL TEXT limit of %d bytes",
+			row.ResourceKind, len(row.Data), math.MaxUint16))
+	}
+	return row, nil
+}
+
+func (gs *GormStore) ValidateUpdateSize(r store.VersionedResource) error {
+	if gs.pool.storeType != storecfg.MySQL {
+		return nil
+	}
+	meta := r.ResourceMeta()
+	revision, err := store.CheckVersion(r, meta.ResourceVersion)
+	if err != nil {
+		return err
+	}
+	candidate := r.DeepCopyObject().(store.VersionedResource)
+	store.SetVersion(candidate, meta.UID, revision+1)
+	_, err = gs.encodeResource(candidate)
+	return err
+}
+
 // Add inserts a new resource into the database
 func (gs *GormStore) Add(obj interface{}) error {
 	resource, ok := obj.(model.Resource)
@@ -158,7 +189,7 @@ func (gs *GormStore) Add(obj interface{}) error {
 		)
 	}
 
-	m, err := FromResource(resource)
+	m, err := gs.encodeResource(resource)
 	if err != nil {
 		return err
 	}
@@ -193,7 +224,7 @@ func (gs *GormStore) AddWithParent(parent model.Resource, parentStore store.Reso
 	if err := store.PrepareInitialVersion(candidate); err != nil {
 		return err
 	}
-	m, err := FromResource(candidate)
+	m, err := gs.encodeResource(candidate)
 	if err != nil {
 		return err
 	}
@@ -318,7 +349,7 @@ func (gs *GormStore) lockVersion(tx *gorm.DB, obj model.Resource, expected strin
 	var row VersionedResourceModel
 	err := tx.Scopes(TableScope(gs.kind.ToString())).Clauses(clause.Locking{Strength: "UPDATE"}).
 		Where("resource_key = ?", obj.ResourceKey()).First(&row).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
+	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && (row.Mesh != obj.ResourceMesh() || row.Name != obj.ResourceMeta().Name)) {
 		return nil, nil, store.ErrorResourceNotFound(obj.ResourceKind().ToString(), obj.ResourceMeta().Name, obj.ResourceMesh())
 	}
 	if err != nil {
@@ -343,7 +374,7 @@ func (gs *GormStore) CompareAndSwap(obj model.Resource, expectedVersion string) 
 		}
 		candidate = obj.DeepCopyObject().(store.VersionedResource)
 		store.SetVersion(candidate, current.ResourceMeta().UID, row.Version+1)
-		updated, err := FromResource(candidate)
+		updated, err := gs.encodeResource(candidate)
 		if err != nil {
 			return err
 		}
@@ -407,24 +438,42 @@ func (gs *GormStore) CompareAndDeleteWithDependents(obj model.Resource, expected
 		if err != nil {
 			return err
 		}
-		var children []VersionedResourceModel
-		keysQuery := tx.Model(&ResourceIndexModel{}).Select("resource_key").Where(
-			"resource_kind = ? AND index_name = ? AND index_value = ?", childStore.kind.ToString(), index.ByMCPCredentialServerID, obj.ResourceMeta().Name)
-		if err := tx.Scopes(TableScope(childStore.kind.ToString())).Where("mesh = ? AND resource_key IN (?)", obj.ResourceMesh(), keysQuery).
-			Find(&children).Error; err != nil {
-			return err
+		// The parent lock excludes concurrent issuance. Re-evaluate ownership
+		// from the primary rows even if a previous index rebuild missed a key.
+		owner := childStore.GetIndexers()[index.ByMCPCredentialServerID]
+		if owner == nil {
+			return &store.PreconditionError{Reason: "missing credential ownership indexer"}
 		}
-		if len(children) > 0 {
-			keys := make([]string, len(children))
-			for i := range children {
-				keys[i] = children[i].ResourceKey
+		var children []ResourceModel
+		query := tx.Scopes(TableScope(childStore.kind.ToString())).Where("mesh = ?", row.Mesh)
+		err = query.FindInBatches(&children, 100, func(tx *gorm.DB, _ int) error {
+			var keys []string
+			for _, child := range children {
+				if child.Mesh != row.Mesh {
+					continue
+				}
+				resource, err := child.ToResource()
+				if err != nil {
+					return err
+				}
+				ids, err := owner(resource)
+				if err != nil {
+					return err
+				}
+				if resource.ResourceMesh() == row.Mesh && slices.Contains(ids, row.Name) {
+					keys = append(keys, child.ResourceKey)
+				}
+			}
+			if len(keys) == 0 {
+				return nil
 			}
 			if err := tx.Scopes(TableScope(childStore.kind.ToString())).Where("resource_key IN ?", keys).Delete(&VersionedResourceModel{}).Error; err != nil {
 				return err
 			}
-			if err := tx.Where("resource_kind = ? AND resource_key IN ?", childStore.kind.ToString(), keys).Delete(&ResourceIndexModel{}).Error; err != nil {
-				return err
-			}
+			return tx.Where("resource_kind = ? AND resource_key IN ?", childStore.kind.ToString(), keys).Delete(&ResourceIndexModel{}).Error
+		}).Error
+		if err != nil {
+			return err
 		}
 		return gs.deleteVersion(tx, row)
 	})
@@ -572,34 +621,7 @@ func (gs *GormStore) Replace(list []interface{}, _ string) error {
 			return err
 		}
 
-		// Persist all index entries in bulk
-		var indexEntries []ResourceIndexModel
-		indexers := gs.GetIndexers()
-		for _, resource := range resources {
-			for indexName, indexFunc := range indexers {
-				values, err := indexFunc(resource)
-				if err != nil {
-					continue
-				}
-				for _, v := range values {
-					indexEntries = append(indexEntries, ResourceIndexModel{
-						ResourceKind: gs.kind.ToString(),
-						IndexName:    indexName,
-						IndexValue:   v,
-						ResourceKey:  resource.ResourceKey(),
-						Operator:     string(index.Equals),
-					})
-				}
-			}
-		}
-
-		if len(indexEntries) > 0 {
-			if err := tx.CreateInBatches(&indexEntries, 100).Error; err != nil {
-				return fmt.Errorf("failed to persist index entries during replace: %w", err)
-			}
-		}
-
-		return nil
+		return gs.insertIndexEntriesTx(tx, resources)
 	})
 }
 
@@ -906,82 +928,95 @@ func (gs *GormStore) persistIndexEntriesTx(tx *gorm.DB, resource model.Resource,
 		}
 	}
 
+	return gs.insertIndexEntriesTx(tx, []model.Resource{resource})
+}
+
+func (gs *GormStore) insertIndexEntriesTx(tx *gorm.DB, resources []model.Resource) error {
 	indexers := gs.GetIndexers()
 	var entries []ResourceIndexModel
-	for indexName, indexFunc := range indexers {
-		values, err := indexFunc(resource)
-		if err != nil {
-			continue
-		}
-		for _, v := range values {
-			entries = append(entries, ResourceIndexModel{
-				ResourceKind: gs.kind.ToString(),
-				IndexName:    indexName,
-				IndexValue:   v,
-				ResourceKey:  resource.ResourceKey(),
-				Operator:     string(index.Equals),
-			})
+	for _, resource := range resources {
+		for indexName, indexFunc := range indexers {
+			values, err := indexFunc(resource)
+			if err != nil {
+				continue
+			}
+			for _, v := range values {
+				entries = append(entries, ResourceIndexModel{
+					ResourceKind: gs.kind.ToString(),
+					IndexName:    indexName,
+					IndexValue:   v,
+					ResourceKey:  resource.ResourceKey(),
+					Operator:     string(index.Equals),
+				})
+			}
 		}
 	}
-
 	if len(entries) == 0 {
 		return nil
 	}
-
-	return tx.Create(&entries).Error
+	return tx.CreateInBatches(&entries, 100).Error
 }
 
-// backfillIndices rebuilds resource_indices from existing ResourceModel rows.
-// Called at Init time so that ListByIndexes works correctly after restarts or upgrades.
+// backfillIndices rebuilds resource_indices after restarts or upgrades.
 func (gs *GormStore) backfillIndices() error {
 	db := gs.pool.GetDB()
+	if store.IsVersionedResourceKind(gs.kind) {
+		// Lock and rebuild only the rows we actually read. A concurrent insert
+		// outside this batch owns its own indexes and must not lose them.
+		var ids []uint
+		if err := db.Scopes(TableScope(gs.kind.ToString())).Model(&ResourceModel{}).Order("id").Pluck("id", &ids).Error; err != nil {
+			return err
+		}
+		for batch := range slices.Chunk(ids, 100) {
+			err := db.Transaction(func(tx *gorm.DB) error {
+				var rows []ResourceModel
+				if err := tx.Scopes(TableScope(gs.kind.ToString())).Clauses(clause.Locking{Strength: "UPDATE"}).
+					Where("id IN ?", batch).Order("id").Find(&rows).Error; err != nil {
+					return err
+				}
+				keys := make([]string, len(rows))
+				for i := range rows {
+					keys[i] = rows[i].ResourceKey
+				}
+				return gs.rebuildIndicesTx(tx, rows, keys)
+			})
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 
-	// Load all existing resources for this kind
 	var models []ResourceModel
 	if err := db.Scopes(TableScope(gs.kind.ToString())).Find(&models).Error; err != nil {
 		return err
 	}
-	if len(models) == 0 {
+	return db.Transaction(func(tx *gorm.DB) error {
+		return gs.rebuildIndicesTx(tx, models, nil)
+	})
+}
+
+func (gs *GormStore) rebuildIndicesTx(tx *gorm.DB, rows []ResourceModel, keys []string) error {
+	if len(rows) == 0 {
 		return nil
 	}
-
-	return db.Transaction(func(tx *gorm.DB) error {
-		// Drop stale index rows for this kind and rebuild from scratch
-		if err := tx.Where("resource_kind = ?", gs.kind.ToString()).
-			Delete(&ResourceIndexModel{}).Error; err != nil {
-			return err
+	stale := tx.Where("resource_kind = ?", gs.kind.ToString())
+	if keys != nil {
+		stale = stale.Where("resource_key IN ?", keys)
+	}
+	if err := stale.Delete(&ResourceIndexModel{}).Error; err != nil {
+		return err
+	}
+	resources := make([]model.Resource, 0, len(rows))
+	for _, row := range rows {
+		resource, err := row.ToResource()
+		if err != nil {
+			logger.Warnf("backfillIndices: failed to deserialize resource %s: %v", row.ResourceKey, err)
+			continue
 		}
-
-		indexers := gs.GetIndexers()
-		var entries []ResourceIndexModel
-		for _, m := range models {
-			resource, err := m.ToResource()
-			if err != nil {
-				logger.Warnf("backfillIndices: failed to deserialize resource %s: %v", m.ResourceKey, err)
-				continue
-			}
-			for indexName, indexFunc := range indexers {
-				values, err := indexFunc(resource)
-				if err != nil {
-					continue
-				}
-				for _, v := range values {
-					entries = append(entries, ResourceIndexModel{
-						ResourceKind: gs.kind.ToString(),
-						IndexName:    indexName,
-						IndexValue:   v,
-						ResourceKey:  resource.ResourceKey(),
-						Operator:     string(index.Equals),
-					})
-				}
-			}
-		}
-
-		if len(entries) == 0 {
-			return nil
-		}
-		return tx.CreateInBatches(&entries, 100).Error
-	})
+		resources = append(resources, resource)
+	}
+	return gs.insertIndexEntriesTx(tx, resources)
 }
 
 // getKeysByPrefixFromDB retrieves resource keys matching a prefix from the database

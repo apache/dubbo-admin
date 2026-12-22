@@ -55,7 +55,12 @@ from the Config groups for provider definitions (`dubbo`) and mappings
 (`mapping`). When Java uses a custom registry group, explicitly set the
 metadata report group to `dubbo` for provider definitions.
 
-To verify isolation, set `DUBBO_ADMIN_E2E_NACOS_ADDR` and
+Without platform settings, discovery and invocation honor `nacos.namespaceId`
+and `nacos.group` in the registry URL. These take precedence over `namespace`
+and `group`, then `registry.namespace` and `registry.group`. A separate
+`configCenter` supplies the client settings for mappings and remote revisions.
+
+To verify isolation for both URL and platform settings, set `DUBBO_ADMIN_E2E_NACOS_ADDR` and
 `DUBBO_ADMIN_E2E_NACOS_NAMESPACE` to a disposable Nacos server and an
 existing non-default namespace. For an authenticated server, also set
 `DUBBO_TEST_NACOS_AUTH=1` and the credentials above. Run

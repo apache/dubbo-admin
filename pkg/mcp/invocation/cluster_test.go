@@ -183,6 +183,8 @@ func TestGovernancePreflightAndSingleProviderAttempt(t *testing.T) {
 				{"provider cluster", constant.ClusterKey, constant.ClusterKeyFailover, provider.url},
 				{"provider retries", constant.RetriesKey, "3", provider.url},
 				{"method retries", "methods.update.retries", "1", provider.url},
+				{"provider load balancer", constant.LoadbalanceKey, "missing-strategy", provider.url},
+				{"method load balancer", "methods.update.loadbalance", "missing-strategy", provider.url},
 			} {
 				t.Run(setting.name, func(t *testing.T) {
 					old := setting.url.GetParam(setting.key, "")
@@ -198,6 +200,9 @@ func TestGovernancePreflightAndSingleProviderAttempt(t *testing.T) {
 				})
 			}
 
+			// A method override takes precedence over an unknown service default.
+			provider.url.SetParam(constant.LoadbalanceKey, "missing-strategy")
+			provider.url.SetParam("methods.update.loadbalance", constant.DefaultLoadBalance)
 			if err := call(); errors.Is(err, errUnsafeGovernance) {
 				t.Fatalf("recovered governance returned %v", err)
 			}

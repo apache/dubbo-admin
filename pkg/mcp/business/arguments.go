@@ -18,6 +18,7 @@
 package business
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -26,7 +27,21 @@ import (
 	"github.com/apache/dubbo-admin/pkg/common/util/genericinvoke"
 )
 
+func RestoreJSONArguments(contract *ResolvedContract, raw json.RawMessage) ([]any, error) {
+	arguments := make(map[string]any)
+	if len(raw) != 0 {
+		if err := json.Unmarshal(raw, &arguments); err != nil {
+			return nil, fmt.Errorf("invalid tool arguments: %w", err)
+		}
+	}
+	return restoreArguments(contract, arguments, raw)
+}
+
 func RestoreArguments(contract *ResolvedContract, arguments map[string]any) ([]any, error) {
+	return restoreArguments(contract, arguments, nil)
+}
+
+func restoreArguments(contract *ResolvedContract, arguments map[string]any, raw json.RawMessage) ([]any, error) {
 	if contract == nil || contract.Operation == nil {
 		return nil, fmt.Errorf("resolved contract is required")
 	}
@@ -48,6 +63,15 @@ func RestoreArguments(contract *ResolvedContract, arguments map[string]any) ([]a
 	}
 	if err := contract.validator.Validate(arguments); err != nil {
 		return nil, fmt.Errorf("arguments do not match input schema: %w", err)
+	}
+	// jsonschema-go classifies json.Number as a string. Validate normal JSON
+	// types first, then use the original decimals for exact Java conversions.
+	if len(raw) != 0 {
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		if err := decoder.Decode(&arguments); err != nil {
+			return nil, err
+		}
 	}
 	result := make([]any, len(contract.Operation.ParameterTypes))
 	for _, binding := range contract.Parameters {

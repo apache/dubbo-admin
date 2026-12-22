@@ -128,20 +128,22 @@ func (c *ToolCache) get(key string) *serverTools {
 	return c.entries[key]
 }
 
-// Only retire the publication seen before the store read. A late lookup
-// must not evict a replacement server's confirmed conflicts.
-func (c *ToolCache) observe(key string, previous *serverTools, server *v1alpha1.MCPServerResource) {
-	if server != nil && previous.matches(server) {
-		return
-	}
+// Revisions are ordered only within one server UID. If a concurrent
+// lookup installed a different server, reread the store before replacing it.
+func (c *ToolCache) observe(key string, previous *serverTools, server *v1alpha1.MCPServerResource) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.entries[key] != previous {
-		return
+	current := c.entries[key]
+	if current != nil && server != nil && current.uid == string(server.UID) {
+		if current.revision >= server.Spec.Published.Revision {
+			return true
+		}
+	} else if current != previous {
+		return false
 	}
 	if server == nil || len(server.Spec.Published.Snapshot.Tools) == 0 {
 		delete(c.entries, key)
-		return
+		return true
 	}
 	if c.entries == nil {
 		c.entries = make(map[string]*serverTools)
@@ -151,6 +153,7 @@ func (c *ToolCache) observe(key string, previous *serverTools, server *v1alpha1.
 		revision: server.Spec.Published.Revision,
 		tools:    make(map[string]*toolEntry),
 	}
+	return true
 }
 
 func (c *ToolCache) entry(server *v1alpha1.MCPServerResource, toolID string) *toolEntry {
@@ -448,31 +451,26 @@ func (h *Handler) addTool(server *mcp.Server, mesh, registryMode string, compile
 }
 
 func (h *Handler) callTool(ctx context.Context, mesh, registryMode string, compiled *compiledTool, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	if compiled.contract == nil {
+	reject := func(cause error) (*mcp.CallToolResult, error) {
 		return toolError(&invocation.CallError{
-			Outcome:  invocation.NotExecuted,
-			Protocol: compiled.published.Operation.Protocol,
-			Cause:    errors.New("discovery evidence is unknown"),
+			Outcome: invocation.NotExecuted, Protocol: compiled.published.Operation.Protocol, Cause: cause,
 		}), nil
 	}
-	arguments := make(map[string]any)
-	if req != nil && req.Params != nil && len(req.Params.Arguments) > 0 {
-		if err := json.Unmarshal(req.Params.Arguments, &arguments); err != nil {
-			return toolError(fmt.Errorf("invalid tool arguments: %w", err)), nil
-		}
+	if compiled.contract == nil {
+		return reject(errors.New("discovery evidence is unknown"))
 	}
-	args, err := business.RestoreArguments(compiled.contract, arguments)
+	var raw json.RawMessage
+	if req != nil && req.Params != nil {
+		raw = req.Params.Arguments
+	}
+	args, err := business.RestoreJSONArguments(compiled.contract, raw)
 	if err != nil {
-		return toolError(err), nil
+		return reject(err)
 	}
 	adminConfig := h.ctx.Config()
 	config := adminConfig.FindDiscovery(mesh)
 	if config == nil {
-		return toolError(&invocation.CallError{
-			Outcome:  invocation.NotExecuted,
-			Protocol: compiled.contract.Operation.Protocol,
-			Cause:    fmt.Errorf("discovery %q is not configured", mesh),
-		}), nil
+		return reject(fmt.Errorf("discovery %q is not configured", mesh))
 	}
 	timeout := defaultToolTimeout
 	if compiled.published.TimeoutEnabled {
@@ -617,22 +615,23 @@ func (group *providerGroup) digest() (string, error) {
 
 func (h *Handler) publishedServer(mesh, serverID string) (*v1alpha1.MCPServerResource, error) {
 	key := model.BuildResourceKey(mesh, serverID)
-	previous := h.cache.get(key)
-	server, err := repository.GetServer(h.ctx.ResourceManager(), mesh, serverID)
-	if err != nil {
-		var serviceErr bizerror.Error
-		if errors.As(err, &serviceErr) && serviceErr.Code() == bizerror.NotFoundError {
+	for {
+		previous := h.cache.get(key)
+		server, err := repository.GetServer(h.ctx.ResourceManager(), mesh, serverID)
+		if err != nil {
+			var serviceErr bizerror.Error
+			if !errors.As(err, &serviceErr) || serviceErr.Code() != bizerror.NotFoundError {
+				return nil, err
+			}
+		}
+		if server == nil || server.Spec == nil || server.Spec.Published == nil || server.Spec.Published.Snapshot == nil {
 			h.cache.observe(key, previous, nil)
 			return nil, errUnauthorized
 		}
-		return nil, err
+		if h.cache.observe(key, previous, server) {
+			return server, nil
+		}
 	}
-	if server.Spec == nil || server.Spec.Published == nil || server.Spec.Published.Snapshot == nil {
-		h.cache.observe(key, previous, nil)
-		return nil, errUnauthorized
-	}
-	h.cache.observe(key, previous, server)
-	return server, nil
 }
 
 type principalKey struct{}

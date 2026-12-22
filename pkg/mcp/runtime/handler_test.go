@@ -130,6 +130,11 @@ func (i *captureInvoker) count() int {
 
 func newRuntimeFixture(t *testing.T, syncState corediscovery.SyncState, withMetadata bool) (*runtimeTestContext, string, *meshresource.MCPCredentialResource) {
 	t.Helper()
+	return newTypedFixture(t, syncState, withMetadata, "java.lang.String")
+}
+
+func newTypedFixture(t *testing.T, syncState corediscovery.SyncState, withMetadata bool, parameterType string) (*runtimeTestContext, string, *meshresource.MCPCredentialResource) {
+	t.Helper()
 	kinds := []coremodel.ResourceKind{
 		meshresource.MCPServerKind,
 		meshresource.MCPCredentialKind,
@@ -148,7 +153,7 @@ func newRuntimeFixture(t *testing.T, syncState corediscovery.SyncState, withMeta
 	operation := &meshproto.MCPOperation{
 		ServiceName:    "com.example.OrderService",
 		MethodName:     "echo",
-		ParameterTypes: []string{"java.lang.String"},
+		ParameterTypes: []string{parameterType},
 		Protocol:       "dubbo",
 	}
 	provider := meshresource.NewServiceProviderMetadataResourceWithAttributes("provider-1", "mesh-1")
@@ -156,7 +161,7 @@ func newRuntimeFixture(t *testing.T, syncState corediscovery.SyncState, withMeta
 		ServiceName: "com.example.OrderService",
 		Methods: []*meshproto.Method{{
 			Name:           "echo",
-			ParameterTypes: []string{"java.lang.String"},
+			ParameterTypes: []string{parameterType},
 			ReturnType:     "void",
 		}},
 	}
@@ -982,4 +987,61 @@ func TestOlderDiscoveryReadCannotClearNewerConflict(t *testing.T) {
 	state.Generation = 6
 	_, err = first.compileTool(server, tool, &providerGroup{definitions: metadata}, state)
 	require.ErrorIs(t, err, business.ErrNoProviderDefinition)
+}
+
+func TestToolCallValidatesExactNumbersBeforeDispatch(t *testing.T) {
+	ctx, token, _ := newTypedFixture(t, corediscovery.SyncState{InitialSyncComplete: true, Healthy: true}, true, "int")
+	invoker := &captureInvoker{}
+	engine := gin.New()
+	RegisterRoutes(engine, NewHandler(ctx, ctx.config.MCP, Options{Invoker: invoker}))
+	call := func(value string) *httptest.ResponseRecorder {
+		return postMCP(t, engine, token, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"arg0":`+value+`}}}`)
+	}
+	for _, invalid := range []string{"1.5", "1000000000.00000001", `"123"`, "2147483648"} {
+		r := call(invalid)
+		require.Equal(t, http.StatusOK, r.Code)
+		require.Contains(t, r.Body.String(), "not-executed", invalid)
+		require.Zero(t, invoker.count())
+	}
+	require.NotContains(t, call("1.0e3").Body.String(), "isError")
+	require.Equal(t, 1, invoker.count())
+	require.Equal(t, []any{int32(1000)}, invoker.args)
+}
+
+func TestConflictObservedDuringPublicationSurvivesOutage(t *testing.T) {
+	ctx, token, _ := newRuntimeFixture(t, corediscovery.SyncState{InitialSyncComplete: true, Healthy: true, Generation: 2}, true)
+	invoker := &captureInvoker{}
+	engine := gin.New()
+	h := NewHandler(ctx, ctx.config.MCP, Options{Invoker: invoker})
+	RegisterRoutes(engine, h)
+
+	// A reader starts with an empty cache. Another reader installs v1
+	// before the first one sees the newly committed v2.
+	servers := ctx.stores[meshresource.MCPServerKind]
+	server := servers.List()[0].(*meshresource.MCPServerResource)
+	key := server.ResourceKey()
+	beforeRead := h.cache.get(key)
+	require.Equal(t, []string{"echo"}, listedToolNames(t, engine, token))
+	next := server.DeepCopyObject().(*meshresource.MCPServerResource)
+	next.Spec.Published.Revision++
+	require.NoError(t, ctx.resourceManager.(manager.ConditionalResourceManager).CompareAndSwap(next, server.ResourceVersion))
+	h.cache.observe(key, beforeRead, next)
+
+	providers := ctx.stores[meshresource.ServiceProviderMetadataKind]
+	good := providers.List()[0].(*meshresource.ServiceProviderMetadataResource)
+	bad := good.DeepCopyObject().(*meshresource.ServiceProviderMetadataResource)
+	bad.Spec.Methods[0].ParameterTypes = []string{"int"}
+	ctx.syncState.Generation += 2
+	require.NoError(t, providers.Update(bad))
+	_, err := h.buildServer(next)
+	require.NoError(t, err)
+	ctx.syncState.Healthy = false
+	ctx.syncState.Generation += 2
+	require.NoError(t, providers.Update(good))
+	require.Empty(t, listedToolNames(t, engine, token))
+	require.Contains(t, postMCP(t, engine, token, callEcho).Body.String(), "not-executed")
+	require.Zero(t, invoker.count())
+	ctx.syncState.Healthy = true
+	ctx.syncState.Generation += 2
+	require.Equal(t, []string{"echo"}, listedToolNames(t, engine, token))
 }

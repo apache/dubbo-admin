@@ -25,16 +25,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
-
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	"dubbo.apache.org/dubbo-go/v3/metadata/info"
 	"dubbo.apache.org/dubbo-go/v3/metadata/mapping"
 	"dubbo.apache.org/dubbo-go/v3/metadata/report"
+	"dubbo.apache.org/dubbo-go/v3/protocol/invocation"
 	"dubbo.apache.org/dubbo-go/v3/registry"
 	gxset "github.com/dubbogo/gost/container/set"
+	"github.com/nacos-group/nacos-sdk-go/v2/vo"
+	"github.com/stretchr/testify/require"
 
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
 	"github.com/apache/dubbo-admin/pkg/config/discovery"
@@ -45,14 +46,16 @@ type fixedDiscovery struct {
 	instance  registry.ServiceInstance
 	destroyed atomic.Int32
 	listens   atomic.Int32
+	refresh   func()
 }
 
 func (d *fixedDiscovery) Destroy() error { d.destroyed.Add(1); return nil }
-func (d *fixedDiscovery) AddListener(registry.ServiceInstancesChangedListener) error {
+func (d *fixedDiscovery) watch(_ string, refresh func()) (func(), error) {
 	if d.listens.Add(1) == 1 {
-		return errors.New("naming unavailable")
+		return nil, errors.New("naming unavailable")
 	}
-	return nil
+	d.refresh = refresh
+	return func() {}, nil
 }
 func (d *fixedDiscovery) GetInstances(string) []registry.ServiceInstance {
 	return []registry.ServiceInstance{d.instance}
@@ -81,8 +84,17 @@ func (r *delayedReport) GetAppMetadata(app, rev string) (*info.MetadataInfo, err
 	if r.reads.Add(1) == 1 {
 		return nil, errors.New("revision not published yet")
 	}
+	params := map[string]string{"methods": "Call", "interface": r.service}
+	switch rev {
+	case "disabled":
+		params[constant.EnabledKey] = "false"
+	case "weight-zero":
+		params[constant.WeightKey] = "0"
+	case "invalid-method-policy":
+		params["Call.loadbalance"] = "missing-strategy"
+	}
 	return info.NewMetadataInfoWithParams(app, rev, map[string]*info.ServiceInfo{
-		r.service + ":tri": {Params: map[string]string{"methods": "Call", "interface": r.service}},
+		r.service + ":tri": {Params: params},
 	}), nil
 }
 
@@ -99,7 +111,11 @@ func TestApplicationReferenceRecoversWithoutNewRegistryEvent(t *testing.T) {
 	extension.SetMetadataReportFactory(stub, func() report.MetadataReportFactory { return metadata })
 	extension.SetRegistry(applicationRegistryProtocol, func(url *common.URL) (registry.Registry, error) {
 		url.SetParam(applicationNativeProtocol, stub)
-		return newApplicationRegistry(url)
+		reg, err := newApplicationRegistry(url)
+		if err == nil {
+			reg.(*applicationRegistry).watchInstances = source.watch
+		}
+		return reg, err
 	})
 	t.Cleanup(func() { extension.SetRegistry(applicationRegistryProtocol, newApplicationRegistry) })
 	cfg := &discovery.Config{ID: name, Type: discovery.Nacos2, Address: discovery.AddressConfig{Registry: "nacos://127.0.0.1:8848"}}
@@ -124,6 +140,31 @@ func TestApplicationReferenceRecoversWithoutNewRegistryEvent(t *testing.T) {
 	require.EqualValues(t, 2, source.listens.Load())
 	require.EqualValues(t, 2, metadata.reads.Load())
 	require.EqualValues(t, 1, provider.attempts.Load())
+
+	// The same address stays registered through all of these revisions.
+	// An unchanged export reuses its invoker, a disabled one must not.
+	for _, ref := range consumer.refs {
+		safe := ref.options.GetInvoker().(*safeInvoker)
+		defer safe.Destroy()
+		rpc := invocation.NewRPCInvocation("Call", nil, nil)
+		before := safe.list(rpc)
+		require.Len(t, before, 1)
+		source.refresh()
+		require.Same(t, before[0], safe.list(rpc)[0])
+	}
+	for _, rev := range []string{"disabled", "weight-zero", "invalid-method-policy"} {
+		source.instance.GetMetadata()[constant.ExportedServicesRevisionPropertyName] = rev
+		source.refresh()
+		_, err = call()
+		require.ErrorContains(t, err, "not-executed")
+		require.EqualValues(t, 1, provider.attempts.Load())
+	}
+	source.instance.GetMetadata()[constant.ExportedServicesRevisionPropertyName] = "restored"
+	source.refresh()
+	value, err = call()
+	require.NoError(t, err)
+	require.Equal(t, "ok hello", value)
+	require.EqualValues(t, 2, provider.attempts.Load())
 }
 
 func TestMatchingServiceFillsMissingIdentityWithoutChangingSDKMetadata(t *testing.T) {
@@ -137,4 +178,51 @@ func TestMatchingServiceFillsMissingIdentityWithoutChangingSDKMetadata(t *testin
 	require.Empty(t, raw.Name)
 	raw.Protocol = constant.DubboProtocol
 	require.Nil(t, matchingService(services, key))
+}
+
+type trackedNaming struct {
+	namingSnapshot
+	watches map[string]*vo.SubscribeParam
+}
+
+func (n *trackedNaming) Subscribe(p *vo.SubscribeParam) error {
+	n.watches[p.ServiceName] = p
+	return nil
+}
+
+func (n *trackedNaming) Unsubscribe(p *vo.SubscribeParam) error {
+	if n.watches[p.ServiceName] == p {
+		delete(n.watches, p.ServiceName)
+	}
+	return nil
+}
+
+func TestConcurrentApplicationMappingAndInstanceChanges(t *testing.T) {
+	naming := &trackedNaming{watches: make(map[string]*vo.SubscribeParam)}
+	sub := &applicationSubscription{
+		registry: &applicationRegistry{discovery: &fixedDiscovery{}, watchInstances: nacosInstanceWatch(naming, "retail")},
+		listener: make(nacosEvents), listeners: make(map[string]*applicationInstanceListener), providers: make(map[string]applicationProviders),
+	}
+	require.NoError(t, sub.updateApps(gxset.NewSet("orders"), true))
+	watch := naming.watches["orders"]
+	require.NotNil(t, watch)
+	require.Equal(t, "retail", watch.GroupName)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 100 {
+			watch.SubscribeCallback(nil, nil)
+		}
+	}()
+	for range 20 {
+		require.NoError(t, sub.updateApps(gxset.NewSet("orders", "other"), false))
+		require.Len(t, naming.watches, 2)
+		require.NoError(t, sub.updateApps(gxset.NewSet("orders"), false))
+		require.Len(t, naming.watches, 1)
+	}
+	<-done
+	require.Same(t, watch, naming.watches["orders"])
+	sub.Stop()
+	require.Empty(t, naming.watches)
 }

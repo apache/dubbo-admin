@@ -18,13 +18,17 @@
 package subscriber
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"k8s.io/client-go/tools/cache"
 
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
 	"github.com/apache/dubbo-admin/pkg/common/constants"
+	"github.com/apache/dubbo-admin/pkg/core/events"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
+	"github.com/apache/dubbo-admin/pkg/core/store"
 )
 
 func TestNacosInterfaceRegistrationNormalizesHealthAndProtocol(t *testing.T) {
@@ -33,6 +37,8 @@ func TestNacosInterfaceRegistrationNormalizesHealthAndProtocol(t *testing.T) {
 		Ip: "127.0.0.1", Port: 20880, Healthy: true, Enabled: true, Weight: 1,
 		Metadata: map[string]string{
 			constants.Application:  "orders",
+			constants.InterfaceKey: "com.example.OrderService",
+			constants.ProtocolKey:  "dubbo",
 			constants.URLParamsKey: `{"protocol":"tri"}`,
 		},
 	}}
@@ -44,7 +50,7 @@ func TestNacosInterfaceRegistrationNormalizesHealthAndProtocol(t *testing.T) {
 		require.NotEmpty(t, res.Spec.InstanceName)
 		require.True(t, *res.Spec.Available)
 		export := res.Spec.Services["com.example.OrderService:v1:"]
-		require.Equal(t, "tri", export.Protocol)
+		require.Equal(t, "dubbo", export.Protocol)
 		require.Equal(t, "v1", export.Version)
 	}
 	service.Spec.Instances[0].Healthy = false
@@ -59,7 +65,7 @@ func TestNacosInterfaceRegistrationWithoutApplicationStillHasEvidence(t *testing
 	service := meshresource.NewNacosServiceResourceWithAttributes("providers:com.example.OrderService::", "mesh-1")
 	service.Spec.Instances = []*meshproto.NacosInstance{{
 		Ip: "127.0.0.1", Port: 20880, Healthy: true, Enabled: true, Weight: 1,
-		Metadata: map[string]string{constants.URLParamsKey: `{"protocol":"tri"}`},
+		Metadata: map[string]string{"path": "/com.example.OrderService", constants.ProtocolKey: "tri"},
 	}}
 	resources, err := nacosInterfaceExports(service)
 	require.NoError(t, err)
@@ -70,4 +76,38 @@ func TestNacosInterfaceRegistrationWithoutApplicationStillHasEvidence(t *testing
 		require.True(t, *res.Spec.Available)
 		require.Equal(t, "tri", res.Spec.Services["com.example.OrderService::"].Protocol)
 	}
+}
+
+func TestNacosInterfaceRegistrationRequiresBusinessEndpoint(t *testing.T) {
+	service := meshresource.NewNacosServiceResourceWithAttributes("providers:demo.Orders::", "mesh")
+	for _, metadata := range []map[string]string{
+		{constants.InterfaceKey: "demo.Orders", constants.URLParamsKey: `{"protocol":"tri"}`},
+		{constants.ProtocolKey: "dubbo"},
+	} {
+		service.Spec.Instances = []*meshproto.NacosInstance{{
+			Ip: "127.0.0.1", Port: 20880, Healthy: true, Enabled: true, Weight: 1, Metadata: metadata,
+		}}
+		resources, err := nacosInterfaceExports(service)
+		require.NoError(t, err)
+		require.Empty(t, resources)
+	}
+}
+
+type failedInstanceStore struct{ store.ResourceStore }
+
+func (failedInstanceStore) Add(any) error { return errors.New("instance write failed") }
+
+func TestNacosFailedInstanceWriteNeedsReconciliation(t *testing.T) {
+	router := newZKMetadataStoreRouter(t, meshresource.RPCInstanceKind, meshresource.RPCInstanceMetadataKind)
+	st := router[meshresource.RPCInstanceKind]
+	router[meshresource.RPCInstanceKind] = failedInstanceStore{st}
+	sub := NewNacosServiceEventSubscriber(&zkMetadataEmitter{}, router)
+	sub.CollectAvailability = true
+	service := meshresource.NewNacosServiceResourceWithAttributes("orders", "mesh")
+	service.Spec.Instances = []*meshproto.NacosInstance{{Ip: "127.0.0.1", Port: 20880}}
+	poll := events.NewResourceChangedEvent(cache.Updated, service, service)
+	require.ErrorContains(t, sub.ProcessEvent(poll), "instance write failed")
+	router[meshresource.RPCInstanceKind] = st
+	require.NoError(t, sub.ProcessEvent(poll))
+	require.Len(t, st.List(), 1)
 }

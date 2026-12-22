@@ -66,6 +66,9 @@ type Options struct {
 	// ResyncPeriod is the default event handler resync period and resync check
 	// period. If unset/unspecified, these are defaulted to 0 (do not resync).
 	ResyncPeriod time.Duration
+	// SkipUpdate may suppress a redundant watch update. Initial lists and
+	// relists must still reconcile derived resources.
+	SkipUpdate func(old, next model.Resource) bool
 }
 
 func ResourceKeyFunc(obj interface{}) (string, error) {
@@ -113,7 +116,8 @@ type informer struct {
 	// transform is an optional function that is called on each object before it is pushed into the queue.
 	transform cache.TransformFunc
 	// keyFunc see cache.KeyFunc
-	keyFunc cache.KeyFunc
+	keyFunc    cache.KeyFunc
+	skipUpdate func(old, next model.Resource) bool
 }
 
 func NewInformerWithOptions(
@@ -128,6 +132,7 @@ func NewInformerWithOptions(
 		emitter:           emitter,
 		keyFunc:           keyFunc,
 		resyncCheckPeriod: options.ResyncPeriod,
+		skipUpdate:        options.SkipUpdate,
 	}
 }
 
@@ -251,6 +256,9 @@ func (s *informer) HandleDeltas(obj interface{}, _ bool) error {
 		switch d.Type {
 		case cache.Sync, cache.Replaced, cache.Added, cache.Updated:
 			if old, exists, err := s.indexer.Get(resource); err == nil && exists {
+				if d.Type == cache.Updated && s.skipUpdate != nil && s.skipUpdate(old.(model.Resource), resource) {
+					continue
+				}
 				if err := s.indexer.Update(resource); err != nil {
 					logger.Errorf("failed to update resource in informer, cause: %v, resource: %s,", err, resource.String())
 					return err
