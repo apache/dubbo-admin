@@ -38,6 +38,14 @@ export interface ChatResponse {
   }
 }
 
+// Adapters without stable history IDs may still return a bare stream.
+export type ChatReply =
+  | ReadableStream<Uint8Array>
+  | {
+      stream: ReadableStream<Uint8Array>
+      userMessageId: string
+    }
+
 /**
  * Normalized transport contract consumed by the reusable drawer.
  * Backend-specific URLs, headers, and payload formats belong in an adapter.
@@ -53,7 +61,7 @@ export interface ChatService<TContext = unknown> {
     context?: TContext,
     idempotencyKey?: string,
     signal?: AbortSignal
-  ): Promise<ReadableStream<Uint8Array>>
+  ): Promise<ChatReply>
 }
 
 export interface ChatSuggestion {
@@ -96,6 +104,10 @@ export interface AIChatLabels {
   unknownStreamError: string
   parseStreamError: string
   requestFailed: string
+  stopReply: string
+  replyTimedOut: string
+  replyStopped: string
+  retrySelection: string
   networkError: string
   serverError: string
   persistenceDegraded: string
@@ -139,6 +151,11 @@ export const DEFAULT_AI_CHAT_LABELS: AIChatLabels = {
   unknownStreamError: 'An unknown error occurred while processing the response',
   parseStreamError: 'Failed to parse the server response',
   requestFailed: 'Failed to send the message. Please try again later.',
+  stopReply: 'Stop generating',
+  replyTimedOut: 'The reply timed out. Please retry.',
+  replyStopped: 'Generation stopped.',
+  retrySelection:
+    'The previous selection is unavailable. Retry the original request or choose a new context.',
   networkError: 'Network connection failed. Check your connection and retry.',
   serverError: 'The server returned an error. Please try again later.',
   persistenceDegraded:

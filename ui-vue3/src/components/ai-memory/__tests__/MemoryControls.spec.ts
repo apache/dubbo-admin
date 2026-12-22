@@ -644,6 +644,7 @@ describe('Matching selection', () => {
     })
     await flushPromises()
     expect(wrapper.emitted('update:modelValue')).toEqual([[{}]])
+    expect(wrapper.emitted('invalidated')).toHaveLength(1)
     expect(wrapper.text()).toContain('Sign in again')
     expect(wrapper.findComponent(Select).props('disabled')).toBe(true)
   })

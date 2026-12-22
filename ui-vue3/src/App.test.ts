@@ -22,6 +22,8 @@ import { createPinia } from 'pinia'
 import { useMeshStore } from './stores/mesh'
 import { PROVIDE_INJECT_KEY } from './base/enums/ProvideInject'
 import { i18n, localeConfig } from './base/i18n'
+import { defineComponent, ref } from 'vue'
+import ConsoleLayout from './layout/index.vue'
 import LayoutHeader from './layout/header/layout_header.vue'
 import * as search from './api/service/globalSearch'
 import App from './App.vue'
@@ -34,18 +36,36 @@ import {
 import { syncAuthenticatedPrincipal } from './auth/session'
 import * as login from './api/service/login'
 
+vi.mock('./layout/menu/layout_menu.vue', () => ({ default: { template: '<div />' } }))
+vi.mock('./layout/breadcrumb/layout_bread.vue', () => ({ default: { template: '<div />' } }))
+
 afterEach(() => {
   vi.useRealTimers()
   vi.restoreAllMocks()
   removeAuthState()
 })
 
-async function mountConsole(withHeader = false) {
+const RuleEditor = defineComponent({
+  setup() {
+    // Like the YAML editor, read once at mount and keep a local editable draft.
+    const draft = ref(authenticatedSubject.value + '/' + useMeshStore().mesh)
+    return { draft }
+  },
+  template: '<input class="rule-editor" v-model="draft" />'
+})
+
+async function mountConsole(withHeader = false, withEditor = false) {
   const page = withHeader ? LayoutHeader : { template: '<main />' }
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
-      { path: '/', name: 'Home', component: page },
+      withEditor
+        ? {
+            path: '/',
+            component: ConsoleLayout,
+            children: [{ path: '', name: 'Home', component: RuleEditor }]
+          }
+        : { path: '/', name: 'Home', component: page },
       { path: '/login', name: 'Login', component: page }
     ]
   })
@@ -60,6 +80,10 @@ async function mountConsole(withHeader = false) {
         [PROVIDE_INJECT_KEY.LAYOUT_ROUTE_KEY]: vi.fn()
       },
       stubs: {
+        'a-layout': { template: '<div><slot /></div>' },
+        'a-layout-content': { template: '<div><slot /></div>' },
+        'a-layout-footer': true,
+        'a-layout-sider': true,
         'a-layout-header': { template: '<header><slot /></header>' },
         'a-flex': { template: '<div><slot /></div>' },
         'a-form': true,
@@ -312,3 +336,64 @@ it.each(['local', 'remote'])(
     expect(getUser).toHaveBeenCalledTimes(2)
   }
 )
+
+it.each(['alice', 'bob'])(
+  'unmounts old editors until the new mesh for %s is verified',
+  async (next) => {
+    updateAuthState(true, 'alice')
+    vi.spyOn(login, 'getUserInfo').mockResolvedValue(user(next))
+    let finish!: (value: { data: { id: string }[] }) => void
+    const meshes = vi
+      .spyOn(search, 'meshesSearch')
+      .mockResolvedValueOnce({ data: [{ id: 'B' }] })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve
+          })
+      )
+    const { wrapper } = await mountConsole(false, true)
+    try {
+      await flushPromises()
+      const editor = () => wrapper.get<HTMLInputElement>('.rule-editor')
+      expect(editor().element.value).toBe('alice/B')
+      await editor().setValue('old YAML')
+      otherTab('check')
+      await flushPromises()
+      if (next === 'alice') {
+        expect(editor().element.value).toBe('old YAML')
+        otherTab('logout')
+        await flushPromises()
+        expect(wrapper.find('.rule-editor').exists()).toBe(false)
+        otherTab('login')
+        await flushPromises()
+      }
+      expect(meshes).toHaveBeenCalledTimes(2)
+      expect(wrapper.find('.rule-editor').exists()).toBe(false)
+      finish({ data: [{ id: 'A' }, { id: 'B' }] })
+      await flushPromises()
+      expect(editor().element.value).toBe(next + '/A')
+    } finally {
+      wrapper.unmount()
+    }
+  }
+)
+
+it('does not mount the editor on an empty registry list and lets the user retry', async () => {
+  updateAuthState(true, 'alice')
+  const meshes = vi
+    .spyOn(search, 'meshesSearch')
+    .mockResolvedValueOnce({ data: [] })
+    .mockResolvedValueOnce({ data: [{ id: 'B' }] })
+  const { wrapper } = await mountConsole(false, true)
+  try {
+    await flushPromises()
+    expect(wrapper.find('.rule-editor').exists()).toBe(false)
+    await wrapper.get('[data-testid="retry-mesh"]').trigger('click')
+    await flushPromises()
+    expect(meshes).toHaveBeenCalledTimes(2)
+    expect(wrapper.get<HTMLInputElement>('.rule-editor').element.value).toBe('alice/B')
+  } finally {
+    wrapper.unmount()
+  }
+})

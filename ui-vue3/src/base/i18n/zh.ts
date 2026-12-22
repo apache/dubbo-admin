@@ -122,6 +122,10 @@ const words: I18nType = {
     unknownStreamError: '处理消息时发生未知错误',
     parseStreamError: '解析服务器响应时发生错误',
     requestFailed: '发送消息失败，请稍后重试',
+    stopReply: '停止生成',
+    replyTimedOut: '等待回复超时，请重试。',
+    replyStopped: '已停止生成。',
+    retrySelection: '原选择暂不可用，请点击重试或重新选择项目和任务。',
     networkError: '网络连接失败，请检查网络后重试',
     serverError: '服务器响应错误，请稍后重试',
     persistenceDegraded: '回答已生成，但保存过程中发生异常。请核对历史记录后继续。',
@@ -608,6 +612,7 @@ const words: I18nType = {
   authFailed: '权限验证失败',
 
   ruleList: '规则列表',
+  retryMeshes: '重新加载注册中心',
   registryCenter: '注册中心',
   mockRule: '规则配置',
   mockData: '模拟数据',

@@ -523,6 +523,81 @@ describe('AI explicit matching request integration', () => {
     consoleError.mockRestore()
   })
 
+  it.each(['reverse', 'close', 'switch', 'change', 'clear', 'invalidated'])(
+    'uses the pending context only for the matching unacknowledged draft (%s)',
+    async (path) => {
+      mocks.sendChatMessage
+        .mockRejectedValueOnce(new Error('lost response'))
+        .mockImplementation(async () => createMessageStream('answer'))
+      mocks.getSessionInfo.mockImplementation(async (id: string) => ({
+        data: { session_id: id, messages: [] }
+      }))
+      const wrapper = mount(AgentDrawer, {
+        props: { agentDrawerOpen: true },
+        global: {
+          plugins: [createI18n({ legacy: false, locale: 'en', messages: { en: {} } })],
+          stubs: { 'a-drawer': { template: '<div><slot /></div>' } }
+        }
+      })
+      try {
+        await flushPromises()
+        const selector = wrapper.findComponent({ name: 'MemoryMatchSelector' })
+        const input = wrapper.findComponent({ name: 'ChatInput' })
+        const field = (input.vm.$.exposed as { inputMessage: { value: string } }).inputMessage
+        const selected = { projectRef: 'project-a', taskType: 'diagnosis' }
+        const load = async (id: string) => {
+          wrapper.findComponent({ name: 'SessionHistoryModal' }).vm.$emit('loadSession', id)
+          await flushPromises()
+        }
+        selector.vm.$emit('update:modelValue', selected)
+        field.value = 'diagnose'
+        input.vm.$emit('sendMessage')
+        await flushPromises()
+        if (path === 'close') {
+          await wrapper.setProps({ agentDrawerOpen: false })
+          await wrapper.setProps({ agentDrawerOpen: true })
+        } else {
+          await load('other')
+          expect(selector.props('modelValue')).toEqual({})
+          expect(field.value).toBe('')
+          await load('session-1')
+        }
+        expect(selector.props('modelValue')).toEqual(selected)
+        expect(field.value).toBe('diagnose')
+        if (path === 'invalidated') {
+          selector.vm.$emit('update:modelValue', {})
+          selector.vm.$emit('invalidated')
+          await flushPromises()
+          input.vm.$emit('sendMessage')
+          await flushPromises()
+          expect(mocks.sendChatMessage).toHaveBeenCalledOnce()
+          expect(field.value).toBe('diagnose')
+          selector.vm.$emit('update:modelValue', selected)
+        }
+        if (path === 'reverse')
+          selector.vm.$emit('update:modelValue', { taskType: 'diagnosis', projectRef: 'project-a' })
+        if (path === 'change') selector.vm.$emit('update:modelValue', { projectRef: 'project-b' })
+        if (path === 'clear') selector.vm.$emit('update:modelValue', {})
+        input.vm.$emit('sendMessage')
+        await flushPromises()
+        const [first, second] = mocks.sendChatMessage.mock.calls
+        expect(second[1]).toBe(first[1])
+        if (path === 'change' || path === 'clear') {
+          expect(second[3]).not.toBe(first[3])
+          expect(second[2].matchContext).toEqual(
+            path === 'change' ? { projectRef: 'project-b' } : {}
+          )
+        } else {
+          expect(second.slice(0, 4)).toEqual(first.slice(0, 4))
+        }
+        expect(field.value).toBe('')
+        expect(selector.props('modelValue')).toEqual({})
+      } finally {
+        wrapper.unmount()
+      }
+    }
+  )
+
   it('parses the same SSE response with or without explicit matching', async () => {
     const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined)
     mocks.sendChatMessage.mockImplementation(async () => createMessageStream('streamed answer'))

@@ -86,6 +86,25 @@ it('does not move a reader on a partial answer, failure or completion, and follo
   wrapper.unmount()
 })
 
+it.each([0, 3])(
+  'preserves a list starting at %i during streaming, completion and history',
+  async (start) => {
+    const text = start + '. Restart\n' + (start + 1) + '. Observe\n\nRepeat step ' + (start + 1)
+    const wrapper = mountList([assistant('1', text)])
+    const check = () => {
+      expect(wrapper.get('ol').attributes('start')).toBe(String(start))
+      expect(wrapper.findAll('li').map((item) => item.text())).toEqual(['Restart', 'Observe'])
+      expect(wrapper.find('input[type="checkbox"]').exists()).toBe(false)
+    }
+    check()
+    await wrapper.setProps({ isAiThinking: true })
+    check()
+    await wrapper.setProps({ isAiThinking: false })
+    check()
+    wrapper.unmount()
+  }
+)
+
 describe('MessageList retry affordance', () => {
   it('does not offer retry on a historical error', () => {
     const wrapper = mountList(

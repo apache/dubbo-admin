@@ -86,6 +86,10 @@ paths:
             文本通过 content_block_delta 事件中的 delta.text 分段返回，message_stop 表示流结束。
             message_delta 包含停止原因和用量。仅当回答生成后保存失败时，才会像下例一样返回
             final.degraded 和 final.degradation_reason。此时应保留已收到的回答并提示用户检查历史记录。
+          headers:
+            X-Chat-Message-ID:
+              description: 与会话历史中本轮用户消息的 id 一致，重放同一轮时保持不变。未启用交互存储时省略。
+              schema: { type: string }
           content:
             text/event-stream:
               schema:

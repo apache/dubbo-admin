@@ -20,14 +20,20 @@
     v-model:open="localOpen"
     :service="aiService"
     :collect-context="collectMatchContext"
+    :is-context-invalid="() => contextInvalidated"
     :format-error="formatError"
     :labels="labels"
     :suggestions="suggestions"
     @request-accepted="consumeAcceptedMatchContext"
-    @session-changed="matchContext = {}"
+    @restore-context="restoreMatchContext"
   >
     <template #context>
-      <MemoryMatchSelector v-model="matchContext" :active="localOpen" />
+      <MemoryMatchSelector
+        :model-value="matchContext"
+        :active="localOpen"
+        @update:model-value="setMatchContext"
+        @invalidated="contextInvalidated = true"
+      />
     </template>
   </AiChatDrawer>
 </template>
@@ -66,6 +72,7 @@ const formatError = (error: unknown) => {
   return key ? t(key) : undefined
 }
 const matchContext = ref<MatchContext>({})
+const contextInvalidated = ref(false)
 
 const labels = computed<Partial<AIChatLabels>>(() =>
   Object.fromEntries(Object.keys(DEFAULT_AI_CHAT_LABELS).map((key) => [key, t('aiChat.' + key)]))
@@ -98,9 +105,21 @@ const suggestions: ChatSuggestion[] = [
   }
 ]
 
-const collectMatchContext = (): AIChatRequestContext => ({
-  matchContext: { ...matchContext.value }
-})
+// A selector update must not change the serialized request just because the
+// user picked the two fields in a different order.
+function collectMatchContext(): AIChatRequestContext {
+  const { projectRef, taskType } = matchContext.value
+  return { matchContext: { projectRef, taskType } }
+}
+
+function setMatchContext(value: MatchContext) {
+  contextInvalidated.value = false
+  matchContext.value = value
+}
+
+function restoreMatchContext(context?: unknown) {
+  setMatchContext((context as AIChatRequestContext | undefined)?.matchContext ?? {})
+}
 const consumeAcceptedMatchContext = (context: unknown) => {
   const accepted = (context as AIChatRequestContext | undefined)?.matchContext
   if (!accepted) return
@@ -116,7 +135,6 @@ watch(
   () => props.agentDrawerOpen,
   (open) => {
     localOpen.value = open
-    if (!open) matchContext.value = {}
   },
   { immediate: true }
 )

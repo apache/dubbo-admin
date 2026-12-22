@@ -38,6 +38,15 @@
         @retry-last-message="retryLastMessage"
         @suggestion-click="handleSuggestionClick"
       />
+      <button
+        v-if="activeReply"
+        type="button"
+        class="stop-reply"
+        data-testid="stop-reply"
+        @click="activeReply.abort()"
+      >
+        {{ resolvedLabels.stopReply }}
+      </button>
 
       <!-- Usage Information -->
       <div v-if="usageInfo" class="w-full mb-2 p-3 bg-gray-50 rounded-lg border border-gray-200">
@@ -186,6 +195,8 @@ const props = withDefaults(
   defineProps<{
     open?: boolean
     service: ChatService<unknown>
+    isContextInvalid?: () => boolean
+    streamIdleTimeoutMs?: number
     // Must return JSON-serializable data; the drawer snapshots it for retries.
     collectContext?: () => unknown
     formatError?: (error: unknown) => string | undefined
@@ -195,6 +206,8 @@ const props = withDefaults(
   }>(),
   {
     open: false,
+    isContextInvalid: undefined,
+    streamIdleTimeoutMs: 90000,
     collectContext: undefined,
     formatError: undefined,
     labels: () => ({}),
@@ -206,6 +219,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   (event: 'update:open', value: boolean): void
   (event: 'session-changed'): void
+  (event: 'restore-context', context?: unknown): void
   (event: 'request-accepted', context: unknown): void
 }>()
 
@@ -243,19 +257,26 @@ interface PendingTurn {
   key: string
   accepted: boolean
   partial: string
+  completedBefore: number
+  question?: ChatMessage
+  userMessageId?: string
+  detached?: boolean
 }
 
 const pendingTurn = shallowRef<PendingTurn>()
 const lastUserMessage = computed(() => pendingTurn.value?.text ?? '')
-// History contains completed turns only and does not expose their request keys.
-// Keep the local transcript only while a replay is outstanding. Never try to
-// identify a turn by matching question text against the server's transcript.
-const interrupted = new Map<string, { turn: PendingTurn; transcript: ChatMessage[] }>()
+// Cache just the unresolved turn, never a snapshot of other tabs' completed history.
+const interrupted = new Map<
+  string,
+  { turn: PendingTurn; failure: ChatMessage; context?: unknown }
+>()
 const usageInfo = ref<TokenUsage | null>(null)
 const lifetime = new AbortController()
+const activeReply = shallowRef<AbortController>()
 
 onBeforeUnmount(() => {
   lifetime.abort()
+  activeReply.value?.abort()
   cancelHistoryLookup()
 })
 
@@ -316,6 +337,7 @@ watch(localDrawerOpen, async (newVal) => {
   } else {
     handleHistoryModalVisibleUpdate(false)
     removal.value = undefined
+    if (!hasPendingDraft()) emit('restore-context')
   }
 })
 
@@ -333,11 +355,25 @@ async function createNewSession() {
   }
 }
 
+function hasPendingDraft() {
+  const turn = pendingTurn.value
+  return turn && !turn.accepted && turn.text === chatInputRef.value?.inputMessage
+}
+
 function switchSession(sessionId: string, transcript: ChatMessage[]) {
   const current = currentSessionId.value
-  if (current && current === sessionId && pendingTurn.value) return
-  if (current && pendingTurn.value) {
-    interrupted.set(current, { turn: pendingTurn.value, transcript: messages.value })
+  const pending = pendingTurn.value
+  const failure = messages.value[messages.value.length - 1]
+  if (current && pending && failure?.type === 'error') {
+    interrupted.set(current, {
+      turn: pending,
+      failure,
+      context: hasPendingDraft()
+        ? props.isContextInvalid?.() && pending.contextJSON
+          ? JSON.parse(pending.contextJSON)
+          : props.collectContext?.()
+        : undefined
+    })
   }
   const input = chatInputRef.value
   if (input) {
@@ -348,9 +384,21 @@ function switchSession(sessionId: string, transcript: ChatMessage[]) {
   const saved = interrupted.get(sessionId)
   interrupted.delete(sessionId)
   currentSessionId.value = sessionId
-  messages.value = saved?.transcript ?? transcript
+  messages.value = [...transcript]
+  if (saved) {
+    const { turn, failure } = saved
+    // The history endpoint omits request keys. When history advanced, the
+    // pending question might already be there. Keep its retry separate until
+    // replay confirms the authoritative order, even for identical questions.
+    turn.detached = turn.userMessageId
+      ? transcript.some((row) => row.id === turn.userMessageId)
+      : transcript.length > turn.completedBefore
+    if (!turn.detached && turn.question) messages.value.push(turn.question)
+    messages.value.push(failure)
+  }
   pendingTurn.value = saved?.turn
   usageInfo.value = null
+  emit('restore-context', saved?.context)
   emit('session-changed')
 }
 
@@ -402,12 +450,52 @@ function prepareTurn(text: string): PendingTurn {
   ) {
     return previous
   }
-  return { text, contextJSON, key: generateIdempotencyKey(), accepted: false, partial: '' }
+  return {
+    text,
+    contextJSON,
+    key: generateIdempotencyKey(),
+    accepted: false,
+    partial: '',
+    completedBefore:
+      messages.value.filter(
+        (row) => row.role === 'assistant' && (!row.type || row.type === 'normal')
+      ).length * 2
+  }
+}
+
+async function refreshAfterReplay(turn: PendingTurn) {
+  const { getSessionInfo } = props.service
+  const sessionId = currentSessionId.value
+  if (!getSessionInfo || !sessionId || lifetime.signal.aborted) return
+  try {
+    const { data } = await getSessionInfo(sessionId, lifetime.signal)
+    if (lifetime.signal.aborted || currentSessionId.value !== sessionId) return
+    if (
+      data.session_id === sessionId &&
+      Array.isArray(data.messages) &&
+      (turn.userMessageId
+        ? data.messages.some((row) => row.id === turn.userMessageId && row.role === 'user')
+        : data.messages.length >= turn.completedBefore + 2)
+    ) {
+      messages.value = [...data.messages]
+    }
+  } catch {
+    // Replaying succeeded. A separate history read failure must not turn
+    // that success into another retry or discard the answer.
+    if (!lifetime.signal.aborted) message.warning(resolvedLabels.value.loadSessionFailed)
+  }
 }
 
 async function sendMessage(replay?: PendingTurn) {
   const inputMsg = replay?.text ?? chatInputRef.value?.inputMessage ?? ''
   if (!inputMsg.trim() || isLoading.value || lifetime.signal.aborted) return
+
+  // An options request can clear an unavailable selector. This isn't a
+  // deliberate choice to start a second turn with no matching criteria.
+  if (!replay && props.isContextInvalid?.() && hasPendingDraft()) {
+    message.warning(resolvedLabels.value.retrySelection)
+    return
+  }
 
   let turn: PendingTurn
   let context: unknown
@@ -435,13 +523,14 @@ async function sendMessage(replay?: PendingTurn) {
     }
   }
 
-  if (!retry || !messages.value.length) {
-    messages.value.push({
+  if (!turn.question) {
+    turn.question = {
       id: 'local-' + ++nextMessageId,
       content: inputMsg,
       role: 'user',
       timestamp: Date.now()
-    })
+    }
+    messages.value.push(turn.question)
   }
 
   const aiMessage: ChatMessage = {
@@ -463,19 +552,44 @@ async function sendMessage(replay?: PendingTurn) {
   // 发送消息后滚动到底部
   await scrollToBottom()
 
+  if (lifetime.signal.aborted) return
+  // Only silence times out. A long reply can keep streaming indefinitely.
+  const reply = new AbortController()
+  activeReply.value = reply
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+  let timedOut = false
+  let persisted = true
+  function resetWatchdog() {
+    clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => {
+      timedOut = true
+      reply.abort()
+    }, props.streamIdleTimeoutMs)
+  }
+  resetWatchdog()
   try {
-    if (lifetime.signal.aborted) return
     // 发送消息并获取流式响应
-    const stream = await props.service.sendChatMessage(
+    const response = await props.service.sendChatMessage(
       inputMsg,
       currentSessionId.value,
       context,
       turn.key,
-      lifetime.signal
+      reply.signal
     )
-    if (lifetime.signal.aborted) {
-      await stream.cancel()
-      return
+    const stream = 'stream' in response ? response.stream : response
+    if (reply.signal.aborted) {
+      void stream.cancel().catch(() => {})
+      reply.signal.throwIfAborted()
+    }
+    resetWatchdog()
+    if ('userMessageId' in response) turn.userMessageId = response.userMessageId
+    const alreadySaved =
+      retry && turn.userMessageId && messages.value.some((row) => row.id === turn.userMessageId)
+    if (turn.detached && !alreadySaved) {
+      // Another tab may have written a different question while ours was
+      // offline. Keep this pair together even if the next history read fails.
+      messages.value.splice(-1, 0, turn.question)
+      turn.detached = false
     }
     turn.accepted = true
     emit('request-accepted', context)
@@ -484,8 +598,9 @@ async function sendMessage(replay?: PendingTurn) {
       chatInputRef.value.inputMessage = ''
     }
 
-    for await (const event of readChatEvents(stream, lifetime.signal)) {
-      if (lifetime.signal.aborted) return
+    for await (const event of readChatEvents(stream, reply.signal)) {
+      reply.signal.throwIfAborted()
+      resetWatchdog()
       switch (event.type) {
         case 'content_block_start':
           if (aiMessage.content) aiMessage.content += '\n\n'
@@ -493,7 +608,7 @@ async function sendMessage(replay?: PendingTurn) {
         case 'content_block_delta':
           if (event.delta?.type !== 'text_delta' || typeof event.delta.text !== 'string') break
           aiMessage.content += event.delta.text
-          if (!turn.partial) {
+          if (!turn.partial && !alreadySaved) {
             messages.value[messages.value.length - 1] = { ...aiMessage }
             throttledScrollToBottom()
           }
@@ -501,6 +616,7 @@ async function sendMessage(replay?: PendingTurn) {
         case 'message_delta':
           usageInfo.value = event.usage ?? event.final?.usage ?? usageInfo.value
           if (event.final?.degradation_reason === 'PERSISTENCE_UNAVAILABLE') {
+            persisted = false
             message.warning(resolvedLabels.value.persistenceDegraded)
           }
           break
@@ -510,17 +626,30 @@ async function sendMessage(replay?: PendingTurn) {
           )
       }
     }
+    reply.signal.throwIfAborted()
     if (!aiMessage.content.trim()) throw new InvalidChatStream()
-    if (turn.partial) {
+    if (alreadySaved) {
+      // The committed pair is already in the right place. Drop only our placeholder.
+      messages.value.pop()
+    } else if (turn.partial) {
       messages.value[messages.value.length - 1] = aiMessage
       throttledScrollToBottom()
     }
     pendingTurn.value = undefined
+    if (retry && persisted) {
+      clearTimeout(idleTimer)
+      activeReply.value = undefined
+      isAiThinking.value = false
+      await refreshAfterReplay(turn)
+    }
   } catch (error: any) {
     if (lifetime.signal.aborted) return
     // 处理错误响应
-    const formattedError =
-      error instanceof InvalidChatStream
+    const formattedError = reply.signal.aborted
+      ? timedOut
+        ? resolvedLabels.value.replyTimedOut
+        : resolvedLabels.value.replyStopped
+      : error instanceof InvalidChatStream
         ? resolvedLabels.value.parseStreamError
         : props.formatError?.(error)
     let errorMessage = formattedError || resolvedLabels.value.requestFailed
@@ -550,6 +679,8 @@ async function sendMessage(replay?: PendingTurn) {
       content: turn.partial ? errorMessage + '\n\n' + turn.partial : errorMessage
     }
   } finally {
+    clearTimeout(idleTimer)
+    activeReply.value = undefined
     isLoading.value = false
     isAiThinking.value = false
   }
@@ -968,5 +1099,17 @@ function loadSession(sessionId: string) {
 .markdown-body p {
   margin-top: 0;
   margin-bottom: 16px;
+}
+</style>
+
+<style scoped>
+.stop-reply {
+  align-self: center;
+  flex-shrink: 0;
+  padding: 4px 12px;
+  border-radius: 8px;
+  color: #246759;
+  background: #e5f6ef;
+  cursor: pointer;
 }
 </style>

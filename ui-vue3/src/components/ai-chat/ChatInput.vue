@@ -123,7 +123,8 @@ watch(inputMessage, (newVal) => {
 })
 
 function validateInput(): boolean {
-  if (new TextEncoder().encode(inputMessage.value).length <= props.maxRequestBytes) return true
+  if (new TextEncoder().encode(JSON.stringify(inputMessage.value)).length <= props.maxRequestBytes)
+    return true
   message.warning(props.labels.messageTooLarge)
   return false
 }

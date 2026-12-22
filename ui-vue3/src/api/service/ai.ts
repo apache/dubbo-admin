@@ -17,7 +17,7 @@
 
 import { aiClient, AIAPIError, authenticatedFetch } from './aiTransport'
 import type { AIChatRequestContext } from './aiMemory'
-import type { ChatResponse, ChatService, Session } from '@/components/ai-chat/types'
+import type { ChatReply, ChatResponse, ChatService, Session } from '@/components/ai-chat/types'
 export type { ChatMessage, ChatResponse, Session } from '@/components/ai-chat/types'
 export { authenticatedFetch } from './aiTransport'
 
@@ -55,7 +55,7 @@ export const aiService: ChatService<AIChatRequestContext> = {
     context?: AIChatRequestContext,
     idempotencyKey?: string,
     signal?: AbortSignal
-  ): Promise<ReadableStream<Uint8Array>> {
+  ): Promise<ChatReply> {
     if (!idempotencyKey) {
       throw new Error('An idempotency key is required for chat requests')
     }
@@ -68,15 +68,20 @@ export const aiService: ChatService<AIChatRequestContext> = {
       headers['X-Session-ID'] = sessionId
     }
 
+    // Go limits the entire encoded JSON body, including escapes and metadata.
+    const payload = JSON.stringify({
+      message,
+      sessionID: sessionId,
+      matchContext: context?.matchContext
+    })
+    if (new TextEncoder().encode(payload).byteLength > 8 * 1024 * 1024) {
+      throw new AIAPIError('MESSAGE_TOO_LARGE', 413)
+    }
     const response = await authenticatedFetch(`${BASE_URL}/ai/chat/stream`, {
       method: 'POST',
       headers,
       signal,
-      body: JSON.stringify({
-        message,
-        sessionID: sessionId,
-        matchContext: context?.matchContext
-      })
+      body: payload
     })
 
     if (!response.ok) {
@@ -87,7 +92,8 @@ export const aiService: ChatService<AIChatRequestContext> = {
       throw new Error('AI service returned an empty response body')
     }
 
-    return response.body
+    const userMessageId = response.headers?.get('X-Chat-Message-ID')
+    return userMessageId ? { stream: response.body, userMessageId } : response.body
   }
 }
 

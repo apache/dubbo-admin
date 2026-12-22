@@ -76,3 +76,31 @@ describe('ChatInput request budget', () => {
     wrapper.unmount()
   })
 })
+
+it('rejects escaped JSON that would exceed the limit without clearing the draft', async () => {
+  const warn = vi.spyOn(message, 'warning').mockImplementation(() => undefined as never)
+  const wrapper = mount(ChatInput, {
+    props: {
+      messages: [],
+      showHistory: false,
+      isLoading: false,
+      labels: DEFAULT_AI_CHAT_LABELS,
+      maxRequestBytes: 8
+    },
+    global: { stubs: { 'a-button': { template: '<button><slot /></button>' } } }
+  })
+  try {
+    const field = wrapper.get('textarea')
+    const text = 'a\n"\\'
+    await field.setValue(text)
+    await wrapper.get('button').trigger('click')
+    expect(wrapper.emitted('sendMessage')).toBeUndefined()
+    await field.trigger('keydown', { key: 'Enter' })
+    expect(wrapper.emitted('keydown')).toBeUndefined()
+    expect(field.element.value).toBe(text)
+    expect(warn).toHaveBeenCalledTimes(2)
+  } finally {
+    wrapper.unmount()
+    warn.mockRestore()
+  }
+})

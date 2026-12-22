@@ -228,6 +228,9 @@ func TestStreamChatRequiresAndEnforcesIdempotencyKey(t *testing.T) {
 	if first.Code != http.StatusOK || first.Header().Get("X-Interaction-ID") == "" {
 		t.Fatalf("first response = %d %s, interaction=%q", first.Code, first.Body.String(), first.Header().Get("X-Interaction-ID"))
 	}
+	if id := first.Header().Get("X-Chat-Message-ID"); !strings.HasSuffix(id, "-user") || strings.Contains(id, "request-1") {
+		t.Fatalf("missing history message ID or exposed request key: %q", id)
+	}
 	retry := send("request-1")
 	if retry.Code != http.StatusConflict || !strings.Contains(retry.Body.String(), "INTERACTION_IN_PROGRESS") {
 		t.Fatalf("retry response = %d %s", retry.Code, retry.Body.String())

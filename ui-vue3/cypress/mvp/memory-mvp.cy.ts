@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-// No API/Provider responses are intercepted. Assertions inspect requests received
+// Except for the lost-response test, assertions inspect requests received
 // by the actual Provider fixture after HTTP -> ReAct -> Compiler -> SDK conversion.
 const api = '/api/v1/ai'
 const testID = (id: string) => `[data-testid="${id}"]`
@@ -367,6 +367,8 @@ describe('MVP real HTTP and Provider user flows', () => {
       })
     }).as('lostResponse')
     const field = '.ant-drawer textarea'
+    select('chat-project', 'project-a')
+    select('chat-task', 'Diagnosis')
     cy.get(field).type('check instance status{enter}')
     cy.wait('@lostResponse', { timeout: 20000 }).then(({ request }) => {
       const id = request.body.sessionID
@@ -374,14 +376,34 @@ describe('MVP real HTTP and Provider user flows', () => {
       expect(key).to.be.a('string').and.not.be.empty
       const history = () => cy.request(`${api}/sessions/${id}`).its('body.data.messages')
       history().should('have.length', 2)
+      // A second tab appends a turn before this tab reopens the conversation.
+      cy.request({
+        method: 'POST',
+        url: api + '/chat/stream',
+        headers: { 'X-AI-Cookie': '1', 'Idempotency-Key': 'another-tab' },
+        body: { sessionID: id, message: 'question from another tab' }
+      })
+        .its('status')
+        .should('eq', 200)
+      cy.get(testID('new-chat')).click()
+      cy.get(testID('chat-history')).click()
+      cy.get('[data-session-id="' + id + '"]').click()
+      cy.contains('.ant-drawer', 'question from another tab').should('exist')
+      cy.get(testID('chat-project')).should('contain.text', 'project-a')
+      cy.get(testID('chat-task')).should('contain.text', 'Diagnosis')
       cy.get(field).should('have.value', 'check instance status').and('be.enabled').type('{enter}')
       cy.wait('@chat').then(({ request: replay, response }) => {
         expect(response?.statusCode).to.equal(200)
         expect(replay.body.sessionID).to.equal(id)
         expect(replay.headers['idempotency-key']).to.equal(key)
+        expect(replay.body.matchContext).to.deep.equal(request.body.matchContext)
+        history().then((messages) => {
+          expect(messages).to.have.length(4)
+          expect(response?.headers['x-chat-message-id']).to.equal(messages[0].id)
+        })
       })
       cy.get(field).should('have.value', '').and('be.enabled')
-      history().should('have.length', 2)
+      cy.contains('.ant-drawer', 'question from another tab').should('exist')
     })
   })
 

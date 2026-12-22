@@ -24,7 +24,7 @@ import type {
 } from 'axios'
 import axios from 'axios'
 import NProgress from 'nprogress'
-import { removeAuthState } from '@/utils/AuthUtil'
+import { principalSignal, removeAuthState } from '@/utils/AuthUtil'
 import router from '@/router'
 import { useMeshStore } from '@/stores/mesh'
 import { message } from 'ant-design-vue'
@@ -63,6 +63,9 @@ request.use(
     if (!config.params) {
       config.params = {}
     }
+    // Capture the initiating account and mesh before Axios yields to other work.
+    // A late 401 from an old page must not invalidate a newer login.
+    if (!config.url?.startsWith('/auth/')) config.signal ??= principalSignal()
     const { mesh } = useMeshStore()
     config.params['mesh'] = mesh
     // NProgress.start()
@@ -70,12 +73,10 @@ request.use(
     return config
   },
   (error) => {
-    Promise.reject(error)
-  }
+    throw error
+  },
+  { synchronous: true }
 )
-const rejectState: { errorHandler: Function | null } = {
-  errorHandler: null
-}
 
 response.use(
   (response) => {

@@ -51,6 +51,9 @@
               @click="globalSearch"
             ></a-button>
           </a-input-group>
+          <a-button v-if="meshFailed" data-testid="retry-mesh" @click="loadMeshes">{{
+            $t('retryMeshes')
+          }}</a-button>
           <a-form layout="inline">
             <a-form-item class="mesh-select-item" :label="$t('registryCenter')" inline>
               <a-select
@@ -175,6 +178,8 @@ function logoutHandle() {
   })
 }
 
+const emit = defineEmits<{ (event: 'mesh-ready', ready: boolean): void }>()
+const meshFailed = ref(false)
 const meshes = ref<Array<{ id: string; name: string }>>([])
 const meshStore = useMeshStore()
 const refreshCurrentRoute: any = inject(PROVIDE_INJECT_KEY.LAYOUT_ROUTE_KEY)
@@ -261,28 +266,38 @@ watch(searchType, async () => {
 const candidates = ref<Array<SelectOption>>([])
 
 const inputChange = debounce(onSearch, 300)
-// The router verifies the initial account. Revalidate its mesh selection on
-// account changes too, even when this header stays mounted in another tab.
+async function loadMeshes() {
+  const signal = principalSignal()
+  meshFailed.value = false
+  try {
+    const { data } = await meshesSearch(signal)
+    if (signal.aborted) return
+    if (!Array.isArray(data) || !data.length) {
+      meshFailed.value = true
+      return
+    }
+    meshes.value = data
+    if (!data.some((item) => item.id === meshStore.mesh)) meshStore.mesh = data[0].id
+    emit('mesh-ready', true)
+  } catch {
+    if (!signal.aborted) meshFailed.value = true
+  }
+}
+
+// Invalidate synchronously, including logout followed by login as the same user.
 watch(
   authenticatedSubject,
-  async (subject, previous) => {
+  (subject, previous) => {
+    emit('mesh-ready', false)
     inputChange.cancel()
     candidates.value = []
     keywords.value = ''
     meshes.value = []
+    meshFailed.value = false
     if (previous) meshStore.mesh = ''
-    if (!subject) return
-    const signal = principalSignal()
-    try {
-      const { data } = await meshesSearch(signal)
-      if (signal.aborted || !Array.isArray(data)) return
-      meshes.value = data
-      if (!data.some((item) => item.id === meshStore.mesh)) meshStore.mesh = data[0]?.id ?? ''
-    } catch {
-      // The global Admin interceptor handles errors, including expired sessions.
-    }
+    if (subject) void loadMeshes()
   },
-  { immediate: true }
+  { immediate: true, flush: 'sync' }
 )
 const router = useRouter()
 const route = useRoute()

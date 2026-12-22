@@ -140,6 +140,9 @@ func (h *AgentHandler) StreamChat(c *gin.Context) {
 			return
 		}
 		c.Header("X-Interaction-ID", prepared.InteractionID)
+		// The drawer can reconcile a replay with a concurrent history read
+		// without disclosing request keys or comparing question text.
+		c.Header("X-Chat-Message-ID", chatMessageID(prepared.TurnID, "user"))
 		handlerOwnsInteraction = !prepared.Replayed
 		defer func() {
 			if !handlerOwnsInteraction {
@@ -438,7 +441,7 @@ func (h *AgentHandler) GetSession(c *gin.Context) {
 					return
 				}
 				messages = append(messages, chatMessage{
-					ID:   fmt.Sprintf("%d-%s", turn.ID, role),
+					ID:   chatMessageID(turn.ID, role),
 					Role: role, Content: content, Timestamp: turn.CreatedAt.UnixMilli(),
 				})
 			}
@@ -450,6 +453,10 @@ func (h *AgentHandler) GetSession(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, NewSuccessResponse(info))
+}
+
+func chatMessageID(turnID uint64, role string) string {
+	return fmt.Sprintf("%d-%s", turnID, role)
 }
 
 type chatMessage struct {

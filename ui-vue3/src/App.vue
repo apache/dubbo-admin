@@ -50,6 +50,7 @@ const localeGlobal = reactive(i18n.global.locale)
 
 const route = useRoute()
 const checkingIdentity = useChatIdentity()
+provide(PROVIDE_INJECT_KEY.CHECKING_IDENTITY, checkingIdentity)
 const chatPortals = ref<HTMLElement>()
 const chatContainer = () => chatPortals.value ?? document.body
 const chatOwner = computed(() =>
