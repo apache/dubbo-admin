@@ -279,6 +279,9 @@ func (s *informer) HandleDeltas(obj interface{}, initial bool) error {
 			logger.Infof("informer processing delete delta, resource kind: %s, key: %s",
 				resource.ResourceKind().ToString(), resource.ResourceKey())
 			if err := s.indexer.Delete(resource); err != nil {
+				if retry, ok := s.listerWatcher.(interface{ RetryDelete(model.Resource) }); ok {
+					retry.RetryDelete(resource)
+				}
 				logger.Errorf("failed to delete resource from informer, cause %v, resource: %s,", err, resource.String())
 				return err
 			}

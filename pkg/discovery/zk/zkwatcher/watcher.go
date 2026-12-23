@@ -107,11 +107,11 @@ func (rw *RecursiveWatcher) StartAsync() error {
 	defer rw.workers.Done()
 
 	if err := rw.watchRoot(); err != nil {
-		rw.cancel(err)
+		rw.Invalidate(err)
 		return err
 	}
 	if err := rw.checkConnection(); err != nil {
-		rw.cancel(err)
+		rw.Invalidate(err)
 		return err
 	}
 	rw.workers.Add(2)
@@ -121,11 +121,12 @@ func (rw *RecursiveWatcher) StartAsync() error {
 }
 
 func (rw *RecursiveWatcher) Stop() {
-	rw.cancel(nil)
+	rw.Invalidate(nil)
 	<-rw.doneChan
 }
 
-func (rw *RecursiveWatcher) cancel(err error) {
+// Invalidate signals the reader to relist without waiting for watch cleanup.
+func (rw *RecursiveWatcher) Invalidate(err error) {
 	rw.mu.Lock()
 	defer rw.mu.Unlock()
 	if rw.stopped {
@@ -285,7 +286,7 @@ func (rw *RecursiveWatcher) processChanges() {
 			default:
 			}
 			if err := rw.rearm(change); err != nil {
-				rw.cancel(err)
+				rw.Invalidate(err)
 				return
 			}
 		}
@@ -375,7 +376,7 @@ func (rw *RecursiveWatcher) monitorConnection() {
 	defer ticker.Stop()
 	for {
 		if err := rw.checkConnection(); err != nil {
-			rw.cancel(err)
+			rw.Invalidate(err)
 			return
 		}
 		select {

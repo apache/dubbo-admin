@@ -36,6 +36,7 @@ import (
 	"github.com/apache/dubbo-admin/pkg/core/events"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
+	"github.com/apache/dubbo-admin/pkg/core/store"
 	"github.com/apache/dubbo-admin/pkg/store/memory"
 )
 
@@ -809,4 +810,41 @@ func TestInstanceRemovalPreservesSharedEndpoint(t *testing.T) {
 	conn.fire("/dubbo", zk.WatchTypeChild, &zk.Event{Type: zk.EventNodeChildrenChanged})
 	require.Equal(t, cache.Deleted, receive(t, updates).Type())
 	require.Equal(t, []string{"test/old-data"}, store.ListKeys())
+}
+
+type failOnceOnDelete struct {
+	store.ResourceStore
+	attempts atomic.Int32
+}
+
+func (s *failOnceOnDelete) Delete(obj interface{}) error {
+	if s.attempts.Add(1) == 1 {
+		return fmt.Errorf("transient delete failure")
+	}
+	return s.ResourceStore.Delete(obj)
+}
+
+func TestInformerRelistsAfterFailedInstanceDelete(t *testing.T) {
+	c := newFakeConnection()
+	lw := newInstanceListerWatcher(c)
+	base := memory.NewMemoryResourceStore(lw.ResourceKind())
+	require.NoError(t, base.Init(nil))
+	s := &failOnceOnDelete{ResourceStore: base}
+	updates := make(changes, 16)
+	inf := controller.NewInformerWithOptions(lw, updates, s, controller.ResourceKeyFunc, controller.Options{})
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() { defer close(done); inf.Run(stop) }()
+	defer func() { close(stop); <-done }()
+	for i := 0; i < 2; i++ {
+		require.Equal(t, cache.Added, receive(t, updates).Type())
+	}
+	c.mu.Lock()
+	delete(c.nodes, "/dubbo/old")
+	c.nodes["/dubbo"] = fakeNode{children: []string{"kept"}, cversion: 1}
+	c.mu.Unlock()
+	c.fire("/dubbo", zk.WatchTypeChild, &zk.Event{Type: zk.EventNodeChildrenChanged})
+	// No further registry events are needed to remove the stale endpoint.
+	require.Eventually(t, func() bool { return s.attempts.Load() == 2 && len(s.ListKeys()) == 1 }, 8*time.Second, 10*time.Millisecond)
+	require.Equal(t, []string{"test/before"}, s.ListKeys())
+	require.Equal(t, cache.Deleted, receive(t, updates).Type())
 }
