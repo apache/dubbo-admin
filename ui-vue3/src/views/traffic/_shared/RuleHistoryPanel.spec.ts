@@ -502,4 +502,64 @@ describe('RuleHistoryPanel', () => {
 
     expect(wrapper.find('[data-test="modal"]').exists()).toBe(false)
   })
+
+  it('ignores a late diff response that resolves after a rollback completes', async () => {
+    mocks.listRuleVersionsAPI
+      .mockResolvedValueOnce({
+        code: HTTP_STATUS.SUCCESS,
+        data: {
+          items: [version(2, true), version(1, false)],
+          total: 2,
+          latestRecordedVersionNo: 2,
+          latestRecordedDeleted: false
+        }
+      })
+      .mockResolvedValueOnce({
+        code: HTTP_STATUS.SUCCESS,
+        data: {
+          items: [version(3, true), version(2, false), version(1, false)],
+          total: 3,
+          latestRecordedVersionNo: 3,
+          latestRecordedDeleted: false
+        }
+      })
+    let resolveLateDiff: (value: unknown) => void = () => undefined
+    mocks.diffRuleVersionAPI.mockReturnValueOnce(
+      new Promise((resolve) => (resolveLateDiff = resolve))
+    )
+    mocks.rollbackRuleVersionAPI.mockResolvedValueOnce({
+      code: HTTP_STATUS.SUCCESS,
+      data: {
+        rolledBackFromVersionNo: 1,
+        versionNo: 3,
+        source: 'ROLLBACK'
+      }
+    })
+
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    // Start diff-1 (remains pending), then roll back to v1 and finish rollback.
+    await wrapper.get('[data-test="diff-1"]').trigger('click')
+    await wrapper.get('[data-test="rollback-1"]').trigger('click')
+    await nextTick()
+    await wrapper.get('[data-test="rollback-reason"]').setValue('restore v1')
+    await wrapper.get('[data-test="modal-ok"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.emitted('rollback-success')).toEqual([[3]])
+    expect(wrapper.find('[data-test="modal"]').exists()).toBe(false)
+
+    // Late pre-rollback diff resolves after rollback finished; modal must stay closed.
+    resolveLateDiff({
+      code: HTTP_STATUS.SUCCESS,
+      data: {
+        left: { versionNo: 1, specJson: '{"v":1}' },
+        right: { versionNo: 2, specJson: '{"v":2}' }
+      }
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="modal"]').exists()).toBe(false)
+  })
 })

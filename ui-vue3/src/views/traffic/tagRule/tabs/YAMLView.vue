@@ -29,7 +29,7 @@
         </span>
       </a-space>
       <a-space :size="8">
-        <a-button size="small" @click="copyYaml">
+        <a-button size="small" :disabled="!canCopy" @click="copyYaml">
           <template #icon><CopyOutlined /></template>
           {{ $t('copy') }}
         </a-button>
@@ -39,13 +39,25 @@
       </a-space>
     </div>
 
-    <MonacoEditor
-      :modelValue="YAMLValue"
-      theme="vs-dark"
-      :height="520"
-      language="yaml"
-      :readonly="isReadonly"
-    />
+    <a-alert v-if="loadError" type="error" show-icon :message="loadError" class="yaml-load-alert">
+      <template #action>
+        <a-button size="small" type="link" @click="loadDetail">
+          {{ $t('ruleVersionDomain.reload') }}
+        </a-button>
+      </template>
+    </a-alert>
+
+    <a-spin :spinning="loading">
+      <div :class="{ 'is-stale': isStale }">
+        <MonacoEditor
+          :modelValue="yamlValue"
+          theme="vs-dark"
+          :height="520"
+          language="yaml"
+          :readonly="isReadonly"
+        />
+      </div>
+    </a-spin>
 
     <RuleHistoryPanel
       v-model:open="isHistoryOpen"
@@ -53,23 +65,22 @@
       kind="tag-rule"
       :rule-name="ruleName"
       @latest-recorded-version-no-change="latestRecordedVersionNo = $event"
-      @rollback-success="getTagRuleDetail"
+      @rollback-success="handleRollbackSuccess"
     />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { message } from 'ant-design-vue'
 import { CopyOutlined } from '@ant-design/icons-vue'
-import yaml from 'js-yaml'
 import MonacoEditor from '@/components/editor/MonacoEditor.vue'
 import { getTagRuleDetailAPI } from '@/api/service/traffic'
-import { HTTP_STATUS } from '@/base/http/constants'
 import { copyText } from '@/utils/clipboard'
 import RuleHistoryPanel from '../../_shared/RuleHistoryPanel.vue'
+import { useRuleYamlDetail } from '../../_shared/useRuleYamlDetail'
 
 const route = useRoute()
 const { t } = useI18n()
@@ -77,37 +88,28 @@ const ruleName = computed(() => String(route.params?.ruleName || ''))
 const isReadonly = ref(true)
 const isHistoryOpen = ref(false)
 const latestRecordedVersionNo = ref<number | undefined>(undefined)
-const YAMLValue = ref('')
-let detailRequestSeq = 0
-let disposed = false
 
-const getTagRuleDetail = async () => {
-  const seq = ++detailRequestSeq
-  const targetRuleName = ruleName.value
-  const res = await getTagRuleDetailAPI(targetRuleName)
-  if (disposed || seq !== detailRequestSeq || targetRuleName !== ruleName.value) {
-    return
-  }
-  if (res.code === HTTP_STATUS.SUCCESS) {
-    YAMLValue.value = yaml.dump(res?.data)
-  }
-}
+const { yamlValue, loading, isStale, loadError, canCopy, loadDetail, handleRollbackSuccess } =
+  useRuleYamlDetail(ruleName, getTagRuleDetailAPI, t)
 
 async function copyYaml() {
+  if (!canCopy.value) return
   try {
-    await copyText(YAMLValue.value)
+    await copyText(yamlValue.value)
     message.success(t('copySuccessfully'))
   } catch {
     message.error(t('overviewDomain.copyFailed'))
   }
 }
-
-onMounted(() => {
-  getTagRuleDetail()
-})
-
-onBeforeUnmount(() => {
-  disposed = true
-  detailRequestSeq++
-})
 </script>
+
+<style scoped lang="less">
+.yaml-load-alert {
+  margin: 12px 14px 0;
+}
+
+.is-stale {
+  opacity: 0.55;
+  pointer-events: none;
+}
+</style>

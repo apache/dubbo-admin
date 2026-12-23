@@ -79,7 +79,7 @@ function globalQuestion() {
 4. icon: `@ant-design/icons-vue` (via `NavIcon` for route/menu icons)
 
    ```html
-   <NavIcon name="DashboardOutlined" />
+   <NavIcon icon="DashboardOutlined" />
    ```
 
 5. api

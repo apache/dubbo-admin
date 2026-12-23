@@ -458,6 +458,8 @@ const switchDiffAgainst = async (target: 'current' | 'previous') => {
 }
 
 const openRollbackConfirm = (item: RuleVersion) => {
+  diffSeq++
+  requestedDiffAgainst.value = null
   rollbackTarget.value = item
   rollbackReason.value = ''
   rollbackConfirmOpen.value = true
@@ -472,6 +474,8 @@ const handleRollbackConfirm = async () => {
 
   const target = rollbackTarget.value
   const token = nextOperationToken(target.versionNo)
+  diffSeq++
+  requestedDiffAgainst.value = null
   rollbackLoading.value = true
   try {
     const res = await rollbackRuleVersionAPI(
