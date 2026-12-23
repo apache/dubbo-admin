@@ -97,29 +97,32 @@ func toSnakeCase(s string) string {
 }
 
 // Older binaries rebuild their indexes from spec at startup. Only the stored
-// copy needs a short identity. Keep all three fields for lossless reads.
-const longServiceIdentity = "dubbo.apache.org/long-service-identity"
+// copy needs a short identity. Keep full values for lossless reads.
+const (
+	longServiceIdentity = "dubbo.apache.org/long-service-identity"
+	longApplicationName = "dubbo.apache.org/long-application-name"
+)
 
-func serviceFields(r model.Resource) (name, version, group *string) {
+func serviceFields(r model.Resource) (name, version, group, app *string) {
 	switch res := r.(type) {
 	case *meshresource.ServiceProviderMetadataResource:
 		if spec := res.Spec; spec != nil {
-			return &spec.ServiceName, &spec.Version, &spec.Group
+			return &spec.ServiceName, &spec.Version, &spec.Group, &spec.ProviderAppName
 		}
 	case *meshresource.ServiceConsumerMetadataResource:
 		if spec := res.Spec; spec != nil {
-			return &spec.ServiceName, &spec.Version, &spec.Group
+			return &spec.ServiceName, &spec.Version, &spec.Group, &spec.ConsumerAppName
 		}
 	case *meshresource.ServiceResource:
 		if spec := res.Spec; spec != nil {
-			return &spec.Name, &spec.Version, &spec.Group
+			return &spec.Name, &spec.Version, &spec.Group, nil
 		}
 	}
-	return nil, nil, nil
+	return nil, nil, nil, nil
 }
 
 func serviceForStorage(r model.Resource) model.Resource {
-	name, version, group := serviceFields(r)
+	name, version, group, app := serviceFields(r)
 	if name == nil {
 		return r
 	}
@@ -127,20 +130,28 @@ func serviceForStorage(r model.Resource) model.Resource {
 	if r.ResourceKind() != meshresource.ServiceKind {
 		value = meshresource.BuildServiceIdentityKey(*name, *version, *group)
 	}
-	if utf8.RuneCountInString(value) <= 255 {
+	longService := utf8.RuneCountInString(value) > 255
+	longApp := app != nil && utf8.RuneCountInString(*app) > 255
+	if !longService && !longApp {
 		return r
 	}
 	r = r.DeepCopyObject().(model.Resource)
-	name, version, group = serviceFields(r)
-	full, _ := json.Marshal([3]string{*name, *version, *group})
+	name, version, group, app = serviceFields(r)
 	meta := r.(metav1.Object)
 	annotations := meta.GetAnnotations()
 	if annotations == nil {
 		annotations = make(map[string]string)
 		meta.SetAnnotations(annotations)
 	}
-	annotations[longServiceIdentity] = string(full)
-	*name, *version, *group = meshresource.ZKMetadataName("", "", value), "", ""
+	if longService {
+		full, _ := json.Marshal([3]string{*name, *version, *group})
+		annotations[longServiceIdentity] = string(full)
+		*name, *version, *group = meshresource.ZKMetadataName("", "", value), "", ""
+	}
+	if longApp {
+		annotations[longApplicationName] = *app
+		*app = meshresource.ZKMetadataName("", "", *app)
+	}
 	return r
 }
 
@@ -156,17 +167,30 @@ func (rm *ResourceModel) ToResource() (model.Resource, error) {
 		return nil, err
 	}
 	annotations := resource.ResourceMeta().Annotations
-	if full, ok := annotations[longServiceIdentity]; ok {
-		if name, version, group := serviceFields(resource); name != nil && strings.HasPrefix(*name, "zk:") {
-			var fields [3]string
-			if err := json.Unmarshal([]byte(full), &fields); err != nil {
-				return nil, err
-			}
-			*name, *version, *group = fields[0], fields[1], fields[2]
-			delete(annotations, longServiceIdentity)
+	name, version, group, app := serviceFields(resource)
+	if full, ok := annotations[longApplicationName]; ok && app != nil && *app == meshresource.ZKMetadataName("", "", full) {
+		*app = full
+		delete(annotations, longApplicationName)
+	}
+	if full, ok := annotations[longServiceIdentity]; ok && name != nil && strings.HasPrefix(*name, "zk:") {
+		var fields [3]string
+		if err := json.Unmarshal([]byte(full), &fields); err != nil {
+			return nil, err
 		}
+		*name, *version, *group = fields[0], fields[1], fields[2]
+		delete(annotations, longServiceIdentity)
 	}
 	return resource, nil
+}
+
+// MySQL creates indexed strings without an explicit size as varchar(191).
+// Only this search column is bounded. The key and JSON retain their identity.
+func (gs *GormStore) storageModel(resource model.Resource) (*ResourceModel, error) {
+	row, err := FromResource(resource)
+	if err == nil && gs.pool.GetDB().Dialector.Name() == "mysql" && utf8.RuneCountInString(row.Name) > 191 {
+		row.Name = string([]rune(row.Name)[:191])
+	}
+	return row, err
 }
 
 // FromResource converts a Resource object to a database model

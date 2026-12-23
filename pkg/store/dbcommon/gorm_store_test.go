@@ -26,6 +26,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1803,5 +1804,51 @@ func TestServiceIndexSharedPrefix(t *testing.T) {
 		rows, err := services.ListByIndexes([]index.IndexCondition{{IndexName: index.ByServiceName, Operator: index.HasPrefix, Value: query}})
 		require.NoError(t, err)
 		require.Len(t, rows, count)
+	}
+}
+
+func TestMySQLBoundsOnlyIndexedName(t *testing.T) {
+	db, err := gorm.Open(mysql.New(mysql.Config{SkipInitializeWithVersion: true}), &gorm.Config{DryRun: true, DisableAutomaticPing: true})
+	require.NoError(t, err)
+	s := NewGormStore(meshresource.ZKMetadataKind, "", &ConnectionPool{db: db})
+	for _, n := range []int{191, 192, 250, 251} {
+		path := "/dubbo/" + strings.Repeat("订", n-len("/dubbo/"))
+		res := meshresource.ToZKMetadataResource("mesh", path, "data")
+		row, err := s.storageModel(res)
+		require.NoError(t, err)
+		require.Equal(t, res.ResourceKey(), row.ResourceKey)
+		require.Equal(t, string([]rune(res.Name)[:min(191, len([]rune(res.Name)))]), row.Name)
+		got, err := row.ToResource()
+		require.NoError(t, err)
+		require.JSONEq(t, res.String(), got.String())
+	}
+}
+
+func TestProviderApplicationIndexDistinguishesLongSharedPrefixes(t *testing.T) {
+	base, closeDB := setupTestStore(t)
+	defer closeDB()
+	open := func() *GormStore {
+		providers := NewGormStore(meshresource.ServiceProviderMetadataKind, "", base.pool)
+		require.NoError(t, providers.Init(nil))
+		return providers
+	}
+	providers := open()
+	prefix := strings.Repeat("应", 255)
+	want := map[string]string{}
+	for _, app := range []string{prefix, prefix + "甲", prefix + "乙"} {
+		data := fmt.Sprintf(`{"canonicalName":"Orders","parameters":{"application":%q}}`, app)
+		provider := meshresource.ToServiceProviderMetadataRes("mesh", data)
+		require.NoError(t, providers.Add(provider))
+		want[app] = provider.ResourceKey()
+	}
+	for _, s := range []*GormStore{providers, open()} {
+		for app, key := range want {
+			rows, err := s.ByIndex(index.ByServiceProviderAppName, app)
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			row := rows[0].(*meshresource.ServiceProviderMetadataResource)
+			require.Equal(t, key, row.ResourceKey())
+			require.Equal(t, app, row.Spec.ProviderAppName)
+		}
 	}
 }

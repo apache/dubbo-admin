@@ -79,7 +79,7 @@ func (s *InstanceEventSubscriber) ProcessEvent(event events.Event) error {
 		{IndexName: index.ByInstanceAppNameIndex, Value: instanceRes.Spec.AppName, Operator: index.Equals},
 	})
 
-	appResKey := coremodel.BuildResourceKey(instanceRes.Mesh, instanceRes.Spec.AppName)
+	appResKey := meshresource.ApplicationResourceKey(instanceRes.Mesh, instanceRes.Spec.AppName)
 	res, exists, err := s.appStore.GetByKey(appResKey)
 	if err != nil {
 		return err
@@ -108,7 +108,7 @@ func (s *InstanceEventSubscriber) ProcessEvent(event events.Event) error {
 }
 
 func BuildAppResource(mesh string, name string, instanceCount int64) *meshresource.ApplicationResource {
-	appRes := meshresource.NewApplicationResourceWithAttributes(name, mesh)
+	appRes := meshresource.NewApplicationResourceWithAttributes(meshresource.ZKMetadataName(mesh, "", name), mesh)
 	appRes.Spec = &meshproto.Application{
 		Name:          name,
 		InstanceCount: instanceCount,

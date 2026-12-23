@@ -140,7 +140,7 @@ func (s *ServiceProviderMetadataEventSubscriber) ensureApplication(r *meshresour
 		logger.Warnf("skip processing application sync because spec.providerAppName is blank, res:%s", r.String())
 		return nil
 	}
-	_, exists, err := s.appStore.GetByKey(coremodel.BuildResourceKey(r.Mesh, r.Spec.ProviderAppName))
+	_, exists, err := s.appStore.GetByKey(meshresource.ApplicationResourceKey(r.Mesh, r.Spec.ProviderAppName))
 	if err != nil {
 		logger.Errorf("get application resource failed, appName: %s, mesh: %s, cause: %s",
 			r.Spec.ProviderAppName, r.Mesh, err.Error())
@@ -150,8 +150,7 @@ func (s *ServiceProviderMetadataEventSubscriber) ensureApplication(r *meshresour
 		return nil
 	}
 
-	appRes := meshresource.NewApplicationResourceWithAttributes(r.Spec.ProviderAppName, r.Mesh)
-	appRes.Spec.Name = r.Spec.ProviderAppName
+	appRes := BuildAppResource(r.Mesh, r.Spec.ProviderAppName, 0)
 	if err := s.appStore.Add(appRes); err != nil {
 		logger.Errorf("add application resource failed, appName: %s, mesh: %s, cause: %s",
 			r.Spec.ProviderAppName, r.Mesh, err.Error())

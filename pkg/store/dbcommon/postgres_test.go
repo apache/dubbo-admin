@@ -157,8 +157,10 @@ func (discardServiceEvents) Send(events.Event) {}
 func TestPostgresZKServiceIdentity(t *testing.T) {
 	// The service key includes the mesh. The metadata index omits the mesh
 	// but includes both version and group.
-	for _, size := range []int{239, 240, 244, 246, 260} {
-		t.Run(fmt.Sprint(size), func(t *testing.T) {
+	for _, tc := range []struct{ service, app int }{
+		{239, 250}, {240, 251}, {244, 255}, {246, 256}, {260, 260},
+	} {
+		t.Run(fmt.Sprintf("service-%d-app-%d", tc.service, tc.app), func(t *testing.T) {
 			tx := postgresZKTestDB(t)
 			open := func(kind coremodel.ResourceKind) *GormStore {
 				s := NewGormStore(kind, "", &ConnectionPool{db: tx})
@@ -168,16 +170,22 @@ func TestPostgresZKServiceIdentity(t *testing.T) {
 			providers := open(meshresource.ServiceProviderMetadataKind)
 			consumers := open(meshresource.ServiceConsumerMetadataKind)
 			services := open(meshresource.ServiceKind)
-			sub := subscriber.NewServiceProviderMetadataEventSubscriber(open(meshresource.ApplicationKind), services, providers, discardServiceEvents{})
+			apps := open(meshresource.ApplicationKind)
+			sub := subscriber.NewServiceProviderMetadataEventSubscriber(apps, services, providers, discardServiceEvents{})
 			const mesh = "test"
-			name := strings.Repeat("订", size-1) + "A"
+			app := strings.Repeat("应", tc.app)
+			name := strings.Repeat("订", tc.service-1) + "A"
 			key := meshresource.BuildServiceIdentityKey(name, "1.0", "retail")
-			params := fmt.Sprintf(`{"interface":%q,"application":"orders","version":"1.0","group":"retail"}`, name)
+			params := fmt.Sprintf(`{"interface":%q,"application":%q,"version":"1.0","group":"retail"}`, name, app)
 			provider := meshresource.ToServiceProviderMetadataRes(mesh, fmt.Sprintf(`{"canonicalName":%q,"parameters":%s}`, name, params))
 			consumer := meshresource.ToServiceConsumerMetadataByRawData(mesh, params)
 			require.NoError(t, providers.Add(provider))
 			require.NoError(t, sub.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, provider)))
 			require.NoError(t, consumers.Add(consumer))
+			application, found, err := apps.GetByKey(meshresource.ApplicationResourceKey(mesh, app))
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, app, application.(*meshresource.ApplicationResource).Spec.Name)
 			for _, kind := range []coremodel.ResourceKind{meshresource.ServiceProviderMetadataKind, meshresource.ServiceConsumerMetadataKind, meshresource.ServiceKind} {
 				reopened := open(kind)
 				// An old binary rebuilds indexes from the stored JSON on rollback.
@@ -205,6 +213,16 @@ func TestPostgresZKServiceIdentity(t *testing.T) {
 				if kind == meshresource.ServiceConsumerMetadataKind {
 					idx, want = index.ByServiceConsumerServiceKey, consumer
 				}
+				appIndex := index.ByServiceProviderAppName
+				if kind == meshresource.ServiceConsumerMetadataKind {
+					appIndex = index.ByServiceConsumerAppName
+				}
+				keys, err := reopened.IndexKeys(appIndex, app)
+				require.NoError(t, err)
+				require.Equal(t, []string{want.ResourceKey()}, keys)
+				keys, err = reopened.IndexKeys(appIndex, app+"x")
+				require.NoError(t, err)
+				require.Empty(t, keys)
 				rows, err := reopened.ByIndex(idx, key)
 				require.NoError(t, err)
 				require.Len(t, rows, 1)

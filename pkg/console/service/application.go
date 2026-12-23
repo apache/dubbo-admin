@@ -386,7 +386,7 @@ func SearchApplications(ctx consolectx.Context, req *model.ApplicationSearchReq)
 
 // SearchApplicationsByKeywords search applications by keywords, for now only support accurate search by appName
 func SearchApplicationsByKeywords(ctx consolectx.Context, req *model.SearchReq) ([]*model.ApplicationSearchResp, error) {
-	appResKey := coremodel.BuildResourceKey(req.Mesh, req.Keywords)
+	appResKey := meshresource.ApplicationResourceKey(req.Mesh, req.Keywords)
 	appRes, exists, err := manager.GetByKey[*meshresource.ApplicationResource](
 		ctx.ResourceManager(),
 		meshresource.ApplicationKind,

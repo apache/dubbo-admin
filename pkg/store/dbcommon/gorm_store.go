@@ -145,7 +145,7 @@ func (gs *GormStore) Add(obj interface{}) error {
 		)
 	}
 
-	m, err := FromResource(resource)
+	m, err := gs.storageModel(resource)
 	if err != nil {
 		return err
 	}
@@ -185,7 +185,7 @@ func (gs *GormStore) Update(obj interface{}) error {
 		)
 	}
 
-	m, err := FromResource(resource)
+	m, err := gs.storageModel(resource)
 	if err != nil {
 		return err
 	}
@@ -343,7 +343,7 @@ func (gs *GormStore) Replace(list []interface{}, _ string) error {
 				return bizerror.NewAssertionError("Resource", reflect.TypeOf(obj).Name())
 			}
 
-			m, err := FromResource(resource)
+			m, err := gs.storageModel(resource)
 			if err != nil {
 				return err
 			}
@@ -733,7 +733,8 @@ func (gs *GormStore) backfillIndices() error {
 func serviceIndexPrefix(name, value string) (key string, fullWidth bool) {
 	switch name {
 	case index.ByServiceName, index.ByServiceProviderServiceName, index.ByServiceConsumerServiceName,
-		index.ByServiceProviderServiceKey, index.ByServiceConsumerServiceKey:
+		index.ByServiceProviderServiceKey, index.ByServiceConsumerServiceKey,
+		index.ByServiceProviderAppName, index.ByServiceConsumerAppName:
 		size := utf8.RuneCountInString(value)
 		if size > 255 {
 			return string([]rune(value)[:255]), true
@@ -768,7 +769,7 @@ func (gs *GormStore) indexKeysFromDB(name, value string, prefix bool) ([]string,
 	return keys, err
 }
 
-// Each service name or identity index has one value per resource. Read only
+// Each application name, service name or identity index has one value per resource. Read only
 // the rows sharing the requested prefixes, including exact 255-character names.
 func (gs *GormStore) expandServiceIndex(name string, prefixes []string) (map[string]string, error) {
 	db := gs.pool.GetDB()
