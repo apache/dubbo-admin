@@ -157,17 +157,13 @@ func reconcileNacosResources[T coremodel.Resource](emitter events.Emitter, st st
 	err := deleteNacosResources(emitter, st, maputil.Values(maputil.Minus(old, current)))
 	for key, item := range current {
 		previous, exists := old[key]
-		write := st.Add
 		event := events.NewResourceChangedEvent(cache.Added, nil, item)
 		if exists {
-			write = st.Update
 			event = events.NewResourceChangedEvent(cache.Updated, previous, item)
 		}
-		if writeErr := events.RetryInitialWrite(emitter, func() error { return write(item) }); writeErr != nil {
+		if writeErr := events.UpsertAndNotify(emitter, st, event); writeErr != nil {
 			err = errors.Join(err, writeErr)
-			continue
 		}
-		emitter.Send(event)
 	}
 	return err
 }

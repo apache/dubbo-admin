@@ -103,7 +103,7 @@ func (s *ServiceConsumerMetadataEventSubscriber) processUpsert(r *meshresource.S
 	}
 	appRes := meshresource.NewApplicationResourceWithAttributes(r.Spec.ConsumerAppName, r.Mesh)
 	appRes.Spec.Name = r.Spec.ConsumerAppName
-	if err := s.appStore.Add(appRes); err != nil {
+	if err := events.AddResource(s.emitter, s.appStore, appRes); err != nil {
 		logger.Errorf("add application resource failed, appName: %s, mesh: %s, cause: %s",
 			r.Spec.ConsumerAppName, r.Mesh, err.Error())
 		return err

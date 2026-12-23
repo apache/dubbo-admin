@@ -132,7 +132,7 @@ func processMetadataUpsert[T coremodel.Resource](
 		return err
 	}
 	if !exists {
-		err := st.Add(newMetadataRes)
+		err := events.AddResource(emitter, st, newMetadataRes)
 		if err != nil {
 			logger.Errorf("add metadata %s to store failed, cause: %s", newMetadataRes.ResourceKey(), err.Error())
 			return err

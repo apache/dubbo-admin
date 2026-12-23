@@ -121,6 +121,54 @@ func TestCanceledInitialDeliverySkipsQueuedEvent(t *testing.T) {
 	require.Zero(t, calls.Load())
 }
 
+func TestInitialInsertRequiresMatchingReadback(t *testing.T) {
+	desired := mesh.NewApplicationResourceWithAttributes("orders", "mesh")
+	existing := mesh.NewApplicationResourceWithAttributes("orders", "mesh")
+	existing.Spec.InstanceCount = 3
+	st := &cache.FakeCustomStore{
+		AddFunc: func(any) error { return context.DeadlineExceeded },
+		GetByKeyFunc: func(key string) (any, bool, error) {
+			require.Equal(t, desired.ResourceKey(), key)
+			return existing, true, nil
+		},
+	}
+	initial := &initialEvent{ctx: t.Context()}
+	require.ErrorIs(t, AddResource(initial, st, desired), context.DeadlineExceeded)
+	require.EqualValues(t, 3, existing.Spec.InstanceCount)
+	existing.Spec.InstanceCount = 0
+	require.NoError(t, AddResource(initial, st, desired))
+	require.ErrorIs(t, AddResource(&eventBus{}, st, desired), context.DeadlineExceeded)
+}
+
+func TestInitialRetryRechecksWriteOperation(t *testing.T) {
+	logger.Init(&logcfg.Config{Level: logcfg.LevelError, OutputPath: os.DevNull})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	initial := &initialEvent{ctx: ctx}
+	desired := mesh.NewRPCInstanceResourceWithAttributes("orders", "mesh")
+	desired.Spec.Port = 20880
+	other := mesh.NewRPCInstanceResourceWithAttributes("orders", "mesh")
+	var stored any
+	var writes []string
+	st := &cache.FakeCustomStore{
+		GetByKeyFunc: func(string) (any, bool, error) { return stored, stored != nil, nil },
+		AddFunc: func(any) error {
+			writes = append(writes, "add")
+			stored = other
+			return context.DeadlineExceeded
+		},
+		UpdateFunc: func(obj any) error {
+			writes = append(writes, "update")
+			stored = obj
+			return context.DeadlineExceeded
+		},
+	}
+	event := NewResourceChangedEvent(cache.Added, nil, desired)
+	require.NoError(t, UpsertAndNotify(initial, st, event))
+	require.Equal(t, []string{"add", "update"}, writes)
+	require.Equal(t, []Event{event}, initial.children)
+}
+
 func TestInitialBatchRetriesOnlyFailedWrite(t *testing.T) {
 	logger.Init(&logcfg.Config{Level: logcfg.LevelError, OutputPath: os.DevNull})
 	bus := &eventBus{subscriberDir: make(map[model.ResourceKind][]*subscriberState)}

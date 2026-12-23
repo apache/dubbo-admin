@@ -133,7 +133,7 @@ func (s *RPCInstanceEventSubscriber) processUpsert(rpcInstanceRes *meshresource.
 	// Otherwise we can create a new instance resource by rpc instance
 	instanceRes = meshresource.FromRPCInstance(rpcInstanceRes)
 	s.findRelatedRuntimeInstanceAndMerge(instanceRes)
-	if err := s.instanceStore.Add(instanceRes); err != nil {
+	if err := events.AddResource(s.eventEmitter, s.instanceStore, instanceRes); err != nil {
 		logger.Errorf("add instance resource failed, instance: %s, err: %s", instanceRes.ResourceKey(), err.Error())
 		return err
 	}

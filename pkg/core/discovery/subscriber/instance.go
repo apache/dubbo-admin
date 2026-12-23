@@ -101,7 +101,7 @@ func (s InstanceEventSubscriber) ProcessEvent(event events.Event) error {
 	}
 	if !exists {
 		appRes := BuildAppResource(instanceRes.Mesh, instanceRes.Spec.AppName, count)
-		err := s.appStore.Add(appRes)
+		err := events.AddResource(s.emitter, s.appStore, appRes)
 		if err != nil {
 			logger.Errorf("add app resource failed, app: %s, err: %s", appResKey, err.Error())
 			return err

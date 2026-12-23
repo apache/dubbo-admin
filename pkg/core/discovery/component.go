@@ -259,11 +259,16 @@ func (d *discoveryComponent) IsReady(ctx context.Context) (bool, error) {
 		return false, nil
 	default:
 	}
-	if d.needsLeaderElection && !d.leaderElection.IsLeader() {
-		valid, err := d.leaderElection.HasSyncedPeer(ctx)
-		return valid && !d.leaderElection.IsLeader(), err
+	if !d.needsLeaderElection {
+		return d.localSynced(), nil
 	}
-	return d.localSynced(), nil
+	// A blocked renewal may leave the old term running past expiry. Do
+	// not use peer readiness until the election loop has stopped it.
+	if d.active.Load() != nil || d.leaderElection.IsLeader() {
+		return d.localSynced() && d.leaderElection.IsLeader(), nil
+	}
+	valid, err := d.leaderElection.HasSyncedPeer(ctx)
+	return valid && d.active.Load() == nil && !d.leaderElection.IsLeader(), err
 }
 
 func (d *discoveryComponent) localSynced() bool {
@@ -364,11 +369,10 @@ type meshKeyLister interface {
 	ListMeshKeys(mesh string) ([]string, error)
 }
 
-// ListKeys returns the keys of this mesh without scanning other meshes. It
-// cannot report errors, and an empty result would skip deleting this mesh's
-// stale objects on relist, so a failed lookup falls back to scanning all objects.
+// ListKeys preserves the best-effort cache.Store API for callers outside
+// discovery sync. Discovery's queue uses ListKeysWithError directly.
 func (s *meshScopedStore) ListKeys() []string {
-	keys, err := s.meshKeys()
+	keys, err := s.ListKeysWithError()
 	if err == nil {
 		return keys
 	}
@@ -383,7 +387,7 @@ func (s *meshScopedStore) ListKeys() []string {
 	return keys
 }
 
-func (s *meshScopedStore) meshKeys() ([]string, error) {
+func (s *meshScopedStore) ListKeysWithError() ([]string, error) {
 	if lister, ok := s.ResourceStore.(meshKeyLister); ok {
 		return lister.ListMeshKeys(s.mesh)
 	}

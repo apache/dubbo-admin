@@ -182,7 +182,7 @@ func processConfigUpsert[T coremodel.Resource](
 		return err
 	}
 	if !exists {
-		err := st.Add(newRuleRes)
+		err := events.AddResource(emitter, st, newRuleRes)
 		if err != nil {
 			logger.Errorf("add rule %s to store failed, cause: %s", newRuleRes.ResourceKey(), err.Error())
 			return err

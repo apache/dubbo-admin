@@ -18,7 +18,9 @@
 package events
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"time"
@@ -88,6 +90,62 @@ func DeleteAndNotify(emitter Emitter, st cache.Store, resource model.Resource) e
 		return nil
 	}
 	if err := st.Delete(resource); err != nil {
+		return err
+	}
+	emitter.Send(event)
+	return nil
+}
+
+// Compare the persisted representation. A JSON round trip can turn
+// empty protobuf maps into nil without changing the stored resource.
+func matchesResource(current any, desired model.Resource) bool {
+	have, err := json.Marshal(current)
+	if err != nil {
+		return false
+	}
+	want, err := json.Marshal(desired)
+	return err == nil && bytes.Equal(have, want)
+}
+
+// AddResource verifies an uncertain insert before a subscriber emits its
+// child event. On conflict let the subscriber re-read and merge shared
+// Application or Instance state instead of overwriting another writer.
+func AddResource(emitter Emitter, st cache.Store, resource model.Resource) error {
+	err := st.Add(resource)
+	if _, initial := emitter.(*initialEvent); initial && err != nil {
+		current, exists, readErr := st.GetByKey(resource.ResourceKey())
+		if readErr == nil && exists && matchesResource(current, resource) {
+			return nil
+		}
+	}
+	return err
+}
+
+// UpsertAndNotify preserves the event from the original batch even if a
+// committed write loses its acknowledgement. Only the write is retried.
+func UpsertAndNotify(emitter Emitter, st cache.Store, event Event) error {
+	desired := event.NewObj()
+	var err error
+	if _, initial := emitter.(*initialEvent); initial {
+		err = RetryInitialWrite(emitter, func() error {
+			current, exists, err := st.GetByKey(desired.ResourceKey())
+			if err != nil {
+				return err
+			}
+			if !exists {
+				return st.Add(desired)
+			}
+			if matchesResource(current, desired) {
+				return nil
+			}
+			return st.Update(desired)
+		})
+	} else if event.Type() == cache.Added {
+		err = st.Add(desired)
+	} else {
+		err = st.Update(desired)
+	}
+	if err != nil {
 		return err
 	}
 	emitter.Send(event)

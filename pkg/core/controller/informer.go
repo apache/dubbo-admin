@@ -177,6 +177,44 @@ func (s *informer) SetObjectType(objectType runtime.Object) error {
 	return nil
 }
 
+// DeltaFIFO's KnownObjects.ListKeys cannot report a failed inventory.
+// Read it before mutating the queue so the reflector retries the full list.
+type checkedKeyLister interface {
+	ListKeysWithError() ([]string, error)
+	GetByKey(string) (any, bool, error)
+}
+
+type checkedQueue struct {
+	*cache.DeltaFIFO
+	checkedKeyLister
+	mu   sync.Mutex
+	keys []string
+}
+
+func (q *checkedQueue) ListKeys() []string { return q.keys }
+
+func (q *checkedQueue) Replace(items []any, version string) error {
+	return q.withKeys(func() error { return q.DeltaFIFO.Replace(items, version) })
+}
+
+func (q *checkedQueue) Resync() error {
+	return q.withKeys(q.DeltaFIFO.Resync)
+}
+
+// Replace and Resync are the only consumers of KnownObjects.ListKeys.
+// Each must see its own snapshot, including a successfully read empty one.
+func (q *checkedQueue) withKeys(apply func() error) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	keys, err := q.ListKeysWithError()
+	if err != nil {
+		return fmt.Errorf("list known informer keys: %w", err)
+	}
+	q.keys = keys
+	defer func() { q.keys = nil }()
+	return apply()
+}
+
 func (s *informer) Run(stopCh <-chan struct{}) {
 	defer utilruntime.HandleCrash()
 	defer func() {
@@ -194,13 +232,22 @@ func (s *informer) Run(stopCh <-chan struct{}) {
 		s.startedLock.Lock()
 		defer s.startedLock.Unlock()
 		zapLogr := zapr.NewLogger(logger.Logger())
-		fifo := cache.NewDeltaFIFOWithOptions(cache.DeltaFIFOOptions{
+		options := cache.DeltaFIFOOptions{
 			KnownObjects:          s.indexer,
 			EmitDeltaTypeReplaced: true,
 			Transformer:           s.transform,
 			Logger:                &zapLogr,
 			KeyFunction:           s.keyFunc,
-		})
+		}
+		var fifo cache.Queue
+		if lister, ok := s.indexer.(checkedKeyLister); ok && s.requireInitialSync {
+			queue := &checkedQueue{checkedKeyLister: lister}
+			options.KnownObjects = queue
+			queue.DeltaFIFO = cache.NewDeltaFIFOWithOptions(options)
+			fifo = queue
+		} else {
+			fifo = cache.NewDeltaFIFOWithOptions(options)
+		}
 
 		// We turn off the resync mechanism because we don't want to re-list all objects.
 		cfg := &cache.Config{

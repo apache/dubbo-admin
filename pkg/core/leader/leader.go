@@ -48,7 +48,7 @@ type LeaderElection struct {
 	leaseDuration  time.Duration
 	renewInterval  time.Duration
 	acquireRetry   time.Duration
-	isLeader       atomic.Bool
+	expiresAt      atomic.Pointer[time.Time]
 	currentVersion int64
 	syncCheck      func() bool
 	published      bool
@@ -131,7 +131,7 @@ func (le *LeaderElection) TryAcquire(ctx context.Context) bool {
 
 	if result.Error != nil {
 		logger.Warnf("leader election: failed to update lease for component %s: %v", le.component, result.Error)
-		le.isLeader.Store(false)
+		le.expiresAt.Store(nil)
 		return false
 	}
 
@@ -144,12 +144,11 @@ func (le *LeaderElection) TryAcquire(ctx context.Context) bool {
 			First(&lease).Error
 		if err != nil {
 			logger.Warnf("leader election: failed to read back updated lease for component %s: %v", le.component, err)
-			le.isLeader.Store(false)
+			le.expiresAt.Store(nil)
 			return false
 		}
 		le.currentVersion = lease.Version
-		le.isLeader.Store(true)
-		return true
+		return le.confirmLease(lease.ExpiresAt)
 	}
 
 	// No row was updated, try to insert a new record (lease doesn't exist)
@@ -165,21 +164,28 @@ func (le *LeaderElection) TryAcquire(ctx context.Context) bool {
 		// If insertion fails, it means another replica just created it
 		// This is expected in concurrent scenarios
 		logger.Debugf("leader election: failed to insert lease for component %s (probably created by another replica): %v", le.component, result.Error)
-		le.isLeader.Store(false)
+		le.expiresAt.Store(nil)
 		return false
 	}
 
 	le.currentVersion = 1
-	le.isLeader.Store(true)
-	return true
+	return le.confirmLease(expiresAt)
+}
+
+func (le *LeaderElection) confirmLease(expiresAt time.Time) bool {
+	le.expiresAt.Store(&expiresAt)
+	return le.IsLeader()
 }
 
 // Renew attempts to renew the current leader lease
 // Returns true if the renewal was successful
 func (le *LeaderElection) Renew(ctx context.Context) bool {
-	if !le.isLeader.Load() {
+	confirmed := le.expiresAt.Load()
+	if confirmed == nil || !time.Now().Before(*confirmed) {
 		return false
 	}
+	ctx, cancel := context.WithDeadline(ctx, *confirmed)
+	defer cancel()
 
 	now := time.Now()
 	expiresAt := now.Add(le.leaseDuration)
@@ -196,28 +202,34 @@ func (le *LeaderElection) Renew(ctx context.Context) bool {
 			"synced_version": syncedVersion(next, synced),
 		})
 
+	// A driver may return success after the deadline. The old term can
+	// no longer prove uninterrupted ownership in that case.
+	if ctx.Err() != nil || !time.Now().Before(*confirmed) {
+		le.expiresAt.Store(nil)
+		return false
+	}
 	if result.Error != nil {
 		logger.Warnf("leader election: failed to renew lease for component %s: %v", le.component, result.Error)
-		le.isLeader.Store(false)
+		le.expiresAt.Store(nil)
 		return false
 	}
 
 	if result.RowsAffected > 0 {
 		le.currentVersion = next
 		le.published = synced
-		return true
+		return le.confirmLease(expiresAt)
 	}
 
 	// Lease was lost (likely held by another replica now)
 	logger.Warnf("leader election: lost leader lease for component %s (renewal failed, version mismatch)", le.component)
-	le.isLeader.Store(false)
+	le.expiresAt.Store(nil)
 	return false
 }
 
 // Release releases the leader lease for this holder
 // This should be called when the holder voluntarily gives up leadership
 func (le *LeaderElection) Release(ctx context.Context) {
-	le.isLeader.Store(false)
+	le.expiresAt.Store(nil)
 
 	expiresAt := time.Now().Add(-1 * time.Second) // Immediately expire the lease
 
@@ -232,7 +244,8 @@ func (le *LeaderElection) Release(ctx context.Context) {
 
 // IsLeader returns true if this holder currently holds the leader lease
 func (le *LeaderElection) IsLeader() bool {
-	return le.isLeader.Load()
+	expiresAt := le.expiresAt.Load()
+	return expiresAt != nil && time.Now().Before(*expiresAt)
 }
 
 func syncedVersion(version int64, synced bool) int64 {
@@ -245,6 +258,9 @@ func syncedVersion(version int64, synced bool) int64 {
 // Only the election loop publishes sync state, serialized with acquire and
 // renew. A delayed write cannot mark a different lease version ready.
 func (le *LeaderElection) publishSync(ctx context.Context) {
+	if !le.IsLeader() {
+		return
+	}
 	synced := le.syncCheck()
 	if synced == le.published {
 		return

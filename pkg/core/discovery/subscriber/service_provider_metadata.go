@@ -157,7 +157,7 @@ func (s *ServiceProviderMetadataEventSubscriber) ensureApplication(r *meshresour
 
 	appRes := meshresource.NewApplicationResourceWithAttributes(r.Spec.ProviderAppName, r.Mesh)
 	appRes.Spec.Name = r.Spec.ProviderAppName
-	if err := s.appStore.Add(appRes); err != nil {
+	if err := events.AddResource(s.emitter, s.appStore, appRes); err != nil {
 		logger.Errorf("add application resource failed, appName: %s, mesh: %s, cause: %s",
 			r.Spec.ProviderAppName, r.Mesh, err.Error())
 		return err
@@ -216,7 +216,7 @@ func (s *ServiceProviderMetadataEventSubscriber) syncService(mesh, serviceName, 
 	newRes := meshresource.NewServiceResourceWithAttributes(serviceKey, mesh)
 	newRes.Spec = buildServiceSpec(serviceName, version, group, providers)
 	if !exists {
-		if err := s.serviceStore.Add(newRes); err != nil {
+		if err := events.AddResource(s.emitter, s.serviceStore, newRes); err != nil {
 			return err
 		}
 		s.emitter.Send(events.NewResourceChangedEvent(cache.Added, nil, newRes))
