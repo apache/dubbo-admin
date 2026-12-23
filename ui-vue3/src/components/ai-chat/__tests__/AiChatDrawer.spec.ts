@@ -691,6 +691,48 @@ describe('AiChatDrawer', () => {
     wrapper.unmount()
   })
 
+  it('releases the composer on close and ignores late replay history', async () => {
+    const service = historyService()
+    service.sendChatMessage.mockRejectedValueOnce(new Error('interrupted'))
+    let finish!: () => void
+    service.getSessionInfo.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () =>
+            resolve({
+              data: {
+                session_id: 'first',
+                messages: [
+                  { role: 'user', content: 'question' },
+                  { role: 'assistant', content: 'stale' }
+                ]
+              }
+            })
+        })
+    )
+    const wrapper = mountConversation(service)
+    await send(wrapper)
+    await wrapper.get('.retry-message').trigger('click')
+    await flushPromises()
+    expect(service.sendChatMessage).toHaveBeenCalledTimes(2)
+    const signal = service.getSessionInfo.mock.calls[0][1] as AbortSignal
+    await wrapper.setProps({ open: false })
+    await wrapper.setProps({ open: true })
+    expect(signal.aborted).toBe(true)
+    expect(wrapper.get('textarea').element.disabled).toBe(false)
+    await send(wrapper, 'next question')
+    finish()
+    await flushPromises()
+    const rows = wrapper.findComponent(MessageListStub).props('messages')
+    expect(rows.map((row: { content: string }) => row.content)).toEqual([
+      'question',
+      'answer',
+      'next question',
+      'answer'
+    ])
+    wrapper.unmount()
+  })
+
   it('does not switch conversations after the user cancels a history selection', async () => {
     const service = historyService()
     let finish!: () => void

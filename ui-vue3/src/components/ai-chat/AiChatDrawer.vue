@@ -572,13 +572,13 @@ function prepareTurn(text: string): PendingTurn {
   }
 }
 
-async function refreshAfterReplay(turn: PendingTurn) {
+async function refreshAfterReplay(turn: PendingTurn, signal: AbortSignal) {
   const { getSessionInfo } = props.service
   const sessionId = currentSessionId.value
-  if (!getSessionInfo || !sessionId || lifetime.signal.aborted) return
+  if (!getSessionInfo || !sessionId || signal.aborted) return
   try {
-    const { data } = await getSessionInfo(sessionId, lifetime.signal)
-    if (lifetime.signal.aborted || currentSessionId.value !== sessionId) return
+    const { data } = await getSessionInfo(sessionId, signal)
+    if (signal.aborted || currentSessionId.value !== sessionId) return
     if (
       data.session_id === sessionId &&
       Array.isArray(data.messages) &&
@@ -592,7 +592,7 @@ async function refreshAfterReplay(turn: PendingTurn) {
   } catch {
     // Replaying succeeded. A separate history read failure must not turn
     // that success into another retry or discard the answer.
-    if (!lifetime.signal.aborted) message.warning(resolvedLabels.value.loadSessionFailed)
+    if (!signal.aborted) message.warning(resolvedLabels.value.loadSessionFailed)
   }
 }
 
@@ -774,12 +774,6 @@ async function sendMessage(replay?: PendingTurn) {
     }
     pendingTurn.value = undefined
     announceChange()
-    if (retry && persisted) {
-      clearTimeout(idleTimer)
-      activeReply.value = undefined
-      isAiThinking.value = false
-      await refreshAfterReplay(turn)
-    }
   } catch (error: any) {
     if (lifetime.signal.aborted) return
     // 处理错误响应
@@ -821,12 +815,18 @@ async function sendMessage(replay?: PendingTurn) {
       type: 'error',
       content: failureText(turn, turn.errorText)
     }
+    return
   } finally {
     usingTools.value = false
     clearTimeout(idleTimer)
     activeReply.value = undefined
     isLoading.value = false
     isAiThinking.value = false
+  }
+
+  // Release the send first. Closing the drawer can then cancel just the read.
+  if (retry && persisted && localDrawerOpen.value) {
+    await readHistory((signal) => refreshAfterReplay(turn, signal))
   }
 }
 
