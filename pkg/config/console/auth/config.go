@@ -98,6 +98,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("auth: sessionSecret must contain at least %d bytes", MinimumSessionSecretLength)
 	}
 	for id, provider := range c.Providers {
+		if strings.EqualFold(id, "local") {
+			return fmt.Errorf("auth: provider id %q is reserved", id)
+		}
 		if err := validateProvider(id, &provider); err != nil {
 			return err
 		}

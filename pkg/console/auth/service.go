@@ -18,7 +18,6 @@
 package auth
 
 import (
-	"container/list"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -28,7 +27,6 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
-	"sync"
 	"time"
 
 	configauth "github.com/apache/dubbo-admin/pkg/config/console/auth"
@@ -51,10 +49,14 @@ const (
 type Service struct {
 	providers    map[string]Provider
 	public       []PublicProvider
-	transactions *oauthTransactionStore
+	transactions OAuthTransactionStore
 }
 
 func NewService(ctx context.Context, configs map[string]configauth.ProviderConfig, client *http.Client) (*Service, error) {
+	return NewServiceWithTransactionStore(ctx, configs, client, newOAuthTransactionStore(oauthTransactionTTL, oauthTransactionCapacity))
+}
+
+func NewServiceWithTransactionStore(ctx context.Context, configs map[string]configauth.ProviderConfig, client *http.Client, transactions OAuthTransactionStore) (*Service, error) {
 	ids := make([]string, 0, len(configs))
 	for id := range configs {
 		ids = append(ids, id)
@@ -76,13 +78,17 @@ func NewService(ctx context.Context, configs map[string]configauth.ProviderConfi
 			return nil, fmt.Errorf("unsupported authentication provider type %q", cfg.Type)
 		}
 	}
-	return newService(providers)
+	return newServiceWithStore(providers, transactions)
 }
 
 func newService(providers []Provider) (*Service, error) {
+	return newServiceWithStore(providers, newOAuthTransactionStore(oauthTransactionTTL, oauthTransactionCapacity))
+}
+
+func newServiceWithStore(providers []Provider, transactions OAuthTransactionStore) (*Service, error) {
 	service := &Service{
 		providers:    make(map[string]Provider, len(providers)),
-		transactions: newOAuthTransactionStore(oauthTransactionTTL, oauthTransactionCapacity),
+		transactions: transactions,
 	}
 	for _, provider := range providers {
 		if provider == nil || provider.ID() == "" {
@@ -109,6 +115,10 @@ func (s *Service) PublicProviders() []PublicProvider {
 }
 
 func (s *Service) Begin(providerID string) (OAuthTransaction, string, error) {
+	return s.BeginContext(context.Background(), providerID)
+}
+
+func (s *Service) BeginContext(ctx context.Context, providerID string) (OAuthTransaction, string, error) {
 	provider, ok := s.providers[providerID]
 	if !ok {
 		return OAuthTransaction{}, "", ErrProviderNotFound
@@ -128,7 +138,7 @@ func (s *Service) Begin(providerID string) (OAuthTransaction, string, error) {
 			return OAuthTransaction{}, "", fmt.Errorf("generate OIDC nonce: %w", err)
 		}
 	}
-	if err := s.transactions.Put(transaction); err != nil {
+	if err := s.transactions.Put(ctx, transaction); err != nil {
 		return OAuthTransaction{}, "", err
 	}
 	return transaction, provider.AuthorizationURL(transaction), nil
@@ -141,19 +151,16 @@ func (s *Service) Complete(ctx context.Context, providerID, state, code string, 
 	if subtle.ConstantTimeCompare([]byte(state), []byte(transaction.State)) != 1 {
 		return Principal{}, ErrStateMismatch
 	}
-	storedTransaction, ok := s.transactions.Consume(state)
-	if !ok {
-		return Principal{}, ErrTransactionGone
-	}
-	if providerID != storedTransaction.ProviderID {
-		return Principal{}, ErrProviderMismatch
-	}
 	provider, ok := s.providers[providerID]
 	if !ok {
 		return Principal{}, ErrProviderNotFound
 	}
 	if code == "" {
 		return Principal{}, errors.New("OAuth callback code is missing")
+	}
+	storedTransaction, err := s.transactions.Consume(ctx, providerID, state)
+	if err != nil {
+		return Principal{}, err
 	}
 	return provider.Authenticate(ctx, code, storedTransaction.CodeVerifier, storedTransaction.Nonce)
 }
@@ -177,74 +184,4 @@ func randomBase64URL(size int) (string, error) {
 		return "", err
 	}
 	return base64.RawURLEncoding.EncodeToString(raw), nil
-}
-
-// TODO: can move it to a seperated file?
-type storedOAuthTransaction struct {
-	transaction OAuthTransaction
-	expiresAt   time.Time
-}
-
-// TODO: move this store into redis?
-type oauthTransactionStore struct {
-	mu          sync.Mutex
-	ttl         time.Duration
-	capacity    int
-	now         func() time.Time
-	items       map[string]*list.Element
-	expiryQueue *list.List
-}
-
-func newOAuthTransactionStore(ttl time.Duration, capacity int) *oauthTransactionStore {
-	return &oauthTransactionStore{
-		ttl: ttl, capacity: capacity, now: time.Now,
-		items: make(map[string]*list.Element), expiryQueue: list.New(),
-	}
-}
-
-func (s *oauthTransactionStore) Put(transaction OAuthTransaction) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.now()
-	s.removeExpired(now)
-	if existing, ok := s.items[transaction.State]; ok {
-		s.remove(existing)
-	}
-	if len(s.items) >= s.capacity {
-		return ErrTransactionStoreFull
-	}
-	element := s.expiryQueue.PushBack(storedOAuthTransaction{transaction: transaction, expiresAt: now.Add(s.ttl)})
-	s.items[transaction.State] = element
-	return nil
-}
-
-func (s *oauthTransactionStore) Consume(state string) (OAuthTransaction, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	element, ok := s.items[state]
-	if !ok {
-		return OAuthTransaction{}, false
-	}
-	stored := element.Value.(storedOAuthTransaction)
-	s.remove(element)
-	if !stored.expiresAt.After(s.now()) {
-		return OAuthTransaction{}, false
-	}
-	return stored.transaction, true
-}
-
-func (s *oauthTransactionStore) removeExpired(now time.Time) {
-	for element := s.expiryQueue.Front(); element != nil; element = s.expiryQueue.Front() {
-		stored := element.Value.(storedOAuthTransaction)
-		if stored.expiresAt.After(now) {
-			return
-		}
-		s.remove(element)
-	}
-}
-
-func (s *oauthTransactionStore) remove(element *list.Element) {
-	stored := element.Value.(storedOAuthTransaction)
-	delete(s.items, stored.transaction.State)
-	s.expiryQueue.Remove(element)
 }

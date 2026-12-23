@@ -18,9 +18,9 @@
 package auth
 
 import (
+	"errors"
 	"net/http"
 
-	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
@@ -28,13 +28,16 @@ import (
 )
 
 // SessionMiddleware loads an authenticated principal when the request has a valid Admin session.
-func SessionMiddleware() gin.HandlerFunc {
-	return func(ctx *gin.Context) {
-		principal, err := PrincipalFromSession(sessions.Default(ctx))
+func (a *AuthRuntime) SessionMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		p, _, err := a.lookup(c.Request)
 		if err == nil {
-			PutPrincipalInContext(ctx, principal)
+			PutPrincipalInContext(c, p)
+		} else if !errors.Is(err, ErrNoPrincipal) {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, model.NewBizErrorResp(bizerror.New(bizerror.SessionError, ErrStorage.Error())))
+			return
 		}
-		ctx.Next()
+		c.Next()
 	}
 }
 
