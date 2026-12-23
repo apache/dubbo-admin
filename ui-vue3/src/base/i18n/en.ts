@@ -800,6 +800,8 @@ const words: I18nType = {
     rollbackSuccess: 'Rollback succeeded and created a new version',
     rollbackSuccessWithVersion: 'Rollback succeeded and created v{versionNo}',
     rollbackFailed: 'Rollback failed',
+    rollbackHistoryRefreshFailed: 'Rollback succeeded, but failed to refresh version history',
+    historyLoadFailed: 'Failed to load version history',
     diffFailed: 'Failed to load version diff',
     rollbackDeleteDisabled: 'Delete markers cannot be rolled back',
     source: 'Source',

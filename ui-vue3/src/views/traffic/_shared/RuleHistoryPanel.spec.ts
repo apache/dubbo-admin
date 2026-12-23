@@ -98,14 +98,22 @@ const version = (
 })
 
 const drawerStub = defineComponent({
-  props: ['items'],
-  emits: ['rollback', 'diff-current'],
+  props: ['items', 'error'],
+  emits: ['rollback', 'diff-current', 'reload'],
   setup(props, { emit }) {
     return () =>
-      h(
-        'div',
-        { 'data-test': 'history-drawer' },
-        (props.items as RuleVersion[]).map((item) =>
+      h('div', { 'data-test': 'history-drawer' }, [
+        props.error
+          ? h('div', { 'data-test': 'history-error' }, [
+              props.error,
+              h(
+                'button',
+                { type: 'button', 'data-test': 'history-reload', onClick: () => emit('reload') },
+                'reload'
+              )
+            ])
+          : null,
+        ...(props.items as RuleVersion[]).map((item) =>
           h('div', [
             h(
               'button',
@@ -127,33 +135,44 @@ const drawerStub = defineComponent({
             )
           ])
         )
-      )
+      ])
   }
 })
 
 const modalStub = defineComponent({
-  props: ['open'],
+  props: ['open', 'confirmLoading', 'closable', 'maskClosable', 'keyboard', 'cancelButtonProps'],
   emits: ['ok', 'update:open'],
   setup(props, { emit, slots }) {
     return () =>
       props.open
-        ? h('div', { 'data-test': 'modal' }, [
-            slots.default?.(),
-            h(
-              'button',
-              { type: 'button', 'data-test': 'modal-ok', onClick: () => emit('ok') },
-              'ok'
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                'data-test': 'modal-close',
-                onClick: () => emit('update:open', false)
-              },
-              'close'
-            )
-          ])
+        ? h(
+            'div',
+            {
+              'data-test': 'modal',
+              'data-loading': String(Boolean(props.confirmLoading)),
+              'data-closable': String(props.closable !== false),
+              'data-mask-closable': String(props.maskClosable !== false),
+              'data-keyboard': String(props.keyboard !== false),
+              'data-cancel-disabled': String(Boolean(props.cancelButtonProps?.disabled))
+            },
+            [
+              slots.default?.(),
+              h(
+                'button',
+                { type: 'button', 'data-test': 'modal-ok', onClick: () => emit('ok') },
+                'ok'
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  'data-test': 'modal-close',
+                  onClick: () => emit('update:open', false)
+                },
+                'close'
+              )
+            ]
+          )
         : null
   }
 })
@@ -561,5 +580,113 @@ describe('RuleHistoryPanel', () => {
     await flushPromises()
 
     expect(wrapper.find('[data-test="modal"]').exists()).toBe(false)
+  })
+
+  it('locks rollback modal during submission and still completes same-rule rollback if drawer closes', async () => {
+    mocks.listRuleVersionsAPI.mockResolvedValue({
+      code: HTTP_STATUS.SUCCESS,
+      data: {
+        items: [version(2, true), version(1, false)],
+        total: 2,
+        latestRecordedVersionNo: 2,
+        latestRecordedDeleted: false
+      }
+    })
+    let resolveRollback: (value: unknown) => void = () => undefined
+    mocks.rollbackRuleVersionAPI.mockReturnValueOnce(
+      new Promise((resolve) => (resolveRollback = resolve))
+    )
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.get('[data-test="rollback-1"]').trigger('click')
+    await nextTick()
+    await wrapper.get('[data-test="rollback-reason"]').setValue('restore v1')
+    await wrapper.get('[data-test="modal-ok"]').trigger('click')
+    await nextTick()
+
+    const modal = wrapper.get('[data-test="modal"]')
+    expect(modal.attributes('data-loading')).toBe('true')
+    expect(modal.attributes('data-closable')).toBe('false')
+    expect(modal.attributes('data-mask-closable')).toBe('false')
+    expect(modal.attributes('data-keyboard')).toBe('false')
+    expect(modal.attributes('data-cancel-disabled')).toBe('true')
+
+    // Even if the drawer closes while the rollback write is in flight, completing
+    // the write for the same rule must still emit rollback-success and release loading.
+    await wrapper.setProps({ open: false })
+    resolveRollback({
+      code: HTTP_STATUS.SUCCESS,
+      data: {
+        rolledBackFromVersionNo: 1,
+        versionNo: 3,
+        source: 'ROLLBACK'
+      }
+    })
+    await flushPromises()
+
+    expect(wrapper.emitted('rollback-success')).toEqual([[3]])
+    expect(wrapper.emitted('latest-recorded-version-no-change')?.at(-1)).toEqual([3])
+
+    // Reopening the drawer and rollback modal must not be stuck in loading.
+    await wrapper.setProps({ open: true })
+    await flushPromises()
+    await wrapper.get('[data-test="rollback-1"]').trigger('click')
+    await nextTick()
+    expect(wrapper.get('[data-test="modal"]').attributes('data-loading')).toBe('false')
+  })
+
+  it('reports history refresh failure separately after a successful rollback and allows history-only retry', async () => {
+    mocks.listRuleVersionsAPI
+      .mockResolvedValueOnce({
+        code: HTTP_STATUS.SUCCESS,
+        data: {
+          items: [version(2, true), version(1, false)],
+          total: 2,
+          latestRecordedVersionNo: 2,
+          latestRecordedDeleted: false
+        }
+      })
+      .mockRejectedValueOnce(new Error('network down'))
+      .mockResolvedValueOnce({
+        code: HTTP_STATUS.SUCCESS,
+        data: {
+          items: [version(3, true), version(2, false), version(1, false)],
+          total: 3,
+          latestRecordedVersionNo: 3,
+          latestRecordedDeleted: false
+        }
+      })
+    mocks.rollbackRuleVersionAPI.mockResolvedValueOnce({
+      code: HTTP_STATUS.SUCCESS,
+      data: {
+        rolledBackFromVersionNo: 1,
+        versionNo: 3,
+        source: 'ROLLBACK'
+      }
+    })
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.get('[data-test="rollback-1"]').trigger('click')
+    await nextTick()
+    await wrapper.get('[data-test="rollback-reason"]').setValue('restore v1')
+    await wrapper.get('[data-test="modal-ok"]').trigger('click')
+    await flushPromises()
+
+    expect(message.success).toHaveBeenCalledTimes(1)
+    expect(message.error).not.toHaveBeenCalled()
+    expect(message.warning).toHaveBeenCalledTimes(1)
+    expect(wrapper.emitted('rollback-success')).toEqual([[3]])
+    expect(wrapper.emitted('latest-recorded-version-no-change')?.at(-1)).toEqual([3])
+    expect(wrapper.find('[data-test="history-error"]').exists()).toBe(true)
+
+    await wrapper.get('[data-test="history-reload"]').trigger('click')
+    await flushPromises()
+
+    expect(mocks.rollbackRuleVersionAPI).toHaveBeenCalledTimes(1)
+    expect(mocks.listRuleVersionsAPI).toHaveBeenCalledTimes(3)
+    expect(wrapper.find('[data-test="history-error"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('rollback-3')
   })
 })

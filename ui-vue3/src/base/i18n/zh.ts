@@ -771,6 +771,8 @@ const words: I18nType = {
     rollbackSuccess: '回滚成功，已创建新版本',
     rollbackSuccessWithVersion: '回滚成功，已创建 v{versionNo}',
     rollbackFailed: '回滚失败',
+    rollbackHistoryRefreshFailed: '回滚已成功，历史记录刷新失败',
+    historyLoadFailed: '加载历史记录失败',
     diffFailed: '加载版本差异失败',
     rollbackDeleteDisabled: '删除标记不能回滚',
     source: '来源',

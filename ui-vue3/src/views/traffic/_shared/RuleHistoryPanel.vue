@@ -22,9 +22,11 @@
     :items="items"
     :latest-recorded-version-no="latestRecordedVersionNo"
     :loading="loading"
+    :error="historyError"
     @view-json="openVersionJson"
     @diff-current="openVersionDiff"
     @rollback="openRollbackConfirm"
+    @reload="loadHistory()"
   />
 
   <a-modal
@@ -143,6 +145,10 @@
     width="min(92vw, 680px)"
     @ok="handleRollbackConfirm"
     :confirmLoading="rollbackLoading"
+    :closable="!rollbackLoading"
+    :mask-closable="!rollbackLoading"
+    :keyboard="!rollbackLoading"
+    :cancel-button-props="{ disabled: rollbackLoading }"
   >
     <div v-if="rollbackTarget" class="rollback-summary da-panel">
       <div class="da-kv-grid">
@@ -235,6 +241,7 @@ const openProxy = computed({
 const items = ref<RuleVersion[]>([])
 const latestRecordedVersionNo = ref<number | undefined>(undefined)
 const loading = ref(false)
+const historyError = ref('')
 const versionJsonOpen = ref(false)
 const versionJson = ref('')
 const versionDiffOpen = ref(false)
@@ -252,8 +259,8 @@ const rollbackTarget = ref<RuleVersion | null>(null)
 const rollbackReason = ref('')
 const rollbackLoading = ref(false)
 let requestSeq = 0
-let operationSeq = 0
 let diffSeq = 0
+let rollbackSeq = 0
 let disposed = false
 
 const hasPreviousVersion = computed(
@@ -297,35 +304,30 @@ type OperationToken = {
   targetVersionNo?: number
 }
 
-const nextOperationToken = (targetVersionNo?: number): OperationToken => ({
-  seq: ++operationSeq,
+const nextRollbackToken = (targetVersionNo: number): OperationToken => ({
+  seq: ++rollbackSeq,
   open: props.open,
   kind: props.kind,
   ruleName: props.ruleName,
   targetVersionNo
 })
 
-// Async drawer actions outlive loading flags when the drawer is closed or a
-// different rule is selected. The token keeps stale responses from reopening
-// modals or overwriting state for the next rule.
-const isLatestRecordedOperation = (
-  token: OperationToken,
-  targetVersionNo = token.targetVersionNo
-) =>
+// A committed rollback write belongs to (kind, ruleName), not the drawer's
+// open state, so closing the drawer mid-request still clears loading, refreshes
+// the parent view, and invalidates stale diffs for the same rule.
+const isSameRuleRollback = (token: OperationToken) =>
   !disposed &&
-  token.seq === operationSeq &&
-  token.open &&
-  props.open &&
+  token.seq === rollbackSeq &&
   token.kind === props.kind &&
-  token.ruleName === props.ruleName &&
-  token.targetVersionNo === targetVersionNo
+  token.ruleName === props.ruleName
 
-async function loadHistory() {
+async function loadHistory(failureMessage?: string) {
   // Loading alone cannot distinguish an older request from a newer one. The
   // sequence guard lets the newest rule/open state own the history snapshot.
   const seq = ++requestSeq
   const kind = props.kind
   const ruleName = props.ruleName
+  historyError.value = ''
   if (!props.open || !ruleName || ruleName === '_tmp') {
     items.value = []
     latestRecordedVersionNo.value = undefined
@@ -349,7 +351,13 @@ async function loadHistory() {
     if (!isLatestRecordedHistoryRequest(seq, requestSeq, disposed)) {
       return
     }
-    throw e
+    const errText = failureMessage || e?.message || t('ruleVersionDomain.historyLoadFailed')
+    historyError.value = errText
+    if (failureMessage) {
+      message.warning(errText)
+    } else {
+      message.error(errText)
+    }
   } finally {
     if (isLatestRecordedHistoryRequest(seq, requestSeq, disposed)) {
       loading.value = false
@@ -438,12 +446,13 @@ const loadVersionDiff = async (
 }
 
 const openVersionDiff = async (item: RuleVersion) => {
+  if (rollbackLoading.value) return
   activeDiffItem.value = item
   await loadVersionDiff(item, 'current', true)
 }
 
 const switchDiffAgainst = async (target: 'current' | 'previous') => {
-  if (!activeDiffItem.value) return
+  if (rollbackLoading.value || !activeDiffItem.value) return
   if (target === 'previous' && !hasPreviousVersion.value) return
   if (target === diffAgainst.value) {
     // Cancel any in-flight switch back to the already-displayed target.
@@ -458,6 +467,7 @@ const switchDiffAgainst = async (target: 'current' | 'previous') => {
 }
 
 const openRollbackConfirm = (item: RuleVersion) => {
+  if (rollbackLoading.value) return
   diffSeq++
   requestedDiffAgainst.value = null
   rollbackTarget.value = item
@@ -466,17 +476,18 @@ const openRollbackConfirm = (item: RuleVersion) => {
 }
 
 const handleRollbackConfirm = async () => {
-  if (!rollbackTarget.value) return
+  if (!rollbackTarget.value || rollbackLoading.value) return
   if (!rollbackReason.value.trim()) {
     message.warning(t('ruleVersionDomain.rollbackReasonRequired'))
     return
   }
 
   const target = rollbackTarget.value
-  const token = nextOperationToken(target.versionNo)
+  const token = nextRollbackToken(target.versionNo)
   diffSeq++
   requestedDiffAgainst.value = null
   rollbackLoading.value = true
+  let rollbackSucceeded = false
   try {
     const res = await rollbackRuleVersionAPI(
       token.kind,
@@ -484,14 +495,19 @@ const handleRollbackConfirm = async () => {
       target.versionNo,
       rollbackReason.value
     )
-    if (
-      !isLatestRecordedOperation(token, target.versionNo) ||
-      rollbackTarget.value?.versionNo !== target.versionNo
-    ) {
+    if (!isSameRuleRollback(token)) {
       return
     }
     if (res?.code === HTTP_STATUS.SUCCESS) {
+      rollbackSucceeded = true
       const versionNo = res.data?.versionNo
+      diffSeq++
+      requestedDiffAgainst.value = null
+      versionDiffOpen.value = false
+      if (typeof versionNo === 'number') {
+        latestRecordedVersionNo.value = versionNo
+        emit('latest-recorded-version-no-change', versionNo)
+      }
       message.success(
         versionNo
           ? t('ruleVersionDomain.rollbackSuccessWithVersion', { versionNo })
@@ -499,20 +515,20 @@ const handleRollbackConfirm = async () => {
       )
       rollbackConfirmOpen.value = false
       emit('rollback-success', versionNo)
-      await loadHistory()
     }
   } catch (e: any) {
-    if (
-      !isLatestRecordedOperation(token, target.versionNo) ||
-      rollbackTarget.value?.versionNo !== target.versionNo
-    ) {
+    if (!isSameRuleRollback(token)) {
       return
     }
     message.error(e?.message || t('ruleVersionDomain.rollbackFailed'))
   } finally {
-    if (isLatestRecordedOperation(token, target.versionNo)) {
+    if (isSameRuleRollback(token)) {
       rollbackLoading.value = false
     }
+  }
+
+  if (rollbackSucceeded && isSameRuleRollback(token) && props.open) {
+    await loadHistory(t('ruleVersionDomain.rollbackHistoryRefreshFailed'))
   }
 }
 
@@ -524,17 +540,28 @@ watch(versionDiffOpen, (open) => {
 })
 
 watch(
+  () => [props.kind, props.ruleName] as const,
+  () => {
+    rollbackSeq++
+    rollbackLoading.value = false
+    rollbackConfirmOpen.value = false
+    historyError.value = ''
+  }
+)
+
+watch(
   () => [props.open, props.kind, props.ruleName] as const,
   ([open]) => {
     if (open) {
-      loadHistory()
+      void loadHistory()
     } else {
-      // Closing the drawer invalidates in-flight history, diff, and rollback
-      // responses so they cannot update a later open cycle.
+      // Closing the drawer invalidates in-flight history and diff reads so they
+      // cannot update a later open cycle, while an already-submitted rollback
+      // write still finishes cleanly for the same rule.
       requestSeq++
-      operationSeq++
       diffSeq++
       requestedDiffAgainst.value = null
+      historyError.value = ''
       loading.value = false
     }
   },
@@ -544,8 +571,8 @@ watch(
 onBeforeUnmount(() => {
   disposed = true
   requestSeq++
-  operationSeq++
   diffSeq++
+  rollbackSeq++
   requestedDiffAgainst.value = null
 })
 </script>

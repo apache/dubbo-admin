@@ -34,6 +34,14 @@
       </div>
     </template>
 
+    <a-alert v-if="error" type="warning" show-icon :message="error" class="history-alert">
+      <template #action>
+        <a-button size="small" type="link" @click="$emit('reload')">{{
+          t('ruleVersionDomain.reload')
+        }}</a-button>
+      </template>
+    </a-alert>
+
     <a-spin :spinning="loading">
       <a-empty v-if="!items.length" :description="t('ruleVersionDomain.empty')" />
       <div v-else class="history-list">
@@ -102,9 +110,10 @@ defineProps<{
   items: RuleVersion[]
   latestRecordedVersionNo?: number
   loading?: boolean
+  error?: string
 }>()
 
-defineEmits(['update:open', 'view-json', 'diff-current', 'rollback'])
+defineEmits(['update:open', 'view-json', 'diff-current', 'rollback', 'reload'])
 
 const { t } = useI18n()
 
@@ -154,6 +163,10 @@ const reasonLabel = (item: RuleVersion) => {
 .drawer-badge {
   margin-inline-end: 0;
   flex-shrink: 0;
+}
+
+.history-alert {
+  margin-bottom: 12px;
 }
 
 .history-list {
