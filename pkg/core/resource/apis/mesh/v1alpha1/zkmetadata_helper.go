@@ -29,8 +29,15 @@ import (
 // timestamp prefix used to order events. Paths and service identities stay
 // in the resource spec, independent of the name used for storage.
 func ZKMetadataName(mesh, prefix, name string) string {
-	if utf8.RuneCountInString(coremodel.BuildResourceKey(mesh, prefix+name)) > 255 {
-		name = fmt.Sprintf("zk:%x", sha256.Sum256([]byte(name)))
+	remaining := 255 - utf8.RuneCountInString(coremodel.BuildResourceKey(mesh, prefix))
+	if utf8.RuneCountInString(name) > remaining {
+		sum := sha256.Sum256([]byte(name))
+		// Preserve every existing key that fits. For very long mesh IDs the
+		// remaining space still accommodates a 128-bit identifier.
+		if remaining < len("zk:")+sha256.Size*2 {
+			return prefix + fmt.Sprintf("zk:%x", sum[:16])
+		}
+		name = fmt.Sprintf("zk:%x", sum)
 	}
 	return prefix + name
 }

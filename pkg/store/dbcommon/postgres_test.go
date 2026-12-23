@@ -292,3 +292,20 @@ func TestPostgresInstanceIdentity(t *testing.T) {
 	require.Empty(t, rpc.ListKeys())
 	require.Empty(t, instances.ListKeys())
 }
+
+func TestPostgresLongMeshInstance(t *testing.T) {
+	tx := postgresZKTestDB(t)
+	st := NewGormStore(meshresource.RPCInstanceKind, "", &ConnectionPool{db: tx})
+	require.NoError(t, st.Init(nil))
+	mesh := strings.Repeat("m", 188)
+	app := strings.Repeat("a", 53)
+	res := meshresource.ToRPCInstance(mesh, app, "127.0.0.1", 20880, map[string]string{"dubbo.endpoints": "[]"})
+	require.NoError(t, st.Add(res))
+	key := meshresource.RegistryResourceKey(mesh, res.Spec.Name)
+	got, exists, err := st.GetByKey(key)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Equal(t, res.Spec.Name, got.(*meshresource.RPCInstanceResource).Spec.Name)
+	require.NoError(t, st.Delete(res))
+	require.Empty(t, st.ListKeys())
+}

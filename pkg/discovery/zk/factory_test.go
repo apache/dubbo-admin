@@ -25,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/apache/dubbo-admin/pkg/config/discovery"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 )
 
@@ -126,4 +127,18 @@ func TestRegistryInstanceKeysMatchAcrossSources(t *testing.T) {
 			require.Equal(t, name, instance.Spec.Name)
 		}
 	}
+}
+
+func TestZKMetadataKeyIncludesMeshAndTimestamp(t *testing.T) {
+	const prefix = "1700000000000000000-"
+	mesh := strings.Repeat("界", 199)
+	cfg := discovery.Config{Type: discovery.Zookeeper, ID: mesh, Name: "zookeeper", Address: discovery.AddressConfig{Registry: "zookeeper://127.0.0.1:2181"}}
+	require.NoError(t, cfg.Validate())
+	long := strings.Repeat("x", 300)
+	name := meshresource.ZKMetadataName(mesh, prefix, long)
+	require.True(t, strings.HasPrefix(name, prefix+"zk:"))
+	require.LessOrEqual(t, utf8.RuneCountInString(mesh+"/"+name), 255)
+	require.NotEqual(t, name, meshresource.ZKMetadataName(mesh, prefix, long+"y"))
+	cfg.ID += "x"
+	require.Error(t, cfg.Validate())
 }
