@@ -1655,14 +1655,17 @@ func (s *GormStore) ChatHistory(ctx context.Context, access security.AccessConte
 			return err
 		}
 		var turns []struct {
-			ID            uint64
-			CreatedAt     time.Time
+			ID            uint64    `gorm:"column:history_id"`
+			CreatedAt     time.Time `gorm:"column:turn_created_at"`
 			InteractionID string
 			Result        string
+			ResultPayload []byte
 		}
 		// Session access was checked above. A same-tenant admin may have authored the interaction.
+		// The binary result column is absent on older schemas. Scan the joined
+		// row by name and keep the turn identity distinct from interaction fields.
 		if err := tx.Table("ai_turns AS t").
-			Select("t.id, t.created_at, COALESCE(t.interaction_id, '') AS interaction_id, COALESCE(i.result, '') AS result").
+			Select("t.id AS history_id, t.created_at AS turn_created_at, t.interaction_id, i.*").
 			Joins(`LEFT JOIN ai_interactions AS i ON i.id = t.interaction_id
 				AND i.turn_id = t.id AND i.session_id = t.session_id
 				AND i.tenant_id = ? AND i.status = ?`, session.TenantID, conversationstore.InteractionStatusCompleted).
@@ -1700,6 +1703,9 @@ func (s *GormStore) ChatHistory(ctx context.Context, access security.AccessConte
 			groups[row.TurnID] = append(groups[row.TurnID], msg)
 		}
 		for _, t := range turns {
+			if t.ResultPayload != nil {
+				t.Result = string(t.ResultPayload)
+			}
 			if turn, ok := conversationstore.VisibleChatTurn(t.ID, t.CreatedAt, groups[t.ID], t.InteractionID, t.Result); ok {
 				history = append(history, turn)
 			}

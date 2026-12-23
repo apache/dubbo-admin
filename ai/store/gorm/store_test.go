@@ -112,6 +112,39 @@ func TestGormStore_ChatHistoryWithLegacyMessageRoles(t *testing.T) {
 	}
 }
 
+func TestGormStore_ChatHistoryReadsBinaryAnswer(t *testing.T) {
+	s := newSQLiteStore(t, filepath.Join(t.TempDir(), "history.db"))
+	ctx, access := context.Background(), testutils.TestAccess()
+	session := testutils.TestSession("binary-answer", time.Now())
+	if err := s.Create(ctx, access, session); err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.PrepareInteraction(ctx, access, session.ID, "r", "h", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddHistoryToTurn(ctx, access, session.ID, p.TurnID, ai.NewUserTextMessage("question")); err != nil {
+		t.Fatal(err)
+	}
+	const answer = "ok\x00done"
+	if err := s.CompleteInteraction(ctx, access, session.ID, p.InteractionID, p.TurnID, answer); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate the binary representation when the local writer predates it.
+	if !s.DB().Migrator().HasColumn(&gormstore.InteractionModel{}, "result_payload") {
+		if err := s.DB().Exec("ALTER TABLE ai_interactions ADD COLUMN result_payload BLOB").Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DB().Exec("UPDATE ai_interactions SET result = '', result_payload = ? WHERE id = ?", []byte(answer), p.InteractionID).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	history, err := s.ChatHistory(ctx, access, session.ID)
+	if err != nil || len(history) != 1 || history[0].Answer != answer {
+		t.Fatalf("history=%#v err=%v", history, err)
+	}
+}
+
 func TestGormStore_ChatHistoryRequiresCompletedInteraction(t *testing.T) {
 	s := newSQLiteStore(t, filepath.Join(t.TempDir(), "incomplete.db"))
 	ctx := context.Background()

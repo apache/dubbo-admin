@@ -218,7 +218,7 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 		lctx, cancel := withTimeout(ctx, ra.callTimeout)
 		defer cancel()
 		return executeModelCall(lctx, s, prompt, modelMessages, func(resp *ai.ModelResponse, err error) {
-			if err == nil && forceAnswer && resp.Text() == "" {
+			if err == nil && forceAnswer && strings.TrimSpace(resp.Text()) == "" {
 				s.FallbackUsed = true
 				s.FallbackReason = hooks.FallbackReasonEmptyResponse
 			}
