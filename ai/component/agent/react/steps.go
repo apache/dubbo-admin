@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"dubbo-admin-ai/component/agent"
@@ -249,7 +250,7 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 		}
 	}
 	answer := resp.Text()
-	if answer == "" {
+	if strings.TrimSpace(answer) == "" {
 		if !forceAnswer {
 			runtime.GetLogger().Warn("react: empty model response, retrying", "iteration", s.Iteration)
 			return false, nil

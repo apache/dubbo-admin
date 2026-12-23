@@ -651,3 +651,31 @@ func TestInteractionLongerThanPersistenceBudgetStillPersists(t *testing.T) {
 		}
 	}
 }
+
+func TestPreparedInteractionRetriesWhitespaceBeforeReplay(t *testing.T) {
+	ctx := testutils.ContextWithTestAccess(context.Background())
+	backend := memorystore.NewMemoryStore(10)
+	createAgentSession(t, backend, "blank-test")
+	script := &scriptPrompt{resps: []*ai.ModelResponse{textResp(" \n "), textResp("recovered")}}
+	ra := &ReActAgent{registry: genkit.Init(ctx), messageStore: backend, actPrompt: script, answerPrompt: script, maxIterations: 2, contextWindowTurns: 5}
+	start := func() *conversationstore.PreparedInteraction {
+		p, err := backend.PrepareInteraction(ctx, testutils.TestAccess(), "blank-test", "same", "same", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	ch := ra.Interact(conversationstore.WithPreparedInteraction(ctx, start()), &schema.UserInput{Content: "hello"}, "blank-test")
+	_, _, err := collectInteraction(t, ch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, err := backend.ChatHistory(ctx, testutils.TestAccess(), "blank-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry := start()
+	if script.calls != 2 || len(history) != 1 || !retry.Replayed || retry.Result != "recovered" {
+		t.Fatalf("model calls=%d history=%d replay=%v answer=%q", script.calls, len(history), retry.Replayed, retry.Result)
+	}
+}
