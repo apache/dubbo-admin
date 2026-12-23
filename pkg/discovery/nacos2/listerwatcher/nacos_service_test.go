@@ -19,6 +19,7 @@ package listerwatcher
 
 import (
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -262,4 +263,65 @@ func TestNamingIncompletePageKeepsSubscription(t *testing.T) {
 	require.Contains(t, naming.subs, "orders")
 	_, err := lw.List(metav1.ListOptions{})
 	require.Error(t, err)
+}
+
+type removedNamingService struct {
+	pollingNaming
+	round atomic.Int32
+}
+
+func (n *removedNamingService) GetAllServicesInfo(vo.GetAllServiceInfoParam) (model.ServiceList, error) {
+	if n.round.Add(1) <= 2 {
+		return model.ServiceList{Count: 1, Doms: []string{"orders"}}, nil
+	}
+	return model.ServiceList{Count: 1, Doms: []string{"fresh"}}, nil
+}
+
+func TestNamingInformerRetriesFailedDeletion(t *testing.T) {
+	n := &removedNamingService{pollingNaming: pollingNaming{subs: map[string]*vo.SubscribeParam{}}}
+	lw := NewNacosServiceListerWatcher(&discovery.Config{ID: "mesh", Properties: discovery.Properties{ServiceWatchPeriod: 1}}, n)
+	st := memory.NewMemoryResourceStore(lw.ResourceKind())
+	require.NoError(t, st.Init(nil))
+	s := &failFirstDeleteStore{ResourceStore: st}
+	inf := controller.NewInformerWithOptions(lw, make(namingEvents, 10), s, controller.ResourceKeyFunc, controller.Options{})
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() { defer close(done); inf.Run(stop) }()
+	defer func() { close(stop); <-done }()
+	require.Eventually(t, func() bool {
+		keys := s.ListKeys()
+		return s.calls.Load() == 2 && len(keys) == 1 && keys[0] == "mesh/fresh"
+	}, 6*time.Second, 10*time.Millisecond)
+}
+
+func TestNamingRetryRequiresConfirmedAbsence(t *testing.T) {
+	n := &pollingNaming{listErr: errors.New("incomplete"), subs: map[string]*vo.SubscribeParam{}}
+	lw := NewNacosServiceListerWatcher(&discovery.Config{ID: "mesh"}, n)
+	lw.resultChan = make(chan watch.Event, 4)
+	old := lw.toNacosServiceResource("orders", nil)
+	lw.RetryDelete(old)
+	require.Error(t, lw.fetchAndProcessService())
+	require.Empty(t, lw.resultChan)
+	n.listErr = nil
+	require.NoError(t, lw.fetchAndProcessService())
+	require.Len(t, lw.resultChan, 1)
+	require.Equal(t, watch.Deleted, (<-lw.resultChan).Type)
+
+	lw.RetryDelete(old)
+	n.names = []string{"orders"}
+	require.NoError(t, lw.fetchAndProcessService())
+	require.Len(t, lw.resultChan, 1)
+	require.Equal(t, watch.Modified, (<-lw.resultChan).Type)
+}
+
+func TestNamingFailedRefreshRetainsPendingDeletion(t *testing.T) {
+	n := &pollingNaming{names: []string{"orders"}, broken: "orders", subs: map[string]*vo.SubscribeParam{}}
+	lw := NewNacosServiceListerWatcher(&discovery.Config{ID: "mesh"}, n)
+	lw.resultChan = make(chan watch.Event, 2)
+	lw.RetryDelete(lw.toNacosServiceResource("orders", nil))
+	require.ErrorContains(t, lw.fetchAndProcessService(), "service unavailable")
+	require.Empty(t, lw.resultChan)
+	n.names = nil
+	require.NoError(t, lw.fetchAndProcessService())
+	require.Len(t, lw.resultChan, 1)
+	require.Equal(t, watch.Deleted, (<-lw.resultChan).Type)
 }

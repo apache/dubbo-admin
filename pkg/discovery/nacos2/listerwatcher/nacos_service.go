@@ -50,6 +50,7 @@ type NacosServiceListerWatcher struct {
 	cfg              *discoverycfg.Config
 	namingClient     nacosnamingclient.INamingClient
 	watchingServices map[string]*serviceSubscription
+	failedDeletes    sync.Map // service name -> last stored resource
 	scheduler        *gocron.Scheduler
 	resultChan       chan watch.Event
 	done             chan struct{}
@@ -174,6 +175,21 @@ func (lw *NacosServiceListerWatcher) fetchAndProcessService() error {
 		// An incomplete listing cannot confirm removals.
 		return err
 	}
+	// Reconcile failed deletions like a snapshot. Keep the old identity until
+	// a fresh read or push succeeds, and never replace a newer subscription.
+	lw.failedDeletes.Range(func(key, value any) bool {
+		name := key.(string)
+		lw.failedDeletes.Delete(name)
+		sub := lw.watchingServices[name]
+		if sub == nil {
+			sub = &serviceSubscription{}
+			lw.watchingServices[name] = sub
+		}
+		sub.mu.Lock()
+		sub.last = cmp.Or(sub.last, value.(*meshresource.NacosServiceResource))
+		sub.mu.Unlock()
+		return true
+	})
 	var failures []error
 	for name := range names {
 		if err := lw.processNacosService(name, started); err != nil {
@@ -286,6 +302,10 @@ func (lw *NacosServiceListerWatcher) toNacosServiceResource(serviceName string, 
 		Instances:  nacosInstances,
 	}
 	return resource
+}
+
+func (lw *NacosServiceListerWatcher) RetryDelete(res coremodel.Resource) {
+	lw.failedDeletes.Store(res.ResourceMeta().Name, res)
 }
 
 func (lw *NacosServiceListerWatcher) SkipUnchanged(delta cache.DeltaType) bool {
