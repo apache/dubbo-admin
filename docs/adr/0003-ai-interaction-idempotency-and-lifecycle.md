@@ -60,8 +60,10 @@ Store construction uses non-positive policy fields as default-value sentinels.
 
 ## GORM upgrade notes
 
-PostgreSQL replicas serialize schema changes and repairs with a transaction
-advisory lock per schema. MySQL replicas use a named lock on one connection
+PostgreSQL replicas hold a session-level advisory lock per schema on one
+connection throughout migration. Idle turns are repaired in a separate
+transaction per conversation. The connection releases the advisory lock
+before returning to the pool. MySQL replicas use a named lock on one connection
 per database, with a 60-second acquisition timeout. Allow time for MySQL to
 alter the interaction table and indexes. Avoid restarting older migrators
 during rollout. They do not participate in these locks and may try to restore

@@ -42,7 +42,8 @@ type turn struct {
 	id              uint64
 	interactionID   string
 	status          string
-	lastActivity    time.Time
+	createdAt       time.Time
+	lastMessageAt   time.Time
 	orderedMessages []*ai.Message
 }
 
@@ -822,7 +823,7 @@ func (m *MemoryStore) PrepareInteraction(ctx context.Context, access security.Ac
 		interaction.LeaseExpiresAt = now.Add(leaseDuration)
 		interaction.Result = ""
 		interaction.CompletedAt = nil
-		history.active[interaction.TurnID] = &turn{id: interaction.TurnID, interactionID: interaction.ID, status: conversationstore.InteractionStatusRunning, lastActivity: now}
+		history.active[interaction.TurnID] = &turn{id: interaction.TurnID, interactionID: interaction.ID, status: conversationstore.InteractionStatusRunning, createdAt: now}
 		m.interactions[interaction.ID] = interaction
 		m.activeInteractions[sessionID] = interaction.ID
 		return &conversationstore.PreparedInteraction{InteractionID: interaction.ID, TurnID: interaction.TurnID}, nil
@@ -847,7 +848,7 @@ func (m *MemoryStore) PrepareInteraction(ctx context.Context, access security.Ac
 		TurnID: history.nextID, Status: conversationstore.InteractionStatusRunning, Attempt: 1,
 		LeaseExpiresAt: now.Add(leaseDuration), CreatedAt: now, UpdatedAt: now,
 	}
-	history.active[interaction.TurnID] = &turn{id: interaction.TurnID, interactionID: interaction.ID, status: conversationstore.InteractionStatusRunning, lastActivity: now}
+	history.active[interaction.TurnID] = &turn{id: interaction.TurnID, interactionID: interaction.ID, status: conversationstore.InteractionStatusRunning, createdAt: now}
 	m.interactions[interaction.ID] = interaction
 	m.idempotency[lookup] = interaction.ID
 	m.activeInteractions[sessionID] = interaction.ID
@@ -866,7 +867,7 @@ func (m *MemoryStore) releaseIdleTurnsLocked(sessionID string, now time.Time) er
 		if turn.interactionID != "" {
 			continue
 		}
-		if turn.lastActivity.After(cutoff) {
+		if turn.createdAt.After(cutoff) || turn.lastMessageAt.After(cutoff) {
 			return conversationstore.ErrSessionBusy
 		}
 		m.recordSummaryHistoryLocked(sessionID, id, conversationstore.InteractionStatusFailed)
@@ -1022,7 +1023,7 @@ func (m *MemoryStore) BeginTurn(ctx context.Context, access security.AccessConte
 	}
 	history.nextID++
 	turnID := history.nextID
-	history.active[turnID] = &turn{id: turnID, lastActivity: time.Now()}
+	history.active[turnID] = &turn{id: turnID, createdAt: time.Now()}
 	return turnID, nil
 }
 
@@ -1334,7 +1335,7 @@ func (m *MemoryStore) AddHistory(ctx context.Context, access security.AccessCont
 			return fmt.Errorf("%w: current session's context is full, please create a new session", conversationstore.ErrTurnLimitReached)
 		}
 		history.nextID++
-		history.active[history.nextID] = &turn{id: history.nextID, lastActivity: time.Now()}
+		history.active[history.nextID] = &turn{id: history.nextID, createdAt: time.Now()}
 	}
 	if len(history.active) != 1 {
 		return fmt.Errorf("session %q has multiple active turns; use AddHistoryToTurn", sessionID)
@@ -1479,7 +1480,7 @@ func appendMessages(active *turn, messages ...*ai.Message) error {
 	// Mutate the Turn only after the complete input batch has been cloned.
 	if len(ordered) > 0 {
 		active.orderedMessages = append(active.orderedMessages, ordered...)
-		active.lastActivity = time.Now()
+		active.lastMessageAt = time.Now()
 	}
 	return nil
 }

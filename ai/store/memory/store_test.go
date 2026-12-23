@@ -587,14 +587,18 @@ func TestMemoryStore_StandaloneTurnLease(t *testing.T) {
 	if _, err := s.BeginTurn(ctx, access, sess.ID); !errors.Is(err, conversationstore.ErrSessionBusy) {
 		t.Fatalf("fresh turn must remain busy: %v", err)
 	}
-	s.history[sess.ID].active[turn].lastActivity = now.Add(-s.lifecycle.InteractionLease - time.Hour)
+	created := now.Add(-s.lifecycle.InteractionLease - time.Hour)
+	s.history[sess.ID].active[turn].createdAt = created
 	if err := s.AddHistoryToTurn(ctx, access, sess.ID, turn, ai.NewUserTextMessage("still active")); err != nil {
 		t.Fatal(err)
+	}
+	if !s.history[sess.ID].active[turn].createdAt.Equal(created) {
+		t.Fatal("appending a message changed the turn creation time")
 	}
 	if _, err := s.PrepareInteraction(ctx, access, sess.ID, "new", "new", time.Minute); !errors.Is(err, conversationstore.ErrSessionBusy) {
 		t.Fatalf("recent message must renew the lease: %v", err)
 	}
-	s.history[sess.ID].active[turn].lastActivity = now.Add(-s.lifecycle.InteractionLease)
+	s.history[sess.ID].active[turn].lastMessageAt = now.Add(-s.lifecycle.InteractionLease)
 	if _, err := s.PrepareInteraction(ctx, access, sess.ID, "new", "new", time.Minute); err != nil {
 		t.Fatal(err)
 	}
