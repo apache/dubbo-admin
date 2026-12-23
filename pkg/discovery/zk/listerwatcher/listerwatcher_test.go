@@ -18,7 +18,9 @@
 package listerwatcher
 
 import (
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -678,8 +680,7 @@ func startTestInformer(t *testing.T, lw *ListerWatcher[coremodel.Resource]) (cac
 	return store, updates
 }
 
-func TestInstanceKeyChangeRemovesOldEndpoint(t *testing.T) {
-	conn := newFakeConnection()
+func newInstanceListerWatcher(conn *fakeConnection) *ListerWatcher[coremodel.Resource] {
 	lw := newTestListerWatcher(conn)
 	lw.rk = meshresource.RPCInstanceKind
 	lw.newResListFunc = meshresource.NewRPCInstanceResourceList
@@ -689,6 +690,13 @@ func TestInstanceKeyChangeRemovesOldEndpoint(t *testing.T) {
 		}
 		return meshresource.NewRPCInstanceResourceWithAttributes(data, mesh)
 	}
+	lw.toDeleteResourceFunc = nil
+	return lw
+}
+
+func TestInstanceKeyChangeRemovesOldEndpoint(t *testing.T) {
+	conn := newFakeConnection()
+	lw := newInstanceListerWatcher(conn)
 	store, updates := startTestInformer(t, lw)
 	conn.mu.Lock()
 	conn.nodes["/dubbo/kept"] = fakeNode{data: "after"}
@@ -700,7 +708,7 @@ func TestInstanceKeyChangeRemovesOldEndpoint(t *testing.T) {
 	require.ElementsMatch(t, []string{"test/old-data", "test/after"}, store.ListKeys())
 }
 
-func TestTopologyRelistSkipsUnchangedResources(t *testing.T) {
+func TestTopologyChangeSkipsUnchangedResources(t *testing.T) {
 	conn := newFakeConnection()
 	lw := newTestListerWatcher(conn)
 	store, updates := startTestInformer(t, lw)
@@ -714,4 +722,91 @@ func TestTopologyRelistSkipsUnchangedResources(t *testing.T) {
 	require.Equal(t, cache.Added, added.Type())
 	require.Equal(t, "/dubbo/fresh", added.NewObj().ResourceMeta().Name)
 	require.Len(t, store.ListKeys(), 3)
+}
+
+func TestInformerProcessesConsecutiveTopologyChanges(t *testing.T) {
+	c := newFakeConnection()
+	lw := newTestListerWatcher(c)
+	var reads atomic.Int32
+	c.readHook = func(path string) {
+		if path == "/dubbo/kept" {
+			reads.Add(1)
+		}
+	}
+	s, out := startTestInformer(t, lw)
+	for i := 0; i < 4; i++ {
+		name := fmt.Sprintf("fresh-%d", i)
+		c.mu.Lock()
+		root := c.nodes["/dubbo"]
+		root.children = append(root.children, name)
+		root.cversion++
+		c.nodes["/dubbo"] = root
+		c.nodes["/dubbo/"+name] = fakeNode{data: "live"}
+		c.mu.Unlock()
+		c.fire("/dubbo", zk.WatchTypeChild, &zk.Event{Type: zk.EventNodeChildrenChanged})
+		require.Equal(t, cache.Added, receive(t, out).Type())
+		require.Len(t, s.ListKeys(), 3)
+		c.mu.Lock()
+		root.children = root.children[:2]
+		root.cversion++
+		c.nodes["/dubbo"] = root
+		delete(c.nodes, "/dubbo/"+name)
+		c.mu.Unlock()
+		c.fire("/dubbo", zk.WatchTypeChild, &zk.Event{Type: zk.EventNodeChildrenChanged})
+		removed := receive(t, out)
+		require.Equal(t, cache.Deleted, removed.Type())
+		require.Equal(t, "live", removed.OldObj().ResourceMeta().Annotations["data"])
+		require.Len(t, s.ListKeys(), 2)
+	}
+	// An unrelated node must not be reread as if the watch had expired.
+	require.Equal(t, 1, int(reads.Load()))
+	require.Eventually(t, func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return len(c.watches) == 6
+	}, time.Second, time.Millisecond)
+}
+
+func TestWatchListFallsBackWithoutConsumingSnapshot(t *testing.T) {
+	lw := newTestListerWatcher(newFakeConnection())
+	defer lw.Close()
+	streaming := true
+	options := metav1.ListOptions{SendInitialEvents: &streaming}
+	_, err := lw.Watch(options)
+	require.True(t, apierrors.IsBadRequest(err))
+	_, err = lw.List(metav1.ListOptions{})
+	require.NoError(t, err)
+	_, err = lw.Watch(options)
+	require.True(t, apierrors.IsBadRequest(err))
+	stream, err := lw.Watch(metav1.ListOptions{})
+	require.NoError(t, err)
+	stream.Stop()
+}
+
+func TestInstanceRemovalPreservesSharedEndpoint(t *testing.T) {
+	conn := newFakeConnection()
+	store, updates := startTestInformer(t, newInstanceListerWatcher(conn))
+	conn.mu.Lock()
+	conn.nodes["/dubbo"] = fakeNode{children: []string{"old", "kept", "opaque-id"}, cversion: 1}
+	conn.nodes["/dubbo/opaque-id"] = fakeNode{data: "before"}
+	conn.mu.Unlock()
+	conn.fire("/dubbo", zk.WatchTypeChild, &zk.Event{Type: zk.EventNodeChildrenChanged})
+	require.Equal(t, cache.Updated, receive(t, updates).Type())
+
+	conn.mu.Lock()
+	conn.nodes["/dubbo"] = fakeNode{children: []string{"old", "kept"}, cversion: 2}
+	delete(conn.nodes, "/dubbo/opaque-id")
+	conn.mu.Unlock()
+	conn.fire("/dubbo/opaque-id", zk.WatchTypeData, &zk.Event{Type: zk.EventNodeDeleted})
+	conn.fire("/dubbo", zk.WatchTypeChild, &zk.Event{Type: zk.EventNodeChildrenChanged})
+	require.Equal(t, cache.Updated, receive(t, updates).Type())
+	require.ElementsMatch(t, []string{"test/old-data", "test/before"}, store.ListKeys())
+
+	conn.mu.Lock()
+	conn.nodes["/dubbo"] = fakeNode{children: []string{"old"}, cversion: 3}
+	delete(conn.nodes, "/dubbo/kept")
+	conn.mu.Unlock()
+	conn.fire("/dubbo", zk.WatchTypeChild, &zk.Event{Type: zk.EventNodeChildrenChanged})
+	require.Equal(t, cache.Deleted, receive(t, updates).Type())
+	require.Equal(t, []string{"test/old-data"}, store.ListKeys())
 }

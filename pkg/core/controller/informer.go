@@ -269,6 +269,13 @@ func (s *informer) HandleDeltas(obj interface{}, initial bool) error {
 				s.EmitEvent(cache.Added, nil, resource)
 			}
 		case cache.Deleted:
+			// Incremental deletes may carry only a path. Preserve the last stored
+			// definition for subscribers just as a relist tombstone does.
+			if old, exists, err := s.indexer.Get(resource); err == nil && exists {
+				if previous, ok := old.(model.Resource); ok && previous.ResourceKey() == resource.ResourceKey() {
+					resource = previous
+				}
+			}
 			logger.Infof("informer processing delete delta, resource kind: %s, key: %s",
 				resource.ResourceKind().ToString(), resource.ResourceKey())
 			if err := s.indexer.Delete(resource); err != nil {

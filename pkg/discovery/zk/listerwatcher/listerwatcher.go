@@ -120,14 +120,14 @@ func (lw *ListerWatcher[T]) List(_ metav1.ListOptions) (k8sruntime.Object, error
 	snapshot := stream.watcher.TakeSnapshot()
 	// Only RPC instances derive their identity from mutable znode data.
 	if lw.rk == meshresource.RPCInstanceKind {
-		stream.instanceKeys = make(map[string]string)
+		stream.instances = make(map[string]coremodel.Resource)
 	}
 	items := make([]coremodel.Resource, 0, len(snapshot))
 	for _, event := range snapshot {
 		if res := lw.toUpsertResourceFunc(lw.cfg.ID, event.Path, event.Data); res != nil {
 			items = append(items, res)
-			if stream.instanceKeys != nil {
-				stream.instanceKeys[event.Path] = res.ResourceKey()
+			if stream.instances != nil {
+				stream.instances[event.Path] = res
 			}
 		}
 	}
@@ -147,7 +147,12 @@ func (lw *ListerWatcher[T]) List(_ metav1.ListOptions) (k8sruntime.Object, error
 	return list, nil
 }
 
-func (lw *ListerWatcher[T]) Watch(_ metav1.ListOptions) (watch.Interface, error) {
+func (lw *ListerWatcher[T]) Watch(options metav1.ListOptions) (watch.Interface, error) {
+	// ZooKeeper cannot send a streaming initial list with a bookmark.
+	// A non-retriable error lets client-go fall back to List then Watch.
+	if options.SendInitialEvents != nil && *options.SendInitialEvents {
+		return nil, apierrors.NewBadRequest("zookeeper does not support streaming initial events")
+	}
 	lw.mu.Lock()
 	stream := lw.pending
 	lw.pending = nil
@@ -173,7 +178,9 @@ func (lw *ListerWatcher[T]) toWatchEvent(event zkwatcher.ZookeeperEvent) *watch.
 			typ = watch.Added
 		}
 	case zkwatcher.NodeDeleted:
-		res, typ = lw.toDeleteResourceFunc(lw.cfg.ID, event.Path), watch.Deleted
+		if lw.toDeleteResourceFunc != nil {
+			res, typ = lw.toDeleteResourceFunc(lw.cfg.ID, event.Path), watch.Deleted
+		}
 	}
 	if res == nil {
 		return nil
@@ -222,13 +229,13 @@ func (lw *ListerWatcher[T]) Close() {
 
 // resourceWatch is a single watch generation. Only run sends to/closes resultChan.
 type resourceWatch struct {
-	watcher      *zkwatcher.RecursiveWatcher
-	resultChan   chan watch.Event
-	stopChan     chan struct{}
-	doneChan     chan struct{}
-	stopOnce     sync.Once
-	toEvent      func(zkwatcher.ZookeeperEvent) *watch.Event
-	instanceKeys map[string]string
+	watcher    *zkwatcher.RecursiveWatcher
+	resultChan chan watch.Event
+	stopChan   chan struct{}
+	doneChan   chan struct{}
+	stopOnce   sync.Once
+	toEvent    func(zkwatcher.ZookeeperEvent) *watch.Event
+	instances  map[string]coremodel.Resource
 }
 
 func (w *resourceWatch) Stop() {
@@ -258,26 +265,44 @@ func (w *resourceWatch) run() {
 				w.invalidate(w.watcher.Err())
 				return
 			}
-			result := w.toEvent(event)
-			if w.instanceKeys != nil {
-				var key string
-				if result != nil {
-					key = result.Object.(coremodel.Resource).ResourceKey()
-				}
-				// Relist so an old endpoint is removed only if no other znode owns it.
-				if key != w.instanceKeys[event.Path] {
-					w.invalidate(fmt.Errorf("instance key changed at %s", event.Path))
-					return
-				}
-			}
-			if result != nil {
-				select {
-				case w.resultChan <- *result:
-				case <-w.stopChan:
-					return
-				}
+			if w.instances != nil {
+				w.updateInstance(event)
+			} else if result := w.toEvent(event); result != nil {
+				w.send(*result)
 			}
 		}
+	}
+}
+
+func (w *resourceWatch) send(event watch.Event) {
+	select {
+	case w.resultChan <- event:
+	case <-w.stopChan:
+	}
+}
+
+// RPC paths can contain opaque IDs. Use the last parsed endpoint on delete,
+// and restore a surviving owner if multiple paths advertise that endpoint.
+func (w *resourceWatch) updateInstance(event zkwatcher.ZookeeperEvent) {
+	var next *watch.Event
+	if event.Type != zkwatcher.NodeDeleted {
+		next = w.toEvent(event)
+	}
+	old := w.instances[event.Path]
+	delete(w.instances, event.Path)
+	if old != nil && (next == nil || old.ResourceKey() != next.Object.(coremodel.Resource).ResourceKey()) {
+		change := watch.Event{Type: watch.Deleted, Object: old}
+		for _, other := range w.instances {
+			if other.ResourceKey() == old.ResourceKey() {
+				change = watch.Event{Type: watch.Modified, Object: other}
+				break
+			}
+		}
+		w.send(change)
+	}
+	if next != nil {
+		w.instances[event.Path] = next.Object.(coremodel.Resource)
+		w.send(*next)
 	}
 }
 
