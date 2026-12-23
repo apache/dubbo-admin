@@ -19,12 +19,17 @@ package gormstore_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"testing"
 	"time"
 
 	gormstore "dubbo-admin-ai/store/gorm"
 	storetest "dubbo-admin-ai/store/test"
+	"dubbo-admin-ai/testutils"
+
+	"github.com/firebase/genkit/go/ai"
+	"gorm.io/gorm"
 )
 
 // Use dedicated test databases. An empty database exercises concurrent DDL
@@ -40,24 +45,7 @@ func TestGormStore_ConcurrentMigration(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
-			var replicas [2]*gormstore.GormStore
-			for i := range replicas {
-				db, err := gormstore.Open(target.driver, dsn, nil)
-				if err != nil {
-					t.Fatal("cannot open test database")
-				}
-				pool, err := db.DB()
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = pool.Close() })
-				// A migration must not need a second connection while holding its lock.
-				pool.SetMaxOpenConns(1)
-				replicas[i], err = gormstore.NewGormStore(db)
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
+			replicas := migrationReplicas(t, target.driver, dsn)
 			for round := 0; round < 2; round++ {
 				start := make(chan struct{})
 				results := make(chan error, len(replicas))
@@ -78,5 +66,85 @@ func TestGormStore_ConcurrentMigration(t *testing.T) {
 				storetest.RunInteractionReplayContract(t, replicas[0], replicas[1])
 			}
 		})
+	}
+}
+
+func migrationReplicas(t *testing.T, driver, dsn string) [2]*gormstore.GormStore {
+	t.Helper()
+	var replicas [2]*gormstore.GormStore
+	for i := range replicas {
+		db, err := gormstore.Open(driver, dsn, nil)
+		if err != nil {
+			t.Fatal("cannot open test database")
+		}
+		pool, err := db.DB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = pool.Close() })
+		// A migration must not need a second connection while holding its lock.
+		pool.SetMaxOpenConns(1)
+		replicas[i], err = gormstore.NewGormStore(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return replicas
+}
+
+func TestPostgresRepairReleasesLocksBetweenSessions(t *testing.T) {
+	dsn := os.Getenv("AI_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("AI_TEST_POSTGRES_DSN is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	replicas := migrationReplicas(t, "postgres", dsn)
+	writer, migrator := replicas[0], replicas[1]
+	if err := writer.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	access := testutils.TestAccess()
+	prefix := fmt.Sprintf("repair-%d-", time.Now().UnixNano())
+	var turn uint64
+	for _, id := range []string{prefix + "a", prefix + "b"} {
+		if err := writer.Create(ctx, access, testutils.TestSession(id, time.Now())); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		if turn, err = writer.BeginTurn(ctx, access, id); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.AddHistoryToTurn(ctx, access, id, turn, ai.NewUserTextMessage("old")); err != nil {
+			t.Fatal(err)
+		}
+		expireStandaloneTurn(t, writer.DB(), id)
+	}
+	// At the second session lock, the first repair must already have released
+	// both its DDL and tenant usage locks to the other replica.
+	locks := 0
+	var writeErr error
+	err := migrator.DB().Callback().Query().Before("gorm:query").Register("test:write_during_repair", func(tx *gorm.DB) {
+		if _, locked := tx.Statement.Clauses["FOR"]; !locked || tx.Statement.Table != "ai_sessions" {
+			return
+		}
+		locks++
+		if locks == 2 {
+			writeCtx, stop := context.WithTimeout(ctx, 3*time.Second)
+			defer stop()
+			writeErr = writer.AddHistoryToTurn(writeCtx, access, prefix+"b", turn, ai.NewUserTextMessage("live"))
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := migrator.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if locks < 2 || writeErr != nil {
+		t.Fatalf("session locks=%d, concurrent append: %v", locks, writeErr)
+	}
+	if err := writer.AddHistoryToTurn(ctx, access, prefix+"b", turn, ai.NewUserTextMessage("continued")); err != nil {
+		t.Fatalf("repair dropped the active turn: %v", err)
 	}
 }

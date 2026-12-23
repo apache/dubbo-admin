@@ -42,7 +42,7 @@ type turn struct {
 	id              uint64
 	interactionID   string
 	status          string
-	createdAt       time.Time
+	lastActivity    time.Time
 	orderedMessages []*ai.Message
 }
 
@@ -822,7 +822,7 @@ func (m *MemoryStore) PrepareInteraction(ctx context.Context, access security.Ac
 		interaction.LeaseExpiresAt = now.Add(leaseDuration)
 		interaction.Result = ""
 		interaction.CompletedAt = nil
-		history.active[interaction.TurnID] = &turn{id: interaction.TurnID, interactionID: interaction.ID, status: conversationstore.InteractionStatusRunning, createdAt: now}
+		history.active[interaction.TurnID] = &turn{id: interaction.TurnID, interactionID: interaction.ID, status: conversationstore.InteractionStatusRunning, lastActivity: now}
 		m.interactions[interaction.ID] = interaction
 		m.activeInteractions[sessionID] = interaction.ID
 		return &conversationstore.PreparedInteraction{InteractionID: interaction.ID, TurnID: interaction.TurnID}, nil
@@ -847,23 +847,41 @@ func (m *MemoryStore) PrepareInteraction(ctx context.Context, access security.Ac
 		TurnID: history.nextID, Status: conversationstore.InteractionStatusRunning, Attempt: 1,
 		LeaseExpiresAt: now.Add(leaseDuration), CreatedAt: now, UpdatedAt: now,
 	}
-	history.active[interaction.TurnID] = &turn{id: interaction.TurnID, interactionID: interaction.ID, status: conversationstore.InteractionStatusRunning, createdAt: now}
+	history.active[interaction.TurnID] = &turn{id: interaction.TurnID, interactionID: interaction.ID, status: conversationstore.InteractionStatusRunning, lastActivity: now}
 	m.interactions[interaction.ID] = interaction
 	m.idempotency[lookup] = interaction.ID
 	m.activeInteractions[sessionID] = interaction.ID
 	return &conversationstore.PreparedInteraction{InteractionID: interaction.ID, TurnID: interaction.TurnID}, nil
 }
 
+// A standalone turn has no interaction lease. Its most recent message,
+// or BeginTurn for an empty turn, is its last sign of activity.
+func (m *MemoryStore) releaseIdleTurnsLocked(sessionID string, now time.Time) error {
+	history := m.history[sessionID]
+	if history == nil {
+		return nil
+	}
+	cutoff := now.Add(-m.lifecycle.InteractionLease)
+	for id, turn := range history.active {
+		if turn.interactionID != "" {
+			continue
+		}
+		if turn.lastActivity.After(cutoff) {
+			return conversationstore.ErrSessionBusy
+		}
+		m.recordSummaryHistoryLocked(sessionID, id, conversationstore.InteractionStatusFailed)
+		delete(history.active, id)
+		m.pruneReleasedToolBatchesLocked(sessionID)
+	}
+	return nil
+}
+
 // releaseExpiredInteractionLocked guards both new requests and retries. The
 // caller replaces its own expired Turn; only a different holder is reclaimed here.
 func (m *MemoryStore) releaseExpiredInteractionLocked(sessionID, retryID string, now time.Time) error {
 	activeID := m.activeInteractions[sessionID]
-	if history := m.history[sessionID]; history != nil {
-		for _, turn := range history.active {
-			if turn.interactionID == "" {
-				return conversationstore.ErrSessionBusy
-			}
-		}
+	if err := m.releaseIdleTurnsLocked(sessionID, now); err != nil {
+		return err
 	}
 	if activeID == "" || activeID == retryID {
 		return nil
@@ -989,6 +1007,9 @@ func (m *MemoryStore) BeginTurn(ctx context.Context, access security.AccessConte
 	if err := m.validateSessionLocked(access, sessionID); err != nil {
 		return 0, err
 	}
+	if err := m.releaseIdleTurnsLocked(sessionID, time.Now()); err != nil {
+		return 0, err
+	}
 	history := m.ensureHistoryLocked(sessionID)
 	if len(m.summaryHistory[sessionID]) >= conversationstore.MaxHistoryEntriesPerSession || m.entityCountLocked()+2 > m.quota.MaxInMemoryEntities {
 		return 0, conversationstore.ErrResourceExhausted
@@ -1001,7 +1022,7 @@ func (m *MemoryStore) BeginTurn(ctx context.Context, access security.AccessConte
 	}
 	history.nextID++
 	turnID := history.nextID
-	history.active[turnID] = &turn{id: turnID, createdAt: time.Now()}
+	history.active[turnID] = &turn{id: turnID, lastActivity: time.Now()}
 	return turnID, nil
 }
 
@@ -1313,7 +1334,7 @@ func (m *MemoryStore) AddHistory(ctx context.Context, access security.AccessCont
 			return fmt.Errorf("%w: current session's context is full, please create a new session", conversationstore.ErrTurnLimitReached)
 		}
 		history.nextID++
-		history.active[history.nextID] = &turn{id: history.nextID, createdAt: time.Now()}
+		history.active[history.nextID] = &turn{id: history.nextID, lastActivity: time.Now()}
 	}
 	if len(history.active) != 1 {
 		return fmt.Errorf("session %q has multiple active turns; use AddHistoryToTurn", sessionID)
@@ -1456,7 +1477,10 @@ func appendMessages(active *turn, messages ...*ai.Message) error {
 		ordered = append(ordered, copy)
 	}
 	// Mutate the Turn only after the complete input batch has been cloned.
-	active.orderedMessages = append(active.orderedMessages, ordered...)
+	if len(ordered) > 0 {
+		active.orderedMessages = append(active.orderedMessages, ordered...)
+		active.lastActivity = time.Now()
+	}
 	return nil
 }
 

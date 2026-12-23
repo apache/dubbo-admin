@@ -38,39 +38,43 @@ func (s *GormStore) Migrate(ctx context.Context) error {
 	}
 	db := s.db.WithContext(normalizeContext(ctx))
 	switch db.Dialector.Name() {
-	case "postgres":
-		return db.Transaction(func(tx *gorm.DB) error {
-			if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext('dubbo-admin-ai:migrate'), hashtext(current_schema()))").Error; err != nil {
-				return err
-			}
-			return s.migrate(tx)
-		})
-	case "mysql":
-		return db.Connection(s.migrateMySQL)
+	case "postgres", "mysql":
+		return db.Connection(s.migrateWithLock)
 	default:
 		return s.migrate(db)
 	}
 }
 
-// DDL implicitly commits in MySQL. A named lock survives those commits but
-// belongs to the connection, so pin it until the migration has finished.
-func (s *GormStore) migrateMySQL(db *gorm.DB) (err error) {
-	const name = "CONCAT('dubbo-admin-ai:', MD5(DATABASE()))"
+// Pin a session lock across DDL and independent repair transactions. An
+// enclosing transaction would retain DDL and tenant locks across sessions.
+func (s *GormStore) migrateWithLock(db *gorm.DB) (err error) {
 	conn := db.Statement.ConnPool.(*sql.Conn)
-	var acquired int
-	if err := conn.QueryRowContext(db.Statement.Context, "SELECT GET_LOCK("+name+", 60)").Scan(&acquired); err != nil {
-		return err
+	var release string
+	if db.Dialector.Name() == "postgres" {
+		const key = "hashtext('dubbo-admin-ai:migrate'), hashtext(current_schema())"
+		_, err = conn.ExecContext(db.Statement.Context, "SELECT pg_advisory_lock("+key+")")
+		release = "SELECT pg_advisory_unlock(" + key + ")"
+	} else {
+		const name = "CONCAT('dubbo-admin-ai:', MD5(DATABASE()))"
+		var acquired bool
+		err = conn.QueryRowContext(db.Statement.Context, "SELECT GET_LOCK("+name+", 60)").Scan(&acquired)
+		if err == nil && !acquired {
+			return errors.New("timed out waiting for AI schema migration lock")
+		}
+		release = "SELECT RELEASE_LOCK(" + name + ")"
 	}
-	if acquired != 1 {
-		return errors.New("timed out waiting for AI schema migration lock")
+	if err != nil {
+		// Cancellation can race the server granting the session lock.
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		return err
 	}
 	defer func() {
 		// Cancellation of startup must not leak a lock to the pool.
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		var released int
-		releaseErr := conn.QueryRowContext(ctx, "SELECT RELEASE_LOCK("+name+")").Scan(&released)
-		if releaseErr == nil && released == 1 {
+		var released bool
+		releaseErr := conn.QueryRowContext(ctx, release).Scan(&released)
+		if releaseErr == nil && released {
 			return
 		}
 		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
