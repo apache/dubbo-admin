@@ -79,7 +79,7 @@ func (s *InstanceEventSubscriber) ProcessEvent(event events.Event) error {
 		{IndexName: index.ByInstanceAppNameIndex, Value: instanceRes.Spec.AppName, Operator: index.Equals},
 	})
 
-	appResKey := meshresource.ApplicationResourceKey(instanceRes.Mesh, instanceRes.Spec.AppName)
+	appResKey := meshresource.RegistryResourceKey(instanceRes.Mesh, instanceRes.Spec.AppName)
 	res, exists, err := s.appStore.GetByKey(appResKey)
 	if err != nil {
 		return err

@@ -107,3 +107,23 @@ func TestZKMetadataEventNameKeepsTimestamp(t *testing.T) {
 	require.LessOrEqual(t, len("mesh/"+name), 255)
 	require.NotEqual(t, name, meshresource.ZKMetadataName("mesh", prefix, long+"2"))
 }
+
+func TestRegistryInstanceKeysMatchAcrossSources(t *testing.T) {
+	const mesh = "test"
+	for _, length := range []int{235, 236} {
+		app := strings.Repeat("应", length)
+		raw := fmt.Sprintf(`{"name":%q,"address":"127.0.0.1","port":20880,"payload":{"metadata":{"dubbo.endpoints":"[]"}}}`, app)
+		rpc := toUpsertRPCInstanceResource(mesh, "", raw).(*meshresource.RPCInstanceResource)
+		rt := meshresource.NewRuntimeInstanceResourceWithAttributes("pod", mesh)
+		rt.Spec.AppName, rt.Spec.Ip, rt.Spec.RpcPort = app, "127.0.0.1", 20880
+		name := app + "127.0.0.1:20880"
+		key := meshresource.RegistryResourceKey(mesh, name)
+		require.LessOrEqual(t, utf8.RuneCountInString(key), 255)
+		require.Equal(t, key, rpc.ResourceKey())
+		require.Equal(t, name, rpc.Spec.Name)
+		for _, instance := range []*meshresource.InstanceResource{meshresource.FromRPCInstance(rpc), meshresource.FromRuntimeInstance(rt)} {
+			require.Equal(t, key, instance.ResourceKey())
+			require.Equal(t, name, instance.Spec.Name)
+		}
+	}
+}

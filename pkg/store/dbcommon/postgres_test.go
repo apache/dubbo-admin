@@ -182,7 +182,7 @@ func TestPostgresZKServiceIdentity(t *testing.T) {
 			require.NoError(t, providers.Add(provider))
 			require.NoError(t, sub.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, provider)))
 			require.NoError(t, consumers.Add(consumer))
-			application, found, err := apps.GetByKey(meshresource.ApplicationResourceKey(mesh, app))
+			application, found, err := apps.GetByKey(meshresource.RegistryResourceKey(mesh, app))
 			require.NoError(t, err)
 			require.True(t, found)
 			require.Equal(t, app, application.(*meshresource.ApplicationResource).Spec.Name)
@@ -239,4 +239,56 @@ func TestPostgresZKServiceIdentity(t *testing.T) {
 			require.Empty(t, services.List())
 		})
 	}
+}
+
+func TestPostgresInstanceIdentity(t *testing.T) {
+	tx := postgresZKTestDB(t)
+	open := func(k coremodel.ResourceKind) *GormStore {
+		s := NewGormStore(k, "", &ConnectionPool{db: tx})
+		require.NoError(t, s.Init(nil))
+		return s
+	}
+	const mesh = "test"
+	rpc, instances := open(meshresource.RPCInstanceKind), open(meshresource.InstanceKind)
+	prefix := strings.Repeat("应", 255)
+	apps := []string{strings.Repeat("应", 235), strings.Repeat("应", 236), prefix + "A", prefix + "B"}
+	endpoint := func(app string) *meshresource.RPCInstanceResource {
+		return meshresource.ToRPCInstance(mesh, app, "127.0.0.1", 20880, map[string]string{"dubbo.endpoints": "[]"})
+	}
+	for _, app := range apps {
+		r := endpoint(app)
+		require.NoError(t, rpc.Add(r))
+		require.NoError(t, instances.Add(meshresource.FromRPCInstance(r)))
+	}
+	rpc, instances = open(meshresource.RPCInstanceKind), open(meshresource.InstanceKind)
+	for _, app := range apps {
+		r := endpoint(app)
+		key := r.ResourceKey()
+		require.LessOrEqual(t, utf8.RuneCountInString(key), 255)
+		if app == apps[0] {
+			require.Equal(t, mesh+"/"+app+"127.0.0.1:20880", key)
+		}
+		for _, tc := range []struct {
+			s          *GormStore
+			idx, value string
+		}{
+			{rpc, index.ByRPCInstanceAppName, app},
+			{instances, index.ByInstanceAppNameIndex, app},
+			{instances, index.ByInstanceNameIndex, r.Spec.Name},
+		} {
+			keys, err := tc.s.IndexKeys(tc.idx, tc.value)
+			require.NoError(t, err)
+			require.Equal(t, []string{key}, keys)
+		}
+		row, exists, err := instances.GetByKey(key)
+		require.NoError(t, err)
+		require.True(t, exists)
+		spec := row.(*meshresource.InstanceResource).Spec
+		require.Equal(t, app, spec.AppName)
+		require.Equal(t, app+"127.0.0.1:20880", spec.Name)
+		require.NoError(t, instances.Delete(meshresource.FromRPCInstance(r)))
+		require.NoError(t, rpc.Delete(r))
+	}
+	require.Empty(t, rpc.ListKeys())
+	require.Empty(t, instances.ListKeys())
 }

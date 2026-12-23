@@ -35,10 +35,10 @@ func ZKMetadataName(mesh, prefix, name string) string {
 	return prefix + name
 }
 
-// ApplicationResourceKey is shared by discovery writers and console lookups.
-// Application.Spec.Name always carries the full registry name.
-func ApplicationResourceKey(mesh, app string) string {
-	return coremodel.BuildResourceKey(mesh, ZKMetadataName(mesh, "", app))
+// RegistryResourceKey maps an application or instance name to its storage key.
+// The full registry name stays in the resource spec and in console responses.
+func RegistryResourceKey(mesh, name string) string {
+	return coremodel.BuildResourceKey(mesh, ZKMetadataName(mesh, "", name))
 }
 
 func ToZKMetadataResource(mesh, nodePath, nodeData string) *ZKMetadataResource {

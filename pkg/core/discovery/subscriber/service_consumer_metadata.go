@@ -90,7 +90,7 @@ func (s *ServiceConsumerMetadataEventSubscriber) processUpsert(r *meshresource.S
 		logger.Warnf("skip processing service consumer metadata event because spec.consumerAppName is blank, res:%s", r.String())
 		return nil
 	}
-	_, exists, err := s.appStore.GetByKey(meshresource.ApplicationResourceKey(r.Mesh, r.Spec.ConsumerAppName))
+	_, exists, err := s.appStore.GetByKey(meshresource.RegistryResourceKey(r.Mesh, r.Spec.ConsumerAppName))
 	if err != nil {
 		logger.Errorf("get application resource failed, appName: %s, mesh: %s, cause: %s",
 			r.Spec.ConsumerAppName, r.Mesh, err.Error())

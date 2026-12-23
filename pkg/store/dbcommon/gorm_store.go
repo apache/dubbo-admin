@@ -734,7 +734,8 @@ func serviceIndexPrefix(name, value string) (key string, fullWidth bool) {
 	switch name {
 	case index.ByServiceName, index.ByServiceProviderServiceName, index.ByServiceConsumerServiceName,
 		index.ByServiceProviderServiceKey, index.ByServiceConsumerServiceKey,
-		index.ByServiceProviderAppName, index.ByServiceConsumerAppName:
+		index.ByServiceProviderAppName, index.ByServiceConsumerAppName,
+		index.ByRPCInstanceAppName, index.ByInstanceAppNameIndex, index.ByInstanceNameIndex:
 		size := utf8.RuneCountInString(value)
 		if size > 255 {
 			return string([]rune(value)[:255]), true

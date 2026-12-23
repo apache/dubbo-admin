@@ -62,7 +62,7 @@ func ToRPCInstance(
 	if err != nil {
 		logger.Warnf("parse endpoints failed, raw endpoints string: %s, cause: %v", metadata[constants.EndpointsKey], err)
 	}
-	res := NewRPCInstanceResourceWithAttributes(resName, mesh)
+	res := NewRPCInstanceResourceWithAttributes(ZKMetadataName(mesh, "", resName), mesh)
 	res.Spec = &meshproto.RPCInstance{
 		Name:                resName,
 		AppName:             appName,

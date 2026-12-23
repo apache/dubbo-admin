@@ -72,7 +72,7 @@ func GetServiceTabDistribution(ctx consolectx.Context, req *model.ServiceTabDist
 		}, nil
 	}
 	appResKeys := slice.Map(pageData.Data, func(_ int, item *meshresource.ServiceConsumerMetadataResource) string {
-		return meshresource.ApplicationResourceKey(req.Mesh, item.Spec.ConsumerAppName)
+		return meshresource.RegistryResourceKey(req.Mesh, item.Spec.ConsumerAppName)
 	})
 	appResList, err := manager.GetByKeys[*meshresource.ApplicationResource](
 		ctx.ResourceManager(), meshresource.ApplicationKind, appResKeys)

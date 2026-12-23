@@ -101,9 +101,10 @@ func toSnakeCase(s string) string {
 const (
 	longServiceIdentity = "dubbo.apache.org/long-service-identity"
 	longApplicationName = "dubbo.apache.org/long-application-name"
+	longInstanceName    = "dubbo.apache.org/long-instance-name"
 )
 
-func serviceFields(r model.Resource) (name, version, group, app *string) {
+func indexedFields(r model.Resource) (name, version, group, app *string) {
 	switch res := r.(type) {
 	case *meshresource.ServiceProviderMetadataResource:
 		if spec := res.Spec; spec != nil {
@@ -113,6 +114,14 @@ func serviceFields(r model.Resource) (name, version, group, app *string) {
 		if spec := res.Spec; spec != nil {
 			return &spec.ServiceName, &spec.Version, &spec.Group, &spec.ConsumerAppName
 		}
+	case *meshresource.RPCInstanceResource:
+		if spec := res.Spec; spec != nil {
+			return &spec.Name, nil, nil, &spec.AppName
+		}
+	case *meshresource.InstanceResource:
+		if spec := res.Spec; spec != nil {
+			return &spec.Name, nil, nil, &spec.AppName
+		}
 	case *meshresource.ServiceResource:
 		if spec := res.Spec; spec != nil {
 			return &spec.Name, &spec.Version, &spec.Group, nil
@@ -121,29 +130,32 @@ func serviceFields(r model.Resource) (name, version, group, app *string) {
 	return nil, nil, nil, nil
 }
 
-func serviceForStorage(r model.Resource) model.Resource {
-	name, version, group, app := serviceFields(r)
+func resourceForStorage(r model.Resource) model.Resource {
+	name, version, group, app := indexedFields(r)
 	if name == nil {
 		return r
 	}
 	value := *name
-	if r.ResourceKind() != meshresource.ServiceKind {
+	if version != nil && r.ResourceKind() != meshresource.ServiceKind {
 		value = meshresource.BuildServiceIdentityKey(*name, *version, *group)
 	}
-	longService := utf8.RuneCountInString(value) > 255
+	longName := utf8.RuneCountInString(value) > 255
 	longApp := app != nil && utf8.RuneCountInString(*app) > 255
-	if !longService && !longApp {
+	if !longName && !longApp {
 		return r
 	}
 	r = r.DeepCopyObject().(model.Resource)
-	name, version, group, app = serviceFields(r)
+	name, version, group, app = indexedFields(r)
 	meta := r.(metav1.Object)
 	annotations := meta.GetAnnotations()
 	if annotations == nil {
 		annotations = make(map[string]string)
 		meta.SetAnnotations(annotations)
 	}
-	if longService {
+	if longName && version == nil {
+		annotations[longInstanceName] = *name
+		*name = meshresource.ZKMetadataName("", "", value)
+	} else if longName {
 		full, _ := json.Marshal([3]string{*name, *version, *group})
 		annotations[longServiceIdentity] = string(full)
 		*name, *version, *group = meshresource.ZKMetadataName("", "", value), "", ""
@@ -167,12 +179,16 @@ func (rm *ResourceModel) ToResource() (model.Resource, error) {
 		return nil, err
 	}
 	annotations := resource.ResourceMeta().Annotations
-	name, version, group, app := serviceFields(resource)
+	name, version, group, app := indexedFields(resource)
 	if full, ok := annotations[longApplicationName]; ok && app != nil && *app == meshresource.ZKMetadataName("", "", full) {
 		*app = full
 		delete(annotations, longApplicationName)
 	}
-	if full, ok := annotations[longServiceIdentity]; ok && name != nil && strings.HasPrefix(*name, "zk:") {
+	if full, ok := annotations[longInstanceName]; ok && name != nil && version == nil && *name == meshresource.ZKMetadataName("", "", full) {
+		*name = full
+		delete(annotations, longInstanceName)
+	}
+	if full, ok := annotations[longServiceIdentity]; ok && version != nil && strings.HasPrefix(*name, "zk:") {
 		var fields [3]string
 		if err := json.Unmarshal([]byte(full), &fields); err != nil {
 			return nil, err
@@ -196,7 +212,7 @@ func (gs *GormStore) storageModel(resource model.Resource) (*ResourceModel, erro
 // FromResource converts a Resource object to a database model
 // Marshals the resource to JSON and populates the model fields
 func FromResource(resource model.Resource) (*ResourceModel, error) {
-	data, err := json.Marshal(serviceForStorage(resource))
+	data, err := json.Marshal(resourceForStorage(resource))
 	if err != nil {
 		return nil, err
 	}

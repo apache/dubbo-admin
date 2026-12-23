@@ -31,7 +31,7 @@ func BuildInstanceResName(appName string, ip string, rpcPort int64) string {
 // FromRPCInstance create an instance resource from a rpc instance resource
 func FromRPCInstance(rpcInstanceRes *RPCInstanceResource) *InstanceResource {
 	resName := BuildInstanceResName(rpcInstanceRes.Spec.AppName, rpcInstanceRes.Spec.Ip, rpcInstanceRes.Spec.Port)
-	instanceRes := NewInstanceResourceWithAttributes(resName, rpcInstanceRes.Mesh)
+	instanceRes := NewInstanceResourceWithAttributes(ZKMetadataName(rpcInstanceRes.Mesh, "", resName), rpcInstanceRes.Mesh)
 	instanceRes.Spec.Name = rpcInstanceRes.Spec.Name
 	instanceRes.Spec.AppName = rpcInstanceRes.Spec.AppName
 	instanceRes.Spec.Ip = rpcInstanceRes.Spec.Ip
@@ -56,7 +56,7 @@ func MergeRPCInstanceIntoInstance(
 // FromRuntimeInstance create an instance resource from a runtime instance resource
 func FromRuntimeInstance(rtInstanceRes *RuntimeInstanceResource) *InstanceResource {
 	resName := BuildInstanceResName(rtInstanceRes.Spec.AppName, rtInstanceRes.Spec.Ip, rtInstanceRes.Spec.RpcPort)
-	instanceRes := NewInstanceResourceWithAttributes(resName, rtInstanceRes.Mesh)
+	instanceRes := NewInstanceResourceWithAttributes(ZKMetadataName(rtInstanceRes.Mesh, "", resName), rtInstanceRes.Mesh)
 	instanceRes.Spec.Name = resName
 	instanceRes.Spec.AppName = rtInstanceRes.Spec.AppName
 	instanceRes.Spec.Ip = rtInstanceRes.Spec.Ip

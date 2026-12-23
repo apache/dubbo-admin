@@ -232,5 +232,5 @@ func toDeleteRPCInstanceResource(mesh, nodePath string) coremodel.Resource {
 		return nil
 	}
 	resName := meshresource.BuildInstanceResName(appName, ip, port)
-	return meshresource.NewRPCInstanceResourceWithAttributes(resName, mesh)
+	return meshresource.NewRPCInstanceResourceWithAttributes(meshresource.ZKMetadataName(mesh, "", resName), mesh)
 }
