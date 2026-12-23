@@ -188,13 +188,13 @@ func (lw *ListerWatcher[T]) toWatchEvent(event zkwatcher.ZookeeperEvent) *watch.
 	return &watch.Event{Type: typ, Object: res}
 }
 
-// A failed delete has already left the watched tree. Reconcile from a
-// fresh snapshot so a recreated endpoint cannot be deleted by a stale retry.
-func (lw *ListerWatcher[T]) RetryDelete(res coremodel.Resource) {
+// The watch has already advanced. Relist the current tree instead of
+// replaying a write which may no longer describe the endpoint.
+func (lw *ListerWatcher[T]) RetryWrite(delta cache.DeltaType, res coremodel.Resource) {
 	lw.mu.Lock()
 	defer lw.mu.Unlock()
 	if lw.stream != nil {
-		lw.stream.watcher.Invalidate(fmt.Errorf("failed to delete %s", res.ResourceKey()))
+		lw.stream.watcher.Invalidate(fmt.Errorf("failed to apply %s for %s", delta, res.ResourceKey()))
 	}
 }
 

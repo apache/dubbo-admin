@@ -812,32 +812,88 @@ func TestInstanceRemovalPreservesSharedEndpoint(t *testing.T) {
 	require.Equal(t, []string{"test/old-data"}, store.ListKeys())
 }
 
-type failOnceOnDelete struct {
+type failOnceOnWrite struct {
 	store.ResourceStore
 	attempts atomic.Int32
+	fail     cache.DeltaType
 }
 
-func (s *failOnceOnDelete) Delete(obj interface{}) error {
-	if s.attempts.Add(1) == 1 {
+func (s *failOnceOnWrite) Add(obj interface{}) error {
+	if s.fail == cache.Added && obj.(coremodel.Resource).ResourceKey() == "test/after" && s.attempts.Add(1) == 1 {
+		return fmt.Errorf("transient add failure")
+	}
+	return s.ResourceStore.Add(obj)
+}
+
+func (s *failOnceOnWrite) Update(obj interface{}) error {
+	if s.fail == cache.Updated && s.attempts.Add(1) == 1 {
+		return fmt.Errorf("transient update failure")
+	}
+	return s.ResourceStore.Update(obj)
+}
+
+func (s *failOnceOnWrite) Delete(obj interface{}) error {
+	if s.fail == cache.Deleted && s.attempts.Add(1) == 1 {
 		return fmt.Errorf("transient delete failure")
 	}
 	return s.ResourceStore.Delete(obj)
 }
 
-func TestInformerRelistsAfterFailedInstanceDelete(t *testing.T) {
+func startFailingInformer(t *testing.T, fail cache.DeltaType) (*fakeConnection, *failOnceOnWrite, changes) {
+	t.Helper()
 	c := newFakeConnection()
 	lw := newInstanceListerWatcher(c)
+	if fail == cache.Updated {
+		lw.toUpsertResourceFunc = func(mesh, path, data string) coremodel.Resource {
+			if path == "/dubbo" {
+				return nil
+			}
+			r := meshresource.NewRPCInstanceResourceWithAttributes(path, mesh)
+			r.Labels["value"] = data
+			return r
+		}
+	}
 	base := memory.NewMemoryResourceStore(lw.ResourceKind())
 	require.NoError(t, base.Init(nil))
-	s := &failOnceOnDelete{ResourceStore: base}
+	s := &failOnceOnWrite{ResourceStore: base, fail: fail}
 	updates := make(changes, 16)
 	inf := controller.NewInformerWithOptions(lw, updates, s, controller.ResourceKeyFunc, controller.Options{})
 	stop, done := make(chan struct{}), make(chan struct{})
 	go func() { defer close(done); inf.Run(stop) }()
-	defer func() { close(stop); <-done }()
+	t.Cleanup(func() { close(stop); <-done })
 	for i := 0; i < 2; i++ {
 		require.Equal(t, cache.Added, receive(t, updates).Type())
 	}
+	return c, s, updates
+}
+
+func TestInformerRelistsAfterFailedInstanceWrite(t *testing.T) {
+	for _, fail := range []cache.DeltaType{cache.Added, cache.Updated} {
+		t.Run(string(fail), func(t *testing.T) {
+			c, s, updates := startFailingInformer(t, fail)
+			c.mu.Lock()
+			c.nodes["/dubbo/kept"] = fakeNode{data: "after"}
+			c.mu.Unlock()
+			c.fire("/dubbo/kept", zk.WatchTypeData, &zk.Event{Type: zk.EventNodeDataChanged})
+
+			// The store must converge without a second ZooKeeper notification.
+			require.Eventually(t, func() bool { return s.attempts.Load() >= 2 }, 8*time.Second, 10*time.Millisecond)
+			if fail == cache.Added {
+				require.Equal(t, cache.Deleted, receive(t, updates).Type())
+			}
+			e := receive(t, updates)
+			require.Equal(t, fail, e.Type())
+			if fail == cache.Added {
+				require.ElementsMatch(t, []string{"test/old-data", "test/after"}, s.ListKeys())
+			} else {
+				require.Equal(t, "after", e.NewObj().ResourceMeta().Labels["value"])
+			}
+		})
+	}
+}
+
+func TestInformerRelistsAfterFailedInstanceDelete(t *testing.T) {
+	c, s, updates := startFailingInformer(t, cache.Deleted)
 	c.mu.Lock()
 	delete(c.nodes, "/dubbo/old")
 	c.nodes["/dubbo"] = fakeNode{children: []string{"kept"}, cversion: 1}
