@@ -18,6 +18,7 @@
 package subscriber
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"regexp"
@@ -26,6 +27,7 @@ import (
 	"github.com/duke-git/lancet/v2/maputil"
 	"github.com/duke-git/lancet/v2/slice"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/retry"
 
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
@@ -109,7 +111,7 @@ func (n *NacosServiceEventSubscriber) processUpsert(
 	if consumerRe.MatchString(serviceRes.Name) {
 		return n.processConsumerMetadataUpsert(oldServiceRes, serviceRes, eventType)
 	}
-	return n.processRPCInstanceUpsert(oldServiceRes, serviceRes, eventType)
+	return n.syncRPCInstances(oldServiceRes, serviceRes, eventType)
 
 }
 
@@ -210,80 +212,88 @@ func parseServiceName(s string) (string, error) {
 	return parts[0], nil
 }
 
-func (n *NacosServiceEventSubscriber) processRPCInstanceUpsert(
-	oldServiceRes *meshresource.NacosServiceResource,
-	serviceRes *meshresource.NacosServiceResource,
-	eventType cache.DeltaType,
-) error {
-	convertFunc := func(i int, instance *meshproto.NacosInstance) maputil.Entry[string, *meshresource.RPCInstanceResource] {
-
-		res := meshresource.ToRPCInstance(serviceRes.Mesh, serviceRes.Name, instance.Ip, instance.Port, instance.Metadata)
-		return maputil.Entry[string, *meshresource.RPCInstanceResource]{
-			Key:   res.ResourceKey(),
-			Value: res,
-		}
+// Both an empty service and a removed service have no desired instances.
+func (n *NacosServiceEventSubscriber) syncRPCInstances(old, current *meshresource.NacosServiceResource, eventType cache.DeltaType) error {
+	service := current
+	if service == nil {
+		service = old
 	}
-	newInstances := maputil.FromEntries(slice.Map(serviceRes.Spec.Instances, convertFunc))
 	st, err := n.storeRouter.ResourceKindRoute(meshresource.RPCInstanceKind)
 	if err != nil {
-		logger.Errorf("process rpc instance upsert event, but cannot route to rpc instance resource, cause: %v", err)
 		return err
 	}
-	resources, err := st.ListByIndexes([]index.IndexCondition{
-		{IndexName: index.ByMeshIndex, Value: serviceRes.Mesh, Operator: index.Equals},
-		{IndexName: index.ByRPCInstanceAppName, Value: serviceRes.Name, Operator: index.Equals},
-	})
-	if err != nil {
-		logger.Errorf("process rpc instance upsert event, but cannot list rpc instance resource of %s, cause: %v", serviceRes.Name, err)
-		return err
-	}
-	oldInstances := make(map[string]*meshresource.RPCInstanceResource)
-	for _, res := range resources {
-		oldInstance, ok := res.(*meshresource.RPCInstanceResource)
-		if !ok {
-			return bizerror.NewAssertionError(meshresource.RPCInstanceKind, reflect.TypeOf(res).Name())
+	desired := buildNacosRPCInstanceMap(current)
+	// The informer has already persisted the raw service and may suppress
+	// identical snapshots. Retry a failed projection here, not the raw write.
+	attempt := 0
+	return retry.OnError(retry.DefaultBackoff, func(error) bool { return true }, func() error {
+		attempt++
+		if attempt > 1 {
+			raw, err := n.storeRouter.ResourceKindRoute(meshresource.NacosServiceKind)
+			if err != nil {
+				return err
+			}
+			obj, exists, err := raw.Get(service)
+			if err != nil {
+				return err
+			}
+			if exists != (current != nil) || (exists && !coremodel.Equal(obj.(coremodel.Resource).ResourceSpec(), current.Spec)) {
+				// A newer snapshot superseded this event, including recreation.
+				return nil
+			}
 		}
-		oldInstances[oldInstance.ResourceKey()] = oldInstance
-	}
-	// find offline instances and delete them
-	offlineInstances := maputil.Minus(oldInstances, newInstances)
-	slice.ForEach(maputil.Values(offlineInstances), func(_ int, item *meshresource.RPCInstanceResource) {
-		err := st.Delete(item)
+		resources, err := st.ListByIndexes([]index.IndexCondition{
+			{IndexName: index.ByMeshIndex, Value: service.Mesh, Operator: index.Equals},
+			{IndexName: index.ByRPCInstanceAppName, Value: service.Name, Operator: index.Equals},
+		})
 		if err != nil {
-			logger.Errorf("delete rpc instance %s failed, cause: %v", item.ResourceKey(), err)
-			return
+			return err
 		}
-		n.emitter.Send(events.NewResourceChangedEvent(cache.Deleted, item, nil))
+		existing := make(map[string]*meshresource.RPCInstanceResource, len(resources))
+		var failures []error
+		for _, res := range resources {
+			item, ok := res.(*meshresource.RPCInstanceResource)
+			if !ok {
+				return bizerror.NewAssertionError(meshresource.RPCInstanceKind, reflect.TypeOf(res).Name())
+			}
+			if item.Mesh != service.Mesh || item.Spec.AppName != service.Name {
+				continue
+			}
+			key := item.ResourceKey()
+			if desired[key] != nil {
+				existing[key] = item
+				continue
+			}
+			if err := st.Delete(item); err != nil {
+				failures = append(failures, err)
+				continue
+			}
+			n.emitter.Send(events.NewResourceChangedEvent(cache.Deleted, item, nil))
+		}
+		for key, item := range desired {
+			if previous := existing[key]; previous != nil {
+				if attempt > 1 && coremodel.Equal(previous.Spec, item.Spec) {
+					continue
+				}
+				if err := st.Update(item); err != nil {
+					failures = append(failures, err)
+					continue
+				}
+				n.emitter.Send(events.NewResourceChangedEvent(cache.Updated, previous, item))
+			} else {
+				if err := st.Add(item); err != nil {
+					failures = append(failures, err)
+					continue
+				}
+				n.emitter.Send(events.NewResourceChangedEvent(cache.Added, nil, item))
+			}
+		}
+		if len(failures) > 0 {
+			return errors.Join(failures...)
+		}
+		n.recordNacosInstanceEvents(old, current, eventType)
+		return nil
 	})
-	// find instances need to add and add them
-	addInstances := maputil.Minus(newInstances, oldInstances)
-	slice.ForEach(maputil.Values(addInstances), func(_ int, item *meshresource.RPCInstanceResource) {
-		err := st.Add(item)
-		if err != nil {
-			logger.Errorf("add rpc instance %s failed, cause: %v", item.ResourceKey(), err)
-			return
-		}
-		n.emitter.Send(events.NewResourceChangedEvent(cache.Added, nil, item))
-	})
-	// find instances need to update and update them
-	updateInstances := make([]*meshresource.RPCInstanceResource, 0)
-	for key, instance := range newInstances {
-		if _, exists := oldInstances[key]; exists {
-			updateInstances = append(updateInstances, instance)
-		}
-	}
-	slice.ForEach(updateInstances, func(_ int, item *meshresource.RPCInstanceResource) {
-		err := st.Update(item)
-		if err != nil {
-			logger.Errorf("update rpc instance %s failed, cause: %v", item.ResourceKey(), err)
-			return
-		}
-		n.emitter.Send(events.NewResourceChangedEvent(cache.Updated, item, item))
-	})
-	logger.Debugf("process rpc instance upsert event, oldInstances: %s, newInstances: %s, offlineInstances: %s, addInstances: %s, updateInstances: %s",
-		maputil.Keys(oldInstances), maputil.Keys(newInstances), maputil.Keys(offlineInstances), maputil.Keys(addInstances), updateInstances)
-	n.recordNacosInstanceEvents(oldServiceRes, serviceRes, eventType)
-	return nil
 }
 
 func (n *NacosServiceEventSubscriber) processDelete(serviceRes *meshresource.NacosServiceResource, eventType cache.DeltaType) error {
@@ -296,7 +306,7 @@ func (n *NacosServiceEventSubscriber) processDelete(serviceRes *meshresource.Nac
 	if consumerRe.MatchString(serviceRes.Name) {
 		return n.processServiceConsumerDelete(serviceRes, eventType)
 	}
-	return n.processRPCInstanceDelete(serviceRes, eventType)
+	return n.syncRPCInstances(serviceRes, nil, eventType)
 }
 
 func (n *NacosServiceEventSubscriber) processServiceConsumerDelete(serviceRes *meshresource.NacosServiceResource, eventType cache.DeltaType) error {
@@ -325,31 +335,6 @@ func (n *NacosServiceEventSubscriber) processServiceConsumerDelete(serviceRes *m
 		n.emitter.Send(events.NewResourceChangedEvent(cache.Deleted, item, nil))
 	})
 	n.recordNacosConsumerEvents(serviceRes, nil, eventType, serviceName)
-	return nil
-}
-
-func (n *NacosServiceEventSubscriber) processRPCInstanceDelete(serviceRes *meshresource.NacosServiceResource, eventType cache.DeltaType) error {
-	st, err := n.storeRouter.ResourceKindRoute(meshresource.RPCInstanceKind)
-	if err != nil {
-		logger.Errorf("process rpc instance delete event, but cannot route to rpc instance resource, cause: %v", err)
-		return err
-	}
-	resources, err := st.ListByIndexes([]index.IndexCondition{
-		{IndexName: index.ByMeshIndex, Value: serviceRes.Mesh, Operator: index.Equals},
-		{IndexName: index.ByRPCInstanceAppName, Value: serviceRes.Name, Operator: index.Equals},
-	})
-	if err != nil {
-		logger.Errorf("process rpc instance delete event, but cannot list rpc instance resource of %s, cause: %v", serviceRes.Name, err)
-		return err
-	}
-	slice.ForEach(resources, func(_ int, item coremodel.Resource) {
-		err := st.Delete(item)
-		if err != nil {
-			logger.Errorf("delete resource failed, resource: %s, cause: %v", item.String(), err)
-		}
-		n.emitter.Send(events.NewResourceChangedEvent(cache.Deleted, item, nil))
-	})
-	n.recordNacosInstanceEvents(serviceRes, nil, eventType)
 	return nil
 }
 

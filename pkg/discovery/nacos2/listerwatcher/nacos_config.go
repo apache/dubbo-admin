@@ -234,9 +234,12 @@ func (lw *ConfigListerWatcher[T]) fetchAndProcessConfigs() error {
 	return errors.Join(failures...)
 }
 
-// RetryDelete runs on the informer consumer. It must not acquire the
+// RetryWrite runs on the informer consumer. It must not acquire the
 // producer mutex while a callback is blocked sending another event.
-func (lw *ConfigListerWatcher[T]) RetryDelete(res coremodel.Resource) {
+func (lw *ConfigListerWatcher[T]) RetryWrite(delta cache.DeltaType, res coremodel.Resource) {
+	if delta != cache.Deleted {
+		return
+	}
 	lw.failedDeletes.Store(res.ResourceKey(), res)
 }
 
@@ -280,6 +283,16 @@ func (lw *ConfigListerWatcher[T]) replaceConfig(state *configWatch, res coremode
 		owners := lw.owners[key]
 		i := slices.Index(owners, state)
 		active := i == len(owners)-1
+		// A poll of unchanged content is not a new publication. Only
+		// refresh the active owner, so failed store writes can still heal.
+		if !started.IsZero() && res != nil && res.ResourceKey() == key &&
+			coremodel.Equal(state.last.ResourceSpec(), res.ResourceSpec()) {
+			state.last = res
+			if active {
+				lw.send(watch.Modified, res)
+			}
+			return
+		}
 		owners = slices.Delete(owners, i, i+1)
 		lw.owners[key] = owners
 		if active && (res == nil || res.ResourceKey() != key) {

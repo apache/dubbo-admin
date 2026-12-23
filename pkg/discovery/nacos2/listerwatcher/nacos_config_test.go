@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/tools/cache"
 
 	"github.com/apache/dubbo-admin/pkg/config/discovery"
 	"github.com/apache/dubbo-admin/pkg/core/controller"
@@ -221,9 +222,11 @@ func TestConfigDeletionPushKeepsOtherDataID(t *testing.T) {
 	_, err = lw.List(metav1.ListOptions{})
 	require.NoError(t, err)
 	require.NoError(t, lw.fetchAndProcessConfigs())
-	require.Len(t, lw.resultChan, 2)
-	<-lw.resultChan
+	require.Len(t, lw.resultChan, 1, "only the active data ID refreshes the shared key")
 	current := <-lw.resultChan
+	require.Equal(t, watch.Modified, current.Type)
+	require.Contains(t, client.listeners, "old")
+	require.Contains(t, client.listeners, "new")
 	client.listeners["old"].OnChange("", "dubbo", "old", "")
 	require.Empty(t, lw.resultChan)
 	client.listeners["new"].OnChange("", "dubbo", "new", "")
@@ -248,6 +251,30 @@ func TestDeletingActiveDefinitionRestoresOtherDataID(t *testing.T) {
 	c.listeners["a"].OnChange("", "dubbo", "a", "")
 	require.Len(t, lw.resultChan, 1)
 	require.Equal(t, watch.Event{Type: watch.Deleted, Object: first.Object}, <-lw.resultChan)
+}
+
+func TestUnchangedPollPreservesLatestDefinition(t *testing.T) {
+	a := model.ConfigItem{DataId: "Orders:::provider:a", Group: "dubbo", Content: `{"canonicalName":"Orders","methods":[{"name":"first"}]}`}
+	b := model.ConfigItem{DataId: "Orders:::provider:b", Group: "dubbo", Content: `{"canonicalName":"Orders","methods":[{"name":"second"}]}`}
+	c := &configPages{listeners: map[string]vo.ConfigParam{}, pages: []model.ConfigPage{{TotalCount: 2, PageItems: []model.ConfigItem{a, b}}}}
+	lw, err := NewConfigListerWatcher(meshresource.ServiceProviderMetadataKind, &discovery.Config{ID: "mesh"}, c, meshresource.ToServiceProviderMetadataResource, true, "*:provider:*", "dubbo")
+	require.NoError(t, err)
+	lw.resultChan = make(chan watch.Event, 8)
+	require.NoError(t, lw.fetchAndProcessConfigs())
+	require.Len(t, lw.resultChan, 2)
+	<-lw.resultChan
+	second := <-lw.resultChan
+	a.Content = `{"canonicalName":"Orders","methods":[{"name":"latest"}]}`
+	c.pages[0].PageItems[0] = a
+	c.listeners[a.DataId].OnChange("", a.Group, a.DataId, a.Content)
+	require.Len(t, lw.resultChan, 1)
+	latest := <-lw.resultChan
+	require.NoError(t, lw.fetchAndProcessConfigs())
+	require.Len(t, lw.resultChan, 1)
+	require.Equal(t, latest, <-lw.resultChan)
+	c.listeners[a.DataId].OnChange("", a.Group, a.DataId, "")
+	require.Len(t, lw.resultChan, 1)
+	require.Equal(t, second, <-lw.resultChan)
 }
 
 func TestConfigRelistIgnoresPreviousListener(t *testing.T) {
@@ -343,7 +370,7 @@ func TestConfigRetrySkipsRepublishedKey(t *testing.T) {
 	lw, err := NewConfigListerWatcher(meshresource.ServiceProviderMetadataKind, &discovery.Config{ID: "mesh"}, client, meshresource.ToServiceProviderMetadataResource, true, "*", "dubbo")
 	require.NoError(t, err)
 	lw.resultChan = make(chan watch.Event, 4)
-	lw.RetryDelete(meshresource.ToServiceProviderMetadataResource("mesh", "old", item.Content))
+	lw.RetryWrite(cache.Deleted, meshresource.ToServiceProviderMetadataResource("mesh", "old", item.Content))
 	require.NoError(t, lw.fetchAndProcessConfigs())
 	require.Len(t, lw.resultChan, 1)
 	require.Equal(t, watch.Modified, (<-lw.resultChan).Type)

@@ -219,6 +219,14 @@ func (s *informer) ShouldResync() bool {
 	return s.resyncCheckPeriod != 0
 }
 
+func (s *informer) retryWrite(delta cache.DeltaType, resource model.Resource) {
+	if retry, ok := s.listerWatcher.(interface {
+		RetryWrite(cache.DeltaType, model.Resource)
+	}); ok {
+		retry.RetryWrite(delta, resource)
+	}
+}
+
 // HandleDeltas is called for each delta when pop out from queue.
 func (s *informer) HandleDeltas(obj interface{}, initial bool) error {
 	s.blockDeltas.Lock()
@@ -249,12 +257,14 @@ func (s *informer) HandleDeltas(obj interface{}, initial bool) error {
 					continue
 				}
 				if err := s.indexer.Update(resource); err != nil {
+					s.retryWrite(d.Type, resource)
 					logger.Errorf("failed to update resource in informer, cause: %v, resource: %s,", err, resource.String())
 					return err
 				}
 				s.EmitEvent(cache.Updated, previous, resource)
 			} else {
 				if err := s.indexer.Add(resource); err != nil {
+					s.retryWrite(d.Type, resource)
 					logger.Errorf("failed to add resource to informer, cause %v, resource: %s,", err, resource.String())
 					return err
 				}
@@ -264,9 +274,7 @@ func (s *informer) HandleDeltas(obj interface{}, initial bool) error {
 			logger.Infof("informer processing delete delta, resource kind: %s, key: %s",
 				resource.ResourceKind().ToString(), resource.ResourceKey())
 			if err := s.indexer.Delete(resource); err != nil {
-				if retry, ok := s.listerWatcher.(interface{ RetryDelete(model.Resource) }); ok {
-					retry.RetryDelete(resource)
-				}
+				s.retryWrite(d.Type, resource)
 				logger.Errorf("failed to delete resource from informer, cause %v, resource: %s,", err, resource.String())
 				return err
 			}
