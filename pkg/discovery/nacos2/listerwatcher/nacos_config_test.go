@@ -19,6 +19,7 @@ package listerwatcher
 
 import (
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,7 +31,10 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 
 	"github.com/apache/dubbo-admin/pkg/config/discovery"
+	"github.com/apache/dubbo-admin/pkg/core/controller"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
+	"github.com/apache/dubbo-admin/pkg/core/store"
+	"github.com/apache/dubbo-admin/pkg/store/memory"
 )
 
 type configPages struct {
@@ -259,4 +263,92 @@ func TestConfigRelistIgnoresPreviousListener(t *testing.T) {
 	require.NoError(t, err)
 	late("", item.Group, item.DataId, "")
 	require.Empty(t, lw.resultChan)
+}
+
+func TestConfigPollPreservesNewerPushAcrossDataIDs(t *testing.T) {
+	a := model.ConfigItem{DataId: "a", Content: `{"canonicalName":"Orders","methods":[{"name":"aOld"}]}`}
+	b := model.ConfigItem{DataId: "b", Content: `{"canonicalName":"Orders","methods":[{"name":"bOld"}]}`}
+	other := model.ConfigItem{DataId: "other", Content: b.Content}
+	c := &configPages{listeners: map[string]vo.ConfigParam{}, pages: []model.ConfigPage{{TotalCount: 3, PageItems: []model.ConfigItem{a, b, other}}}}
+	lw, err := NewConfigListerWatcher(meshresource.ServiceProviderMetadataKind, &discovery.Config{ID: "mesh"}, c, meshresource.ToServiceProviderMetadataResource, true, "*", "dubbo")
+	require.NoError(t, err)
+	lw.resultChan = make(chan watch.Event, 8)
+	require.NoError(t, lw.fetchAndProcessConfigs())
+	require.Len(t, lw.resultChan, 3)
+	for range 3 {
+		<-lw.resultChan
+	}
+	c.pages[0].PageItems[0].Content = `{"canonicalName":"Orders","methods":[{"name":"aBackup"}]}`
+	c.beforeReturn = func() {
+		c.listeners["other"].OnChange("", "dubbo", "other", `{"canonicalName":"Orders","methods":[{"name":"otherNew"}]}`)
+		c.listeners["b"].OnChange("", "dubbo", "b", `{"canonicalName":"Orders","methods":[{"name":"bNew"}]}`)
+	}
+	require.NoError(t, lw.fetchAndProcessConfigs())
+	require.Len(t, lw.resultChan, 2)
+	require.Equal(t, "otherNew", (<-lw.resultChan).Object.(*meshresource.ServiceProviderMetadataResource).Spec.Methods[0].Name)
+	require.Equal(t, "bNew", (<-lw.resultChan).Object.(*meshresource.ServiceProviderMetadataResource).Spec.Methods[0].Name)
+	c.listeners["b"].OnChange("", "dubbo", "b", "")
+	require.Len(t, lw.resultChan, 1)
+	require.Equal(t, "otherNew", (<-lw.resultChan).Object.(*meshresource.ServiceProviderMetadataResource).Spec.Methods[0].Name)
+	c.listeners["other"].OnChange("", "dubbo", "other", "")
+	require.Len(t, lw.resultChan, 1)
+	require.Equal(t, "aBackup", (<-lw.resultChan).Object.(*meshresource.ServiceProviderMetadataResource).Spec.Methods[0].Name)
+}
+
+type failFirstDeleteStore struct {
+	store.ResourceStore
+	calls atomic.Int32
+}
+
+func (s *failFirstDeleteStore) Delete(o interface{}) error {
+	if s.calls.Add(1) == 1 {
+		return errors.New("temporary delete failure")
+	}
+	return s.ResourceStore.Delete(o)
+}
+
+type removedConfigClient struct {
+	configPages
+	round atomic.Int32
+}
+
+func (c *removedConfigClient) SearchConfig(p vo.SearchConfigParam) (*model.ConfigPage, error) {
+	if c.round.Add(1) == 1 {
+		return &model.ConfigPage{TotalCount: 1, PageItems: []model.ConfigItem{{DataId: "a", Content: `{"canonicalName":"Orders"}`}}}, nil
+	}
+	return &model.ConfigPage{}, nil
+}
+
+func (c *removedConfigClient) CloseClient() {}
+
+func TestConfigInformerRetriesFailedDeletion(t *testing.T) {
+	c := &removedConfigClient{}
+	cfg := &discovery.Config{ID: "mesh", Properties: discovery.Properties{ConfigWatchPeriod: 1}}
+	lw, err := NewConfigListerWatcher(meshresource.ServiceProviderMetadataKind, cfg, c, meshresource.ToServiceProviderMetadataResource, true, "*", "dubbo")
+	require.NoError(t, err)
+	base := memory.NewMemoryResourceStore(lw.ResourceKind())
+	require.NoError(t, base.Init(nil))
+	s := &failFirstDeleteStore{ResourceStore: base}
+	out := make(namingEvents, 20)
+	inf := controller.NewInformerWithOptions(lw, out, s, controller.ResourceKeyFunc, controller.Options{})
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() { defer close(done); inf.Run(stop) }()
+	defer func() { close(stop); <-done }()
+	require.Eventually(t, func() bool { return s.calls.Load() >= 2 && len(s.ListKeys()) == 0 }, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestConfigRetrySkipsRepublishedKey(t *testing.T) {
+	item := model.ConfigItem{DataId: "new", Content: `{"canonicalName":"Orders"}`}
+	client := &configPages{listeners: map[string]vo.ConfigParam{}, pages: []model.ConfigPage{{TotalCount: 1, PageItems: []model.ConfigItem{item}}}}
+	lw, err := NewConfigListerWatcher(meshresource.ServiceProviderMetadataKind, &discovery.Config{ID: "mesh"}, client, meshresource.ToServiceProviderMetadataResource, true, "*", "dubbo")
+	require.NoError(t, err)
+	lw.resultChan = make(chan watch.Event, 4)
+	lw.RetryDelete(meshresource.ToServiceProviderMetadataResource("mesh", "old", item.Content))
+	require.NoError(t, lw.fetchAndProcessConfigs())
+	require.Len(t, lw.resultChan, 1)
+	require.Equal(t, watch.Modified, (<-lw.resultChan).Type)
+	client.pages = []model.ConfigPage{{}}
+	require.NoError(t, lw.fetchAndProcessConfigs())
+	require.Len(t, lw.resultChan, 1)
+	require.Equal(t, watch.Deleted, (<-lw.resultChan).Type)
 }

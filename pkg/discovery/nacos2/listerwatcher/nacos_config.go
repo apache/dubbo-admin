@@ -48,6 +48,7 @@ type ConfigListerWatcher[T coremodel.Resource] struct {
 	watchingCfg    map[string]*configWatch
 	mu             sync.Mutex
 	owners         map[string][]*configWatch
+	failedDeletes  sync.Map // ResourceKey -> coremodel.Resource
 	scheduler      *gocron.Scheduler
 	newResListFunc coremodel.NewResourceListFunc
 	toResourceFunc meshresource.ToRuleResourceFunc
@@ -210,7 +211,7 @@ func (lw *ConfigListerWatcher[T]) fetchAndProcessConfigs() error {
 			continue
 		}
 		state.closed = true
-		lw.replaceConfig(state, nil)
+		lw.replaceConfig(state, nil, started)
 		lw.mu.Unlock()
 		if state.subscribed {
 			if err := lw.configClient.CancelListenConfig(nacosvo.ConfigParam{DataId: id, Group: lw.nacosGroup}); err != nil {
@@ -220,7 +221,23 @@ func (lw *ConfigListerWatcher[T]) fetchAndProcessConfigs() error {
 		}
 		delete(lw.watchingCfg, id)
 	}
+	// Only a complete scan can confirm that no data ID reclaimed the key.
+	lw.mu.Lock()
+	lw.failedDeletes.Range(func(key, value any) bool {
+		lw.failedDeletes.Delete(key)
+		if len(lw.owners[key.(string)]) == 0 {
+			lw.send(watch.Deleted, value.(coremodel.Resource))
+		}
+		return true
+	})
+	lw.mu.Unlock()
 	return errors.Join(failures...)
+}
+
+// RetryDelete runs on the informer consumer. It must not acquire the
+// producer mutex while a callback is blocked sending another event.
+func (lw *ConfigListerWatcher[T]) RetryDelete(res coremodel.Resource) {
+	lw.failedDeletes.Store(res.ResourceKey(), res)
 }
 
 func (lw *ConfigListerWatcher[T]) send(kind watch.EventType, res coremodel.Resource) {
@@ -257,7 +274,7 @@ func (lw *ConfigListerWatcher[T]) listPage(pageNum int, pageSize int) (*nacosmod
 
 // Owners are ordered by their last publication. If the current definition
 // disappears or changes keys, restore the most recent survivor. Callers hold lw.mu.
-func (lw *ConfigListerWatcher[T]) replaceConfig(state *configWatch, res coremodel.Resource) {
+func (lw *ConfigListerWatcher[T]) replaceConfig(state *configWatch, res coremodel.Resource, started time.Time) {
 	if state.last != nil {
 		key := state.last.ResourceKey()
 		owners := lw.owners[key]
@@ -277,8 +294,17 @@ func (lw *ConfigListerWatcher[T]) replaceConfig(state *configWatch, res coremode
 	state.last = res
 	if res != nil {
 		key := res.ResourceKey()
-		lw.owners[key] = append(lw.owners[key], state)
-		lw.send(watch.Modified, res)
+		owners := lw.owners[key]
+		// A push for another data ID can own this same normalized key.
+		// Refresh the fallback without displacing a newer push.
+		pos := len(owners)
+		for !started.IsZero() && pos > 0 && owners[pos-1].lastPush.After(started) {
+			pos--
+		}
+		lw.owners[key] = slices.Insert(owners, pos, state)
+		if pos == len(owners) {
+			lw.send(watch.Modified, res)
+		}
 	}
 }
 
@@ -299,7 +325,7 @@ func (lw *ConfigListerWatcher[T]) processConfig(item nacosmodel.ConfigItem, star
 	// An invalid provider definition invalidates its previous contract.
 	// Keep listening so a corrected definition can restore it.
 	if res != nil || lw.rk == meshresource.ServiceProviderMetadataKind {
-		lw.replaceConfig(state, res)
+		lw.replaceConfig(state, res, started)
 	}
 	lw.mu.Unlock()
 	var parseErr error
@@ -325,7 +351,7 @@ func (lw *ConfigListerWatcher[T]) processConfig(item nacosmodel.ConfigItem, star
 				return
 			}
 			state.lastPush = time.Now()
-			lw.replaceConfig(state, updated)
+			lw.replaceConfig(state, updated, time.Time{})
 		},
 	})
 	if err != nil {
