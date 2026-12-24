@@ -160,10 +160,15 @@ const words: I18nType = {
     restore: 'Restore revision'
   },
   loginDomain: {
+    title: 'Sign in to Dubbo Admin',
+    subtitle: 'Apache Dubbo Control Plane Console',
     username: 'Username',
     password: 'Password',
-    login: 'Login',
-    authFail: 'Auth Fail'
+    login: 'Sign in',
+    authFail: 'Auth Fail',
+    orContinueWith: 'Or continue with',
+    showPassword: 'Show password',
+    hidePassword: 'Hide password'
   },
   destinationRuleDomain: {
     YAMLView: 'YAML view',
@@ -755,7 +760,10 @@ const words: I18nType = {
   },
   searchDomain: {
     total: 'Total',
-    unit: 'items'
+    unit: 'items',
+    customColumns: 'Columns',
+    minOneColumn: 'At least one column must remain visible',
+    search: 'Search'
   },
   messageDomain: {
     success: {
@@ -774,6 +782,14 @@ const words: I18nType = {
     empty: 'No version records',
     view: 'View',
     diffCurrent: 'Diff current',
+    diffPrevious: 'Diff previous',
+    noPreviousVersion: 'This is the earliest recorded version with no previous version to compare',
+    compareTarget: 'Compare with',
+    layoutSideBySide: 'Split',
+    layoutInline: 'Inline',
+    formatYaml: 'YAML',
+    formatJson: 'JSON',
+    previousVersion: 'Previous version',
     rollback: 'Rollback',
     rollbackConfirmTitle: 'Confirm rollback',
     rollbackAppendHint:
@@ -784,6 +800,8 @@ const words: I18nType = {
     rollbackSuccess: 'Rollback succeeded and created a new version',
     rollbackSuccessWithVersion: 'Rollback succeeded and created v{versionNo}',
     rollbackFailed: 'Rollback failed',
+    rollbackHistoryRefreshFailed: 'Rollback succeeded, but failed to refresh version history',
+    historyLoadFailed: 'Failed to load version history',
     diffFailed: 'Failed to load version diff',
     rollbackDeleteDisabled: 'Delete markers cannot be rolled back',
     source: 'Source',
@@ -800,7 +818,59 @@ const words: I18nType = {
     reload: 'Reload',
     cancel: 'Cancel'
   },
+  routingRuleIndex: 'List',
+  addRoutingRule: 'Create Condition Route',
+  updateRoutingRule: 'Edit Condition Route',
+  tagRuleIndex: 'List',
+  addTagRule: 'Create Tag Route',
+  updateTagRule: 'Edit Tag Route',
+  dynamicConfigIndex: 'List',
   backHome: 'Back Home',
+  goBack: 'Go Back',
+  headerDocs: 'Documentation',
+  topologyDomain: {
+    zoomIn: 'Zoom in',
+    zoomOut: 'Zoom out',
+    fitView: 'Fit view',
+    selectedNode: 'Selected',
+    clickNodeHint: 'Click a node to inspect details',
+    appDetailTitle: 'Application Detail',
+    serviceDetailTitle: 'Service Detail',
+    requestFailed: 'Request failed',
+    noDetailData: 'No detail data',
+    fields: {
+      appName: 'Application Name',
+      appTypes: 'Application Type',
+      deployClusters: 'Deploy Clusters',
+      dubboPorts: 'Dubbo Ports',
+      dubboVersions: 'Dubbo Versions',
+      images: 'Images',
+      registerClusters: 'Registry Clusters',
+      registerModes: 'Register Modes',
+      rpcProtocols: 'RPC Protocols',
+      serialProtocols: 'Serialization',
+      workloads: 'Workloads',
+      language: 'Language',
+      methods: 'Methods',
+      serviceName: 'Service Name',
+      version: 'Version',
+      group: 'Group'
+    }
+  },
+  detailDomain: {
+    basicInfo: 'Basic Information',
+    runtimeInfo: 'Runtime Information',
+    healthProbes: 'Health Probes',
+    metadataList: 'Metadata & Clusters',
+    notFoundInstance: 'Instance not found or offline',
+    enabled: 'Enabled',
+    disabled: 'Disabled',
+    startupProbe: 'Startup Probe',
+    readinessProbe: 'Readiness Probe',
+    livenessProbe: 'Liveness Probe',
+    probeType: 'Type',
+    probePort: 'Port'
+  },
   noPageTip: 'Sorry, the page you visited does not exist.',
   globalSearchTip: 'Search ip, application, instance, service',
   none: 'No Select',

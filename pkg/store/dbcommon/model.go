@@ -22,9 +22,12 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"gorm.io/gorm"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	"github.com/apache/dubbo-admin/pkg/core/resource/model"
 	"github.com/apache/dubbo-admin/pkg/core/store"
 )
@@ -101,13 +104,84 @@ func toSnakeCase(s string) string {
 	return result.String()
 }
 
+// Older binaries rebuild their indexes from spec at startup. Only the stored
+// copy needs a short identity. Keep full values for lossless reads.
+const (
+	longServiceIdentity = "dubbo.apache.org/long-service-identity"
+	longApplicationName = "dubbo.apache.org/long-application-name"
+	longInstanceName    = "dubbo.apache.org/long-instance-name"
+)
+
+func indexedFields(r model.Resource) (name, version, group, app *string) {
+	switch res := r.(type) {
+	case *meshresource.ServiceProviderMetadataResource:
+		if spec := res.Spec; spec != nil {
+			return &spec.ServiceName, &spec.Version, &spec.Group, &spec.ProviderAppName
+		}
+	case *meshresource.ServiceConsumerMetadataResource:
+		if spec := res.Spec; spec != nil {
+			return &spec.ServiceName, &spec.Version, &spec.Group, &spec.ConsumerAppName
+		}
+	case *meshresource.RPCInstanceResource:
+		if spec := res.Spec; spec != nil {
+			return &spec.Name, nil, nil, &spec.AppName
+		}
+	case *meshresource.InstanceResource:
+		if spec := res.Spec; spec != nil {
+			return &spec.Name, nil, nil, &spec.AppName
+		}
+	case *meshresource.ServiceResource:
+		if spec := res.Spec; spec != nil {
+			return &spec.Name, &spec.Version, &spec.Group, nil
+		}
+	}
+	return nil, nil, nil, nil
+}
+
+func resourceForStorage(r model.Resource) model.Resource {
+	name, version, group, app := indexedFields(r)
+	if name == nil {
+		return r
+	}
+	value := *name
+	if version != nil && r.ResourceKind() != meshresource.ServiceKind {
+		value = meshresource.BuildServiceIdentityKey(*name, *version, *group)
+	}
+	longName := utf8.RuneCountInString(value) > 255
+	longApp := app != nil && utf8.RuneCountInString(*app) > 255
+	if !longName && !longApp {
+		return r
+	}
+	r = r.DeepCopyObject().(model.Resource)
+	name, version, group, app = indexedFields(r)
+	meta := r.(metav1.Object)
+	annotations := meta.GetAnnotations()
+	if annotations == nil {
+		annotations = make(map[string]string)
+		meta.SetAnnotations(annotations)
+	}
+	if longName && version == nil {
+		annotations[longInstanceName] = *name
+		*name = meshresource.ZKMetadataName("", "", value)
+	} else if longName {
+		full, _ := json.Marshal([3]string{*name, *version, *group})
+		annotations[longServiceIdentity] = string(full)
+		*name, *version, *group = meshresource.ZKMetadataName("", "", value), "", ""
+	}
+	if longApp {
+		annotations[longApplicationName] = *app
+		*app = meshresource.ZKMetadataName("", "", *app)
+	}
+	return r
+}
+
 // ToResource converts the database model back to a Resource object
 // Unmarshals the JSON data and returns the typed resource
 func (rm *ResourceModel) ToResource() (model.Resource, error) {
 	return rm.ToResourceWithVersion(0)
 }
 
-func (rm *ResourceModel) ToResourceWithVersion(version uint64) (model.Resource, error) {
+func (rm *ResourceModel) ToResourceWithVersion(revision uint64) (model.Resource, error) {
 	newFunc, err := model.ResourceSchemaRegistry().NewResourceFunc(model.ResourceKind(rm.ResourceKind))
 	if err != nil {
 		return nil, err
@@ -116,8 +190,26 @@ func (rm *ResourceModel) ToResourceWithVersion(version uint64) (model.Resource, 
 	if err := json.Unmarshal(rm.Data, resource); err != nil {
 		return nil, err
 	}
-	if versioned, ok := resource.(store.VersionedResource); ok && version > 0 {
-		store.SetVersion(versioned, resource.ResourceMeta().UID, version)
+	if versioned, ok := resource.(store.VersionedResource); ok && revision > 0 {
+		store.SetVersion(versioned, resource.ResourceMeta().UID, revision)
+	}
+	annotations := resource.ResourceMeta().Annotations
+	name, version, group, app := indexedFields(resource)
+	if full, ok := annotations[longApplicationName]; ok && app != nil && *app == meshresource.ZKMetadataName("", "", full) {
+		*app = full
+		delete(annotations, longApplicationName)
+	}
+	if full, ok := annotations[longInstanceName]; ok && name != nil && version == nil && *name == meshresource.ZKMetadataName("", "", full) {
+		*name = full
+		delete(annotations, longInstanceName)
+	}
+	if full, ok := annotations[longServiceIdentity]; ok && version != nil && strings.HasPrefix(*name, "zk:") {
+		var fields [3]string
+		if err := json.Unmarshal([]byte(full), &fields); err != nil {
+			return nil, err
+		}
+		*name, *version, *group = fields[0], fields[1], fields[2]
+		delete(annotations, longServiceIdentity)
 	}
 	return resource, nil
 }
@@ -125,7 +217,7 @@ func (rm *ResourceModel) ToResourceWithVersion(version uint64) (model.Resource, 
 // FromResource converts a Resource object to a database model
 // Marshals the resource to JSON and populates the model fields
 func FromResource(resource model.Resource) (*ResourceModel, error) {
-	data, err := json.Marshal(resource)
+	data, err := json.Marshal(resourceForStorage(resource))
 	if err != nil {
 		return nil, err
 	}

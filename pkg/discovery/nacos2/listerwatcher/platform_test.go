@@ -20,6 +20,7 @@ package listerwatcher
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/nacos-group/nacos-sdk-go/v2/clients/config_client"
 	"github.com/nacos-group/nacos-sdk-go/v2/clients/naming_client"
@@ -41,7 +42,7 @@ type groupProbe struct {
 
 func (p *groupProbe) GetAllServicesInfo(param vo.GetAllServiceInfoParam) (model.ServiceList, error) {
 	p.groups = append(p.groups, param.GroupName)
-	return model.ServiceList{Doms: []string{"orders"}}, nil
+	return model.ServiceList{Count: 1, Doms: []string{"orders"}}, nil
 }
 func (p *groupProbe) GetService(param vo.GetServiceParam) (model.Service, error) {
 	p.groups = append(p.groups, param.GroupName)
@@ -87,7 +88,7 @@ type groupedNaming struct {
 }
 
 func (n *groupedNaming) GetAllServicesInfo(p vo.GetAllServiceInfoParam) (model.ServiceList, error) {
-	return model.ServiceList{Doms: []string{"orders", "users"}}, nil
+	return model.ServiceList{Count: 2, Doms: []string{"orders", "users"}}, nil
 }
 
 func (n *groupedNaming) GetService(p vo.GetServiceParam) (model.Service, error) {
@@ -111,8 +112,7 @@ func TestNacosPollPreservesCustomGroup(t *testing.T) {
 		}}
 		lw := NewNacosServiceListerWatcher(cfg, naming, nil)
 		lw.resultChan = make(chan watch.Event, 1)
-		require.NoError(t, lw.processNacosService("orders"))
-		require.NoError(t, lw.processNacosService("orders"))
+		require.NoError(t, lw.processNacosService("orders", time.Now()))
 		require.Len(t, lw.resultChan, 1)
 		instances := (<-lw.resultChan).Object.(*meshresource.NacosServiceResource).Spec.Instances
 		require.Len(t, instances, 1)
@@ -161,24 +161,58 @@ func TestNacosRevisionFailureDoesNotBlockNaming(t *testing.T) {
 	require.NoError(t, err)
 	items := list.(*meshresource.NacosServiceResourceList).Items
 	require.Len(t, items, 2)
-	require.Len(t, items[0].Spec.Instances, 3)
-	require.Len(t, items[0].Spec.Revisions, 1)
-	require.Equal(t, "working", items[0].Spec.Revisions[0].Revision)
-	require.Len(t, items[1].Spec.Revisions, 1)
+	for _, service := range items {
+		require.Len(t, service.Spec.Revisions, 1)
+		if service.Name == "orders" {
+			require.Len(t, service.Spec.Instances, 3)
+			require.Equal(t, "working", service.Spec.Revisions[0].Revision)
+		} else {
+			require.Equal(t, "users", service.Name)
+			require.Equal(t, "ok", service.Spec.Revisions[0].Revision)
+		}
+	}
 
-	require.NoError(t, lw.processNacosService("orders"))
+	require.NoError(t, lw.subscribeService("orders"))
 	naming.sub.SubscribeCallback(naming.services["DEFAULT_GROUP/orders"], nil)
 	require.Len(t, lw.resultChan, 1)
 	require.Len(t, (<-lw.resultChan).Object.(*meshresource.NacosServiceResource).Spec.Revisions, 1)
-	require.NoError(t, lw.processNacosService("orders"))
+	require.NoError(t, lw.processNacosService("orders", time.Now()))
 	require.Len(t, lw.resultChan, 1)
 	require.Len(t, (<-lw.resultChan).Object.(*meshresource.NacosServiceResource).Spec.Instances, 3)
 	config.broken = false
-	require.NoError(t, lw.processNacosService("orders"))
+	require.NoError(t, lw.processNacosService("orders", time.Now()))
 	require.Len(t, lw.resultChan, 1)
 	revisions := (<-lw.resultChan).Object.(*meshresource.NacosServiceResource).Spec.Revisions
 	require.Len(t, revisions, 3)
 	for i, want := range []string{"broken", "invalid", "working"} {
 		require.Equal(t, want, revisions[i].Revision)
+	}
+}
+
+func TestRegistryNacosGroups(t *testing.T) {
+	for _, tc := range []struct{ query, want string }{
+		{"", "DEFAULT_GROUP"},
+		{"?registry.group=REG", "REG"},
+		{", b:8848?group=MULTI", "MULTI"},
+		{"?group=ORDERS&registry.group=REG", "ORDERS"},
+		{"?nacos.group=NATIVE&group=ORDERS", "NATIVE"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			cfg := &discovery.Config{ID: "mesh", Address: discovery.AddressConfig{Registry: "nacos://localhost:8848" + tc.query}}
+			probe := &groupProbe{}
+			lw := NewNacosServiceListerWatcher(cfg, probe, nil)
+			lw.resultChan = make(chan watch.Event, 1)
+			if _, err := lw.List(metav1.ListOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := lw.fetchAndProcessService(); err != nil {
+				t.Fatal(err)
+			}
+			for _, group := range probe.groups {
+				if group != tc.want {
+					t.Fatalf("expected %q for list, get and subscribe, got %v", tc.want, probe.groups)
+				}
+			}
+		})
 	}
 }

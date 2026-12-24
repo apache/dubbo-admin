@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/duke-git/lancet/v2/slice"
 	"go.uber.org/multierr"
@@ -233,6 +234,10 @@ func (c *AdminConfig) Validate() error {
 	for _, d := range c.Discovery {
 		if err := d.Validate(); err != nil {
 			return bizerror.Wrap(err, bizerror.ConfigError, "discovery config validation failed")
+		}
+		// MySQL indexes the full mesh ID in a varchar(191) column.
+		if c.Store.Type == store.MySQL && d.Type == discovery.Zookeeper && utf8.RuneCountInString(d.ID) > 191 {
+			return bizerror.New(bizerror.ConfigError, "ZooKeeper discovery id must not exceed 191 characters with MySQL")
 		}
 	}
 	discoveryIDList := slice.Map(c.Discovery, func(index int, item *discovery.Config) string {

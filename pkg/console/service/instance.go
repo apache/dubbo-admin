@@ -135,7 +135,7 @@ func GetInstanceDetail(ctx consolectx.Context, req *model.InstanceDetailReq) (*m
 	res, _, err := manager.GetByKey[*meshresource.InstanceResource](
 		ctx.ResourceManager(),
 		meshresource.InstanceKind,
-		coremodel.BuildResourceKey(req.Mesh, req.InstanceName),
+		meshresource.RegistryResourceKey(req.Mesh, req.InstanceName),
 	)
 	if err != nil {
 		return nil, err
@@ -152,7 +152,7 @@ func GetInstanceMetrics(ctx consolectx.Context, req *model.MetricsReq) ([]*model
 	res, _, err := manager.GetByKey[*meshresource.InstanceResource](
 		ctx.ResourceManager(),
 		meshresource.InstanceKind,
-		coremodel.BuildResourceKey(req.Mesh, req.InstanceName),
+		meshresource.RegistryResourceKey(req.Mesh, req.InstanceName),
 	)
 	if err != nil {
 		return nil, err

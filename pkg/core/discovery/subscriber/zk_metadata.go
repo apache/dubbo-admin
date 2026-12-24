@@ -215,7 +215,7 @@ func (z *ZKMetadataEventSubscriber) reconcileRevision(mesh, app, revision string
 		if goNode {
 			path = "/dubbo/metadata/" + app + "/" + revision
 		}
-		key := coremodel.BuildResourceKey(mesh, path)
+		key := meshresource.RegistryResourceKey(mesh, path)
 		item, exists, err := raw.GetByKey(key)
 		if err != nil {
 			return err

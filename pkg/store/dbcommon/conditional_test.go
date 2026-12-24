@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -94,6 +95,23 @@ func TestGormConditionalMutations(t *testing.T) {
 	require.NotEqual(t, resource.UID, replacement.UID)
 	require.ErrorIs(t, conditional.CompareAndDelete(resource, resource.ResourceVersion), store.ErrorResourceConflict("", "", ""))
 	require.NoError(t, conditional.CompareAndDelete(replacement, replacement.ResourceVersion))
+}
+
+func TestOversizedConditionalUpdatePreservesVersion(t *testing.T) {
+	managed := setupConditionalStore(t)
+	server := meshresource.NewMCPServerResourceWithAttributes("orders", "mesh")
+	require.NoError(t, managed.Add(server))
+	version := server.ResourceVersion
+
+	// SQLite does not enforce MySQL TEXT limits. Both the preflight and the
+	// actual conditional write must reject this multi-byte payload.
+	server.Spec.Draft = &meshproto.MCPServerSnapshot{Description: strings.Repeat("订", 22000)}
+	require.ErrorContains(t, managed.ValidateUpdateSize(server), "MySQL TEXT")
+	require.ErrorContains(t, managed.CompareAndSwap(server, version), "MySQL TEXT")
+	require.Equal(t, version, server.ResourceVersion)
+	server.Spec.Draft.Description = "fits"
+	require.NoError(t, managed.CompareAndSwap(server, version))
+	require.NotEqual(t, version, server.ResourceVersion)
 }
 
 func TestGormLegacyVersionSurvivesUpgrade(t *testing.T) {

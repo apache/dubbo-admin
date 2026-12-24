@@ -47,7 +47,7 @@ func TestZooKeeperDigestInvocation(t *testing.T) {
 	t.Setenv("ZOOKEEPER_USERNAME", "mcp-test")
 	t.Setenv("ZOOKEEPER_PASSWORD", fmt.Sprint(time.Now().UnixNano()))
 	cfg := &discovery.Config{ID: "zk", Type: discovery.Zookeeper, Address: discovery.AddressConfig{
-		Registry: "zookeeper://" + strings.TrimPrefix(addr, "zookeeper://"),
+		Registry: "zookeeper://" + strings.TrimPrefix(addr, "zookeeper://") + "?group=orders&metadata-report.group=orders",
 	}, Properties: discovery.Properties{ZookeeperAuth: true}}
 	conn, err := clients.NewZKEndpointConnection(cfg.Address.Registry, true)
 	require.NoError(t, err)
@@ -92,6 +92,22 @@ func TestZooKeeperDigestInvocation(t *testing.T) {
 	create("/dubbo/metadata/"+app, nil, true)
 	create("/dubbo/metadata/"+app+"/"+rev, metadata, true)
 
+	// Both roots advertise the same signature. Discovery only validates
+	// /dubbo and /services, regardless of the registry URL's group.
+	other, wrongPort := startOtherProvider(t)
+	create("/orders", nil, false)
+	create("/orders/"+service, nil, true)
+	create("/orders/"+service+"/providers", nil, true)
+	wrongAddress := strings.Replace(address, fmt.Sprintf(":%d/", port), fmt.Sprintf(":%d/", wrongPort), 1)
+	create("/orders/"+service+"/providers/"+url.QueryEscape(wrongAddress), nil, true)
+	create("/orders/mapping", nil, false)
+	create("/orders/mapping/"+service, []byte(app), true)
+	create("/orders/metadata", nil, false)
+	create("/orders/metadata/"+app, nil, true)
+	create("/orders/metadata/"+app+"/"+rev, metadata, true)
+	create("/orders/"+app, nil, true)
+	create("/orders/"+app+"/one", bytes.Replace(instance, []byte(fmt.Sprintf(`"port":%d`, port)), []byte(fmt.Sprintf(`"port":%d`, wrongPort)), 1), true)
+
 	client := NewClient()
 	t.Cleanup(func() {
 		for _, ref := range client.refs {
@@ -108,6 +124,7 @@ func TestZooKeeperDigestInvocation(t *testing.T) {
 		_, err = client.Call(context.Background(), cfg.ID, &anonymous, mode, op, []any{"hello"}, time.Second)
 		require.ErrorContains(t, err, "not-executed", mode)
 		require.EqualValues(t, i+1, target.attempts.Load(), mode)
+		require.Zero(t, other.Load(), mode)
 	}
 
 	// The app name contains "providers". The SDK must still watch instance

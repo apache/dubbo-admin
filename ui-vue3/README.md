@@ -76,11 +76,10 @@ function globalQuestion() {
 
    > must define in `ui-vue3/src/base/enums/ProvideInject.ts`
 
-4. icon: https://icones.js.org/
+4. icon: `@ant-design/icons-vue` (via `NavIcon` for route/menu icons)
 
    ```html
-   <Icon icon="svg-spinners:pulse-ring" />
-     
+   <NavIcon icon="DashboardOutlined" />
    ```
 
 5. api
@@ -188,7 +187,7 @@ function globalQuestion() {
      name: 'homePage',
      component: () => import('../views/home/index.vue'),
      meta: {
-       icon: 'carbon:web-services-cluster'
+       icon: 'DashboardOutlined'
      }
    }
    ```
@@ -238,7 +237,7 @@ function globalQuestion() {
                name: 'tab1',
                component: () => import('../views/common/tab_demo/tab1.vue'),
                meta: {
-                   icon: 'simple-icons:podman',
+                   icon: 'AppstoreOutlined',
                    tab: true,
                }
            },

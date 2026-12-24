@@ -146,6 +146,20 @@ func TestPlatformNacosReferenceScope(t *testing.T) {
 	}
 }
 
+func startOtherProvider(t *testing.T) (*atomic.Int32, int) {
+	t.Helper()
+	var other atomic.Int32
+	decoy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		other.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	decoy.Config.Protocols = new(http.Protocols)
+	decoy.Config.Protocols.SetUnencryptedHTTP2(true)
+	decoy.Start()
+	t.Cleanup(decoy.Close)
+	return &other, decoy.Listener.Addr().(*net.TCPAddr).Port
+}
+
 func TestPlatformNacosInvocationScope(t *testing.T) {
 	addr := os.Getenv("DUBBO_ADMIN_E2E_NACOS_ADDR")
 	namespace := os.Getenv("DUBBO_ADMIN_E2E_NACOS_NAMESPACE")
@@ -162,16 +176,7 @@ func TestPlatformNacosInvocationScope(t *testing.T) {
 	app, revision := "app-"+service, "rev-"+service
 	target, port := startAttemptProvider(t, service, constant.TriProtocol)
 	// A second endpoint advertises the same service in the wrong scopes.
-	var other atomic.Int32
-	decoy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		other.Add(1)
-		w.WriteHeader(http.StatusForbidden)
-	}))
-	decoy.Config.Protocols = new(http.Protocols)
-	decoy.Config.Protocols.SetUnencryptedHTTP2(true)
-	decoy.Start()
-	defer decoy.Close()
-	wrongPort := decoy.Listener.Addr().(*net.TCPAddr).Port
+	other, wrongPort := startOtherProvider(t)
 	metadata, err := json.Marshal(info.NewMetadataInfoWithParams(app, revision, map[string]*info.ServiceInfo{
 		service + ":tri": {Name: service, Protocol: constant.TriProtocol, Params: map[string]string{"interface": service, "methods": "Call"}},
 	}))

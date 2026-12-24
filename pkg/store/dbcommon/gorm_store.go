@@ -25,7 +25,9 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -128,10 +130,15 @@ func (gs *GormStore) Start(_ runtime.Runtime, stopCh <-chan struct{}) error {
 	return nil
 }
 
-func (gs *GormStore) encodeResource(resource model.Resource) (*ResourceModel, error) {
+func (gs *GormStore) storageModel(resource model.Resource) (*ResourceModel, error) {
 	row, err := FromResource(resource)
 	if err != nil {
 		return nil, err
+	}
+	// Only the indexed MySQL name is bounded. The key and JSON retain the
+	// full identity, including when the caller rebuilds the indexes.
+	if gs.pool.GetDB().Dialector.Name() == "mysql" && utf8.RuneCountInString(row.Name) > 191 {
+		row.Name = string([]rune(row.Name)[:191])
 	}
 	// MySQL TEXT limits bytes, including metadata and both MCP snapshots.
 	if _, versioned := resource.(store.VersionedResource); versioned && gs.pool.storeType == storecfg.MySQL && len(row.Data) > math.MaxUint16 {
@@ -152,7 +159,7 @@ func (gs *GormStore) ValidateUpdateSize(r store.VersionedResource) error {
 	}
 	candidate := r.DeepCopyObject().(store.VersionedResource)
 	store.SetVersion(candidate, meta.UID, revision+1)
-	_, err = gs.encodeResource(candidate)
+	_, err = gs.storageModel(candidate)
 	return err
 }
 
@@ -190,7 +197,7 @@ func (gs *GormStore) Add(obj interface{}) error {
 		)
 	}
 
-	m, err := gs.encodeResource(resource)
+	m, err := gs.storageModel(resource)
 	if err != nil {
 		return err
 	}
@@ -225,7 +232,7 @@ func (gs *GormStore) AddWithParent(parent model.Resource, parentStore store.Reso
 	if err := store.PrepareInitialVersion(candidate); err != nil {
 		return err
 	}
-	m, err := gs.encodeResource(candidate)
+	m, err := gs.storageModel(candidate)
 	if err != nil {
 		return err
 	}
@@ -271,7 +278,7 @@ func (gs *GormStore) Update(obj interface{}) error {
 		)
 	}
 
-	m, err := FromResource(resource)
+	m, err := gs.storageModel(resource)
 	if err != nil {
 		return err
 	}
@@ -375,7 +382,7 @@ func (gs *GormStore) CompareAndSwap(obj model.Resource, expectedVersion string) 
 		}
 		candidate = obj.DeepCopyObject().(store.VersionedResource)
 		store.SetVersion(candidate, current.ResourceMeta().UID, row.Version+1)
-		updated, err := gs.encodeResource(candidate)
+		updated, err := gs.storageModel(candidate)
 		if err != nil {
 			return err
 		}
@@ -638,7 +645,7 @@ func (gs *GormStore) Replace(list []interface{}, _ string) error {
 				return bizerror.NewAssertionError("Resource", reflect.TypeOf(obj).Name())
 			}
 
-			m, err := FromResource(resource)
+			m, err := gs.storageModel(resource)
 			if err != nil {
 				return err
 			}
@@ -732,7 +739,28 @@ func (gs *GormStore) ListIndexFuncValues(indexName string) []string {
 		logger.Errorf("failed to list index func values for %s: %v", indexName, err)
 		return []string{}
 	}
-	return values
+	var full []string
+	short := values[:0]
+	for _, v := range values {
+		if _, bounded := serviceIndexPrefix(indexName, v); bounded {
+			full = append(full, v)
+		} else {
+			short = append(short, v)
+		}
+	}
+	if len(full) == 0 {
+		return values
+	}
+	expanded, err := gs.expandServiceIndex(indexName, full)
+	if err != nil {
+		logger.Errorf("failed to expand service index %s: %v", indexName, err)
+		return nil
+	}
+	for _, value := range expanded {
+		short = append(short, value)
+	}
+	slices.Sort(short)
+	return slices.Compact(short)
 }
 
 func (gs *GormStore) ByIndex(indexName, indexedValue string) ([]interface{}, error) {
@@ -861,28 +889,9 @@ func (gs *GormStore) findByIndex(indexName, indexedValue string) ([]interface{},
 		return nil, fmt.Errorf("index %s does not exist", indexName)
 	}
 
-	// Get resource keys from database index
-	db := gs.pool.GetDB()
-	var entries []ResourceIndexModel
-	err := db.Where("resource_kind = ? AND index_name = ? AND index_value = ?",
-		gs.kind.ToString(), indexName, indexedValue).
-		Find(&entries).Error
+	keys, err := gs.indexKeysFromDB(indexName, indexedValue, false)
 	if err != nil {
 		return nil, err
-	}
-
-	if len(entries) == 0 {
-		return []interface{}{}, nil
-	}
-
-	// Collect unique resource keys
-	keys := make([]string, 0, len(entries))
-	seen := make(map[string]struct{})
-	for _, e := range entries {
-		if _, ok := seen[e.ResourceKey]; !ok {
-			keys = append(keys, e.ResourceKey)
-			seen[e.ResourceKey] = struct{}{}
-		}
 	}
 
 	// Fetch resources from DB by keys
@@ -915,7 +924,7 @@ func (gs *GormStore) getKeysByIndexes(indexes []index.IndexCondition) ([]string,
 		case index.Equals:
 			keys, err = gs.IndexKeys(condition.IndexName, condition.Value)
 		case index.HasPrefix:
-			keys, err = gs.getKeysByPrefixFromDB(condition.IndexName, condition.Value)
+			keys, err = gs.indexKeysFromDB(condition.IndexName, condition.Value, true)
 		default:
 			return nil, bizerror.New(bizerror.InvalidArgument, "operator not yet supported: "+string(condition.Operator))
 		}
@@ -971,10 +980,11 @@ func (gs *GormStore) insertIndexEntriesTx(tx *gorm.DB, resources []model.Resourc
 				continue
 			}
 			for _, v := range values {
+				value, _ := serviceIndexPrefix(indexName, v)
 				entries = append(entries, ResourceIndexModel{
 					ResourceKind: gs.kind.ToString(),
 					IndexName:    indexName,
-					IndexValue:   v,
+					IndexValue:   value,
 					ResourceKey:  resource.ResourceKey(),
 					Operator:     string(index.Equals),
 				})
@@ -1057,26 +1067,77 @@ func (gs *GormStore) rebuildIndicesTx(tx *gorm.DB, rows []ResourceModel, keys []
 	return gs.insertIndexEntriesTx(tx, resources)
 }
 
-// getKeysByPrefixFromDB retrieves resource keys matching a prefix from the database
-func (gs *GormStore) getKeysByPrefixFromDB(indexName, prefix string) ([]string, error) {
+// Store a searchable prefix for long service indexes. A full-width match
+// is only a candidate: different versions or groups may share that prefix.
+func serviceIndexPrefix(name, value string) (key string, fullWidth bool) {
+	switch name {
+	case index.ByServiceName, index.ByServiceProviderServiceName, index.ByServiceConsumerServiceName,
+		index.ByServiceProviderServiceKey, index.ByServiceConsumerServiceKey,
+		index.ByServiceProviderAppName, index.ByServiceConsumerAppName,
+		index.ByRPCInstanceAppName, index.ByInstanceAppNameIndex, index.ByInstanceNameIndex:
+		size := utf8.RuneCountInString(value)
+		if size > 255 {
+			return string([]rune(value)[:255]), true
+		}
+		return value, size == 255
+	}
+	return value, false
+}
+
+func (gs *GormStore) indexKeysFromDB(name, value string, prefix bool) ([]string, error) {
+	var keys []string
+	if key, fullWidth := serviceIndexPrefix(name, value); fullWidth {
+		expanded, err := gs.expandServiceIndex(name, []string{key})
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range expanded {
+			if v == value || (prefix && strings.HasPrefix(v, value)) {
+				keys = append(keys, k)
+			}
+		}
+		return keys, nil
+	}
+	db := gs.pool.GetDB().Model(&ResourceIndexModel{}).
+		Where("resource_kind = ? AND index_name = ?", gs.kind.ToString(), name)
+	if prefix {
+		db = db.Where("index_value LIKE ?", value+"%")
+	} else {
+		db = db.Where("index_value = ?", value)
+	}
+	err := db.Distinct("resource_key").Pluck("resource_key", &keys).Error
+	return keys, err
+}
+
+// Each application name, service name or identity index has one value per resource. Read only
+// the rows sharing the requested prefixes, including exact 255-character names.
+func (gs *GormStore) expandServiceIndex(name string, prefixes []string) (map[string]string, error) {
 	db := gs.pool.GetDB()
-	var entries []ResourceIndexModel
-	err := db.Where("resource_kind = ? AND index_name = ? AND index_value LIKE ?",
-		gs.kind.ToString(), indexName, prefix+"%").
-		Find(&entries).Error
-	if err != nil {
+	keys := db.Model(&ResourceIndexModel{}).Select("resource_key").
+		Where("resource_kind = ? AND index_name = ? AND index_value IN ?", gs.kind.ToString(), name, prefixes)
+	var rows []ResourceModel
+	if err := db.Scopes(TableScope(gs.kind.ToString())).Where("resource_key IN (?)", keys).Find(&rows).Error; err != nil {
 		return nil, err
 	}
-
-	keys := make([]string, 0, len(entries))
-	seen := make(map[string]struct{})
-	for _, e := range entries {
-		if _, ok := seen[e.ResourceKey]; !ok {
-			keys = append(keys, e.ResourceKey)
-			seen[e.ResourceKey] = struct{}{}
+	indexFunc := gs.GetIndexers()[name]
+	if indexFunc == nil {
+		return nil, fmt.Errorf("index %s does not exist", name)
+	}
+	result := make(map[string]string, len(rows))
+	for _, row := range rows {
+		r, err := row.ToResource()
+		if err != nil {
+			return nil, err
+		}
+		values, err := indexFunc(r)
+		if err != nil {
+			return nil, err
+		}
+		if len(values) > 0 {
+			result[row.ResourceKey] = values[0]
 		}
 	}
-	return keys, nil
+	return result, nil
 }
 
 // IndexExists checks if an indexer with the given name exists

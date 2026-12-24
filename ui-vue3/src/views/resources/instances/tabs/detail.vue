@@ -17,237 +17,226 @@
 
 <template>
   <div class="__container_instance_detail">
-    <a-empty v-if="instanceMissing" description="实例不存在或已下线" />
-    <a-flex>
-      <template v-if="!instanceMissing">
-        <a-card-grid>
-          <a-row :gutter="10">
-            <a-col :span="12">
-              <a-card class="_detail" style="height: 100%">
-                <a-descriptions class="description-column" :column="1">
-                  <!-- registerState -->
-                  <a-descriptions-item
-                    :label="$t('instanceDomain.registerState')"
-                    :labelStyle="{ fontWeight: 'bold' }"
-                  >
-                    <a-typography-paragraph
-                      :type="instanceDetail?.registerState === 'Registered' ? 'success' : 'danger'"
-                    >
-                      {{ instanceDetail?.registerState }}
-                    </a-typography-paragraph>
-                  </a-descriptions-item>
+    <div v-if="instanceMissing" class="da-panel missing-panel">
+      <a-empty :description="$t('detailDomain.notFoundInstance')" />
+    </div>
 
-                  <!-- Register Time -->
-                  <a-descriptions-item
-                    :label="$t('instanceDomain.registerTime')"
-                    :labelStyle="{ fontWeight: 'bold' }"
-                  >
-                    <a-typography-paragraph>
-                      {{ formattedDate(instanceDetail?.registerTime) }}
-                    </a-typography-paragraph>
-                  </a-descriptions-item>
-                </a-descriptions>
-              </a-card>
-            </a-col>
-
-            <a-col :span="12">
-              <a-card class="_detail" style="height: 100%">
-                <a-descriptions class="description-column" :column="1">
-                  <a-descriptions-item
-                    :label="$t('instanceDomain.deployState')"
-                    :labelStyle="{ fontWeight: 'bold' }"
-                  >
-                    <a-tag :color="deployColor(instanceDetail?.deployState)">
-                      {{ instanceDetail?.deployState }}
-                    </a-tag>
-                  </a-descriptions-item>
-
-                  <!-- Start time -->
-                  <a-descriptions-item
-                    :label="$t('instanceDomain.startTime_k8s')"
-                    :labelStyle="{ fontWeight: 'bold' }"
-                  >
-                    <a-typography-paragraph>
-                      {{ formattedDate(instanceDetail?.startTime) }}
-                    </a-typography-paragraph>
-                  </a-descriptions-item>
-
-                  <!-- Ready time -->
-                  <!-- <a-descriptions-item :label="$t('instanceDomain.readyTime_k8s')" :labelStyle="{ fontWeight: 'bold' }">
-                  <a-typography-paragraph>
-                    {{ formattedDate(instanceDetail?.readyTime) }}
-                  </a-typography-paragraph>
-                </a-descriptions-item> -->
-                </a-descriptions>
-              </a-card>
-            </a-col>
-          </a-row>
-
-          <a-card style="margin-top: 10px" class="_detail">
-            <a-descriptions class="description-column" :column="1">
-              <!-- instanceIP -->
-              <a-descriptions-item
-                :label="$t('instanceDomain.instanceIP')"
-                :labelStyle="{ fontWeight: 'bold' }"
+    <template v-else>
+      <section class="da-panel">
+        <div class="da-kv-grid">
+          <div class="da-kv-item">
+            <span class="da-kv-key">{{ $t('instanceDomain.registerState') }}</span>
+            <div class="da-kv-val">
+              <span
+                class="da-status-badge"
+                :class="registerBadgeClass(instanceDetail?.registerState)"
               >
-                <p @click="copyIt(instanceDetail?.ip)" class="description-item-content with-card">
-                  {{ instanceDetail?.ip }}
-                  <CopyOutlined />
-                </p>
-              </a-descriptions-item>
+                {{ instanceDetail?.registerState || '—' }}
+              </span>
+            </div>
+          </div>
 
-              <!-- deploy cluster -->
-              <a-descriptions-item
-                :label="$t('instanceDomain.deployCluster')"
-                :labelStyle="{ fontWeight: 'bold' }"
-              >
-                <a-typography-paragraph>
-                  {{ instanceDetail?.deployCluster }}
-                </a-typography-paragraph>
-              </a-descriptions-item>
+          <div class="da-kv-item">
+            <span class="da-kv-key">{{ $t('instanceDomain.deployState') }}</span>
+            <div class="da-kv-val">
+              <span class="da-status-badge" :class="deployBadgeClass(instanceDetail?.deployState)">
+                {{ instanceDetail?.deployState || '—' }}
+              </span>
+            </div>
+          </div>
 
-              <!-- Dubbo Port -->
-              <a-descriptions-item
-                :label="$t('instanceDomain.dubboPort')"
-                :labelStyle="{ fontWeight: 'bold' }"
+          <div class="da-kv-item">
+            <span class="da-kv-key">{{ $t('instanceDomain.registerTime') }}</span>
+            <div class="da-kv-val da-tabular">
+              {{ formattedDate(instanceDetail?.registerTime) || '—' }}
+            </div>
+          </div>
+
+          <div class="da-kv-item">
+            <span class="da-kv-key">{{ $t('instanceDomain.startTime_k8s') }}</span>
+            <div class="da-kv-val da-tabular">
+              {{ formattedDate(instanceDetail?.startTime) || '—' }}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="da-panel">
+        <header class="da-panel-header">
+          <h3 class="da-panel-title">{{ $t('detailDomain.runtimeInfo') }}</h3>
+        </header>
+        <div class="da-kv-grid">
+          <div class="da-kv-item">
+            <span class="da-kv-key">{{ $t('instanceDomain.instanceIP') }}</span>
+            <div class="da-kv-val">
+              <span class="da-mono da-tabular">{{ instanceDetail?.ip || '—' }}</span>
+              <button
+                v-if="instanceDetail?.ip"
+                type="button"
+                class="da-icon-btn"
+                :title="$t('copy')"
+                @click="copyIt(instanceDetail.ip)"
               >
-                <p
-                  v-if="instanceDetail?.rpcPort"
-                  @click="copyIt(instanceDetail?.rpcPort)"
-                  class="description-item-content with-card"
+                <CopyOutlined />
+              </button>
+            </div>
+          </div>
+
+          <div class="da-kv-item">
+            <span class="da-kv-key">{{ $t('instanceDomain.dubboPort') }}</span>
+            <div class="da-kv-val">
+              <span class="da-mono da-tabular">{{ instanceDetail?.rpcPort || '—' }}</span>
+              <button
+                v-if="instanceDetail?.rpcPort"
+                type="button"
+                class="da-icon-btn"
+                :title="$t('copy')"
+                @click="copyIt(String(instanceDetail.rpcPort))"
+              >
+                <CopyOutlined />
+              </button>
+            </div>
+          </div>
+
+          <div class="da-kv-item">
+            <span class="da-kv-key">{{ $t('instanceDomain.whichApplication') }}</span>
+            <div class="da-kv-val">
+              <span
+                v-if="instanceDetail?.appName"
+                class="da-entity-link da-mono"
+                @click="checkApplication(instanceDetail.appName)"
+              >
+                {{ instanceDetail.appName }}
+              </span>
+              <span v-else class="cell-empty">—</span>
+            </div>
+          </div>
+
+          <div class="da-kv-item">
+            <span class="da-kv-key">{{ $t('instanceDomain.deployCluster') }}</span>
+            <div class="da-kv-val">
+              <span v-if="instanceDetail?.deployCluster" class="da-meta-tag">{{
+                instanceDetail.deployCluster
+              }}</span>
+              <span v-else class="cell-empty">—</span>
+            </div>
+          </div>
+
+          <div class="da-kv-item">
+            <span class="da-kv-key">{{ $t('instanceDomain.registerCluster') }}</span>
+            <div class="da-kv-val val-left">
+              <a-space v-if="instanceDetail?.registerClusters?.length" :size="6" wrap>
+                <span
+                  v-for="cluster in instanceDetail.registerClusters"
+                  :key="cluster"
+                  class="da-meta-tag"
                 >
-                  {{ instanceDetail?.rpcPort }}
-                  <CopyOutlined />
-                </p>
-              </a-descriptions-item>
+                  {{ cluster }}
+                </span>
+              </a-space>
+              <span v-else class="cell-empty">—</span>
+            </div>
+          </div>
 
-              <!-- Register cluster -->
-              <a-descriptions-item
-                :label="$t('instanceDomain.registerCluster')"
-                :labelStyle="{ fontWeight: 'bold' }"
+          <div class="da-kv-item">
+            <span class="da-kv-key">{{ $t('instanceDomain.node') }}</span>
+            <div class="da-kv-val">
+              <span class="da-mono">{{ instanceDetail?.node || '—' }}</span>
+              <button
+                v-if="instanceDetail?.node"
+                type="button"
+                class="da-icon-btn"
+                :title="$t('copy')"
+                @click="copyIt(instanceDetail.node)"
               >
-                <a-space>
-                  <a-typography-link v-for="cluster in instanceDetail?.registerClusters">
-                    {{ cluster }}
-                  </a-typography-link>
-                </a-space>
-              </a-descriptions-item>
+                <CopyOutlined />
+              </button>
+            </div>
+          </div>
 
-              <!-- whichApplication -->
-              <a-descriptions-item
-                :label="$t('instanceDomain.whichApplication')"
-                :labelStyle="{ fontWeight: 'bold' }"
-              >
-                <a-typography-link @click="checkApplication(instanceDetail?.appName)">
-                  {{ instanceDetail?.appName }}
-                </a-typography-link>
-              </a-descriptions-item>
+          <div class="da-kv-item">
+            <span class="da-kv-key">{{ $t('instanceDomain.owningWorkload_k8s') }}</span>
+            <div class="da-kv-val da-mono">{{ instanceDetail?.workloadName || '—' }}</div>
+          </div>
 
-              <!-- Node IP -->
-              <a-descriptions-item
-                :label="$t('instanceDomain.node')"
-                :labelStyle="{ fontWeight: 'bold' }"
+          <div v-if="instanceDetail?.image" class="da-kv-item">
+            <span class="da-kv-key">{{ $t('instanceDomain.instanceImage_k8s') }}</span>
+            <div class="da-kv-val">
+              <span class="da-mono">{{ instanceDetail.image }}</span>
+              <button
+                type="button"
+                class="da-icon-btn"
+                :title="$t('copy')"
+                @click="copyIt(instanceDetail.image)"
               >
-                <p
-                  v-if="instanceDetail?.node"
-                  @click="copyIt(instanceDetail?.node)"
-                  class="description-item-content with-card"
+                <CopyOutlined />
+              </button>
+            </div>
+          </div>
+
+          <div
+            v-if="instanceDetail?.labels && Object.keys(instanceDetail.labels).length > 0"
+            class="da-kv-item is-full"
+          >
+            <span class="da-kv-key">{{ $t('instanceDomain.instanceLabel') }}</span>
+            <div class="da-kv-val val-left">
+              <div class="tag-list">
+                <span
+                  v-for="(value, key) in instanceDetail.labels"
+                  :key="key"
+                  class="da-meta-tag da-mono"
                 >
-                  {{ instanceDetail?.node }}
-                  <CopyOutlined />
-                </p>
-              </a-descriptions-item>
+                  {{ key }}={{ value }}
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
 
-              <!-- Owning workload(k8s) -->
-              <a-descriptions-item
-                :label="$t('instanceDomain.owningWorkload_k8s')"
-                :labelStyle="{ fontWeight: 'bold' }"
-              >
-                <a-typography-paragraph>
-                  {{ instanceDetail?.workloadName }}
-                </a-typography-paragraph>
-              </a-descriptions-item>
-
-              <!-- image -->
-              <a-descriptions-item
-                v-if="instanceDetail?.image"
-                :label="$t('instanceDomain.instanceImage_k8s')"
-                :labelStyle="{ fontWeight: 'bold' }"
-              >
-                <a-card class="description-item-card">
-                  <p
-                    @click="copyIt(instanceDetail?.image)"
-                    class="description-item-content with-card"
-                  >
-                    {{ instanceDetail?.image }}
-                    <CopyOutlined />
-                  </p>
-                </a-card>
-              </a-descriptions-item>
-
-              <!-- instanceLabel -->
-              <a-descriptions-item
-                v-if="instanceDetail?.labels && Object.keys(instanceDetail?.labels).length > 0"
-                :label="$t('instanceDomain.instanceLabel')"
-                :labelStyle="{ fontWeight: 'bold' }"
-              >
-                <a-card class="description-item-card">
-                  <a-tag v-for="(value, key) in instanceDetail?.labels">
-                    {{ key }} : {{ value }}
-                  </a-tag>
-                </a-card>
-              </a-descriptions-item>
-
-              <!-- health examination -->
-              <a-descriptions-item
-                v-if="instanceDetail?.probes"
-                :label="$t('instanceDomain.healthExamination_k8s')"
-                :labelStyle="{ fontWeight: 'bold' }"
-              >
-                <a-card class="description-item-card">
-                  <p class="white_space">
-                    启动探针(StartupProbe):{{
-                      isProbeOpen(instanceDetail?.probes?.startupProbe.open)
-                    }}
-                    类型: {{ instanceDetail?.probes?.startupProbe.type }} 端口:{{
-                      instanceDetail?.probes?.startupProbe.port
-                    }}
-                  </p>
-                  <p class="white_space">
-                    就绪探针(ReadinessProbe):{{
-                      isProbeOpen(instanceDetail?.probes?.readinessProbe.open)
-                    }}
-                    类型: {{ instanceDetail?.probes?.readinessProbe.type }} 端口:{{
-                      instanceDetail?.probes?.readinessProbe.port
-                    }}
-                  </p>
-                  <p class="white_space">
-                    存活探针(LivenessProbe):{{
-                      isProbeOpen(instanceDetail?.probes?.livenessProbe.open)
-                    }}
-                    类型: {{ instanceDetail?.probes?.livenessProbe.type }} 端口:{{
-                      instanceDetail?.probes?.livenessProbe.port
-                    }}
-                  </p>
-                </a-card>
-              </a-descriptions-item>
-            </a-descriptions>
-          </a-card>
-        </a-card-grid>
-      </template>
-    </a-flex>
+      <section v-if="instanceDetail?.probes" class="da-panel">
+        <header class="da-panel-header">
+          <h3 class="da-panel-title">{{ $t('detailDomain.healthProbes') }}</h3>
+        </header>
+        <div class="probe-grid">
+          <div v-for="probe in probeRows" :key="probe.key" class="probe-card">
+            <div class="probe-card-head">
+              <span class="probe-name">{{ probe.label }}</span>
+              <span class="da-status-badge" :class="probe.data?.open ? 'is-active' : 'is-inactive'">
+                {{ probe.data?.open ? $t('detailDomain.enabled') : $t('detailDomain.disabled') }}
+              </span>
+            </div>
+            <div v-if="probe.data?.type || probe.data?.port" class="probe-meta">
+              <span v-if="probe.data?.type" class="da-meta-tag da-mono">
+                {{ $t('detailDomain.probeType') }}: {{ probe.data.type }}
+              </span>
+              <span v-if="probe.data?.port" class="da-meta-tag da-mono da-tabular">
+                {{ $t('detailDomain.probePort') }}: {{ probe.data.port }}
+              </span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </template>
   </div>
 </template>
 
 <script lang="ts" setup>
-import { type ComponentInternalInstance, getCurrentInstance, onMounted, reactive, ref } from 'vue'
+import {
+  computed,
+  type ComponentInternalInstance,
+  getCurrentInstance,
+  onMounted,
+  reactive,
+  ref
+} from 'vue'
 import { CopyOutlined } from '@ant-design/icons-vue'
-import useClipboard from 'vue-clipboard3'
 import { message } from 'ant-design-vue'
-import { INSTANCE_DEPLOY_COLOR, PRIMARY_COLOR, PRIMARY_COLOR_T } from '@/base/constants'
+import { INSTANCE_DEPLOY_COLOR, INSTANCE_REGISTER_COLOR, statusBadgeClass } from '@/base/constants'
 import { getInstanceDetail } from '@/api/service/instance'
 import { useRoute, useRouter } from 'vue-router'
 import { formattedDate } from '@/utils/DateUtil'
+import { copyText } from '@/utils/clipboard'
 
 const route = useRoute()
 const router = useRouter()
@@ -256,18 +245,32 @@ const {
   appContext: {
     config: { globalProperties }
   }
-} = <ComponentInternalInstance>getCurrentInstance()
+} = getCurrentInstance() as ComponentInternalInstance
 
-let __ = PRIMARY_COLOR
-let PRIMARY_COLOR_20 = PRIMARY_COLOR_T('20')
-
-// instance detail information
-const instanceDetail = <any>reactive({})
+const instanceDetail = reactive<any>({})
 const instanceMissing = ref(false)
+
+const probeRows = computed(() => [
+  {
+    key: 'startup',
+    label: globalProperties.$t('detailDomain.startupProbe'),
+    data: instanceDetail?.probes?.startupProbe
+  },
+  {
+    key: 'readiness',
+    label: globalProperties.$t('detailDomain.readinessProbe'),
+    data: instanceDetail?.probes?.readinessProbe
+  },
+  {
+    key: 'liveness',
+    label: globalProperties.$t('detailDomain.livenessProbe'),
+    data: instanceDetail?.probes?.livenessProbe
+  }
+])
 
 onMounted(async () => {
   const { name, pathId } = route.params
-  let params = {
+  const params = {
     instanceName: name,
     instanceIP: pathId
   }
@@ -279,30 +282,90 @@ onMounted(async () => {
   }
 })
 
-// Click on the application name to view the application
 const checkApplication = (appName: string) => {
   router.push({
     path: '/resources/applications/detail/' + appName
   })
 }
 
-const toClipboard = useClipboard().toClipboard
-
-function copyIt(v: string) {
-  message.success(globalProperties.$t('messageDomain.success.copy'))
-  toClipboard(v)
+async function copyIt(v: string) {
+  try {
+    await copyText(v)
+    message.success(globalProperties.$t('messageDomain.success.copy'))
+  } catch {
+    message.error(globalProperties.$t('overviewDomain.copyFailed'))
+  }
 }
 
-const isProbeOpen = (status: boolean) => {
-  return status ? '开启' : '关闭'
+const registerBadgeClass = (state?: string) => {
+  return statusBadgeClass(INSTANCE_REGISTER_COLOR[(state || 'UNREGISTERED').toUpperCase()])
 }
 
-const deployColor = (state?: string) => {
-  return INSTANCE_DEPLOY_COLOR[(state || 'UNKNOWN').toUpperCase()] || 'default'
+const deployBadgeClass = (state?: string) => {
+  return statusBadgeClass(INSTANCE_DEPLOY_COLOR[(state || 'UNKNOWN').toUpperCase()])
 }
 </script>
 
 <style lang="less" scoped>
 .__container_instance_detail {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.missing-panel {
+  padding: 48px 20px;
+}
+
+.val-left {
+  justify-content: flex-start;
+}
+
+.tag-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.probe-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  padding: 14px 18px 16px;
+}
+
+.probe-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--da-radius-sm);
+  background: var(--da-bg-subtle);
+  border: 1px solid var(--da-border-subtle);
+}
+
+.probe-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.probe-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.probe-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--da-text-default);
+}
+
+@media (max-width: 960px) {
+  .probe-grid {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

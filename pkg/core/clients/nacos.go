@@ -21,6 +21,7 @@ import (
 	"cmp"
 	"fmt"
 	"net/url"
+	"strings"
 
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
@@ -31,11 +32,30 @@ import (
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 )
 
+// ParseRegistryURL accepts the same comma-separated Nacos servers as the
+// SDK. Trim only the server list so credentials and query values stay intact.
+func ParseRegistryURL(address string) (*url.URL, error) {
+	const prefix = constant.NacosKey + "://"
+	if raw, ok := strings.CutPrefix(address, prefix); ok {
+		end := strings.IndexAny(raw, "/?#")
+		if end < 0 {
+			end = len(raw)
+		}
+		start := strings.LastIndexByte(raw[:end], '@') + 1
+		servers := strings.Split(raw[start:end], ",")
+		for i := range servers {
+			servers[i] = strings.TrimSpace(servers[i])
+		}
+		address = prefix + raw[:start] + strings.Join(servers, ",") + raw[end:]
+	}
+	return url.Parse(address)
+}
+
 // NacosURL resolves native Nacos keys before their registry/short aliases.
 // Parse the query once so an escaped credential is not decoded twice by
 // dubbo-go and a malformed namespace cannot silently select the default.
 func NacosURL(address string) (*common.URL, error) {
-	endpoint, err := url.Parse(address)
+	endpoint, err := ParseRegistryURL(address)
 	if err != nil {
 		return nil, fmt.Errorf("invalid Nacos address")
 	}

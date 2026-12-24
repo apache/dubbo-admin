@@ -211,6 +211,20 @@ func TestNacosInterfaceSubscriptionScope(t *testing.T) {
 	require.NotEqual(t, first, scope("b", "Order", "dubbo"))
 }
 
+func TestNacosReferenceAcceptsSpacedRegistryEndpoints(t *testing.T) {
+	address := "nacos://a:8848, b:8849?group=MULTI&namespace=orders%2C%20retail"
+	cfg := &discovery.Config{Type: discovery.Nacos2, Address: discovery.AddressConfig{Registry: address + "&timeout=bad"}}
+	// Fail before opening the SDK client, after parsing the registry address and scope.
+	_, err := newReference(referenceKey{mode: constant.RegistryTypeInterface}, cfg)
+	require.ErrorContains(t, err, "invalid registry timeout")
+	params, err := nacosParameters(cfg, address)
+	require.NoError(t, err)
+	require.Len(t, params.ServerConfigs, 2)
+	require.Equal(t, "b", params.ServerConfigs[1].IpAddr)
+	require.EqualValues(t, 8849, params.ServerConfigs[1].Port)
+	require.Equal(t, "orders, retail", params.ClientConfig.NamespaceId)
+}
+
 func TestNativeNacosParametersTakePrecedenceInBothModes(t *testing.T) {
 	addr, err := url.Parse("nacos://127.0.0.1:8848?nacos.namespaceId=retail&namespace=public&nacos.group=orders&group=other&nacos.username=test&nacos.password=a%2Bb%26c")
 	require.NoError(t, err)

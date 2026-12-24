@@ -160,7 +160,8 @@
 {{- end -}}
 {{- $tag := default .Chart.AppVersion $v.images.tag -}}
 {{- $images := dict "Admin" (printf "%s/dubbo-admin:%s" $v.images.repository $tag)
-      "Controller" (printf "%s/dubbo-controller:%s" $v.images.repository $tag) "PullSecret" $v.images.pullSecret "Nacos" $v.images.nacos
+      "Controller" (printf "%s/dubbo-control-plane:%s" $v.images.repository $tag)
+      "Agent" (printf "%s/dubbo-agent:%s" $v.images.repository $tag) "PullSecret" $v.images.pullSecret "Nacos" $v.images.nacos
       "Zookeeper" $v.images.zookeeper "Prometheus" $v.images.prometheus "Jaeger" $v.images.jaeger "Grafana" $v.images.grafana -}}
 {{- $nacos := dict "Mode" $n.mode "Address" $address "Group" $n.group "Namespace" $n.namespace "Secret" $n.secret
       "Traditional" $traditional "TraditionalGroup" $n.traditionalGroup -}}

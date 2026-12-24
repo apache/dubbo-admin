@@ -45,13 +45,11 @@ type ListerWatcher[T coremodel.Resource] struct {
 	cfg                  *discoverycfg.Config
 	toUpsertResourceFunc ToUpsertResourceFunc
 	toDeleteResourceFunc ToDeleteResourceFunc
-	newResourceFunc      coremodel.NewResourceFunc
 	newResListFunc       coremodel.NewResourceListFunc
 	listMu               sync.Mutex
 	mu                   sync.Mutex
 	stream               *resourceWatch
 	pending              *resourceWatch
-	healthMu             sync.RWMutex
 	watchHealth          func(error)
 }
 
@@ -76,10 +74,6 @@ func NewListerWatcherWithAddress(
 	if zkAddress == "" {
 		zkAddress = cfg.Address.Registry
 	}
-	newResourceFunc, err := coremodel.ResourceSchemaRegistry().NewResourceFunc(rk)
-	if err != nil {
-		return nil, err
-	}
 	newResListFunc, err := coremodel.ResourceSchemaRegistry().NewResourceListFunc(rk)
 	if err != nil {
 		return nil, err
@@ -95,7 +89,6 @@ func NewListerWatcherWithAddress(
 		basePath:             basePath,
 		conn:                 conn,
 		cfg:                  cfg,
-		newResourceFunc:      newResourceFunc,
 		newResListFunc:       newResListFunc,
 	}, nil
 }
@@ -111,50 +104,85 @@ func (lw *ListerWatcher[T]) SetAvailabilityMetadataEnabled(enabled bool) {
 	}
 }
 
+func (lw *ListerWatcher[T]) SetWatchHealthHandler(handler func(error)) {
+	lw.mu.Lock()
+	defer lw.mu.Unlock()
+	lw.watchHealth = handler
+}
+
+func (lw *ListerWatcher[T]) reportWatchHealth(err error) {
+	lw.mu.Lock()
+	handler := lw.watchHealth
+	lw.mu.Unlock()
+	if handler != nil {
+		handler(err)
+	}
+}
+
 func (lw *ListerWatcher[T]) List(_ metav1.ListOptions) (k8sruntime.Object, error) {
 	lw.listMu.Lock()
 	defer lw.listMu.Unlock()
 	lw.Stop()
 	lw.reportWatchHealth(fmt.Errorf("zookeeper snapshot is being reconciled for %s", lw.basePath))
+	lw.mu.Lock()
+	if lw.conn == nil {
+		lw.mu.Unlock()
+		return nil, fmt.Errorf("zookeeper connection closed")
+	}
 
 	stream := &resourceWatch{
 		watcher:    zkwatcher.NewRecursiveWatcher(lw.conn, lw.basePath),
 		resultChan: make(chan watch.Event, 1000),
 		stopChan:   make(chan struct{}),
 		doneChan:   make(chan struct{}),
-		health:     lw.reportWatchHealth,
 		toEvent:    lw.toWatchEvent,
+		health:     lw.reportWatchHealth,
 	}
-	lw.mu.Lock()
 	lw.stream, lw.pending = stream, nil
 	lw.mu.Unlock()
-	go stream.run()
 	if err := stream.watcher.StartAsync(); err != nil {
-		stream.Stop()
-		lw.reportWatchHealth(err)
+		stream.watcher.Stop()
+		close(stream.doneChan)
 		return nil, err
 	}
 
-	items := make([]coremodel.Resource, 0)
-	for _, event := range stream.watcher.Snapshot() {
+	snapshot := stream.watcher.TakeSnapshot()
+	// Only RPC instances derive their identity from mutable znode data.
+	if lw.rk == meshresource.RPCInstanceKind {
+		stream.instances = make(map[string]coremodel.Resource)
+		stream.owners = make(map[string]map[string]struct{})
+	}
+	items := make([]coremodel.Resource, 0, len(snapshot))
+	for _, event := range snapshot {
 		if res := lw.toUpsertResourceFunc(lw.cfg.ID, event.Path, event.Data); res != nil {
 			items = append(items, res)
+			if stream.instances != nil {
+				stream.rememberInstance(event.Path, res)
+			}
 		}
 	}
+	go stream.run()
 	if err := stream.watcher.Err(); err != nil {
 		stream.Stop()
-		lw.reportWatchHealth(err)
 		return nil, err
 	}
 	list := lw.newResListFunc()
 	list.SetItems(items)
 	lw.mu.Lock()
+	defer lw.mu.Unlock()
+	if lw.conn == nil {
+		return nil, fmt.Errorf("zookeeper connection closed")
+	}
 	lw.pending = stream
-	lw.mu.Unlock()
 	return list, nil
 }
 
-func (lw *ListerWatcher[T]) Watch(_ metav1.ListOptions) (watch.Interface, error) {
+func (lw *ListerWatcher[T]) Watch(options metav1.ListOptions) (watch.Interface, error) {
+	// ZooKeeper cannot send a streaming initial list with a bookmark.
+	// A non-retriable error lets client-go fall back to List then Watch.
+	if options.SendInitialEvents != nil && *options.SendInitialEvents {
+		return nil, apierrors.NewBadRequest("zookeeper does not support streaming initial events")
+	}
 	lw.mu.Lock()
 	stream := lw.pending
 	lw.pending = nil
@@ -164,49 +192,42 @@ func (lw *ListerWatcher[T]) Watch(_ metav1.ListOptions) (watch.Interface, error)
 		lw.reportWatchHealth(err)
 		return nil, err
 	}
-	// Reflector has replaced its store with List's complete snapshot before Watch.
-	// A connection/session transition alone must never restore health.
-	if err := stream.reportReady(); err != nil {
+	// Only a live watch following a complete List may restore health.
+	if err := stream.reportHealth(); err != nil {
 		stream.Stop()
 		return nil, apierrors.NewResourceExpired(err.Error())
 	}
 	return stream, nil
 }
 
-func (lw *ListerWatcher[T]) SetWatchHealthHandler(handler func(error)) {
-	lw.healthMu.Lock()
-	defer lw.healthMu.Unlock()
-	lw.watchHealth = handler
-}
-
-func (lw *ListerWatcher[T]) reportWatchHealth(err error) {
-	lw.healthMu.RLock()
-	handler := lw.watchHealth
-	lw.healthMu.RUnlock()
-	if handler != nil {
-		handler(err)
-	}
-}
-
 func (lw *ListerWatcher[T]) toWatchEvent(event zkwatcher.ZookeeperEvent) *watch.Event {
 	var res coremodel.Resource
 	var typ watch.EventType
 	switch event.Type {
-	case zkwatcher.NodeCreated:
-		res, typ = lw.toUpsertResourceFunc(lw.cfg.ID, event.Path, event.Data), watch.Added
-	case zkwatcher.NodeChanged:
+	case zkwatcher.NodeCreated, zkwatcher.NodeChanged:
 		res, typ = lw.toUpsertResourceFunc(lw.cfg.ID, event.Path, event.Data), watch.Modified
-		if res == nil && lw.rk == meshresource.ZKMetadataKind {
-			// A revision that lost its service metadata must leave the store.
+		if event.Type == zkwatcher.NodeCreated {
+			typ = watch.Added
+		} else if res == nil && lw.rk == meshresource.ZKMetadataKind && lw.toDeleteResourceFunc != nil {
+			// A Go revision may lose its metadata without deleting its znode.
 			res, typ = lw.toDeleteResourceFunc(lw.cfg.ID, event.Path), watch.Deleted
 		}
 	case zkwatcher.NodeDeleted:
-		res, typ = lw.toDeleteResourceFunc(lw.cfg.ID, event.Path), watch.Deleted
+		if lw.toDeleteResourceFunc != nil {
+			res, typ = lw.toDeleteResourceFunc(lw.cfg.ID, event.Path), watch.Deleted
+		}
 	}
 	if res == nil {
 		return nil
 	}
 	return &watch.Event{Type: typ, Object: res}
+}
+
+// ZooKeeper has no periodic poll to repair missed writes.
+func (lw *ListerWatcher[T]) RetryFailedWrites() bool { return true }
+
+func (lw *ListerWatcher[T]) SkipUnchanged(delta cache.DeltaType) bool {
+	return delta == cache.Replaced
 }
 
 func (lw *ListerWatcher[T]) ResourceKind() coremodel.ResourceKind {
@@ -229,21 +250,19 @@ func (lw *ListerWatcher[T]) Stop() {
 
 // Close releases the shared connection after the informer has stopped.
 func (lw *ListerWatcher[T]) Close() {
-	lw.listMu.Lock()
-	defer lw.listMu.Unlock()
-	lw.Stop()
-	if conn, ok := lw.conn.(interface{ Close() }); ok {
+	// The reflector can exit during List. Cancel that traversal without
+	// waiting for listMu, then let all RemoveWatcher calls finish before
+	// closing the shared connection.
+	lw.mu.Lock()
+	conn, stream := lw.conn, lw.stream
+	lw.conn, lw.stream, lw.pending = nil, nil, nil
+	lw.mu.Unlock()
+	if stream != nil {
+		stream.Stop()
+	}
+	if conn != nil {
 		conn.Close()
 	}
-}
-
-func (lw *ListerWatcher[T]) ResultChan() <-chan watch.Event {
-	lw.mu.Lock()
-	defer lw.mu.Unlock()
-	if lw.stream == nil {
-		return nil
-	}
-	return lw.stream.ResultChan()
 }
 
 // resourceWatch is a single watch generation. Only run sends to/closes resultChan.
@@ -256,10 +275,16 @@ type resourceWatch struct {
 	healthMu   sync.Mutex
 	health     func(error)
 	toEvent    func(zkwatcher.ZookeeperEvent) *watch.Event
+	instances  map[string]coremodel.Resource  // path -> last parsed instance
+	owners     map[string]map[string]struct{} // endpoint key -> advertising paths
 }
 
 func (w *resourceWatch) Stop() {
-	w.stopOnce.Do(func() { close(w.stopChan) })
+	w.stopOnce.Do(func() {
+		// Mark the generation invalid before any concurrent Watch can report readiness.
+		w.watcher.Invalidate(nil)
+		close(w.stopChan)
+	})
 	// Cancel producers too, including a snapshot still being read by List.
 	w.watcher.Stop()
 	<-w.doneChan
@@ -269,7 +294,8 @@ func (w *resourceWatch) ResultChan() <-chan watch.Event {
 	return w.resultChan
 }
 
-func (w *resourceWatch) reportReady() error {
+// Serialize the final readiness check with invalidation of this generation.
+func (w *resourceWatch) reportHealth() error {
 	w.healthMu.Lock()
 	defer w.healthMu.Unlock()
 	err := w.watcher.Err()
@@ -278,54 +304,85 @@ func (w *resourceWatch) reportReady() error {
 }
 
 func (w *resourceWatch) run() {
-	defer func() {
-		w.healthMu.Lock()
-		w.health(fmt.Errorf("zookeeper watch stopped"))
-		w.healthMu.Unlock()
-		w.watcher.Stop()
-		close(w.resultChan)
-		close(w.doneChan)
-	}()
+	defer close(w.doneChan)
+	defer close(w.resultChan)
+	defer w.watcher.Stop()
 	for {
 		select {
 		case <-w.stopChan:
+			w.reportHealth()
 			return
-		case err, ok := <-w.watcher.ErrorChan():
-			if !ok {
-				err = w.watcher.Err()
-			}
-			w.invalidate(err)
+		case <-w.watcher.Done():
+			w.invalidate()
 			return
 		case event, ok := <-w.watcher.EventChan():
-			if !ok {
-				w.invalidate(w.watcher.Err())
+			if !ok || w.watcher.Err() != nil {
+				w.invalidate()
 				return
 			}
-			if err := w.watcher.Err(); err != nil {
-				w.invalidate(err)
-				return
-			}
-			if result := w.toEvent(event); result != nil {
-				select {
-				case w.resultChan <- *result:
-				case <-w.stopChan:
-					return
-				case err := <-w.watcher.ErrorChan():
-					if err == nil {
-						err = w.watcher.Err()
-					}
-					w.invalidate(err)
-					return
-				}
+			if w.instances != nil {
+				w.updateInstance(event)
+			} else if result := w.toEvent(event); result != nil {
+				w.send(*result)
 			}
 		}
 	}
 }
 
-func (w *resourceWatch) invalidate(err error) {
-	w.healthMu.Lock()
-	w.health(err)
-	w.healthMu.Unlock()
+func (w *resourceWatch) send(event watch.Event) {
+	select {
+	case w.resultChan <- event:
+	case <-w.watcher.Done():
+	case <-w.stopChan:
+	}
+}
+
+func (w *resourceWatch) rememberInstance(path string, res coremodel.Resource) {
+	key := res.ResourceKey()
+	if w.owners[key] == nil {
+		w.owners[key] = make(map[string]struct{})
+	}
+	w.owners[key][path] = struct{}{}
+	w.instances[path] = res
+}
+
+// RPC paths may be opaque. A disappearing path only removes the endpoint
+// when no other path in this watch generation still advertises it.
+func (w *resourceWatch) updateInstance(event zkwatcher.ZookeeperEvent) {
+	var next *watch.Event
+	if event.Type != zkwatcher.NodeDeleted {
+		next = w.toEvent(event)
+	}
+	if old := w.instances[event.Path]; old != nil {
+		key := old.ResourceKey()
+		if next == nil || next.Object.(coremodel.Resource).ResourceKey() != key {
+			delete(w.instances, event.Path)
+			paths := w.owners[key]
+			delete(paths, event.Path)
+			if len(paths) == 0 {
+				delete(w.owners, key)
+				w.send(watch.Event{Type: watch.Deleted, Object: old})
+			} else {
+				for path := range paths {
+					w.send(watch.Event{Type: watch.Modified, Object: w.instances[path]})
+					break
+				}
+			}
+		}
+	}
+	if next != nil {
+		w.rememberInstance(event.Path, next.Object.(coremodel.Resource))
+		w.send(*next)
+	}
+}
+
+func (w *resourceWatch) invalidate() {
+	err := w.reportHealth()
+	select {
+	case <-w.stopChan:
+		return
+	default:
+	}
 	// A plain close can restart Watch without List in client-go. Expired forces
 	// a new List/Replace, including deletions missed while disconnected.
 	status := apierrors.NewResourceExpired(err.Error()).ErrStatus

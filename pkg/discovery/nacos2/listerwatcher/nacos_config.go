@@ -20,10 +20,10 @@ package listerwatcher
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
-	"github.com/duke-git/lancet/v2/convertor"
 	"github.com/go-co-op/gocron"
 	nacosconfigclient "github.com/nacos-group/nacos-sdk-go/v2/clients/config_client"
 	nacosmodel "github.com/nacos-group/nacos-sdk-go/v2/model"
@@ -46,6 +46,9 @@ type ConfigListerWatcher[T coremodel.Resource] struct {
 	configClient   nacosconfigclient.IConfigClient
 	resultChan     chan watch.Event
 	watchingCfg    map[string]*configWatch
+	mu             sync.Mutex
+	owners         map[string][]*configWatch
+	failedDeletes  sync.Map // ResourceKey -> coremodel.Resource
 	scheduler      *gocron.Scheduler
 	newResListFunc coremodel.NewResourceListFunc
 	toResourceFunc meshresource.ToRuleResourceFunc
@@ -57,10 +60,9 @@ type ConfigListerWatcher[T coremodel.Resource] struct {
 	watchHealth    func(error)
 }
 
-// The poller owns the table and subscription state. Listener callbacks also
-// update last, so serialize each data ID's updates with its final deletion.
+// The poller owns the subscription table. The watcher mutex serializes
+// callbacks and polling updates across data IDs that share a resource key.
 type configWatch struct {
-	mu         sync.Mutex
 	last       coremodel.Resource
 	subscribed bool
 	closed     bool
@@ -87,6 +89,7 @@ func NewConfigListerWatcher(
 		configClient:   configClient,
 		resultChan:     make(chan watch.Event),
 		watchingCfg:    make(map[string]*configWatch),
+		owners:         make(map[string][]*configWatch),
 		scheduler:      gocron.NewScheduler(time.UTC),
 		newResListFunc: listFunc,
 		toResourceFunc: toResourceFunc,
@@ -112,12 +115,11 @@ func (lw *ConfigListerWatcher[T]) Watch(_ metav1.ListOptions) (watch.Interface, 
 		startTime := time.Now()
 		logger.Debugf("start fetching and processing all %s in nacos %s at %s", lw.rk, lw.nacosAddress(), startTime)
 		err := lw.fetchAndProcessConfigs()
+		lw.reportHealth(err)
 		if err != nil {
 			logger.Errorf("fetchAndProcessConfigs %s in nacos %s failed, cause: %s", lw.rk, lw.nacosAddress(), err.Error())
-			lw.reportHealth(err)
 			return
 		}
-		lw.reportHealth(nil)
 		costs := time.Now().UnixMilli() - startTime.UnixMilli()
 		logger.Debugf("fetchAndProcessConfigs succeed %s in nacos %s, costs %dms", lw.rk, lw.nacosAddress(), costs)
 
@@ -126,6 +128,7 @@ func (lw *ConfigListerWatcher[T]) Watch(_ metav1.ListOptions) (watch.Interface, 
 		return nil, bizerror.Wrap(err, bizerror.UnknownError,
 			fmt.Sprintf("fetch all metadata of nacos %s in a schedule occurs error", lw.nacosAddress()))
 	}
+	lw.reportHealth(nil)
 	lw.scheduler.StartAsync()
 	return lw, nil
 }
@@ -140,70 +143,89 @@ func (lw *ConfigListerWatcher[T]) reportHealth(err error) {
 	}
 }
 
-func (lw *ConfigListerWatcher[T]) fetchAllConfigs() ([]coremodel.Resource, error) {
-	configList := make([]coremodel.Resource, 0)
-	pageNum := 1
-	pageSize := 100
-	// list all configs by page search
-	for {
-		configPage, err := lw.listPage(pageNum, pageSize)
+// SearchConfig is paginated, and concurrent changes can shift records
+// between pages. Only a complete set of distinct IDs can confirm removals.
+func (lw *ConfigListerWatcher[T]) scanConfigs(pageSize int, visit func(nacosmodel.ConfigItem)) (map[string]bool, error) {
+	seen := make(map[string]bool)
+	total := 0
+	for pageNum := 1; ; pageNum++ {
+		page, err := lw.listPage(pageNum, pageSize)
 		if err != nil {
 			return nil, err
 		}
-		for _, item := range configPage.PageItems {
-			r := lw.toResourceFunc(lw.mesh(), item.DataId, item.Content)
-			if r == nil {
-				logger.Warnf("config %s convert to %s failed in %s, raw content: %s", item.DataId, lw.rk, lw.nacosAddress(), item.Content)
-				continue
+		if pageNum == 1 {
+			total = page.TotalCount
+		}
+		if total != page.TotalCount {
+			return nil, fmt.Errorf("Nacos config count changed during scan")
+		}
+		for _, item := range page.PageItems {
+			if seen[item.DataId] {
+				return nil, fmt.Errorf("duplicate Nacos config %s during scan", item.DataId)
 			}
-			// The config may disappear between the initial List and Watch.
-			lw.watchingCfg[item.DataId] = &configWatch{last: r}
-			configList = append(configList, r)
+			seen[item.DataId] = true
+			visit(item)
 		}
-		if configPage.TotalCount <= pageNum*pageSize {
-			break
+		if pageNum >= page.PagesAvailable && pageNum*pageSize >= total {
+			if len(seen) != total {
+				return nil, fmt.Errorf("incomplete Nacos config scan: got %d of %d", len(seen), total)
+			}
+			return seen, nil
 		}
-		pageNum++
 	}
-	return configList, nil
+}
+
+func (lw *ConfigListerWatcher[T]) fetchAllConfigs() ([]coremodel.Resource, error) {
+	var configs []coremodel.Resource
+	initial := make(map[string]*configWatch)
+	owners := make(map[string][]*configWatch)
+	_, err := lw.scanConfigs(100, func(item nacosmodel.ConfigItem) {
+		r := lw.toResourceFunc(lw.mesh(), item.DataId, item.Content)
+		if r == nil {
+			logger.Warnf("cannot convert config %s to %s in mesh %s", item.DataId, lw.rk, lw.mesh())
+			return
+		}
+		initial[item.DataId] = &configWatch{last: r}
+		key := r.ResourceKey()
+		owners[key] = append(owners[key], initial[item.DataId])
+		configs = append(configs, r)
+	})
+	if err != nil {
+		return nil, err
+	}
+	lw.mu.Lock()
+	// A delayed callback from the previous list no longer owns any key.
+	for _, state := range lw.watchingCfg {
+		state.closed = true
+	}
+	lw.watchingCfg, lw.owners = initial, owners
+	lw.mu.Unlock()
+	return configs, nil
 }
 
 func (lw *ConfigListerWatcher[T]) fetchAndProcessConfigs() error {
-	pageNum := 1
-	pageSize := 50
 	started := time.Now()
-	seen := make(map[string]bool)
 	var failures []error
-	// list all configs by page search
-	for {
-		configPage, err := lw.listPage(pageNum, pageSize)
-		if err != nil {
-			// A partial listing cannot prove that any config disappeared.
-			return errors.Join(append(failures, err)...)
+	seen, err := lw.scanConfigs(50, func(item nacosmodel.ConfigItem) {
+		if err := lw.processConfig(item, started); err != nil {
+			failures = append(failures, err)
 		}
-		for _, item := range configPage.PageItems {
-			seen[item.DataId] = true
-			if err := lw.processConfig(item, started); err != nil {
-				failures = append(failures, err)
-			}
-		}
-		if configPage.TotalCount <= pageNum*pageSize {
-			break
-		}
-		pageNum++
+	})
+	if err != nil {
+		return errors.Join(append(failures, err)...)
 	}
 	for id, state := range lw.watchingCfg {
 		if seen[id] {
 			continue
 		}
-		state.mu.Lock()
+		lw.mu.Lock()
 		if state.lastPush.After(started) {
-			state.mu.Unlock()
+			lw.mu.Unlock()
 			continue
 		}
 		state.closed = true
-		lw.replaceConfig(state, nil)
-		state.mu.Unlock()
+		lw.replaceConfig(state, nil, started)
+		lw.mu.Unlock()
 		if state.subscribed {
 			if err := lw.configClient.CancelListenConfig(nacosvo.ConfigParam{DataId: id, Group: lw.nacosGroup}); err != nil {
 				failures = append(failures, fmt.Errorf("unsubscribe config %s: %w", id, err))
@@ -212,7 +234,23 @@ func (lw *ConfigListerWatcher[T]) fetchAndProcessConfigs() error {
 		}
 		delete(lw.watchingCfg, id)
 	}
+	// Only a complete scan can confirm that no data ID reclaimed the key.
+	lw.mu.Lock()
+	lw.failedDeletes.Range(func(key, value any) bool {
+		lw.failedDeletes.Delete(key)
+		if len(lw.owners[key.(string)]) == 0 {
+			lw.send(watch.Deleted, value.(coremodel.Resource))
+		}
+		return true
+	})
+	lw.mu.Unlock()
 	return errors.Join(failures...)
+}
+
+// RetryDelete runs on the informer consumer. It must not acquire the
+// producer mutex while a callback is blocked sending another event.
+func (lw *ConfigListerWatcher[T]) RetryDelete(res coremodel.Resource) {
+	lw.failedDeletes.Store(res.ResourceKey(), res)
 }
 
 func (lw *ConfigListerWatcher[T]) send(kind watch.EventType, res coremodel.Resource) {
@@ -241,20 +279,55 @@ func (lw *ConfigListerWatcher[T]) listPage(pageNum int, pageSize int) (*nacosmod
 			pageSize, pageNum, lw.nacosAddress())
 		return nil, bizerror.Wrap(err, bizerror.NacosError, errMsg)
 	}
-	logger.Debugf("list config page, page size %d, page num %d, nacos address %s, total count %d, items %s",
-		pageSize, pageNum, lw.nacosAddress(), configPage.TotalCount, convertor.ToString(configPage.PageItems))
+	if configPage == nil {
+		return nil, fmt.Errorf("missing Nacos config page %d", pageNum)
+	}
 	return configPage, nil
 }
 
-// Callers hold state.mu so a change of key cannot leave the old resource
-// behind or interleave with deletion of this data ID.
-func (lw *ConfigListerWatcher[T]) replaceConfig(state *configWatch, res coremodel.Resource) {
-	if state.last != nil && (res == nil || state.last.ResourceKey() != res.ResourceKey()) {
-		lw.send(watch.Deleted, state.last)
+// Owners are ordered by their last publication. If the current definition
+// disappears or changes keys, restore the most recent survivor. Callers hold lw.mu.
+func (lw *ConfigListerWatcher[T]) replaceConfig(state *configWatch, res coremodel.Resource, started time.Time) {
+	if state.last != nil {
+		key := state.last.ResourceKey()
+		owners := lw.owners[key]
+		i := slices.Index(owners, state)
+		active := i == len(owners)-1
+		// A poll of unchanged content is not a new publication. Only
+		// refresh the active owner, so failed store writes can still heal.
+		if !started.IsZero() && res != nil && res.ResourceKey() == key &&
+			coremodel.Equal(state.last.ResourceSpec(), res.ResourceSpec()) {
+			state.last = res
+			if active {
+				lw.send(watch.Modified, res)
+			}
+			return
+		}
+		owners = slices.Delete(owners, i, i+1)
+		lw.owners[key] = owners
+		if active && (res == nil || res.ResourceKey() != key) {
+			if len(owners) == 0 {
+				delete(lw.owners, key)
+				lw.send(watch.Deleted, state.last)
+			} else {
+				lw.send(watch.Modified, owners[len(owners)-1].last)
+			}
+		}
 	}
 	state.last = res
 	if res != nil {
-		lw.send(watch.Modified, res)
+		key := res.ResourceKey()
+		owners := lw.owners[key]
+		// A push for another data ID can own this same normalized key.
+		// Refresh the fallback without displacing a newer push.
+		pos := len(owners)
+		for !started.IsZero() && pos > 0 && owners[pos-1].lastPush.After(started) {
+			pos--
+		}
+		lw.owners[key] = slices.Insert(owners, pos, state)
+		if pos == len(owners) {
+			lw.send(watch.Modified, res)
+		}
 	}
 }
 
@@ -265,30 +338,34 @@ func (lw *ConfigListerWatcher[T]) processConfig(item nacosmodel.ConfigItem, star
 		state = &configWatch{}
 		lw.watchingCfg[item.DataId] = state
 	}
-	state.mu.Lock()
+	lw.mu.Lock()
 	// A push received during SearchConfig supersedes the in-flight page.
 	if state.lastPush.After(started) {
-		state.mu.Unlock()
+		lw.mu.Unlock()
 		return nil
 	}
 	state.closed = false
-	if res == nil {
-		// A bad definition is positive evidence that the old contract is gone.
-		// Keep listening on this ID so a corrected definition can restore it.
-		if lw.rk == meshresource.ServiceProviderMetadataKind {
-			lw.replaceConfig(state, nil)
-		}
-		state.mu.Unlock()
-		return fmt.Errorf("cannot normalize config %s", item.DataId)
+	// An invalid provider definition invalidates its previous contract.
+	// Keep listening so a corrected definition can restore it.
+	if res != nil || lw.rk == meshresource.ServiceProviderMetadataKind {
+		lw.replaceConfig(state, res, started)
 	}
-	lw.replaceConfig(state, res)
-	state.mu.Unlock()
+	lw.mu.Unlock()
+	var parseErr error
+	if res == nil {
+		parseErr = fmt.Errorf("cannot normalize config %s", item.DataId)
+	}
 	if state.subscribed {
-		return nil
+		return parseErr
 	}
 	err := lw.configClient.ListenConfig(nacosvo.ConfigParam{
-		DataId: item.DataId, Group: item.Group,
+		DataId: item.DataId, Group: lw.nacosGroup,
 		OnChange: func(_, _, id, content string) {
+			lw.mu.Lock()
+			defer lw.mu.Unlock()
+			if state.closed {
+				return
+			}
 			var updated coremodel.Resource
 			if content != "" {
 				updated = lw.toResourceFunc(lw.mesh(), id, content)
@@ -296,19 +373,15 @@ func (lw *ConfigListerWatcher[T]) processConfig(item nacosmodel.ConfigItem, star
 			if updated == nil && lw.rk != meshresource.ServiceProviderMetadataKind {
 				return
 			}
-			state.mu.Lock()
-			defer state.mu.Unlock()
-			if !state.closed {
-				state.lastPush = time.Now()
-				lw.replaceConfig(state, updated)
-			}
+			state.lastPush = time.Now()
+			lw.replaceConfig(state, updated, time.Time{})
 		},
 	})
 	if err != nil {
-		return fmt.Errorf("subscribe config %s: %w", item.DataId, err)
+		return errors.Join(parseErr, fmt.Errorf("subscribe config %s: %w", item.DataId, err))
 	}
 	state.subscribed = true
-	return nil
+	return parseErr
 }
 
 func (lw *ConfigListerWatcher[T]) ResourceKind() coremodel.ResourceKind {

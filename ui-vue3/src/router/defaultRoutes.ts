@@ -62,14 +62,14 @@ export const routes: Readonly<RouteRecordType[]> = [
         name: 'homePage',
         component: () => import('../views/home/index.vue'),
         meta: {
-          icon: 'carbon:web-services-cluster'
+          icon: 'DashboardOutlined'
         }
       },
       {
         path: '/resources',
         name: 'resources',
         meta: {
-          icon: 'carbon:web-services-cluster'
+          icon: 'AppstoreOutlined'
         },
         children: [
           {
@@ -78,6 +78,7 @@ export const routes: Readonly<RouteRecordType[]> = [
             component: LayoutTab,
             redirect: 'list',
             meta: {
+              icon: 'CodeSandboxOutlined',
               tab_parent: true,
               slots: {
                 header: AppTabHeaderSlot
@@ -98,7 +99,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/resources/applications/tabs/detail.vue'),
                 meta: {
                   tab: true,
-                  icon: 'tabler:list-details',
+                  icon: 'ProfileOutlined',
                   back: '/resources/applications/list'
                 }
               },
@@ -108,7 +109,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/resources/applications/tabs/topology.vue'),
                 meta: {
                   tab: true,
-                  icon: 'tabler:topology-ring',
+                  icon: 'DeploymentUnitOutlined',
                   back: '/resources/applications/list'
                 }
               },
@@ -118,7 +119,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/resources/applications/tabs/instance.vue'),
                 meta: {
                   tab: true,
-                  icon: 'ooui:instance-ltr',
+                  icon: 'CloudServerOutlined',
                   back: '/resources/applications/list'
                 }
               },
@@ -128,7 +129,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/resources/applications/tabs/service.vue'),
                 meta: {
                   tab: true,
-                  icon: 'carbon:web-services-definition',
+                  icon: 'ApiOutlined',
                   back: '/resources/applications/list'
                 }
               },
@@ -138,7 +139,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/resources/applications/tabs/monitor.vue'),
                 meta: {
                   tab: true,
-                  icon: 'material-symbols-light:monitor-heart-outline',
+                  icon: 'LineChartOutlined',
                   back: '/resources/applications/list'
                 }
               },
@@ -148,7 +149,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/resources/applications/tabs/tracing.vue'),
                 meta: {
                   tab: true,
-                  icon: 'game-icons:digital-trace',
+                  icon: 'NodeIndexOutlined',
                   back: '/resources/applications/list'
                 }
               },
@@ -158,7 +159,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/resources/applications/tabs/log.vue'),
                 meta: {
                   tab: true,
-                  icon: 'material-symbols:description-outline',
+                  icon: 'FileTextOutlined',
                   back: '/resources/applications/list'
                 }
               },
@@ -168,7 +169,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/resources/applications/tabs/config.vue'),
                 meta: {
                   tab: true,
-                  icon: 'material-symbols:settings',
+                  icon: 'SettingOutlined',
                   back: '/resources/applications/list'
                 }
               },
@@ -179,7 +180,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/resources/applications/tabs/event.vue'),
                 meta: {
                   tab: true,
-                  icon: 'material-symbols:date-range',
+                  icon: 'CalendarOutlined',
                   back: '/resources/applications/list'
                 }
               }
@@ -191,6 +192,7 @@ export const routes: Readonly<RouteRecordType[]> = [
             component: LayoutTab,
             redirect: 'list',
             meta: {
+              icon: 'CloudServerOutlined',
               tab_parent: true,
               slots: {
                 header: InstanceTabHeaderSlot
@@ -211,7 +213,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/resources/instances/tabs/detail.vue'),
                 meta: {
                   tab: true,
-                  icon: 'tabler:list-details',
+                  icon: 'ProfileOutlined',
                   back: '/resources/instances/list',
                   headerParamKey: 'appName'
                 }
@@ -222,7 +224,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/resources/instances/tabs/monitor.vue'),
                 meta: {
                   tab: true,
-                  icon: 'ooui:instance-ltr',
+                  icon: 'LineChartOutlined',
                   back: '/resources/instances/list'
                 }
               },
@@ -232,7 +234,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/resources/instances/tabs/linkTracking.vue'),
                 meta: {
                   tab: true,
-                  icon: 'material-symbols-light:monitor-heart-outline',
+                  icon: 'NodeIndexOutlined',
                   back: '/resources/instances/list'
                 }
               },
@@ -242,7 +244,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/resources/instances/tabs/log.vue'),
                 meta: {
                   tab: true,
-                  icon: 'material-symbols:description-outline',
+                  icon: 'FileTextOutlined',
                   back: '/resources/instances/list'
                 }
               },
@@ -252,7 +254,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/resources/instances/tabs/configuration.vue'),
                 meta: {
                   tab: true,
-                  icon: 'material-symbols:settings',
+                  icon: 'SettingOutlined',
                   back: '/resources/instances/list'
                 }
               },
@@ -262,7 +264,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/resources/instances/tabs/event.vue'),
                 meta: {
                   tab: true,
-                  icon: 'material-symbols:date-range',
+                  icon: 'CalendarOutlined',
                   back: '/resources/instances/list'
                 }
               }
@@ -274,6 +276,7 @@ export const routes: Readonly<RouteRecordType[]> = [
             redirect: 'list',
             component: LayoutTab,
             meta: {
+              icon: 'ApiOutlined',
               tab_parent: true,
               slots: {
                 header: ServiceTabHeaderSlot
@@ -295,7 +298,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 meta: {
                   tab: true,
                   back: '/resources/services/list',
-                  icon: 'material-symbols:analytics-outline'
+                  icon: 'BarChartOutlined'
                 }
               },
 
@@ -315,7 +318,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 meta: {
                   tab: true,
                   back: '/resources/services/list',
-                  icon: 'material-symbols:code-blocks-outline'
+                  icon: 'BugOutlined'
                 }
               },
               {
@@ -324,7 +327,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/resources/services/tabs/topology.vue'),
                 meta: {
                   tab: true,
-                  icon: 'tabler:topology-ring',
+                  icon: 'DeploymentUnitOutlined',
                   back: '/resources/services/list'
                 }
               },
@@ -335,7 +338,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 meta: {
                   tab: true,
                   back: '/resources/services/list',
-                  icon: 'material-symbols:monitor-heart-outline'
+                  icon: 'LineChartOutlined'
                 }
               },
               {
@@ -345,7 +348,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 meta: {
                   tab: true,
                   back: '/resources/services/list',
-                  icon: 'material-symbols:route-outline'
+                  icon: 'NodeIndexOutlined'
                 }
               },
               {
@@ -355,7 +358,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 meta: {
                   tab: true,
                   back: '/resources/services/list',
-                  icon: 'material-symbols:settings'
+                  icon: 'SettingOutlined'
                 }
               },
               {
@@ -365,7 +368,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 meta: {
                   tab: true,
                   back: '/resources/services/list',
-                  icon: 'material-symbols:date-range'
+                  icon: 'CalendarOutlined'
                 }
               }
             ]
@@ -376,14 +379,14 @@ export const routes: Readonly<RouteRecordType[]> = [
         path: '/traffic',
         name: 'trafficManagement',
         meta: {
-          icon: 'eos-icons:cluster-management'
+          icon: 'ControlOutlined'
         },
         children: [
           {
             path: '/xds',
             name: 'managedServices',
             component: () => import('../views/traffic/xds/index.vue'),
-            meta: { icon: 'ant-design:cluster-outlined' }
+            meta: { icon: 'ClusterOutlined' }
           },
           {
             path: '/routingRule',
@@ -391,6 +394,7 @@ export const routes: Readonly<RouteRecordType[]> = [
             redirect: 'index',
             component: LayoutTab,
             meta: {
+              icon: 'BranchesOutlined',
               tab_parent: true,
               slots: {
                 header: ConditionRuleDetailTabHeaderSlot
@@ -411,7 +415,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/traffic/routingRule/tabs/formView.vue'),
                 meta: {
                   tab: true,
-                  icon: 'oui:apm-trace'
+                  icon: 'FormOutlined'
                 }
               },
               {
@@ -420,7 +424,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/traffic/routingRule/tabs/YAMLView.vue'),
                 meta: {
                   tab: true,
-                  icon: 'oui:app-console'
+                  icon: 'CodeOutlined'
                 }
               }
             ]
@@ -445,7 +449,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 meta: {
                   back: '/traffic/routingRule',
                   tab: true,
-                  icon: 'oui:apm-trace'
+                  icon: 'FormOutlined'
                 }
               },
               {
@@ -455,7 +459,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 meta: {
                   back: '/traffic/routingRule',
                   tab: true,
-                  icon: 'oui:app-console'
+                  icon: 'CodeOutlined'
                 }
               }
             ]
@@ -478,6 +482,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/traffic/routingRule/tabs/updateByFormView.vue'),
                 meta: {
                   tab: true,
+                  icon: 'FormOutlined',
                   back: '/traffic/routingRule'
                 }
               },
@@ -487,6 +492,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/traffic/routingRule/tabs/updateByYAMLView.vue'),
                 meta: {
                   tab: true,
+                  icon: 'CodeOutlined',
                   back: '/traffic/routingRule'
                 }
               }
@@ -498,6 +504,7 @@ export const routes: Readonly<RouteRecordType[]> = [
             redirect: 'index',
             component: LayoutTab,
             meta: {
+              icon: 'TagOutlined',
               tab_parent: true,
               slots: {
                 header: TagRuleDetailTabHeaderSlot
@@ -518,7 +525,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/traffic/tagRule/tabs/formView.vue'),
                 meta: {
                   tab: true,
-                  icon: 'oui:apm-trace',
+                  icon: 'FormOutlined',
                   back: '/traffic/tagRule'
                 }
               },
@@ -528,7 +535,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/traffic/tagRule/tabs/YAMLView.vue'),
                 meta: {
                   tab: true,
-                  icon: 'oui:app-console'
+                  icon: 'CodeOutlined'
                 }
               }
             ]
@@ -551,7 +558,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/traffic/tagRule/tabs/addByFormView.vue'),
                 meta: {
                   tab: true,
-                  icon: 'oui:apm-trace',
+                  icon: 'FormOutlined',
                   back: '/traffic/tagRule'
                 }
               },
@@ -561,7 +568,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/traffic/tagRule/tabs/addByYAMLView.vue'),
                 meta: {
                   tab: true,
-                  icon: 'oui:app-console',
+                  icon: 'CodeOutlined',
                   back: '/traffic/tagRule'
                 }
               }
@@ -586,6 +593,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 meta: {
                   // hidden: true,
                   tab: true,
+                  icon: 'FormOutlined',
                   back: '/traffic/tagRule'
                 }
               },
@@ -596,6 +604,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 meta: {
                   // hidden: true,
                   tab: true,
+                  icon: 'CodeOutlined',
                   back: '/traffic/tagRule'
                 }
               }
@@ -607,6 +616,7 @@ export const routes: Readonly<RouteRecordType[]> = [
             redirect: 'index',
             component: LayoutTab,
             meta: {
+              icon: 'SlidersOutlined',
               tab_parent: true
             },
             children: [
@@ -624,7 +634,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/traffic/dynamicConfig/tabs/formView.vue'),
                 meta: {
                   tab: true,
-                  icon: 'oui:apm-trace',
+                  icon: 'FormOutlined',
                   back: '/traffic/dynamicConfig',
                   slots: {
                     header: UpdateDCTabHeaderSlot
@@ -637,7 +647,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 component: () => import('../views/traffic/dynamicConfig/tabs/YAMLView.vue'),
                 meta: {
                   tab: true,
-                  icon: 'oui:app-console',
+                  icon: 'CodeOutlined',
                   back: '/traffic/dynamicConfig',
                   slots: {
                     header: UpdateDCTabHeaderSlot
@@ -650,7 +660,9 @@ export const routes: Readonly<RouteRecordType[]> = [
             path: '/affinityRule',
             name: 'affinityRule',
             component: () => import('../views/traffic/affinityRule/index.vue'),
-            meta: {}
+            meta: {
+              icon: 'ApartmentOutlined'
+            }
           },
           {
             path: '/affinityRule/edit/:ruleName?',
@@ -662,7 +674,9 @@ export const routes: Readonly<RouteRecordType[]> = [
             path: '/scriptRule',
             name: 'scriptRule',
             component: () => import('../views/traffic/scriptRule/index.vue'),
-            meta: {}
+            meta: {
+              icon: 'CodeOutlined'
+            }
           },
           {
             path: '/scriptRule/edit/:ruleName?',
@@ -758,7 +772,7 @@ export const routes: Readonly<RouteRecordType[]> = [
         redirect: 'tab',
         meta: {
           hidden: true,
-          icon: 'tdesign:play-demo'
+          icon: 'PlayCircleOutlined'
         },
         children: [
           {
@@ -767,6 +781,7 @@ export const routes: Readonly<RouteRecordType[]> = [
             component: LayoutTab,
             redirect: 'index',
             meta: {
+              icon: 'SlidersOutlined',
               tab_parent: true
             },
             children: [
@@ -783,7 +798,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 name: 'tab1',
                 component: () => import('../views/common/tab_demo/tab1.vue'),
                 meta: {
-                  icon: 'simple-icons:podman',
+                  icon: 'ContainerOutlined',
                   tab: true
                 }
               },
@@ -792,7 +807,7 @@ export const routes: Readonly<RouteRecordType[]> = [
                 name: 'tab2',
                 component: () => import('../views/common/tab_demo/tab2.vue'),
                 meta: {
-                  icon: 'fontisto:docker',
+                  icon: 'ContainerOutlined',
                   tab: true
                 }
               }

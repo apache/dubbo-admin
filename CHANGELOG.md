@@ -1,4 +1,6 @@
-# Unreleased
+# 0.8.0
+
+See the [release notes](RELEASE_NOTES.md) for Kubernetes installation, managed xDS, routing and observability changes.
 
 ## Breaking Changes & Upgrade Notes
 

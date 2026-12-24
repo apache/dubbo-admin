@@ -23,6 +23,8 @@ prefix=${IMAGE_PREFIX:-dubbo-local}
 version=$(awk '$1 == "Release" && $2 == "=" {gsub(/"/,"",$3); print $3}' pkg/installer/config.go)
 istio=$(awk '$1 == "IstioVersion" && $2 == "=" {gsub(/"/,"",$3); print $3}' pkg/installer/config.go)
 [[ -n $version && -n $istio && $prefix =~ ^[a-z0-9][a-z0-9._:/-]*[a-z0-9]$ && $arch =~ ^(amd64|arm64)$ ]] || exit 2
+source release/platform/images.sh
+dubbo_image_refs "$prefix" "$version"
 host="$(go env GOHOSTOS)-$(go env GOHOSTARCH)"
 cli_platform=${CLI_PLATFORM:-$host}
 [[ "$cli_platform" =~ ^(darwin|linux)-(arm64|amd64)$ ]] || { echo "Unsupported CLI_PLATFORM: $cli_platform" >&2; exit 2; }
@@ -55,8 +57,12 @@ helm lint --strict "$work/chart"
 helm package "$work/chart" --version "$version" --app-version "$version" --destination "$out"
 chart="$out/dubbo-admin-$version.tgz"
 helm template dubbo-admin "$chart" -n dubbo-system --include-crds > "$work/chart.yaml"
-grep -Fq "$prefix/dubbo-controller:$version" "$work/chart.yaml"
-grep -Fq "$prefix/dubbo-admin:$version" "$work/chart.yaml"
+check_platform_images() {
+    grep -Fq "$admin_image" "$1"
+    grep -Fq "$controller_image" "$1"
+    grep -F -A1 -- '- -agent-image' "$1" | grep -Fq "$agent_image"
+}
+check_platform_images "$work/chart.yaml"
 [[ $(grep -c '^kind: CustomResourceDefinition$' "$work/chart.yaml") == 3 ]]
 if [[ ${SKIP_UI_BUILD:-0} != 1 ]]; then
     (cd ui-vue3 && yarn install --frozen-lockfile && node_modules/.bin/vite build)
@@ -112,7 +118,7 @@ grep -Fq -- '- -metadata-center' "$work/preview.yaml"
 grep -Fq -- '- -metadata-center' "$work/chart.yaml"
 run_bundle dubbo-admin install --set metadataCenter.mode=disabled --dry-run > "$work/direct.yaml"
 if grep -Fq -- '- -metadata-center' "$work/direct.yaml"; then exit 1; fi
-grep -Fq "$prefix/dubbo-controller:$version" "$work/preview.yaml"
+check_platform_images "$work/preview.yaml"
 if [[ "$cli_platform" == "$host" ]]; then
     DUBBO_ADMIN_BINARY="$out/dubbo-admin" go test -mod=readonly -count=1 -run '^TestStandaloneConsole$' ./pkg/installer
 else
@@ -144,8 +150,8 @@ if [[ ${CLI_ONLY:-0} != 1 ]]; then
     [[ ${#sdkJars[@]} == 1 && -f ${sdkJars[0]} ]] || exit 1
     cmp "$sdk/dubbo-xds/target/$(basename "${sdkJars[0]}")" "${sdkJars[0]}"
     printf 'sdk %s %s\n' "$(basename "${sdkJars[0]}")" "$(shasum -a 256 "${sdkJars[0]}" | awk '{print $1}')" >> "$out/VERSIONS"
-    sed -E "s|apache/dubbo-xds-probe:[^ ]+|$prefix/dubbo-xds-probe:$version|g" docs/examples/platform-demo.yaml > "$out/platform-demo.yaml"
-    [[ $(grep -Fc "image: $prefix/dubbo-xds-probe:$version" "$out/platform-demo.yaml") == 3 ]] || exit 1
+    sed -E "s|apache/dubbo-demo:xds-probe-[^ ]+|$probe_image|g" docs/examples/platform-demo.yaml > "$out/platform-demo.yaml"
+    [[ $(grep -Fc "image: $probe_image" "$out/platform-demo.yaml") == 3 ]] || exit 1
     cp release/platform/verify-demo.sh "$out/"
     bash -n "$out/verify-demo.sh"
     # Trust public HTTPS providers from the otherwise empty Admin image.
@@ -156,18 +162,23 @@ if [[ ${CLI_ONLY:-0} != 1 ]]; then
     }
     awk '/^-----BEGIN CERTIFICATE-----/{copy=1} copy{print} /^-----END CERTIFICATE-----/{copy=0}' "$ca" > "$work/runtime/ca-certificates.crt"
     test -s "$work/runtime/ca-certificates.crt"
-    for part in admin controller; do
+    build_runtime() {
+        local part=$1 ref=$2
         GOOS=linux GOARCH="$arch" build "$work/runtime/dubbo-$part" "dubbo-$part"
         docker build --platform "linux/$arch" --target "$part" -f release/platform/Dockerfile \
-            -t "$prefix/dubbo-$part:$version" "$work/runtime"
-    done
+            -t "$ref" "$work/runtime"
+    }
+    build_runtime admin "$admin_image"
+    build_runtime controller "$controller_image"
+    build_runtime agent "$agent_image"
+    docker run --rm --platform "linux/$arch" --network none "$agent_image" -h
     mkdir -p "$work/probe/target"
     cp -R "$probe/target/lib" "$work/probe/target/"
     cp "$probe"/target/dubbo-xds-native-test-app-*.jar "$work/probe/target/"
     docker build --platform "linux/$arch" -f "$probe/Dockerfile.probe" --build-arg "JRE_IMAGE=${JRE_IMAGE:-eclipse-temurin:17-jre}" \
-        -t "$prefix/dubbo-xds-probe:$version" "$work/probe"
-    docker run --rm --platform "linux/$arch" --network none "$prefix/dubbo-admin:$version" version
-    images=("$prefix/dubbo-admin:$version" "$prefix/dubbo-controller:$version" "$prefix/dubbo-xds-probe:$version"
+        -t "$probe_image" "$work/probe"
+    docker run --rm --platform "linux/$arch" --network none "$admin_image" version
+    images=("${dubbo_images[@]}"
             "docker.io/istio/pilot:$istio" "docker.io/istio/proxyv2:$istio")
     for component in nacos zookeeper prometheus grafana jaeger; do
         ref=$(awk -v key="$component:" '$1==key && $2!="" {print $2;exit}' "$work/demo.yaml")
@@ -176,7 +187,7 @@ if [[ ${CLI_ONLY:-0} != 1 ]]; then
     done
     printf '%s\n' "${images[@]}" > "$out/IMAGES"
     # Image IDs identify the local build, not remote registry digests.
-    recorded=("${images[@]:0:3}")
+    recorded=("${dubbo_images[@]}")
     if [[ ${OFFLINE:-0} == 1 ]]; then recorded=("${images[@]}"); fi
     for ref in "${recorded[@]}"; do
         id=$(docker image inspect --format '{{.Id}}' "$ref")

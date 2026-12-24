@@ -268,6 +268,14 @@ func (i Injector) mutate(dep *apps.Deployment) ([]patch, error) {
 		if agent.Image != i.Image {
 			updates = append(updates, patch{"replace", path + "/image", i.Image})
 		}
+		// Upgrade sidecars injected before the agent had its own executable.
+		if len(args) > 0 && args[0] == "agent" {
+			updates = append(updates, patch{"replace", path + "/args", args[1:]})
+		}
+		if probe := agent.ReadinessProbe; probe != nil && probe.Exec != nil &&
+			slices.Equal(probe.Exec.Command, []string{"/dubbo-controller", "ready"}) {
+			updates = append(updates, patch{"replace", path + "/readinessProbe/exec/command/0", "/dubbo-agent"})
+		}
 		if agent.SecurityContext != nil && ptr.Deref(agent.SecurityContext.RunAsUser, 0) == 1338 {
 			updates = append(updates, patch{"replace", path + "/securityContext/runAsUser", int64(65532)})
 		}
@@ -307,11 +315,11 @@ func (i Injector) mutate(dep *apps.Deployment) ([]patch, error) {
 			{ConfigMap: &core.ConfigMapProjection{LocalObjectReference: core.LocalObjectReference{Name: controllerCA}, Items: []core.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}}}},
 		},
 	}}}
-	agent := core.Container{Name: workload.AgentName, Image: i.Image, Args: []string{"agent", "-endpoint", i.Endpoint, "-token", identityDir + "/token", "-ca", identityDir + "/ca.crt"},
+	agent := core.Container{Name: workload.AgentName, Image: i.Image, Args: []string{"-endpoint", i.Endpoint, "-token", identityDir + "/token", "-ca", identityDir + "/ca.crt"},
 		SecurityContext: &core.SecurityContext{RunAsNonRoot: ptr.To(true), RunAsUser: ptr.To(int64(65532)), AllowPrivilegeEscalation: ptr.To(false), Capabilities: &core.Capabilities{Drop: []core.Capability{"ALL"}}},
 		VolumeMounts:    []core.VolumeMount{{Name: socket.Name, MountPath: agentDir}, {Name: identity.Name, MountPath: identityDir, ReadOnly: true}},
 		Resources:       core.ResourceRequirements{Requests: core.ResourceList{core.ResourceCPU: resource.MustParse("25m"), core.ResourceMemory: resource.MustParse("48Mi")}},
-		ReadinessProbe:  &core.Probe{ProbeHandler: core.ProbeHandler{Exec: &core.ExecAction{Command: []string{"/dubbo-controller", "ready"}}}, PeriodSeconds: 3, FailureThreshold: 2},
+		ReadinessProbe:  &core.Probe{ProbeHandler: core.ProbeHandler{Exec: &core.ExecAction{Command: []string{"/dubbo-agent", "ready"}}}, PeriodSeconds: 3, FailureThreshold: 2},
 	}
 	if registry := istio.RegistryFor(source); registry != "" {
 		if istio.IsDual(source) {

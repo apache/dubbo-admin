@@ -30,6 +30,7 @@ import (
 	"github.com/apache/dubbo-admin/pkg/core/controller"
 	"github.com/apache/dubbo-admin/pkg/core/events"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
+	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
 )
 
 type SyncState struct {
@@ -45,24 +46,25 @@ type watchedInformer struct {
 }
 
 type trackedListerWatcher struct {
-	controller.ResourceListerWatcher
+	cache.ListerWatcher
 	health *atomic.Bool
 }
 
-func (w *trackedListerWatcher) Close() {
-	if closer, ok := w.ResourceListerWatcher.(interface{ Close() }); ok {
-		closer.Close()
-	}
+func (item *watchedInformer) observe(source cache.ListerWatcher) cache.ListerWatcher {
+	return &trackedListerWatcher{ListerWatcher: source, health: &item.health}
 }
 
 func (w *trackedListerWatcher) List(options metav1.ListOptions) (runtime.Object, error) {
-	list, err := w.ResourceListerWatcher.List(options)
-	w.health.Store(err == nil)
+	list, err := w.ListerWatcher.List(options)
+	// Some sources validate the snapshot again when Watch starts.
+	if _, reports := w.ListerWatcher.(interface{ SetWatchHealthHandler(func(error)) }); err != nil || !reports {
+		w.health.Store(err == nil)
+	}
 	return list, err
 }
 
 func (w *trackedListerWatcher) Watch(options metav1.ListOptions) (watch.Interface, error) {
-	stream, err := w.ResourceListerWatcher.Watch(options)
+	stream, err := w.ListerWatcher.Watch(options)
 	if err != nil {
 		w.health.Store(false)
 	}
@@ -133,7 +135,7 @@ func (s *trackedNormalization) ProcessEvent(event events.Event) error {
 			return nil
 		}
 		// A failed consumer write still needs the next poll, but says nothing
-		// about providers. A final deletion has no further poll to wait for.
+		// about providers. Failed deletions are retried by the source.
 		raw, nacos := resource.(*meshresource.NacosServiceResource)
 		consumer := nacos && strings.HasPrefix(raw.Name, "consumers:")
 		if consumer && event.Type() == cache.Deleted {
@@ -143,6 +145,17 @@ func (s *trackedNormalization) ProcessEvent(event events.Event) error {
 		}
 	}
 	return err
+}
+
+// With synchronous normalization a matching raw snapshot needs another
+// notification only when its last projection failed.
+func (d *discoveryComponent) needsSync(resource coremodel.Resource) bool {
+	for _, sub := range d.normalizations {
+		if sub.failed(resource.ResourceKey()) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *trackedNormalization) failed(key string) bool {

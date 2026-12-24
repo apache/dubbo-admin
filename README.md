@@ -18,6 +18,10 @@ The main code repositories of Dubbo Admin include:
 
 ## Quick Start
 
+See the [0.8.0 release notes](RELEASE_NOTES.md) for the Linux bundles, Helm chart and multi-platform images.
+
+The Kubernetes controller and the [workload agent](app/dubbo-agent) run in separate images. See the [image list and upgrade instructions](docs/platform.md#platform-images).
+
 For Kubernetes deployments, see the [Dubbo platform guide](docs/platform.md) for installation, Java Triple discovery and traffic management with stock Istio.
 
 Please refer to [official website](https://cn.dubbo.apache.org/zh-cn/overview/home/).

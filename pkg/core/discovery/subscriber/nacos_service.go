@@ -24,10 +24,9 @@ import (
 	"strings"
 
 	"github.com/duke-git/lancet/v2/maputil"
-	"github.com/duke-git/lancet/v2/slice"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/retry"
 
-	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 	"github.com/apache/dubbo-admin/pkg/core/events"
 	"github.com/apache/dubbo-admin/pkg/core/logger"
@@ -107,169 +106,166 @@ func (n *NacosServiceEventSubscriber) processUpsert(
 	if strings.HasPrefix(serviceRes.Name, "consumers:") {
 		return n.processConsumerMetadata(oldServiceRes, serviceRes, eventType)
 	}
-	return n.processRPCInstanceUpsert(oldServiceRes, serviceRes, eventType)
-
+	return n.syncRPCInstances(oldServiceRes, serviceRes, eventType)
 }
 
-func (n *NacosServiceEventSubscriber) processConsumerMetadata(
-	oldServiceRes *meshresource.NacosServiceResource,
-	serviceRes *meshresource.NacosServiceResource,
-	eventType cache.DeltaType,
-) error {
-	source := serviceRes
-	if source == nil {
-		source = oldServiceRes
+func (n *NacosServiceEventSubscriber) processConsumerMetadata(old, current *meshresource.NacosServiceResource, eventType cache.DeltaType) error {
+	service := current
+	if service == nil {
+		service = old
 	}
-	serviceName, suffix, _ := strings.Cut(strings.TrimPrefix(source.Name, "consumers:"), ":")
+	name, suffix, _ := strings.Cut(strings.TrimPrefix(service.Name, "consumers:"), ":")
 	version, group, _ := strings.Cut(suffix, ":")
-	if serviceName == "" {
-		return fmt.Errorf("missing consumer interface in %q", source.Name)
+	if name == "" {
+		return fmt.Errorf("missing consumer interface in %q", service.Name)
 	}
-	newConsumers := buildNacosConsumerMap(serviceRes)
 	st, err := n.storeRouter.ResourceKindRoute(meshresource.ServiceConsumerMetadataKind)
 	if err != nil {
-		logger.Errorf("process service consumer metadata upsert event, but cannot route to service consumer metadata resource, cause: %v", err)
 		return err
 	}
-	resources, err := st.ListByIndexes([]index.IndexCondition{
-		{IndexName: index.ByMeshIndex, Value: source.Mesh, Operator: index.Equals},
-		{IndexName: index.ByServiceConsumerServiceName, Value: serviceName, Operator: index.Equals},
+	rows, err := st.ListByIndexes([]index.IndexCondition{
+		{IndexName: index.ByMeshIndex, Value: service.Mesh, Operator: index.Equals},
+		{IndexName: index.ByServiceConsumerServiceName, Value: name, Operator: index.Equals},
 	})
 	if err != nil {
-		logger.Errorf("process service consumer metadata upsert event, but cannot list service consumer metadata resource of %s, cause: %v", source.Name, err)
 		return err
 	}
-	oldConsumers := make(map[string]*meshresource.ServiceConsumerMetadataResource)
-	for _, res := range resources {
-		oldConsumer, ok := res.(*meshresource.ServiceConsumerMetadataResource)
+	desired := buildNacosConsumerMap(current)
+	var failures []error
+	for _, row := range rows {
+		prev, ok := row.(*meshresource.ServiceConsumerMetadataResource)
 		if !ok {
-			return bizerror.NewAssertionError(meshresource.ServiceConsumerMetadataKind, reflect.TypeOf(res).Name())
+			return bizerror.NewAssertionError(meshresource.ServiceConsumerMetadataKind, reflect.TypeOf(row).Name())
 		}
-		if oldConsumer.Spec.GetVersion() == version && oldConsumer.Spec.GetGroup() == group {
-			oldConsumers[oldConsumer.ResourceKey()] = oldConsumer
+		if prev.Mesh != service.Mesh || prev.Spec.GetVersion() != version || prev.Spec.GetGroup() != group {
+			continue
 		}
-	}
-	var writeErr error
-	// Find offline consumers and delete them
-	offlineConsumers := maputil.Minus(oldConsumers, newConsumers)
-	slice.ForEach(maputil.Values(offlineConsumers), func(_ int, item *meshresource.ServiceConsumerMetadataResource) {
-		err := st.Delete(item)
+		key := prev.ResourceKey()
+		if next := desired[key]; next != nil {
+			delete(desired, key)
+			if eventType == cache.Sync && coremodel.Equal(prev.Spec, next.Spec) {
+				continue
+			}
+			if err := st.Update(next); err != nil {
+				failures = append(failures, err)
+				continue
+			}
+			n.emitter.Send(events.NewResourceChangedEvent(cache.Updated, prev, next))
+			continue
+		}
+		err := st.Delete(prev)
+		// There is no next poll for a removed subscription.
 		if err != nil && eventType == cache.Deleted {
-			// The watcher drops this subscription after its final event. Retry
-			// the failed row once before a replacement can arrive.
-			err = st.Delete(item)
+			err = st.Delete(prev)
 		}
 		if err != nil {
-			writeErr = errors.Join(writeErr, fmt.Errorf("delete service consumer metadata %s: %w", item.ResourceKey(), err))
-			return
+			failures = append(failures, err)
+			continue
 		}
-		n.emitter.Send(events.NewResourceChangedEvent(cache.Deleted, item, nil))
-	})
-	// Find consumers need to add and add them
-	addConsumers := maputil.Minus(newConsumers, oldConsumers)
-	slice.ForEach(maputil.Values(addConsumers), func(_ int, item *meshresource.ServiceConsumerMetadataResource) {
-		err := st.Add(item)
-		if err != nil {
-			writeErr = errors.Join(writeErr, fmt.Errorf("add service consumer metadata %s: %w", item.ResourceKey(), err))
-			return
-		}
-		n.emitter.Send(events.NewResourceChangedEvent(cache.Added, nil, item))
-	})
-	// Find consumers need to update and update them
-	updateConsumers := make([]*meshresource.ServiceConsumerMetadataResource, 0)
-	for k, consumer := range newConsumers {
-		if _, exists := oldConsumers[k]; exists {
-			updateConsumers = append(updateConsumers, consumer)
-		}
+		n.emitter.Send(events.NewResourceChangedEvent(cache.Deleted, prev, nil))
 	}
-	slice.ForEach(updateConsumers, func(_ int, item *meshresource.ServiceConsumerMetadataResource) {
-		err := st.Update(item)
-		if err != nil {
-			writeErr = errors.Join(writeErr, fmt.Errorf("update service consumer metadata %s: %w", item.ResourceKey(), err))
-			return
+	for _, next := range desired {
+		if err := st.Add(next); err != nil {
+			failures = append(failures, err)
+			continue
 		}
-		n.emitter.Send(events.NewResourceChangedEvent(cache.Updated, item, item))
-	})
-
-	n.recordNacosConsumerEvents(oldServiceRes, serviceRes, eventType, serviceName)
-	return writeErr
+		n.emitter.Send(events.NewResourceChangedEvent(cache.Added, nil, next))
+	}
+	n.recordNacosConsumerEvents(old, current, eventType, name)
+	return errors.Join(failures...)
 }
 
-func (n *NacosServiceEventSubscriber) processRPCInstanceUpsert(
-	oldServiceRes *meshresource.NacosServiceResource,
-	serviceRes *meshresource.NacosServiceResource,
-	eventType cache.DeltaType,
-) error {
-	convertFunc := func(i int, instance *meshproto.NacosInstance) maputil.Entry[string, *meshresource.RPCInstanceResource] {
-
-		res := nacosRPCInstance(serviceRes, instance)
-		return maputil.Entry[string, *meshresource.RPCInstanceResource]{
-			Key:   res.ResourceKey(),
-			Value: res,
-		}
+// Both an empty service and a removed service have no desired instances.
+func (n *NacosServiceEventSubscriber) syncRPCInstances(old, current *meshresource.NacosServiceResource, eventType cache.DeltaType) error {
+	service := current
+	if service == nil {
+		service = old
 	}
-	newInstances := maputil.FromEntries(slice.Map(serviceRes.Spec.Instances, convertFunc))
 	st, err := n.storeRouter.ResourceKindRoute(meshresource.RPCInstanceKind)
 	if err != nil {
-		logger.Errorf("process rpc instance upsert event, but cannot route to rpc instance resource, cause: %v", err)
 		return err
 	}
-	resources, err := st.ListByIndexes([]index.IndexCondition{
-		{IndexName: index.ByMeshIndex, Value: serviceRes.Mesh, Operator: index.Equals},
-		{IndexName: index.ByRPCInstanceAppName, Value: serviceRes.Name, Operator: index.Equals},
-	})
-	if err != nil {
-		logger.Errorf("process rpc instance upsert event, but cannot list rpc instance resource of %s, cause: %v", serviceRes.Name, err)
-		return err
-	}
-	oldInstances := make(map[string]*meshresource.RPCInstanceResource)
-	for _, res := range resources {
-		oldInstance, ok := res.(*meshresource.RPCInstanceResource)
-		if !ok {
-			return bizerror.NewAssertionError(meshresource.RPCInstanceKind, reflect.TypeOf(res).Name())
+	desired := buildNacosRPCInstanceMap(current)
+	// The informer has already persisted the raw service and may suppress
+	// identical snapshots. Retry a failed projection here, not the raw write.
+	attempt := 0
+	return retry.OnError(retry.DefaultBackoff, func(error) bool { return true }, func() error {
+		attempt++
+		if attempt > 1 {
+			raw, err := n.storeRouter.ResourceKindRoute(meshresource.NacosServiceKind)
+			if err != nil {
+				return err
+			}
+			obj, exists, err := raw.Get(service)
+			if err != nil {
+				return err
+			}
+			if exists != (current != nil) || (exists && !coremodel.Equal(obj.(coremodel.Resource).ResourceSpec(), current.Spec)) {
+				// A newer snapshot superseded this event, including recreation.
+				return nil
+			}
 		}
-		oldInstances[oldInstance.ResourceKey()] = oldInstance
-	}
-	var writeErr error
-	// find offline instances and delete them
-	offlineInstances := maputil.Minus(oldInstances, newInstances)
-	slice.ForEach(maputil.Values(offlineInstances), func(_ int, item *meshresource.RPCInstanceResource) {
-		err := st.Delete(item)
+		resources, err := st.ListByIndexes([]index.IndexCondition{
+			{IndexName: index.ByMeshIndex, Value: service.Mesh, Operator: index.Equals},
+			{IndexName: index.ByRPCInstanceAppName, Value: service.Name, Operator: index.Equals},
+		})
 		if err != nil {
-			writeErr = errors.Join(writeErr, fmt.Errorf("delete rpc instance %s: %w", item.ResourceKey(), err))
-			return
+			return err
 		}
-		n.emitter.Send(events.NewResourceChangedEvent(cache.Deleted, item, nil))
+		existing := make(map[string]*meshresource.RPCInstanceResource, len(resources))
+		var failures []error
+		for _, res := range resources {
+			item, ok := res.(*meshresource.RPCInstanceResource)
+			if !ok {
+				return bizerror.NewAssertionError(meshresource.RPCInstanceKind, reflect.TypeOf(res).Name())
+			}
+			if item.Mesh != service.Mesh || item.Spec.AppName != service.Name {
+				continue
+			}
+			key := item.ResourceKey()
+			if desired[key] != nil {
+				existing[key] = item
+				continue
+			}
+			if err := st.Delete(item); err != nil {
+				failures = append(failures, err)
+				continue
+			}
+			n.emitter.Send(events.NewResourceChangedEvent(cache.Deleted, item, nil))
+		}
+		for key, item := range desired {
+			if previous := existing[key]; previous != nil {
+				if (eventType == cache.Sync || attempt > 1) && coremodel.Equal(previous.Spec, item.Spec) {
+					continue
+				}
+				if err := st.Update(item); err != nil {
+					failures = append(failures, err)
+					continue
+				}
+				n.emitter.Send(events.NewResourceChangedEvent(cache.Updated, previous, item))
+			} else {
+				if err := st.Add(item); err != nil {
+					failures = append(failures, err)
+					continue
+				}
+				n.emitter.Send(events.NewResourceChangedEvent(cache.Added, nil, item))
+			}
+		}
+		if len(failures) > 0 {
+			return errors.Join(failures...)
+		}
+		// A failed metadata write must not mark this projection complete
+		// or record a duplicate lifecycle event on the next attempt.
+		if current == nil {
+			if err := n.deleteNacosMetadata(old); err != nil {
+				return err
+			}
+		} else if err := n.reconcileNacosMetadata(current); err != nil {
+			return err
+		}
+		n.recordNacosInstanceEvents(old, current, eventType)
+		return nil
 	})
-	// find instances need to add and add them
-	addInstances := maputil.Minus(newInstances, oldInstances)
-	slice.ForEach(maputil.Values(addInstances), func(_ int, item *meshresource.RPCInstanceResource) {
-		err := st.Add(item)
-		if err != nil {
-			writeErr = errors.Join(writeErr, fmt.Errorf("add rpc instance %s: %w", item.ResourceKey(), err))
-			return
-		}
-		n.emitter.Send(events.NewResourceChangedEvent(cache.Added, nil, item))
-	})
-	// find instances need to update and update them
-	updateInstances := make([]*meshresource.RPCInstanceResource, 0)
-	for key, instance := range newInstances {
-		if _, exists := oldInstances[key]; exists {
-			updateInstances = append(updateInstances, instance)
-		}
-	}
-	slice.ForEach(updateInstances, func(_ int, item *meshresource.RPCInstanceResource) {
-		err := st.Update(item)
-		if err != nil {
-			writeErr = errors.Join(writeErr, fmt.Errorf("update rpc instance %s: %w", item.ResourceKey(), err))
-			return
-		}
-		n.emitter.Send(events.NewResourceChangedEvent(cache.Updated, item, item))
-	})
-	logger.Debugf("process rpc instance upsert event, oldInstances: %s, newInstances: %s, offlineInstances: %s, addInstances: %s, updateInstances: %s",
-		maputil.Keys(oldInstances), maputil.Keys(newInstances), maputil.Keys(offlineInstances), maputil.Keys(addInstances), updateInstances)
-	n.recordNacosInstanceEvents(oldServiceRes, serviceRes, eventType)
-	return errors.Join(writeErr, n.reconcileNacosMetadata(serviceRes))
 }
 
 func (n *NacosServiceEventSubscriber) processDelete(serviceRes *meshresource.NacosServiceResource, eventType cache.DeltaType) error {
@@ -279,32 +275,7 @@ func (n *NacosServiceEventSubscriber) processDelete(serviceRes *meshresource.Nac
 	if strings.HasPrefix(serviceRes.Name, "consumers:") {
 		return n.processConsumerMetadata(serviceRes, nil, eventType)
 	}
-	return n.processRPCInstanceDelete(serviceRes, eventType)
-}
-
-func (n *NacosServiceEventSubscriber) processRPCInstanceDelete(serviceRes *meshresource.NacosServiceResource, eventType cache.DeltaType) error {
-	st, err := n.storeRouter.ResourceKindRoute(meshresource.RPCInstanceKind)
-	if err != nil {
-		logger.Errorf("process rpc instance delete event, but cannot route to rpc instance resource, cause: %v", err)
-		return err
-	}
-	resources, err := st.ListByIndexes([]index.IndexCondition{
-		{IndexName: index.ByMeshIndex, Value: serviceRes.Mesh, Operator: index.Equals},
-		{IndexName: index.ByRPCInstanceAppName, Value: serviceRes.Name, Operator: index.Equals},
-	})
-	if err != nil {
-		logger.Errorf("process rpc instance delete event, but cannot list rpc instance resource of %s, cause: %v", serviceRes.Name, err)
-		return err
-	}
-	slice.ForEach(resources, func(_ int, item coremodel.Resource) {
-		err := st.Delete(item)
-		if err != nil {
-			logger.Errorf("delete resource failed, resource: %s, cause: %v", item.String(), err)
-		}
-		n.emitter.Send(events.NewResourceChangedEvent(cache.Deleted, item, nil))
-	})
-	n.recordNacosInstanceEvents(serviceRes, nil, eventType)
-	return n.deleteNacosMetadata(serviceRes)
+	return n.syncRPCInstances(serviceRes, nil, eventType)
 }
 
 func (n *NacosServiceEventSubscriber) recordNacosInstanceEvents(
@@ -449,7 +420,7 @@ func buildNacosConsumerMap(serviceRes *meshresource.NacosServiceResource) map[st
 		return result
 	}
 	for _, item := range serviceRes.Spec.Instances {
-		res := meshresource.ToServiceConsumerMetadataByMap(item.GetMetadata(), serviceRes.Mesh)
+		res := meshresource.ToServiceConsumerMetadataByMap(item.Metadata, serviceRes.Mesh)
 		if res == nil {
 			continue
 		}

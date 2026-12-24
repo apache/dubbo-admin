@@ -326,7 +326,7 @@ func newReference(key referenceKey, config *discovery.Config) (_ *reference, err
 			err = fmt.Errorf("initialize MCP registry reference: %v", recovered)
 		}
 	}()
-	registryURL, err := url.Parse(config.Address.Registry)
+	registryURL, err := clients.ParseRegistryURL(config.Address.Registry)
 	if err != nil || registryURL.Host == "" {
 		return nil, fmt.Errorf("invalid discovery registry address")
 	}

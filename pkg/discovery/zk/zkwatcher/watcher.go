@@ -33,6 +33,7 @@ type Connection interface {
 	ExistsW(string) (bool, *zk.Stat, *zk.Watcher, error)
 	RemoveWatcher(*zk.Watcher) bool
 	State() zk.State
+	Close()
 }
 
 type EventType string
@@ -53,12 +54,12 @@ type ZookeeperEvent struct {
 var errStopped = errors.New("zookeeper watcher stopped")
 
 // RecursiveWatcher owns one snapshot and the watches installed while reading it.
-// A topology change invalidates the snapshot so the reflector can reconcile deletes.
+// The event loop alone reconciles the tree after the initial snapshot.
 type RecursiveWatcher struct {
 	conn      Connection
 	basePath  string
 	eventChan chan ZookeeperEvent
-	errorChan chan error
+	changes   chan watchChange
 	stopChan  chan struct{}
 	doneChan  chan struct{}
 	mu        sync.Mutex
@@ -74,7 +75,7 @@ func NewRecursiveWatcher(conn Connection, basePath string) *RecursiveWatcher {
 		conn:      conn,
 		basePath:  basePath,
 		eventChan: make(chan ZookeeperEvent, 1000),
-		errorChan: make(chan error, 1),
+		changes:   make(chan watchChange),
 		stopChan:  make(chan struct{}),
 		doneChan:  make(chan struct{}),
 	}
@@ -82,7 +83,6 @@ func NewRecursiveWatcher(conn Connection, basePath string) *RecursiveWatcher {
 		<-rw.stopChan
 		rw.workers.Wait()
 		close(rw.eventChan)
-		close(rw.errorChan)
 		close(rw.doneChan)
 	}()
 	return rw
@@ -107,24 +107,26 @@ func (rw *RecursiveWatcher) StartAsync() error {
 	defer rw.workers.Done()
 
 	if err := rw.watchRoot(); err != nil {
-		rw.cancel(err)
+		rw.Invalidate(err)
 		return err
 	}
 	if err := rw.checkConnection(); err != nil {
-		rw.cancel(err)
+		rw.Invalidate(err)
 		return err
 	}
-	rw.workers.Add(1)
+	rw.workers.Add(2)
+	go rw.processChanges()
 	go rw.monitorConnection()
 	return rw.Err()
 }
 
 func (rw *RecursiveWatcher) Stop() {
-	rw.cancel(nil)
+	rw.Invalidate(nil)
 	<-rw.doneChan
 }
 
-func (rw *RecursiveWatcher) cancel(err error) {
+// Invalidate signals the reader to relist without waiting for watch cleanup.
+func (rw *RecursiveWatcher) Invalidate(err error) {
 	rw.mu.Lock()
 	defer rw.mu.Unlock()
 	if rw.stopped {
@@ -132,9 +134,6 @@ func (rw *RecursiveWatcher) cancel(err error) {
 	}
 	rw.stopped = true
 	rw.err = err
-	if err != nil {
-		rw.errorChan <- err
-	}
 	close(rw.stopChan)
 }
 
@@ -150,22 +149,25 @@ func (rw *RecursiveWatcher) Err() error {
 	return nil
 }
 
-// Snapshot must be called after StartAsync returns successfully.
-func (rw *RecursiveWatcher) Snapshot() []ZookeeperEvent {
-	return rw.snapshot
+// TakeSnapshot transfers the initial tree to List. A long-lived watch only
+// needs subsequent updates and should not retain the original znode data.
+func (rw *RecursiveWatcher) TakeSnapshot() []ZookeeperEvent {
+	snapshot := rw.snapshot
+	rw.snapshot = nil
+	return snapshot
 }
 
 func (rw *RecursiveWatcher) EventChan() <-chan ZookeeperEvent {
 	return rw.eventChan
 }
 
-func (rw *RecursiveWatcher) ErrorChan() <-chan error {
-	return rw.errorChan
+func (rw *RecursiveWatcher) Done() <-chan struct{} {
+	return rw.stopChan
 }
 
 func (rw *RecursiveWatcher) watchRoot() error {
 	for {
-		err := rw.watchPathRecursively(rw.basePath)
+		_, err := rw.watchPathRecursively(rw.basePath, true)
 		if !errors.Is(err, zk.ErrNoNode) || len(rw.snapshot) != 0 {
 			return err
 		}
@@ -181,85 +183,191 @@ func (rw *RecursiveWatcher) watchRoot() error {
 			rw.conn.RemoveWatcher(watcher)
 			continue
 		}
-		rw.workers.Add(1)
-		go rw.watchTopologyChanges(rw.basePath, watcher)
+		rw.listen(&watchedNode{path: rw.basePath}, watcher, true)
 		return nil
 	}
 }
 
-func (rw *RecursiveWatcher) watchPathRecursively(path string) error {
+// Each registration points to one node generation. Events already in flight
+// for a removed subtree cannot update a later node with the same path.
+type watchedNode struct {
+	path     string
+	stat     *zk.Stat
+	children map[string]*watchedNode
+	removed  chan struct{}
+}
+
+type watchChange struct {
+	node       *watchedNode
+	childWatch bool
+	event      zk.Event
+}
+
+func (rw *RecursiveWatcher) watchPathRecursively(path string, initial bool) (*watchedNode, error) {
 	if err := rw.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	data, stat, dataWatch, err := rw.conn.GetW(path)
 	if err != nil {
-		return fmt.Errorf("GetW %s: %w", path, err)
+		return nil, fmt.Errorf("GetW %s: %w", path, err)
 	}
-	rw.snapshot = append(rw.snapshot, ZookeeperEvent{
-		Type:     NodeCreated,
-		Path:     path,
-		Data:     string(data),
-		LeafNode: stat.NumChildren == 0,
-	})
-	rw.workers.Add(1)
-	go rw.watchDataChanges(path, dataWatch)
-
+	node := &watchedNode{path: path, removed: make(chan struct{})}
+	rw.listen(node, dataWatch, false)
+	event := ZookeeperEvent{Type: NodeCreated, Path: path, Data: string(data), LeafNode: stat.NumChildren == 0}
+	if initial {
+		rw.snapshot = append(rw.snapshot, event)
+	}
 	if err := rw.Err(); err != nil {
-		return err
+		return nil, err
 	}
-	children, _, childWatch, err := rw.conn.ChildrenW(path)
+	children, childStat, childWatch, err := rw.conn.ChildrenW(path)
 	if err != nil {
-		return fmt.Errorf("ChildrenW %s: %w", path, err)
+		return nil, fmt.Errorf("ChildrenW %s: %w", path, err)
 	}
-	rw.workers.Add(1)
-	go rw.watchTopologyChanges(path, childWatch)
+	if stat.Czxid != childStat.Czxid {
+		rw.conn.RemoveWatcher(childWatch)
+		return nil, fmt.Errorf("zookeeper node recreated while listing %s", path)
+	}
+	node.stat = childStat
+	rw.listen(node, childWatch, true)
+	if !initial {
+		rw.emit(event)
+	}
+	node.children = make(map[string]*watchedNode, len(children))
 	for _, child := range children {
-		if err := rw.watchPathRecursively(path + "/" + child); err != nil {
-			return err
+		sub, err := rw.watchPathRecursively(path+"/"+child, initial)
+		if err != nil {
+			return nil, err
 		}
+		node.children[child] = sub
 	}
-	return nil
+	return node, nil
 }
 
-func (rw *RecursiveWatcher) watchDataChanges(path string, watcher *zk.Watcher) {
+func (rw *RecursiveWatcher) emit(event ZookeeperEvent) {
+	select {
+	case rw.eventChan <- event:
+	case <-rw.stopChan:
+	}
+}
+
+func (rw *RecursiveWatcher) listen(node *watchedNode, w *zk.Watcher, childWatch bool) {
+	rw.workers.Add(1)
+	go func() {
+		defer rw.workers.Done()
+		select {
+		case <-rw.stopChan:
+			rw.conn.RemoveWatcher(w)
+		case <-node.removed:
+			rw.conn.RemoveWatcher(w)
+		case event, ok := <-w.EvtCh:
+			if !ok {
+				event.Err = zk.ErrConnectionClosed
+			}
+			select {
+			case rw.changes <- watchChange{node: node, childWatch: childWatch, event: event}:
+			case <-node.removed:
+			case <-rw.stopChan:
+			}
+		}
+	}()
+}
+
+func (rw *RecursiveWatcher) processChanges() {
 	defer rw.workers.Done()
-	defer func() { rw.conn.RemoveWatcher(watcher) }()
 	for {
 		select {
 		case <-rw.stopChan:
 			return
-		case event, ok := <-watcher.EvtCh:
-			if !ok || event.Err != nil || event.Type != zk.EventNodeDataChanged {
-				rw.cancel(fmt.Errorf("data watch invalidated at %s (open=%t): %v", path, ok, event))
+		case change := <-rw.changes:
+			select {
+			case <-change.node.removed:
+				continue
+			default:
+			}
+			if err := rw.rearm(change); err != nil {
+				rw.Invalidate(err)
 				return
 			}
-		}
-		rw.conn.RemoveWatcher(watcher)
-		data, stat, next, err := rw.conn.GetW(path)
-		if err != nil {
-			rw.cancel(fmt.Errorf("GetW %s: %w", path, err))
-			return
-		}
-		watcher = next
-		select {
-		case rw.eventChan <- ZookeeperEvent{
-			Type: NodeChanged, Path: path, Data: string(data), LeafNode: stat.NumChildren == 0,
-		}:
-		case <-rw.stopChan:
-			return
 		}
 	}
 }
 
-func (rw *RecursiveWatcher) watchTopologyChanges(path string, watcher *zk.Watcher) {
-	defer rw.workers.Done()
-	defer rw.conn.RemoveWatcher(watcher)
-	select {
-	case <-rw.stopChan:
-	case event, ok := <-watcher.EvtCh:
-		// Reconcile the whole tree after a structural change or watch loss.
-		rw.cancel(fmt.Errorf("topology watch invalidated at %s (open=%t): %v", path, ok, event))
+func (rw *RecursiveWatcher) rearm(change watchChange) error {
+	node, event := change.node, change.event
+	// The parent child watch owns removals, including all descendants.
+	if event.Err == nil && event.Type == zk.EventNodeDeleted && node.path != rw.basePath {
+		return nil
 	}
+	topologyChange := change.childWatch && event.Type == zk.EventNodeChildrenChanged
+	if node.stat == nil || event.Err != nil || (!topologyChange && event.Type != zk.EventNodeDataChanged) {
+		return fmt.Errorf("watch invalidated at %s: %v", node.path, event)
+	}
+	if !change.childWatch {
+		data, stat, next, err := rw.conn.GetW(node.path)
+		if err != nil {
+			return fmt.Errorf("GetW %s: %w", node.path, err)
+		}
+		if stat.Czxid != node.stat.Czxid {
+			rw.conn.RemoveWatcher(next)
+			return fmt.Errorf("zookeeper node recreated while rearming %s", node.path)
+		}
+		rw.listen(node, next, false)
+		rw.emit(ZookeeperEvent{Type: NodeChanged, Path: node.path, Data: string(data), LeafNode: stat.NumChildren == 0})
+		return nil
+	}
+	// The client also consumes the child watch on a data change.
+	children, stat, next, err := rw.conn.ChildrenW(node.path)
+	if err != nil {
+		return fmt.Errorf("ChildrenW %s: %w", node.path, err)
+	}
+	rw.listen(node, next, true)
+	if node.stat.Czxid != stat.Czxid || (event.Type == zk.EventNodeDataChanged && node.stat.Cversion != stat.Cversion) {
+		return fmt.Errorf("topology changed while rearming %s", node.path)
+	}
+	if event.Type == zk.EventNodeDataChanged {
+		return nil
+	}
+	return rw.reconcileChildren(node, children, stat)
+}
+
+func (rw *RecursiveWatcher) reconcileChildren(node *watchedNode, children []string, stat *zk.Stat) error {
+	remaining := make(map[string]*watchedNode, len(children))
+	var added []string
+	for _, name := range children {
+		if child := node.children[name]; child != nil {
+			remaining[name] = child
+			delete(node.children, name)
+		} else {
+			added = append(added, name)
+		}
+	}
+	// A delete/recreate can leave the same child names with different znodes.
+	// If the delta cannot explain the version advance, request a fresh List.
+	delta := len(node.children) + len(added)
+	if delta == 0 || int(stat.Cversion-node.stat.Cversion) > delta {
+		return fmt.Errorf("ambiguous child changes at %s", node.path)
+	}
+	for _, child := range node.children {
+		rw.removeSubtree(child)
+	}
+	for _, name := range added {
+		child, err := rw.watchPathRecursively(node.path+"/"+name, false)
+		if err != nil {
+			return err
+		}
+		remaining[name] = child
+	}
+	node.children, node.stat = remaining, stat
+	return nil
+}
+
+func (rw *RecursiveWatcher) removeSubtree(node *watchedNode) {
+	close(node.removed)
+	for _, child := range node.children {
+		rw.removeSubtree(child)
+	}
+	rw.emit(ZookeeperEvent{Type: NodeDeleted, Path: node.path})
 }
 
 func (rw *RecursiveWatcher) monitorConnection() {
@@ -268,7 +376,7 @@ func (rw *RecursiveWatcher) monitorConnection() {
 	defer ticker.Stop()
 	for {
 		if err := rw.checkConnection(); err != nil {
-			rw.cancel(err)
+			rw.Invalidate(err)
 			return
 		}
 		select {

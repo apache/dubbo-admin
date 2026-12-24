@@ -19,7 +19,6 @@ package zk
 
 import (
 	"encoding/json"
-	"strconv"
 	"strings"
 
 	"github.com/duke-git/lancet/v2/strutil"
@@ -61,7 +60,7 @@ func (f *Factory) NewListWatchers(config *discoverycfg.Config) ([]controller.Res
 	rpcInstanceLW, err := listerwatcher.NewListerWatcher(
 		meshresource.RPCInstanceKind,
 		toUpsertRPCInstanceResource,
-		toDeleteRPCInstanceResource,
+		nil, // The watch tracks RPC endpoints by path, including opaque znode IDs.
 		"/services",
 		config,
 	)
@@ -182,12 +181,10 @@ func zkMetadataResource(mesh, nodePath string, data *string) coremodel.Resource 
 	} else if len(paths) < 5 || (paths[2] != "metadata" && (len(paths) != 5 || paths[3] != "providers")) {
 		return nil
 	}
-	res := meshresource.NewZKMetadataResourceWithAttributes(nodePath, mesh)
-	res.Spec.NodePath = nodePath
-	if data != nil {
-		res.Spec.NodeData = *data
+	if data == nil {
+		return meshresource.ToZKMetadataResource(mesh, nodePath, "")
 	}
-	return res
+	return meshresource.ToZKMetadataResource(mesh, nodePath, *data)
 }
 
 type ZooKeeperInstance struct {
@@ -238,22 +235,4 @@ func toUpsertRPCInstanceResource(mesh, _, nodeData string) coremodel.Resource {
 		return nil
 	}
 	return meshresource.ToRPCInstance(mesh, zkInstance.Name, zkInstance.Address, zkInstance.Port, metadata)
-}
-
-func toDeleteRPCInstanceResource(mesh, nodePath string) coremodel.Resource {
-	paths := strings.Split(nodePath, constants.PathSeparator)
-	if len(paths) < 4 {
-		return nil
-	}
-	endpoint := paths[3]
-	appName := paths[2]
-	splits := strings.Split(endpoint, constants.ColonSeparator)
-	ip := splits[0]
-	port, err := strconv.ParseInt(splits[1], 10, 64)
-	if err != nil {
-		logger.Errorf("parse port failed, cause: %v, paths: %s", err, paths)
-		return nil
-	}
-	resName := meshresource.BuildInstanceResName(appName, ip, port)
-	return meshresource.NewRPCInstanceResourceWithAttributes(resName, mesh)
 }
