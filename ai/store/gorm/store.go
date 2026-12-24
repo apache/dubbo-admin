@@ -20,6 +20,7 @@ package gormstore
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -38,10 +39,10 @@ import (
 
 const expirationCleanupBatchSize = 100
 
-// usageBackfillMigration identifies the one-time rebuild of absolute usage
-// counters. It must run exactly once per database: re-running it while other
-// replicas serve traffic would overwrite counters those replicas are updating.
-const usageBackfillMigration = "backfill_conversation_usage_v1"
+// usageBackfillMigration identifies the current one-time rebuild of absolute
+// usage counters. Each version must run exactly once per database: re-running
+// one while other replicas serve traffic would overwrite live counters.
+const usageBackfillMigration = "backfill_conversation_usage_v3"
 
 // DefaultMaxTurns matches MemorySpec's default conversation limit.
 const DefaultMaxTurns = 100
@@ -129,6 +130,9 @@ func (s *GormStore) Migrate(ctx context.Context) error {
 	}
 	db := s.db.WithContext(normalizeContext(ctx))
 	if err := db.AutoMigrate(
+		&MemoryLedgerModel{},
+		&HistoryEntryModel{}, &SummaryModel{},
+		&ToolBatchModel{},
 		&SessionModel{}, &TurnModel{}, &MessageModel{}, &InteractionModel{},
 		&DerivedArtifactModel{}, &CleanupJobModel{}, &OutboxEventModel{}, &TenantUsageModel{},
 		&SchemaMigrationModel{}, &UsageEventModel{}, &AuditEventModel{}, &EventCapacityModel{},
@@ -250,6 +254,27 @@ func (s *GormStore) migrateLegacyRows(tx *gorm.DB) error {
 	if err := tx.Model(&TurnModel{}).Where("completed_at IS NOT NULL AND status <> ?", conversationstore.InteractionStatusCompleted).Update("status", conversationstore.InteractionStatusCompleted).Error; err != nil {
 		return err
 	}
+	// Backfill summary history metadata only, preserving the old completed-at/id
+	// ordering. Released tool records have no Turn to reconstruct their original
+	// terminal order, so they take a stable trailing position.
+	var legacy []TurnModel
+	if err := tx.Where("completed_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ai_history_entries h WHERE h.session_id = ai_turns.session_id AND h.turn_id = ai_turns.id)").Order("completed_at ASC").Order("id ASC").Find(&legacy).Error; err != nil {
+		return err
+	}
+	for _, t := range legacy {
+		if err := recordSummaryHistory(tx, t.SessionID, t.ID, conversationstore.InteractionStatusCompleted); err != nil {
+			return err
+		}
+	}
+	var released []ToolBatchModel
+	if err := tx.Select("session_id, turn_id").Where("NOT EXISTS (SELECT 1 FROM ai_turns t WHERE t.id = ai_tool_batches.turn_id) AND NOT EXISTS (SELECT 1 FROM ai_history_entries h WHERE h.session_id = ai_tool_batches.session_id AND h.turn_id = ai_tool_batches.turn_id)").Group("session_id, turn_id").Order("turn_id ASC").Find(&released).Error; err != nil {
+		return err
+	}
+	for _, b := range released {
+		if err := recordSummaryHistory(tx, b.SessionID, b.TurnID, conversationstore.InteractionStatusFailed); err != nil {
+			return err
+		}
+	}
 	var sessions []SessionModel
 	if err := tx.Where("expires_at IS NULL").Find(&sessions).Error; err != nil {
 		return err
@@ -283,6 +308,13 @@ func (s *GormStore) backfillUsage(tx *gorm.DB) error {
 		return err
 	}
 	for _, tenantID := range usageTenants {
+		tenantSet[tenantID] = struct{}{}
+	}
+	var memoryTenants []string
+	if err := tx.Model(&MemoryLedgerModel{}).Distinct("tenant_id").Pluck("tenant_id", &memoryTenants).Error; err != nil {
+		return err
+	}
+	for _, tenantID := range memoryTenants {
 		tenantSet[tenantID] = struct{}{}
 	}
 	tenantIDs := make([]string, 0, len(tenantSet))
@@ -320,8 +352,8 @@ func (s *GormStore) backfillUsage(tx *gorm.DB) error {
 	if err := sessionQuery.Find(&sessions).Error; err != nil {
 		return err
 	}
-	// Read the byte totals in two grouped queries instead of two queries per
-	// Session. This keeps the one-time lock window short on large databases.
+	// Read the byte totals in grouped queries instead of per-Session queries.
+	// This keeps the one-time lock window short on large databases.
 	messageBytes, err := groupedByteTotals(tx, "ai_messages", "ai_turns.session_id", "ai_messages.payload", "JOIN ai_turns ON ai_turns.id = ai_messages.turn_id")
 	if err != nil {
 		return err
@@ -330,10 +362,42 @@ func (s *GormStore) backfillUsage(tx *gorm.DB) error {
 	if err != nil {
 		return err
 	}
+	toolBytes, err := groupedByteTotals(tx, "ai_tool_batches", "session_id", "payload", "")
+	if err != nil {
+		return err
+	}
+	// Inspection metadata occupies per-record storage too. Count one inspection
+	// allowance for every message or tool batch carrying a checked rule.
+	messageInspection, err := groupedInspectionBytes(tx, "ai_messages", "ai_turns.session_id", "JOIN ai_turns ON ai_turns.id = ai_messages.turn_id")
+	if err != nil {
+		return err
+	}
+	toolInspection, err := groupedInspectionBytes(tx, "ai_tool_batches", "session_id", "")
+	if err != nil {
+		return err
+	}
+	summaryBytes, err := groupedByteTotals(tx, "ai_summaries", "session_id", "payload", "")
+	if err != nil {
+		return err
+	}
+	turnDependencyBytes, err := groupedByteTotals(tx, "ai_turns", "session_id", "dependencies", "")
+	if err != nil {
+		return err
+	}
+	journalDependencyBytes, err := groupedByteTotals(tx, "ai_history_entries", "session_id", "dependencies", "")
+	if err != nil {
+		return err
+	}
 	type usage struct{ sessions, bytes int64 }
 	byTenant := make(map[string]usage)
 	for i := range sessions {
-		storedBytes := messageBytes[sessions[i].ID] + resultBytes[sessions[i].ID]
+		// Active Turns prepay their future terminal-journal copy.
+		var activeDependencyBytes int64
+		dependencyLength := byteLengthSQL(tx, "dependencies")
+		if err := tx.Model(&TurnModel{}).Select("COALESCE(SUM("+dependencyLength+"),0)").Where("session_id = ? AND completed_at IS NULL", sessions[i].ID).Scan(&activeDependencyBytes).Error; err != nil {
+			return err
+		}
+		storedBytes := messageBytes[sessions[i].ID] + messageInspection[sessions[i].ID] + resultBytes[sessions[i].ID] + toolBytes[sessions[i].ID] + toolInspection[sessions[i].ID] + summaryBytes[sessions[i].ID] + turnDependencyBytes[sessions[i].ID] + journalDependencyBytes[sessions[i].ID] + activeDependencyBytes
 		if sessions[i].Status == conversationstore.SessionStatusDeleted {
 			storedBytes = 0
 		}
@@ -346,6 +410,23 @@ func (s *GormStore) backfillUsage(tx *gorm.DB) error {
 		}
 		current.bytes += storedBytes
 		byTenant[sessions[i].TenantID] = current
+	}
+	var memories []MemoryLedgerModel
+	if err := tx.Select("id, tenant_id, payload").Where("tenant_id IN ?", tenantIDs).Find(&memories).Error; err != nil {
+		return err
+	}
+	for _, row := range memories {
+		var ledger conversationstore.MemoryLedger
+		if err := json.Unmarshal(row.Payload, &ledger); err != nil {
+			return err
+		}
+		contentBytes := conversationstore.MemoryContentBytes(ledger)
+		if err := tx.Model(&MemoryLedgerModel{}).Where("id = ?", row.ID).UpdateColumn("stored_bytes", contentBytes).Error; err != nil {
+			return err
+		}
+		current := byTenant[row.TenantID]
+		current.bytes += contentBytes
+		byTenant[row.TenantID] = current
 	}
 	for _, tenantID := range tenantIDs {
 		current := byTenant[tenantID]
@@ -364,6 +445,29 @@ func byteLengthSQL(tx *gorm.DB, column string) string {
 		return "LENGTH(CAST(" + column + " AS BLOB))"
 	}
 	return "OCTET_LENGTH(" + column + ")"
+}
+
+// groupedInspectionBytes sums the per-record inspection allowance of every row
+// carrying a checked summary rule, grouped by Session.
+func groupedInspectionBytes(tx *gorm.DB, table, groupColumn, join string) (map[string]int64, error) {
+	var rows []struct {
+		SessionID string `gorm:"column:session_id"`
+		Total     int64  `gorm:"column:total"`
+	}
+	query := tx.Table(table).
+		Select(groupColumn + " AS session_id, COUNT(*) AS total").
+		Where("summary_checked_rule IS NOT NULL AND summary_checked_rule <> ''")
+	if join != "" {
+		query = query.Joins(join)
+	}
+	if err := query.Group(groupColumn).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	totals := make(map[string]int64, len(rows))
+	for i := range rows {
+		totals[rows[i].SessionID] = rows[i].Total * conversationstore.SummaryInspectionBytes
+	}
+	return totals, nil
 }
 
 // groupedByteTotals sums byte lengths per Session in one grouped query.
@@ -531,7 +635,7 @@ func (s *GormStore) Delete(ctx context.Context, access security.AccessContext, s
 		if _, err := s.findActiveSession(tx, access, sessionID, true); err != nil {
 			return err
 		}
-		return markSessionForDeletion(tx, sessionID, access.Subject.TenantID, time.Now())
+		return s.markSessionForDeletion(tx, sessionID, access.Subject.TenantID, time.Now())
 	})
 }
 
@@ -576,7 +680,7 @@ func (s *GormStore) DeleteExpired(ctx context.Context, access security.AccessCon
 					continue
 				}
 				if current.Status == conversationstore.SessionStatusActive {
-					if err := markSessionForDeletion(tx, current.ID, current.TenantID, now); err != nil {
+					if err := s.markSessionForDeletion(tx, current.ID, current.TenantID, now); err != nil {
 						return err
 					}
 				}
@@ -654,7 +758,7 @@ func (s *GormStore) DeleteExpiredPage(ctx context.Context, access security.Acces
 				return nil
 			}
 			if current.Status == conversationstore.SessionStatusActive {
-				if err := markSessionForDeletion(tx, current.ID, current.TenantID, now); err != nil {
+				if err := s.markSessionForDeletion(tx, current.ID, current.TenantID, now); err != nil {
 					return err
 				}
 			}
@@ -673,7 +777,14 @@ func (s *GormStore) DeleteExpiredPage(ctx context.Context, access security.Acces
 	return deleted, next, nil
 }
 
-func markSessionForDeletion(tx *gorm.DB, sessionID, tenantID string, now time.Time) error {
+func (s *GormStore) markSessionForDeletion(tx *gorm.DB, sessionID, tenantID string, now time.Time) error {
+	var source SessionModel
+	if err := tx.Where("id = ? AND tenant_id = ?", sessionID, tenantID).First(&source).Error; err != nil {
+		return err
+	}
+	if err := s.deleteSessionMemories(tx, source); err != nil {
+		return err
+	}
 	result := tx.Model(&SessionModel{}).Where("id = ? AND status = ?", sessionID, conversationstore.SessionStatusActive).Updates(map[string]any{
 		"status": conversationstore.SessionStatusDeletionPending, "version": gorm.Expr("version + 1"),
 		"updated_at": now, "active_interaction_id": nil,
@@ -762,6 +873,15 @@ func cleanupSessionData(tx *gorm.DB, sessionID, tenantID string, now time.Time) 
 	}
 	if terminal.RowsAffected != 1 {
 		return false, nil
+	}
+	if err := tx.Where("session_id = ?", sessionID).Delete(&ToolBatchModel{}).Error; err != nil {
+		return false, err
+	}
+	if err := tx.Where("session_id = ?", sessionID).Delete(&HistoryEntryModel{}).Error; err != nil {
+		return false, err
+	}
+	if err := tx.Where("session_id = ?", sessionID).Delete(&SummaryModel{}).Error; err != nil {
+		return false, err
 	}
 	if err := tx.Model(&TenantUsageModel{}).Where("tenant_id = ?", tenantID).Updates(map[string]any{
 		"session_count": gorm.Expr("CASE WHEN session_count > 0 THEN session_count - 1 ELSE 0 END"),
@@ -1139,6 +1259,9 @@ func (s *GormStore) PrepareInteraction(ctx context.Context, access security.Acce
 				}
 			}
 			turn := TurnModel{SessionID: sessionID, InteractionID: existing.ID, Status: conversationstore.InteractionStatusRunning, CreatedAt: now}
+			if err := checkSummaryHistoryCapacity(tx, sessionID); err != nil {
+				return err
+			}
 			if err := tx.Create(&turn).Error; err != nil {
 				return err
 			}
@@ -1170,6 +1293,9 @@ func (s *GormStore) PrepareInteraction(ctx context.Context, access security.Acce
 			return conversationstore.ErrResourceExhausted
 		}
 		interactionID := uuid.NewString()
+		if err := checkSummaryHistoryCapacity(tx, sessionID); err != nil {
+			return err
+		}
 		turn := TurnModel{SessionID: sessionID, InteractionID: interactionID, Status: conversationstore.InteractionStatusRunning, CreatedAt: now}
 		if err := tx.Create(&turn).Error; err != nil {
 			return err
@@ -1271,6 +1397,17 @@ func (s *GormStore) CompleteInteraction(ctx context.Context, access security.Acc
 		if _, err := s.findActiveSession(tx, access, sessionID, true); err != nil {
 			return err
 		}
+		if conversationstore.FinalAnswerRepairRequested(ctx) && result != "" {
+			messages, err := readTurnMessages(tx, normalizeContext(ctx), turnID)
+			if err != nil {
+				return err
+			}
+			if len(messages) == 0 || messages[len(messages)-1].Role != ai.RoleModel || messages[len(messages)-1].Text() != result {
+				if err := s.insertMessages(tx, access, sessionID, turnID, []*ai.Message{ai.NewModelTextMessage(result)}); err != nil {
+					return err
+				}
+			}
+		}
 		resultBytes := int64(len([]byte(result)))
 		// MySQL reports affected rows, not matched rows: adding zero bytes would
 		// return RowsAffected == 0 and be mistaken for an exhausted quota. Skip
@@ -1300,6 +1437,9 @@ func (s *GormStore) CompleteInteraction(ctx context.Context, access security.Acc
 			return conversationstore.ErrTurnNotFound
 		}
 		if err := tx.Model(&TurnModel{}).Where("id = ? AND session_id = ?", turnID, sessionID).Updates(map[string]any{"status": conversationstore.InteractionStatusCompleted, "completed_at": now}).Error; err != nil {
+			return err
+		}
+		if err := recordSummaryHistory(tx, sessionID, turnID, conversationstore.InteractionStatusCompleted); err != nil {
 			return err
 		}
 		return tx.Model(&SessionModel{}).Where("id = ? AND active_interaction_id = ?", sessionID, interactionID).UpdateColumn("active_interaction_id", nil).Error
@@ -1347,6 +1487,9 @@ func (s *GormStore) BeginTurn(ctx context.Context, access security.AccessContext
 	err := s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
 		session, err := s.findActiveSession(tx, access, sessionID, true)
 		if err != nil {
+			return err
+		}
+		if err := checkSummaryHistoryCapacity(tx, sessionID); err != nil {
 			return err
 		}
 		if session.ActiveInteractionID != nil && *session.ActiveInteractionID != "" {
@@ -1560,6 +1703,9 @@ func (s *GormStore) NextTurnForTurn(ctx context.Context, access security.AccessC
 			return fmt.Errorf("%w: current session's context is full, please create a new session", conversationstore.ErrTurnLimitReached)
 		}
 		completedAt := time.Now()
+		if err := recordSummaryHistory(tx, sessionID, turnID, conversationstore.InteractionStatusCompleted); err != nil {
+			return err
+		}
 		return tx.Model(&TurnModel{}).Where("id = ?", active.ID).Updates(map[string]any{"completed_at": completedAt, "status": conversationstore.InteractionStatusCompleted}).Error
 	})
 }
@@ -1591,19 +1737,24 @@ func (s *GormStore) deleteTurnAndReleaseUsage(tx *gorm.DB, tenantID, sessionID s
 	} else if err != nil {
 		return err
 	}
+	if err := recordSummaryHistory(tx, sessionID, turnID, conversationstore.InteractionStatusFailed); err != nil {
+		return err
+	}
 	if err := tx.Where("turn_id = ?", turnID).Delete(&MessageModel{}).Error; err != nil {
 		return err
 	}
 	if err := tx.Delete(&turn).Error; err != nil {
 		return err
 	}
-	if turn.StoredBytes == 0 {
-		return nil
+	if turn.StoredBytes != 0 {
+		if err := tx.Model(&SessionModel{}).Where("id = ?", sessionID).UpdateColumn("stored_bytes", gorm.Expr("CASE WHEN stored_bytes >= ? THEN stored_bytes - ? ELSE 0 END", turn.StoredBytes, turn.StoredBytes)).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&TenantUsageModel{}).Where("tenant_id = ?", tenantID).UpdateColumn("stored_bytes", gorm.Expr("CASE WHEN stored_bytes >= ? THEN stored_bytes - ? ELSE 0 END", turn.StoredBytes, turn.StoredBytes)).Error; err != nil {
+			return err
+		}
 	}
-	if err := tx.Model(&SessionModel{}).Where("id = ?", sessionID).UpdateColumn("stored_bytes", gorm.Expr("CASE WHEN stored_bytes >= ? THEN stored_bytes - ? ELSE 0 END", turn.StoredBytes, turn.StoredBytes)).Error; err != nil {
-		return err
-	}
-	return tx.Model(&TenantUsageModel{}).Where("tenant_id = ?", tenantID).UpdateColumn("stored_bytes", gorm.Expr("CASE WHEN stored_bytes >= ? THEN stored_bytes - ? ELSE 0 END", turn.StoredBytes, turn.StoredBytes)).Error
+	return s.pruneReleasedToolBatches(tx, tenantID, sessionID)
 }
 
 // AddHistory is retained for callers of the pre-Store API. Production code
@@ -1663,7 +1814,7 @@ func (s *GormStore) insertMessages(tx *gorm.DB, access security.AccessContext, s
 		if err != nil {
 			return fmt.Errorf("failed to encode message: %w", err)
 		}
-		models = append(models, MessageModel{TurnID: turnID, Sequence: nextSequence, Payload: payload, CreatedAt: time.Now()})
+		models = append(models, MessageModel{Role: string(message.Role), TurnID: turnID, Sequence: nextSequence, Payload: payload, CreatedAt: time.Now()})
 		addedBytes += int64(len(payload))
 		nextSequence++
 	}
@@ -1822,6 +1973,9 @@ func scopeSessions(query *gorm.DB, access security.AccessContext) *gorm.DB {
 }
 
 func deleteSessionData(tx *gorm.DB, sessionID string) error {
+	if err := tx.Where("session_id = ?", sessionID).Delete(&ToolBatchModel{}).Error; err != nil {
+		return err
+	}
 	var turns []TurnModel
 	if err := tx.Where("session_id = ?", sessionID).Find(&turns).Error; err != nil {
 		return err
@@ -1843,14 +1997,16 @@ func deleteSessionData(tx *gorm.DB, sessionID string) error {
 
 func sessionModelFromDomain(session *conversationstore.Session) SessionModel {
 	return SessionModel{
-		ID: session.ID, TenantID: session.TenantID, OwnerID: session.OwnerID, Version: session.Version,
+		TemplateRef: session.TemplateRef,
+		ID:          session.ID, TenantID: session.TenantID, OwnerID: session.OwnerID, Version: session.Version,
 		CreatedAt: session.CreatedAt, UpdatedAt: session.UpdatedAt, ExpiresAt: session.ExpiresAt, Status: session.Status,
 	}
 }
 
 func sessionDomainFromModel(model *SessionModel) *conversationstore.Session {
 	return &conversationstore.Session{
-		ID: model.ID, TenantID: model.TenantID, OwnerID: model.OwnerID, Version: model.Version,
+		TemplateRef: model.TemplateRef,
+		ID:          model.ID, TenantID: model.TenantID, OwnerID: model.OwnerID, Version: model.Version,
 		CreatedAt: model.CreatedAt, UpdatedAt: model.UpdatedAt, ExpiresAt: model.ExpiresAt, Status: model.Status,
 	}
 }
@@ -1899,7 +2055,7 @@ func (s *GormStore) RecordUsage(ctx context.Context, event conversationstore.Usa
 	if event.CreatedAt.IsZero() {
 		event.CreatedAt = time.Now()
 	}
-	return s.recordEvent(ctx, "usage", s.currentUsageAuditPolicy().MaxUsageEvents, &UsageEventModel{ID: event.ID, SchemaVersion: event.SchemaVersion, TenantID: event.TenantID, UserID: event.UserID, SessionID: event.SessionID, InteractionID: event.InteractionID, CallID: event.CallID, CallType: event.CallType, Provider: event.Provider, Model: event.Model, ProviderVersion: event.ProviderVersion, ModelVersion: event.ModelVersion, PolicyVersion: event.PolicyVersion, AmountSource: event.AmountSource, InputTokens: event.InputTokens, OutputTokens: event.OutputTokens, TotalTokens: event.TotalTokens, PricingVersion: event.PricingVersion, CostStatus: event.CostStatus, Cost: event.Cost, Status: event.Status, ReasonCode: event.ReasonCode, Attempt: event.Attempt, Retry: event.Retry, Auxiliary: event.Auxiliary, CreatedAt: event.CreatedAt})
+	return s.recordEvent(ctx, "usage", s.currentUsageAuditPolicy().MaxUsageEvents, &UsageEventModel{ID: event.ID, SchemaVersion: event.SchemaVersion, TenantID: event.TenantID, UserID: event.UserID, SessionID: event.SessionID, InteractionID: event.InteractionID, CallID: event.CallID, CallType: event.CallType, Provider: event.Provider, Model: event.Model, ProviderVersion: event.ProviderVersion, ModelVersion: event.ModelVersion, PolicyVersion: event.PolicyVersion, AmountSource: event.AmountSource, InputTokens: event.InputTokens, OutputTokens: event.OutputTokens, TotalTokens: event.TotalTokens, PricingVersion: event.PricingVersion, CostStatus: event.CostStatus, Cost: event.Cost, Status: event.Status, ReasonCode: event.ReasonCode, Attempt: event.Attempt, Retry: event.Retry, Auxiliary: event.Auxiliary, CreatedAt: event.CreatedAt, EstimatedInputTokens: event.EstimatedInputTokens, TemplateRef: event.TemplateRef, CompilerVersion: event.CompilerVersion, EstimatorVersion: event.EstimatorVersion})
 }
 
 func (s *GormStore) RecordAudit(ctx context.Context, event conversationstore.AuditEvent) error {

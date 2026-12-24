@@ -20,6 +20,19 @@ package store
 import "context"
 
 type preparedInteractionContextKey struct{}
+type finalAnswerRepairContextKey struct{}
+
+func WithFinalAnswerRepair(ctx context.Context) context.Context {
+	return context.WithValue(ctx, finalAnswerRepairContextKey{}, true)
+}
+
+func FinalAnswerRepairRequested(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	requested, _ := ctx.Value(finalAnswerRepairContextKey{}).(bool)
+	return requested
+}
 
 func WithPreparedInteraction(ctx context.Context, prepared *PreparedInteraction) context.Context {
 	return context.WithValue(ctx, preparedInteractionContextKey{}, prepared)

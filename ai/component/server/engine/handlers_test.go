@@ -397,6 +397,21 @@ func TestStreamChatDoesNotExposeJSONBindingError(t *testing.T) {
 	}
 }
 
+func TestStreamChatReportsMessageTooLarge(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	handler := NewAgentHandler(nil, nil)
+	router := gin.New()
+	router.POST("/chat", handler.StreamChat)
+	body := `{"message":"` + strings.Repeat("a", chatRequestMaxBytes) + `","sessionID":"session"}`
+	request := httptest.NewRequest(http.MethodPost, "/chat", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusRequestEntityTooLarge || !strings.Contains(response.Body.String(), "MESSAGE_TOO_LARGE") {
+		t.Fatalf("oversized response = %d %s", response.Code, response.Body.String())
+	}
+}
+
 func TestDrainDoesNotExposeAgentError(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	response := httptest.NewRecorder()

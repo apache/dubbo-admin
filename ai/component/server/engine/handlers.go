@@ -31,6 +31,7 @@ import (
 	rt "dubbo-admin-ai/runtime"
 
 	"dubbo-admin-ai/component/agent"
+	compcontext "dubbo-admin-ai/component/context"
 	"dubbo-admin-ai/schema"
 	"dubbo-admin-ai/security"
 	conversationstore "dubbo-admin-ai/store"
@@ -42,11 +43,14 @@ import (
 
 // AgentHandler handles AI Agent requests
 type AgentHandler struct {
-	agent            agent.Agent
-	sessionMgr       *session.Manager
-	interactionStore conversationstore.MessageStore
-	interactionLease time.Duration
-	newStreamWriter  func(*gin.Context) (*sse.StreamWriter, error)
+	memoryAuditEnabled bool
+	memoryStore        conversationstore.ExplicitMemoryStore
+	matchValidator     MatchContextValidator
+	agent              agent.Agent
+	sessionMgr         *session.Manager
+	interactionStore   conversationstore.MessageStore
+	interactionLease   time.Duration
+	newStreamWriter    func(*gin.Context) (*sse.StreamWriter, error)
 }
 
 const (
@@ -54,17 +58,21 @@ const (
 	clientInternalError     = "Internal server error"
 	clientAgentError        = "Agent interaction failed"
 	clientFinishStreamError = "Failed to finish stream"
+	chatRequestMaxBytes     = 8 << 20
+	clientMessageTooLarge   = "Message exceeds the 8 MiB request limit"
 )
 
 // NewAgentHandler creates an AI Agent handler
 func NewAgentHandler(agent agent.Agent, sessionMgr *session.Manager, stores ...conversationstore.MessageStore) *AgentHandler {
 	handler := &AgentHandler{
-		agent: agent, sessionMgr: sessionMgr,
+		memoryAuditEnabled: true,
+		agent:              agent, sessionMgr: sessionMgr,
 		interactionLease: conversationstore.DefaultLifecyclePolicy().InteractionLease,
 		newStreamWriter:  sse.NewStreamWriter,
 	}
 	if len(stores) > 0 {
 		handler.interactionStore = stores[0]
+		handler.memoryStore, _ = stores[0].(conversationstore.ExplicitMemoryStore)
 	}
 	return handler
 }
@@ -87,7 +95,16 @@ func (h *AgentHandler) StreamChat(c *gin.Context) {
 	)
 
 	// Parse request
-	if err = c.ShouldBindJSON(&req); err != nil {
+	if err = strictJSONWithLimit(c, &req, chatRequestMaxBytes); err != nil || req.Message == "" || req.SessionID == "" {
+		if errors.Is(err, conversationstore.ErrMemoryInvalid) {
+			memoryError(c, err)
+			return
+		}
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			c.JSON(http.StatusRequestEntityTooLarge, NewAPIErrorResponse("MESSAGE_TOO_LARGE", clientMessageTooLarge))
+			return
+		}
 		rt.GetLogger().Warn("Invalid stream request", "error_type", fmt.Sprintf("%T", err))
 		c.JSON(http.StatusBadRequest, NewErrorResponse(clientInvalidRequest))
 		return
@@ -98,6 +115,11 @@ func (h *AgentHandler) StreamChat(c *gin.Context) {
 	access, accessErr := security.AccessContextFromContext(requestCtx)
 	if accessErr != nil {
 		c.JSON(http.StatusUnauthorized, NewAPIErrorResponse("AUTHENTICATION_REQUIRED", "Authentication required"))
+		return
+	}
+	req.MatchContext, err = h.validateMatch(c, access, req.MatchContext)
+	if err != nil {
+		memoryError(c, err)
 		return
 	}
 	if _, err = h.sessionMgr.GetSession(requestCtx, access, sessionID); err != nil {
@@ -174,7 +196,7 @@ func (h *AgentHandler) StreamChat(c *gin.Context) {
 	if prepared != nil {
 		extractedCtx = conversationstore.WithPreparedInteraction(extractedCtx, prepared)
 	}
-	channels = h.agent.Interact(context.WithoutCancel(extractedCtx), &schema.UserInput{Content: req.Message}, sessionID)
+	channels = h.agent.Interact(context.WithoutCancel(extractedCtx), &schema.UserInput{Content: req.Message, MatchContext: req.MatchContext}, sessionID)
 	if !channels.Valid() {
 		rt.GetLogger().Error("Agent returned invalid channels", "session_id", sessionID)
 		sseHandler.HandleError("agent_error", clientAgentError)
@@ -196,7 +218,8 @@ func (h *AgentHandler) StreamChat(c *gin.Context) {
 				continue
 			}
 			if err != nil {
-				sseHandler.HandleError("agent_error", clientAgentError)
+				code, message := contextError(err)
+				sseHandler.HandleError(code, message)
 				rt.GetLogger().Error("Agent interaction error", "session_id", sessionID, "error_type", fmt.Sprintf("%T", err))
 				channels.Close()
 				return
@@ -249,6 +272,16 @@ func validIdempotencyKey(key string) bool {
 }
 
 func hashChatRequest(req ChatRequest) string {
+	if req.MatchContext != (conversationstore.MatchContext{}) {
+		payload, _ := json.Marshal(struct {
+			Version      int                            `json:"version"`
+			SessionID    string                         `json:"session_id"`
+			Message      string                         `json:"message"`
+			MatchContext conversationstore.MatchContext `json:"match_context"`
+		}{2, req.SessionID, req.Message, req.MatchContext})
+		digest := sha256.Sum256(payload)
+		return hex.EncodeToString(digest[:])
+	}
 	payload, _ := json.Marshal(struct {
 		Version   int    `json:"version"`
 		SessionID string `json:"session_id"`
@@ -299,7 +332,8 @@ func (h *AgentHandler) drainAndFinish(sseHandler *sse.SSEHandler, channels *agen
 		case err := <-channels.ErrorChan:
 			if err != nil {
 				rt.GetLogger().Error("Agent interaction error while draining", "session_id", sessionID, "error_type", fmt.Sprintf("%T", err))
-				sseHandler.HandleError("agent_error", clientAgentError)
+				code, message := contextError(err)
+				sseHandler.HandleError(code, message)
 			}
 		default:
 			if err := sseHandler.FinishStream(); err != nil {
@@ -309,6 +343,19 @@ func (h *AgentHandler) drainAndFinish(sseHandler *sse.SSEHandler, channels *agen
 			rt.GetLogger().Info("Stream processing completed", "session_id", sessionID)
 			return
 		}
+	}
+}
+
+func contextError(err error) (string, string) {
+	switch {
+	case errors.Is(err, compcontext.ErrMandatoryBudget):
+		return "CONTEXT_MANDATORY_BUDGET_EXCEEDED", "Required context exceeds the model input budget"
+	case errors.Is(err, compcontext.ErrTemplateInput):
+		return "PROMPT_REQUIRED_INPUT_MISSING", "A required server template value is unavailable"
+	case errors.Is(err, compcontext.ErrTemplateVersion):
+		return "PROMPT_VERSION_UNAVAILABLE", "The session template version is unavailable"
+	default:
+		return "agent_error", clientAgentError
 	}
 }
 
@@ -346,7 +393,11 @@ func (h *AgentHandler) CreateSession(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, NewAPIErrorResponse("AUTHENTICATION_REQUIRED", "Authentication required"))
 		return
 	}
-	sessionObj, err := h.sessionMgr.CreateSession(c.Request.Context(), access)
+	var templateRefs []string
+	if provider, ok := h.agent.(interface{ TemplateReference() string }); ok && provider.TemplateReference() != "" {
+		templateRefs = append(templateRefs, provider.TemplateReference())
+	}
+	sessionObj, err := h.sessionMgr.CreateSession(c.Request.Context(), access, templateRefs...)
 	if err != nil {
 		if errors.Is(err, conversationstore.ErrResourceExhausted) {
 			c.JSON(http.StatusTooManyRequests, NewAPIErrorResponse("RESOURCE_EXHAUSTED", "Conversation storage quota exhausted"))

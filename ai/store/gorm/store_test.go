@@ -77,6 +77,12 @@ func TestGormStore_Contract(t *testing.T) {
 	}, 3)
 }
 
+func TestGormStore_CompilationContract(t *testing.T) {
+	storetest.RunCompilationContractTests(t, func() conversationstore.BackendStore {
+		return newSQLiteStore(t, filepath.Join(t.TempDir(), "compilation.db"), 10)
+	})
+}
+
 func TestGormStore_BlockedRetryPreservesRecords(t *testing.T) {
 	s := newSQLiteStore(t, filepath.Join(t.TempDir(), "blocked.db"))
 	ctx := context.Background()
@@ -181,6 +187,12 @@ func TestGormStore_ResolvesOnlyDuplicateInteractionInsert(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGormStore_SummaryContract(t *testing.T) {
+	storetest.RunSummaryContractTests(t, func() conversationstore.BackendStore {
+		return newSQLiteStore(t, filepath.Join(t.TempDir(), "summary.db"), 20)
+	})
 }
 
 func TestGormStore_QuotaContract(t *testing.T) {

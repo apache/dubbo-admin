@@ -26,12 +26,15 @@
           :key="session.session_id"
           class="cursor-pointer hover:bg-gray-100 rounded p-2"
         >
-          <div class="flex justify-between w-full" @click="loadSession(session.session_id)">
+          <div
+            class="flex justify-between w-full"
+            :data-session-id="session.session_id"
+            :title="session.session_id"
+            @click="loadSession(session.session_id)"
+          >
             <div>
               <div class="font-medium">
-                {{ labels.session }} #{{
-                  session.session_id ? session.session_id.substring(0, 8) : ''
-                }}
+                {{ labels.session }} #{{ session.session_id ? session.session_id.slice(-8) : '' }}
               </div>
               <div class="text-gray-500 text-sm">
                 {{

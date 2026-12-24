@@ -90,15 +90,20 @@ import {
   PlusOutlined,
   ArrowUpOutlined
 } from '@ant-design/icons-vue'
+import { message } from 'ant-design-vue'
 import type { AIChatLabels, ChatMessage } from './types'
 
 // 定义props
-defineProps<{
-  messages: ChatMessage[]
-  isLoading: boolean
-  labels: AIChatLabels
-  showHistory: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    messages: ChatMessage[]
+    isLoading: boolean
+    labels: AIChatLabels
+    showHistory: boolean
+    maxRequestBytes?: number
+  }>(),
+  { maxRequestBytes: 8 * 1024 * 1024 }
+)
 
 // 定义emits
 const emit = defineEmits<{
@@ -119,9 +124,15 @@ watch(inputMessage, (newVal) => {
   emit('update:inputMessage', newVal)
 })
 
+function validateInput(): boolean {
+  if (new TextEncoder().encode(inputMessage.value).length <= props.maxRequestBytes) return true
+  message.warning(props.labels.messageTooLarge)
+  return false
+}
+
 // 发送消息
 const sendMessage = () => {
-  emit('sendMessage')
+  if (validateInput()) emit('sendMessage')
 }
 
 // 处理新对话按钮点击
@@ -141,6 +152,10 @@ const clearHistory = () => {
 
 // 处理键盘事件
 const handleKeyDown = (event: KeyboardEvent) => {
+  if (event.key === 'Enter' && !event.shiftKey && !validateInput()) {
+    event.preventDefault()
+    return
+  }
   emit('keydown', event)
 }
 
