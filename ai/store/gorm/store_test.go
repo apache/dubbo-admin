@@ -832,7 +832,7 @@ func TestGormStore_RollingMigrationPreservesActiveTurn(t *testing.T) {
 }
 
 func TestGormStore_IdleTurnReleasesQuota(t *testing.T) {
-	for _, path := range []string{"migration", "prepare", "begin"} {
+	for _, path := range []string{"migration", "prepare", "begin", "upgrade"} {
 		t.Run(path, func(t *testing.T) {
 			ctx, a := context.Background(), testutils.TestAccess()
 			db := newSQLiteStore(t, ":memory:").DB()
@@ -853,6 +853,30 @@ func TestGormStore_IdleTurnReleasesQuota(t *testing.T) {
 			msg := ai.NewUserTextMessage("work in progress")
 			if err := s.AddHistoryToTurn(ctx, a, session.ID, turn, msg); err != nil {
 				t.Fatal(err)
+			}
+			if path == "upgrade" {
+				// The legacy turn has messages but no counters or usage migration marker.
+				for _, stmt := range []string{
+					"ALTER TABLE ai_turns DROP COLUMN stored_bytes",
+					"ALTER TABLE ai_turns DROP COLUMN event_count",
+				} {
+					if err := db.Exec(stmt).Error; err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := db.Migrator().DropTable(&gormstore.SchemaMigrationModel{}); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Migrate(ctx); err != nil {
+					t.Fatal(err)
+				}
+				var active gormstore.TurnModel
+				if err := db.First(&active, turn).Error; err != nil {
+					t.Fatal(err)
+				}
+				if active.EventCount != 1 || active.StoredBytes == 0 {
+					t.Errorf("upgraded turn: events=%d bytes=%d", active.EventCount, active.StoredBytes)
+				}
 			}
 			expireStandaloneTurn(t, db, session.ID)
 			if path == "migration" {

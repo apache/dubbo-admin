@@ -338,6 +338,16 @@ func (s *GormStore) backfillUsage(tx *gorm.DB) error {
 	if err := sessionQuery.Find(&sessions).Error; err != nil {
 		return err
 	}
+	// Legacy standalone turns can survive the upgrade with both counters
+	// newly defaulted to zero. Charge their messages once so idle cleanup
+	// can release them without overwriting other reservations.
+	if err := tx.Model(&TurnModel{}).Where(standaloneTurnFilter).Where("event_count = 0").
+		UpdateColumns(map[string]any{
+			"event_count":  gorm.Expr("(SELECT COUNT(*) FROM ai_messages WHERE turn_id = ai_turns.id)"),
+			"stored_bytes": gorm.Expr("stored_bytes + (SELECT COALESCE(SUM(" + byteLengthSQL(tx, "payload") + "), 0) FROM ai_messages WHERE turn_id = ai_turns.id)"),
+		}).Error; err != nil {
+		return err
+	}
 	// Read the byte totals in grouped queries instead of per-Session queries.
 	// This keeps the one-time lock window short on large databases.
 	messageBytes, err := groupedByteTotals(tx, "ai_messages", "ai_turns.session_id", "ai_messages.payload", "JOIN ai_turns ON ai_turns.id = ai_messages.turn_id")
