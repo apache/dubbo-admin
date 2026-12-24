@@ -151,3 +151,28 @@ func (sc *storeComponent) GetDB() (*gorm.DB, bool) {
 	}
 	return nil, false
 }
+
+// AcquireDB borrows one pool reference during component initialization.
+// Release it after the borrower has drained all outstanding work.
+func (sc *storeComponent) AcquireDB() (*gorm.DB, func() error, bool) {
+	type sharedPool interface {
+		GetDB() *gorm.DB
+		IncrementRef()
+		Close() error
+	}
+	for _, rs := range sc.stores {
+		provider, ok := rs.(poolProvider)
+		if !ok {
+			continue
+		}
+		pool, ok := provider.Pool().(sharedPool)
+		if !ok {
+			continue
+		}
+		if db := pool.GetDB(); db != nil {
+			pool.IncrementRef()
+			return db, pool.Close, true
+		}
+	}
+	return nil, nil, false
+}

@@ -19,13 +19,16 @@ package handler
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
 	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
+	"github.com/apache/dubbo-admin/pkg/console/middleware"
 	"github.com/apache/dubbo-admin/pkg/console/model"
 	"github.com/apache/dubbo-admin/pkg/console/service"
 	"github.com/apache/dubbo-admin/pkg/console/util"
+	"github.com/apache/dubbo-admin/pkg/core/audit"
 )
 
 const (
@@ -131,17 +134,29 @@ func ServiceGenericInvoke(ctx consolectx.Context) gin.HandlerFunc {
 			return
 		}
 
+		event := middleware.Operation(c)
+		if event != nil {
+			event.Mesh = strings.TrimSpace(req.Mesh)
+			event.ResourceName = strings.TrimSpace(req.ServiceName)
+		}
 		if err := req.Validate(); err != nil {
 			writeGenericInvokeError(c, err)
 			return
 		}
 
+		if event != nil {
+			event.ErrorMessage = "invocation failed"
+		}
 		resp, err := service.InvokeServiceGeneric(ctx, req)
 		if err != nil {
 			writeGenericInvokeError(c, err)
 			return
 		}
 
+		if event != nil {
+			event.AfterSnapshot = invocationSummary(req, resp, ctx.Config().Audit)
+			event.Status = audit.StatusSuccess
+		}
 		c.JSON(http.StatusOK, model.NewSuccessResp(resp))
 	}
 }

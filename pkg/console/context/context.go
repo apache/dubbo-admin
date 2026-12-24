@@ -23,6 +23,7 @@ import (
 
 	"github.com/apache/dubbo-admin/pkg/config/app"
 	"github.com/apache/dubbo-admin/pkg/console/counter"
+	"github.com/apache/dubbo-admin/pkg/core/audit"
 	"github.com/apache/dubbo-admin/pkg/core/manager"
 	"github.com/apache/dubbo-admin/pkg/core/runtime"
 	"github.com/apache/dubbo-admin/pkg/core/versioning"
@@ -94,4 +95,27 @@ func (c *context) RuleVersioning() *versioning.Service {
 		return nil
 	}
 	return versioningComp.Service()
+}
+
+// AuditService returns the optional operation audit service. Keeping this out of
+// Context preserves compatibility with lightweight console test contexts and
+// non-audited embedders.
+func (c *context) AuditService() audit.AuditService {
+	comp, err := c.coreRt.GetComponent(audit.ComponentType)
+	if err != nil {
+		return nil
+	}
+	if component, ok := comp.(audit.Component); ok {
+		return component.AuditService()
+	}
+	return nil
+}
+
+type AuditContext interface{ AuditService() audit.AuditService }
+
+func AuditServiceFromContext(ctx Context) audit.AuditService {
+	if c, ok := ctx.(AuditContext); ok {
+		return c.AuditService()
+	}
+	return nil
 }
