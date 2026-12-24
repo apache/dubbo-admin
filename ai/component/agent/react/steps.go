@@ -31,6 +31,7 @@ import (
 	"dubbo-admin-ai/runtime"
 	"dubbo-admin-ai/schema"
 	"dubbo-admin-ai/security"
+	"dubbo-admin-ai/store"
 
 	"github.com/firebase/genkit/go/ai"
 )
@@ -171,6 +172,22 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 		if compileErr != nil {
 			return false, compileErr
 		}
+		if ra.memoryStore != nil {
+			validationErr := ra.memoryStore.ValidateMemoryDependencies(ctx, state.access, s.Session, compiled.Dependencies)
+			if errors.Is(validationErr, store.ErrMemoryDependency) {
+				resetInvalidMemory(state)
+				compiled, compileErr = ra.compile(ctx, state, s, forceAnswer)
+				if compileErr == nil {
+					validationErr = ra.memoryStore.ValidateMemoryDependencies(ctx, state.access, s.Session, compiled.Dependencies)
+				}
+			}
+			if compileErr != nil {
+				return false, compileErr
+			}
+			if validationErr != nil {
+				return false, validationErr
+			}
+		}
 		adapter := compiledPrompt{registry: ra.registry, request: compiled}
 		view, renderErr := adapter.Render(ctx, nil)
 		if renderErr != nil {
@@ -183,6 +200,14 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 		runtime.GetLogger().Debug("react: compiled context", "report", compiled.Report)
 		if _, err := ra.messageStore.IsTurnEmpty(ctx, state.access, s.Session, state.turnID); err != nil {
 			return false, err
+		}
+		if ra.memoryStore != nil {
+			state.usedMemory = store.MergeMemoryDependencies(state.usedMemory, compiled.Dependencies)
+			if len(state.usedMemory) > 0 {
+				if err := ra.memoryStore.RecordTurnMemoryDependencies(ctx, state.access, s.Session, state.turnID, state.usedMemory); err != nil {
+					return false, err
+				}
+			}
 		}
 	} else {
 		executeOptions = []ai.PromptExecuteOption{ai.WithMessages(modelMessages...)}
@@ -233,7 +258,7 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 		answer = fallbackAnswer
 	}
 	s.FinalAnswer = answer
-	if err := ra.finish(ctx, chans, history, s.Session, turnID, answer); err != nil {
+	if err := ra.finish(ctx, chans, history, s, turnID, answer); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -291,7 +316,7 @@ func (ra *ReActAgent) execTools(ctx context.Context, history *memory.HistoryMemo
 // finish records the answer into history and streams it to the user, closing the
 // content block exactly once.
 
-func (ra *ReActAgent) finish(ctx context.Context, chans *agent.Channels, history *memory.HistoryMemory, sessionID string, turnID uint64, answer string) error {
+func (ra *ReActAgent) finish(ctx context.Context, chans *agent.Channels, history *memory.HistoryMemory, s *interactionTrace, turnID uint64, answer string) error {
 	if answer != "" {
 		message := ai.NewMessage(ai.RoleModel, nil, ai.NewTextPart(answer))
 		if ra.messageStore != nil {
@@ -301,11 +326,15 @@ func (ra *ReActAgent) finish(ctx context.Context, chans *agent.Channels, history
 			}
 			persistCtx, cancel := persistenceContext(ctx)
 			defer cancel()
-			if err := ra.messageStore.AddHistoryToTurn(persistCtx, access, sessionID, turnID, message); err != nil {
-				return fmt.Errorf("failed to persist final answer: %w", err)
+			if err := ra.messageStore.AddHistoryToTurn(persistCtx, access, s.Session, turnID, message); err != nil {
+				s.FinalAnswerPersistenceFailed = true
+				s.Degraded = true
+				s.FallbackReason = schema.DegradationReasonPersistenceUnavailable
+				runtime.GetLogger().Error("Failed to persist final answer",
+					"session_id", s.Session, "turn_id", turnID, "error_type", hooks.ErrorType(err))
 			}
 		} else {
-			history.AddHistory(sessionID, message)
+			history.AddHistory(s.Session, message)
 		}
 	}
 	if chans == nil {

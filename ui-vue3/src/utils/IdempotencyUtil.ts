@@ -27,7 +27,8 @@ type WebCrypto = Crypto & { randomUUID?: () => string }
  * a time/random pair.
  */
 export const generateIdempotencyKey = (): string => {
-  const webCrypto = typeof globalThis.crypto === 'undefined' ? undefined : (globalThis.crypto as WebCrypto)
+  const webCrypto =
+    typeof globalThis.crypto === 'undefined' ? undefined : (globalThis.crypto as WebCrypto)
   if (webCrypto && typeof webCrypto.randomUUID === 'function') {
     return webCrypto.randomUUID()
   }

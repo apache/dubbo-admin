@@ -46,6 +46,7 @@ import (
 // per-interaction state lives in the Channels/history reached through Interact,
 // not on the agent.
 type ReActAgent struct {
+	memoryStore      conversationstore.ExplicitMemoryStore
 	summaryService   *summary.Service
 	summaryStore     conversationstore.SummaryStore
 	summaryCompiler  *compcontext.Compiler
@@ -116,6 +117,8 @@ func (w *templateWarningSet) first(key string) bool {
 }
 
 type interactionState struct {
+	matchContext  conversationstore.MatchContext
+	usedMemory    []conversationstore.MemoryDependency
 	summaryResult summary.Result
 	turns         []conversationstore.TurnContext
 	sessionTenant string
@@ -174,6 +177,9 @@ func NewReActAgentWithStore(g *genkit.Genkit, messageStore conversationstore.Mes
 		return nil, err
 	}
 	if err := ra.initSummary(spec); err != nil {
+		return nil, err
+	}
+	if err := ra.initMemory(spec); err != nil {
 		return nil, err
 	}
 	return ra, nil
@@ -320,29 +326,45 @@ func (ra *ReActAgent) Interact(parent context.Context, input *schema.UserInput, 
 			return
 		}
 		if ra.messageStore != nil {
-			// The interaction lease spans the whole model/tool loop, so the final
-			// commit must not inherit a budget created when the interaction began.
 			persistCtx, persistCancel := persistenceContext(ctx)
 			var completeErr error
-			if state.prepared {
+			switch {
+			case interactionState.FinalAnswerPersistenceFailed && !state.prepared:
+				// A legacy Turn has no Interaction.Result fallback. Abort its partial
+				// history so the next request cannot inherit consecutive user messages.
+				completeErr = ra.messageStore.AbortTurnForTurn(persistCtx, state.access, sessionID, state.turnID)
+			case state.prepared:
+				if interactionState.FinalAnswerPersistenceFailed {
+					persistCtx = conversationstore.WithFinalAnswerRepair(persistCtx)
+				}
 				completeErr = ra.messageStore.CompleteInteraction(persistCtx, state.access, sessionID, state.interactionID, state.turnID, interactionState.FinalAnswer)
-			} else {
+			default:
 				completeErr = ra.messageStore.NextTurnForTurn(persistCtx, state.access, sessionID, state.turnID)
 			}
 			persistCancel()
 			if completeErr != nil {
-				interactionErr = fmt.Errorf("failed to complete turn: %w", completeErr)
-				chans.ErrorChan <- interactionErr
-				return
+				if !interactionState.FinalAnswerPersistenceFailed {
+					interactionErr = fmt.Errorf("failed to complete turn: %w", completeErr)
+					chans.ErrorChan <- interactionErr
+					return
+				}
+				rt.GetLogger().Error("Failed to finalize turn after final answer persistence failure",
+					"session_id", sessionID, "turn_id", state.turnID, "error_type", hooks.ErrorType(completeErr))
+			} else {
+				completed = true
 			}
-			completed = true
 		} else if history, ok := ctx.Value(memory.ChatHistoryKey).(*memory.HistoryMemory); ok {
 			history.NextTurn(sessionID)
 		}
 		if usage == nil {
 			usage = &ai.GenerationUsage{}
 		}
-		chans.Send(schema.StreamFinal(&schema.Observation{UsageInfo: usage}))
+		final := &schema.Observation{UsageInfo: usage}
+		if interactionState.FinalAnswerPersistenceFailed {
+			final.Degraded = true
+			final.DegradationReason = schema.DegradationReasonPersistenceUnavailable
+		}
+		chans.Send(schema.StreamFinal(final))
 
 	}()
 	return chans
@@ -424,6 +446,10 @@ func (ra *ReActAgent) newInteraction(parent context.Context, input *schema.UserI
 	if input == nil {
 		return nil, nil, errors.New("nil input")
 	}
+	match, matchErr := conversationstore.NormalizeMatchContext(input.MatchContext)
+	if matchErr != nil {
+		return nil, nil, matchErr
+	}
 	if ra.messageStore != nil {
 		access, err := security.AccessContextFromContext(parent)
 		if err != nil {
@@ -474,6 +500,7 @@ func (ra *ReActAgent) newInteraction(parent context.Context, input *schema.UserI
 			return nil, nil, fmt.Errorf("failed to load conversation context: %w", err)
 		}
 		state := &interactionState{access: access, turnID: turnID, interactionID: interactionID, prepared: isPrepared, messages: messages}
+		state.matchContext = match
 		if ra.compiler != nil {
 			state.templateRef, err = ra.compilationStore.PinTemplate(parent, access, sessionID, ra.templateRef)
 			if err == nil && state.templateRef != ra.templateRef && ra.templateWarnings.first(sessionID+"\x00"+state.templateRef) {

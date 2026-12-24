@@ -202,6 +202,20 @@ func (s *GormStore) readSummaryBatch(tx *gorm.DB, a security.AccessContext, req 
 			return store.SummaryBatch{}, err
 		}
 	}
+	if err := s.validateMemoryDependencies(tx, a, row.SessionID, entry.Dependencies, false); err != nil {
+		if !errors.Is(err, store.ErrMemoryDependency) {
+			return store.SummaryBatch{}, err
+		}
+		entry.Dependencies = nil
+		kept := messages[:0]
+		for _, message := range messages {
+			if message.Role == "user" {
+				kept = append(kept, message)
+			}
+		}
+		messages = kept
+		batches = nil
+	}
 	classes := map[int]string{}
 	var roles []string
 	for _, m := range messages {
@@ -354,6 +368,14 @@ func (s *GormStore) GetSummary(ctx context.Context, a security.AccessContext, id
 		}
 		var err error
 		v, _, err = readSummary(tx, id)
+		if err == nil {
+			if depErr := s.validateMemoryDependencies(tx, a, id, v.Dependencies, false); depErr != nil {
+				if !errors.Is(depErr, store.ErrMemoryDependency) {
+					return depErr
+				}
+				v = store.RebuildSummary(*v)
+			}
+		}
 		return err
 	})
 	return v, err
@@ -370,6 +392,17 @@ func (s *GormStore) CommitSummary(ctx context.Context, a security.AccessContext,
 		}
 		old, oldBytes, err := readSummary(tx, c.Value.SessionID)
 		if err != nil && !errors.Is(err, store.ErrSummaryNotFound) {
+			return err
+		}
+		if old != nil {
+			if err := s.validateMemoryDependencies(tx, a, c.Value.SessionID, old.Dependencies, true); err != nil {
+				if !errors.Is(err, store.ErrMemoryDependency) {
+					return err
+				}
+				old = store.RebuildSummary(*old)
+			}
+		}
+		if err := s.validateMemoryDependencies(tx, a, c.Value.SessionID, c.Value.Dependencies, true); err != nil {
 			return err
 		}
 		if err := store.ValidateSummaryCommit(a, c, old, batch); err != nil {
