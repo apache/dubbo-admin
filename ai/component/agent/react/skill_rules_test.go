@@ -19,17 +19,21 @@ package react
 
 import (
 	"context"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"dubbo-admin-ai/component/memory"
 	compSkill "dubbo-admin-ai/component/skill"
 	"dubbo-admin-ai/component/tools"
 	"dubbo-admin-ai/runtime"
+	memorystore "dubbo-admin-ai/store/memory"
 
 	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/genkit"
+	"github.com/firebase/genkit/go/plugins/compat_oai"
 )
 
 func TestMissingSkillTools(t *testing.T) {
@@ -122,4 +126,150 @@ func writeAgentTestSkill(t *testing.T, root, name, description string) {
 	if err := os.WriteFile(filepath.Join(dir, compSkill.SkillFileName), []byte(content), 0o600); err != nil {
 		t.Fatalf("write skill file: %v", err)
 	}
+}
+
+type skillTestToolInput struct {
+	Query string `json:"query,omitempty"`
+	Name  string `json:"name,omitempty"`
+	Path  string `json:"path,omitempty"`
+}
+
+// TestCompiledAgentOutgoingRequestCarriesSkillPromptByMode runs a compiled
+// agent interaction against a local model endpoint and inspects the first
+// outgoing HTTP request. The compiled path renders the template rather than
+// buildPrompts, so the skill rules and inline catalog must live in the
+// template's act policy.
+func TestCompiledAgentOutgoingRequestCarriesSkillPromptByMode(t *testing.T) {
+	t.Setenv(compSkill.SkillsDirsEnv, "")
+	t.Setenv("HOME", t.TempDir())
+	tests := []struct {
+		name           string
+		enabled        bool
+		mode           string
+		wantRules      bool
+		wantCatalog    bool
+		wantSkillTools bool
+	}{
+		{name: "inline", enabled: true, mode: compSkill.CatalogModeInline, wantRules: true, wantCatalog: true, wantSkillTools: true},
+		{name: "search", enabled: true, mode: compSkill.CatalogModeSearch, wantRules: true, wantCatalog: false, wantSkillTools: true},
+		{name: "disabled", enabled: false, mode: compSkill.CatalogModeSearch, wantRules: false, wantCatalog: false, wantSkillTools: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			provider := &providerFixture{}
+			server := httptest.NewServer(provider)
+			t.Cleanup(server.Close)
+			plugin := &compat_oai.OpenAICompatible{Provider: "fixture", APIKey: "test", BaseURL: server.URL + "/v1"}
+			g := genkit.Init(context.Background(), genkit.WithPlugins(plugin))
+			genkit.RegisterAction(g, plugin.DefineModel("fixture", "fixture", ai.ModelOptions{Supports: &compat_oai.BasicText}))
+
+			root := t.TempDir()
+			writeAgentTestSkill(t, root, "dns-failure", "Use when CoreDNS resolution fails.")
+			enabled := tt.enabled
+			builtin := false
+			skillSpec := compSkill.Spec{
+				Enabled:       &enabled,
+				Builtin:       &builtin,
+				CustomerPaths: []string{root},
+				CatalogMode:   tt.mode,
+			}
+			skillSpec.ApplyDefaults()
+			skillComponent := compSkill.NewComponent(skillSpec)
+			if err := skillComponent.Init(runtime.NewRuntime()); err != nil {
+				t.Fatalf("initialize skill component: %v", err)
+			}
+			// Mirror the tools component: the skill tools only exist when the
+			// skill component serves a catalog.
+			var toolRefs []ai.ToolRef
+			if skillComponent.GetCatalog() != nil {
+				for _, name := range compSkill.ToolNames() {
+					toolRefs = append(toolRefs, genkit.DefineTool(g, name, "Skill fixture "+name, func(ctx *ai.ToolContext, input skillTestToolInput) (map[string]any, error) {
+						return map[string]any{"ok": true}, nil
+					}))
+				}
+			}
+
+			promptDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(promptDir, "policy.txt"), []byte("Shared policy"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			spec := &AgentSpec{
+				AgentType:         "react",
+				Model:             "fixture/fixture",
+				PromptBasePath:    promptDir,
+				PromptFile:        "policy.txt",
+				MaxIterations:     2,
+				ChannelBufferSize: 16,
+				MaxTokens:         512,
+				Timeout:           5,
+			}
+			spec.ApplyDefaults()
+			s := memorystore.NewMemoryStore(10)
+			createAgentSession(t, s, "compiled")
+			ra, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, toolRefs, skillComponent.GetSkillRules())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(ra.Stop)
+			runCompiledInteraction(t, ra, s, "skill-prompt")
+
+			provider.mu.Lock()
+			requests := append([]map[string]any(nil), provider.requests...)
+			provider.mu.Unlock()
+			if len(requests) != 1 {
+				t.Fatalf("provider requests = %d, want 1", len(requests))
+			}
+			system := requestSystemPrompt(t, requests[0])
+			hasRules := strings.Contains(system, compSkill.SkillRules)
+			if hasRules != tt.wantRules {
+				t.Fatalf("system carries skill rules = %v, want %v: %s", hasRules, tt.wantRules, system)
+			}
+			if !tt.wantRules && strings.Contains(system, "# Skill Mechanism") {
+				t.Fatalf("system carries a partial skill rules block: %s", system)
+			}
+			hasCatalog := strings.Contains(system, "# Available Skills") &&
+				strings.Contains(system, "<skill-catalog>") &&
+				strings.Contains(system, "- dns-failure: Use when CoreDNS resolution fails.")
+			if hasCatalog != tt.wantCatalog {
+				t.Fatalf("system carries inline catalog = %v, want %v: %s", hasCatalog, tt.wantCatalog, system)
+			}
+			toolNames := requestToolNames(requests[0])
+			for _, name := range compSkill.ToolNames() {
+				if toolNames[name] != tt.wantSkillTools {
+					t.Fatalf("tool %q present = %v, want %v (tools: %v)", name, toolNames[name], tt.wantSkillTools, toolNames)
+				}
+			}
+		})
+	}
+}
+
+func requestSystemPrompt(t *testing.T, request map[string]any) string {
+	t.Helper()
+	messages, _ := request["messages"].([]any)
+	var systems []string
+	for _, raw := range messages {
+		message, _ := raw.(map[string]any)
+		if message["role"] != "system" {
+			continue
+		}
+		content, _ := message["content"].(string)
+		systems = append(systems, content)
+	}
+	if len(systems) != 1 {
+		t.Fatalf("provider request has %d system messages, want 1: %v", len(systems), messages)
+	}
+	return systems[0]
+}
+
+func requestToolNames(request map[string]any) map[string]bool {
+	names := map[string]bool{}
+	tools, _ := request["tools"].([]any)
+	for _, raw := range tools {
+		tool, _ := raw.(map[string]any)
+		function, _ := tool["function"].(map[string]any)
+		if name, ok := function["name"].(string); ok {
+			names[name] = true
+		}
+	}
+	return names
 }
