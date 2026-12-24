@@ -17,39 +17,6 @@
 
 <template>
   <div class="w-full mt-2">
-    <div class="w-full flex flex-row gap-2" v-if="messages && (messages.length > 0 || showHistory)">
-      <a-button
-        class="flex items-center"
-        style="
-          background-image: linear-gradient(97deg, rgb(242, 249, 254) 0%, rgb(247, 243, 255) 100%);
-        "
-        data-testid="new-chat"
-        :disabled="newChatDisabled ?? (!messages.length || isLoading)"
-        @click="handleNewChat"
-      >
-        <PlusOutlined />
-        {{ labels.newChat }}
-      </a-button>
-      <a-button
-        v-if="showHistory"
-        class="flex items-center"
-        style="
-          background-image: linear-gradient(97deg, rgb(242, 249, 254) 0%, rgb(247, 243, 255) 100%);
-        "
-        data-testid="chat-history"
-        :disabled="isLoading"
-        @click="handleViewHistory"
-      >
-        <ClockCircleOutlined />
-        {{ labels.history }}
-      </a-button>
-      <DeleteButton
-        data-testid="clear-chat"
-        :disabled="!messages.length || isLoading"
-        :label="labels.clearHistory"
-        @click="clearHistory"
-      />
-    </div>
     <div class="composer">
       <textarea
         ref="inputRef"
@@ -79,22 +46,16 @@
 </template>
 
 <script setup lang="ts">
-import { inject, ref, type Ref, watch } from 'vue'
-import { ClockCircleOutlined, PlusOutlined, ArrowUpOutlined } from '@ant-design/icons-vue'
+import { ref, watch } from 'vue'
+import { ArrowUpOutlined, LoadingOutlined } from '@ant-design/icons-vue'
 import { message } from 'ant-design-vue'
-import DeleteButton from './DeleteButton.vue'
-import type { AIChatLabels, ChatMessage } from './types'
-import AButton from 'ant-design-vue/es/button'
-import LoadingOutlined from '@ant-design/icons-vue/LoadingOutlined'
+import type { AIChatLabels } from './types'
 
 // 定义props
 const props = withDefaults(
   defineProps<{
-    // Standalone inputs can own the conversation actions. The drawer has its own header.
-    messages?: ChatMessage[]
     isLoading: boolean
     labels: AIChatLabels
-    showHistory?: boolean
     maxRequestBytes?: number
   }>(),
   { maxRequestBytes: 8 * 1024 * 1024 }
@@ -102,15 +63,9 @@ const props = withDefaults(
 
 // 定义emits
 const emit = defineEmits<{
-  (e: 'update:inputMessage', value: string): void
   (e: 'sendMessage'): void
-  (e: 'handleNewChat'): void
-  (e: 'handleViewHistory'): void
-  (e: 'clearHistory'): void
   (e: 'keydown', event: KeyboardEvent): void
 }>()
-
-const newChatDisabled = inject<Ref<boolean> | undefined>('aiChatNewChatDisabled', undefined)
 
 // 输入消息
 const inputMessage = ref('')
@@ -118,8 +73,7 @@ const inputRef = ref<HTMLTextAreaElement | null>(null)
 
 watch(
   inputMessage,
-  (newVal) => {
-    emit('update:inputMessage', newVal)
+  () => {
     const field = inputRef.value
     if (field) {
       field.style.height = 'auto'
@@ -138,21 +92,6 @@ function validateInput(): boolean {
 // 发送消息
 const sendMessage = () => {
   if (validateInput()) emit('sendMessage')
-}
-
-// 处理新对话按钮点击
-const handleNewChat = () => {
-  emit('handleNewChat')
-}
-
-// 处理对话历史按钮点击
-const handleViewHistory = () => {
-  emit('handleViewHistory')
-}
-
-// 清空历史消息
-const clearHistory = () => {
-  emit('clearHistory')
 }
 
 // 处理键盘事件

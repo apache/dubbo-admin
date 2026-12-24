@@ -22,24 +22,18 @@ import ChatInput from '../ChatInput.vue'
 import { DEFAULT_AI_CHAT_LABELS } from '../types'
 
 describe('ChatInput controls', () => {
-  it('only shows the send button when the drawer provides the conversation controls', async () => {
+  it('keeps conversation actions out of the composer', async () => {
     const wrapper = mount(ChatInput, {
-      props: { isLoading: false, labels: DEFAULT_AI_CHAT_LABELS }
+      props: { isLoading: false, labels: DEFAULT_AI_CHAT_LABELS },
+      slots: { default: '<span class="context">Context</span>' }
     })
-    try {
-      expect(wrapper.findAll('button')).toHaveLength(1)
-      expect(wrapper.get('button').text()).toBe(DEFAULT_AI_CHAT_LABELS.send)
-      await wrapper.setProps({ messages: [], showHistory: true })
-      const history = wrapper
-        .findAll('button')
-        .find((button) => button.text() === DEFAULT_AI_CHAT_LABELS.history)
-      expect(wrapper.get('[data-testid="clear-chat"]').attributes('aria-haspopup')).toBeUndefined()
-      expect(history).toBeDefined()
-      await history!.trigger('click')
-      expect(wrapper.emitted('handleViewHistory')).toHaveLength(1)
-    } finally {
-      wrapper.unmount()
-    }
+    await wrapper.get('textarea').setValue('hello')
+    expect(wrapper.findAll('button')).toHaveLength(1)
+    expect(wrapper.get('button.send').text()).toBe(DEFAULT_AI_CHAT_LABELS.send)
+    expect(wrapper.get('.composer-tools .context').text()).toBe('Context')
+    await wrapper.get('button.send').trigger('click')
+    expect(wrapper.emitted('sendMessage')).toHaveLength(1)
+    wrapper.unmount()
   })
 
   it('disables send for an empty or busy composer and allows Shift + Enter', async () => {
