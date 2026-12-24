@@ -299,6 +299,7 @@ func (ra *ReActAgent) execTools(ctx context.Context, history *memory.HistoryMemo
 // content block exactly once.
 
 func (ra *ReActAgent) finish(ctx context.Context, chans *agent.Channels, history *memory.HistoryMemory, s *interactionTrace, turnID uint64, answer string) error {
+	streamed := false
 	if answer != "" {
 		message := ai.NewMessage(ai.RoleModel, nil, ai.NewTextPart(answer))
 		if ra.messageStore != nil {
@@ -322,11 +323,16 @@ func (ra *ReActAgent) finish(ctx context.Context, chans *agent.Channels, history
 				s.Degraded = true
 				runtime.GetLogger().Error("react: failed to persist final answer",
 					"session_id", s.Session, "turn_id", turnID, "error_type", hooks.ErrorType(persistErr))
+				// Deliver the answer before the fallback write. It has already been
+				// generated, and a stalled placeholder write must not delay it by
+				// another persistence timeout.
+				streamAnswer(chans, answer)
+				streamed = true
 				// Keep the conversation structurally complete: record a short
 				// placeholder as the assistant's reply so the next context window
 				// does not end on an unanswered user turn. It gets its own write
-				// budget, and failing again is not fatal - the answer is already
-				// on its way to the user.
+				// budget, and failing again is not fatal - the answer has already
+				// been delivered to the user.
 				placeholderCtx, cancelPlaceholder := persistenceContext(ctx)
 				placeholder := ai.NewMessage(ai.RoleModel, nil, ai.NewTextPart(answerPersistFailurePlaceholder))
 				placeholderErr := ra.messageStore.AddHistoryToTurn(placeholderCtx, access, s.Session, turnID, placeholder)
@@ -340,14 +346,22 @@ func (ra *ReActAgent) finish(ctx context.Context, chans *agent.Channels, history
 			history.AddHistory(s.Session, message)
 		}
 	}
+	if !streamed {
+		streamAnswer(chans, answer)
+	}
+	return nil
+}
+
+// streamAnswer streams the final answer and closes the content block exactly
+// once. A nil Channels allows strategies to run without a consumer.
+func streamAnswer(chans *agent.Channels, answer string) {
 	if chans == nil {
-		return nil
+		return
 	}
 	if answer != "" {
 		chans.Send(schema.NewStreamFeedback(answer + "\n"))
 	}
 	chans.Send(schema.StreamEnd())
-	return nil
 }
 
 // historyFromCtx pulls the session-scoped history out of ctx.

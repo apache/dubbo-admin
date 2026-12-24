@@ -711,6 +711,149 @@ func TestFailedAnswerWriteLeavesPlaceholderInHistory(t *testing.T) {
 	}
 }
 
+// gatedPlaceholderStore fails the final answer write (the second history
+// write) and holds the placeholder write (the third) open until the test
+// releases it. It also records whether the turn was closed before the
+// placeholder landed.
+type gatedPlaceholderStore struct {
+	conversationstore.Store
+	addCalls                int
+	placeholderEntered      chan struct{}
+	placeholderDone         chan struct{}
+	releasePlaceholder      chan struct{}
+	turnClosed              chan struct{}
+	closedBeforePlaceholder atomic.Bool
+}
+
+func (s *gatedPlaceholderStore) AddHistoryToTurn(ctx context.Context, access security.AccessContext, sessionID string, turnID uint64, messages ...*ai.Message) error {
+	s.addCalls++
+	switch s.addCalls {
+	case 2:
+		return errors.New("injected history write failure")
+	case 3:
+		close(s.placeholderEntered)
+		defer close(s.placeholderDone)
+		select {
+		case <-s.releasePlaceholder:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return s.Store.AddHistoryToTurn(ctx, access, sessionID, turnID, messages...)
+}
+
+func (s *gatedPlaceholderStore) NextTurnForTurn(ctx context.Context, access security.AccessContext, sessionID string, turnID uint64) error {
+	select {
+	case <-s.placeholderDone:
+	default:
+		s.closedBeforePlaceholder.Store(true)
+	}
+	err := s.Store.NextTurnForTurn(ctx, access, sessionID, turnID)
+	close(s.turnClosed)
+	return err
+}
+
+// The answer has already been generated when its write fails, so the fallback
+// placeholder write must not delay it by another full persistence timeout. The
+// answer is streamed before the placeholder write, which still completes before
+// the turn is closed.
+func TestFinalAnswerIsDeliveredBeforePlaceholderWriteCompletes(t *testing.T) {
+	const sessionID = "placeholder-delay-session"
+	const answer = "answer delivered without waiting for the placeholder"
+	base := memorystore.NewMemoryStore(4)
+	createAgentSession(t, base, sessionID)
+	store := &gatedPlaceholderStore{
+		Store:              base,
+		placeholderEntered: make(chan struct{}),
+		placeholderDone:    make(chan struct{}),
+		releasePlaceholder: make(chan struct{}),
+		turnClosed:         make(chan struct{}),
+	}
+	released := false
+	releaseGate := func() {
+		if released {
+			return
+		}
+		released = true
+		close(store.releasePlaceholder)
+	}
+
+	script := &scriptPrompt{resps: []*ai.ModelResponse{textResp(answer)}}
+	ra := &ReActAgent{
+		registry:      genkit.Init(context.Background()),
+		messageStore:  store,
+		actPrompt:     script,
+		answerPrompt:  script,
+		maxIterations: 1,
+		bufferSize:    8,
+	}
+
+	channels := ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "hello"}, sessionID)
+	t.Cleanup(func() {
+		releaseGate()
+		select {
+		case <-channels.Done():
+		case <-time.After(5 * time.Second):
+		}
+	})
+
+	select {
+	case <-store.placeholderEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the placeholder write never started")
+	}
+	// The placeholder write is now held open; the generated answer must
+	// already have reached the consumer.
+	select {
+	case feedback := <-channels.UserRespChan:
+		if feedback == nil || !strings.Contains(feedback.Text(), answer) {
+			t.Fatalf("first feedback = %#v, want the final answer", feedback)
+		}
+	case err := <-channels.ErrorChan:
+		t.Fatalf("interaction failed: %v", err)
+	case <-time.After(time.Second):
+		t.Fatal("final answer was delayed by the blocked placeholder write")
+	}
+	// Cleanup stays ordered: the turn must not close while its placeholder
+	// write is still in flight.
+	select {
+	case <-store.turnClosed:
+		t.Fatal("turn was closed while the placeholder write was still blocked")
+	case <-channels.Done():
+		t.Fatal("interaction finished while the placeholder write was still blocked")
+	default:
+	}
+
+	releaseGate()
+	if _, err := collectInteraction(t, channels); err != nil {
+		t.Fatalf("interaction failed: %v", err)
+	}
+	if store.closedBeforePlaceholder.Load() {
+		t.Fatal("turn closed before the placeholder was persisted")
+	}
+	select {
+	case <-store.turnClosed:
+	default:
+		t.Fatal("the turn was never closed")
+	}
+	messages, err := base.AllMemory(context.Background(), testutils.TestAccess(), sessionID)
+	if err != nil {
+		t.Fatalf("AllMemory() error = %v", err)
+	}
+	if got, want := messageTextList(messages), []string{"hello", answerPersistFailurePlaceholder}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("persisted history = %v, want %v", got, want)
+	}
+	// The degraded turn was closed rather than left active, so the session
+	// remains usable for the next question.
+	next, err := base.BeginTurn(context.Background(), testutils.TestAccess(), sessionID)
+	if err != nil {
+		t.Fatalf("BeginTurn() after degraded turn error = %v, want the session usable", err)
+	}
+	if err := base.AbortTurnForTurn(context.Background(), testutils.TestAccess(), sessionID, next); err != nil {
+		t.Fatalf("AbortTurnForTurn() error = %v", err)
+	}
+}
+
 // failingWritesAfterFirstStore fails every history write after the first one,
 // so the answer and the placeholder that stands in for it both fail.
 type failingWritesAfterFirstStore struct {
