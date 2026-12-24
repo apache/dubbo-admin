@@ -46,15 +46,16 @@ import (
 )
 
 type NacosServiceListerWatcher struct {
-	namingGroup      string
-	cfg              *discoverycfg.Config
-	namingClient     nacosnamingclient.INamingClient
-	watchingServices map[string]*serviceSubscription
-	failedDeletes    sync.Map // service name -> last stored resource
-	scheduler        *gocron.Scheduler
-	resultChan       chan watch.Event
-	done             chan struct{}
-	stopOnce         sync.Once
+	namingGroup         string
+	cfg                 *discoverycfg.Config
+	namingClient        nacosnamingclient.INamingClient
+	watchingServices    map[string]*serviceSubscription
+	failedDeletes       sync.Map // service name -> last stored resource
+	failedNotifications sync.Map // service name -> replay of a committed deletion
+	scheduler           *gocron.Scheduler
+	resultChan          chan watch.Event
+	done                chan struct{}
+	stopOnce            sync.Once
 }
 
 type serviceSubscription struct {
@@ -175,6 +176,17 @@ func (lw *NacosServiceListerWatcher) fetchAndProcessService() error {
 		// An incomplete listing cannot confirm removals.
 		return err
 	}
+	// Recover final notifications before unchanged services can fill the queue
+	// again. A successful re-registration supersedes a pending deletion.
+	lw.failedNotifications.Range(func(key, _ any) bool {
+		name := key.(string)
+		if !names[name] && lw.watchingServices[name] == nil {
+			if replay, ok := lw.failedNotifications.LoadAndDelete(name); ok {
+				replay.(func())()
+			}
+		}
+		return true
+	})
 	// Reconcile failed deletions like a snapshot. Keep the old identity until
 	// a fresh read or push succeeds, and never replace a newer subscription.
 	lw.failedDeletes.Range(func(key, value any) bool {
@@ -241,6 +253,7 @@ func (lw *NacosServiceListerWatcher) processNacosService(name string, started ti
 	if err != nil {
 		return fmt.Errorf("get service %s: %w", name, err)
 	}
+	lw.failedNotifications.Delete(name)
 	sub.last = resource
 	lw.send(watch.Modified, resource)
 	return nil
@@ -265,6 +278,7 @@ func (lw *NacosServiceListerWatcher) subscribeService(serviceName string) error 
 			}
 			sub.lastPush = time.Now()
 			resource := lw.toNacosServiceResource(serviceName, instances)
+			lw.failedNotifications.Delete(serviceName)
 			sub.last = resource
 			lw.send(watch.Modified, resource)
 		},
@@ -302,6 +316,10 @@ func (lw *NacosServiceListerWatcher) toNacosServiceResource(serviceName string, 
 		Instances:  nacosInstances,
 	}
 	return resource
+}
+
+func (lw *NacosServiceListerWatcher) RetryNotification(res coremodel.Resource, replay func()) {
+	lw.failedNotifications.Store(res.ResourceMeta().Name, replay)
 }
 
 func (lw *NacosServiceListerWatcher) RetryDelete(res coremodel.Resource) {

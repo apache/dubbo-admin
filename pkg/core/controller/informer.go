@@ -319,6 +319,13 @@ func (s *informer) toResource(obj interface{}) (model.Resource, error) {
 // EmitEvent emits an event to the event bus.
 func (s *informer) EmitEvent(typ cache.DeltaType, oldObj model.Resource, newObj model.Resource) {
 	event := events.NewResourceChangedEvent(typ, oldObj, newObj)
+	if source, ok := s.listerWatcher.(interface{ RetryNotification(model.Resource, func()) }); ok && typ == cache.Deleted {
+		// The store has already removed this key. DeltaFIFO would discard a
+		// second delete, so retry only the notification, after a fresh scan.
+		event.OnFailure = func() {
+			source.RetryNotification(oldObj, func() { s.EmitEvent(typ, oldObj, nil) })
+		}
+	}
 	s.emitter.Send(event)
 }
 

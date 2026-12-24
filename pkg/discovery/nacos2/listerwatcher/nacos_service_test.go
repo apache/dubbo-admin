@@ -467,3 +467,45 @@ func TestNacosTerminalConsumerDeleteRetriesOnce(t *testing.T) {
 	require.Empty(t, st.ListKeys())
 	require.Len(t, out, 2)
 }
+
+func TestNamingRetriesOnlyUndeliveredDeletesAfterACompleteScan(t *testing.T) {
+	for scenario, recreated := range map[string]bool{"recreated": true, "removed": false} {
+		t.Run(scenario, func(t *testing.T) {
+			naming := &pollingNaming{subs: map[string]*vo.SubscribeParam{}}
+			lw := NewNacosServiceListerWatcher(&discovery.Config{ID: "mesh"}, naming)
+			lw.resultChan = make(chan watch.Event, 4)
+			raw := memory.NewMemoryResourceStore(lw.ResourceKind())
+			require.NoError(t, raw.Init(nil))
+			out := make(namingEvents, 4)
+			inf := controller.NewInformerWithOptions(lw, out, raw, controller.ResourceKeyFunc, controller.Options{})
+			process := inf.(interface{ HandleDeltas(interface{}, bool) error }).HandleDeltas
+			service := lw.toNacosServiceResource("orders", nil)
+			require.NoError(t, raw.Add(service))
+			require.NoError(t, process(cache.Deltas{{Type: cache.Deleted, Object: service}}, false))
+			require.Empty(t, raw.ListKeys())
+			require.Len(t, out, 1)
+			failed := (<-out).(*events.ResourceChangedEvent)
+			require.NotNil(t, failed.OnFailure)
+			failed.OnFailure()
+			failed.OnFailure()
+			naming.listErr = errors.New("unavailable")
+			require.Error(t, lw.fetchAndProcessService())
+			require.Empty(t, out)
+			naming.listErr = nil
+			if recreated {
+				naming.names = []string{"orders"}
+			}
+			require.NoError(t, lw.fetchAndProcessService())
+			if recreated {
+				require.Empty(t, out)
+				require.Len(t, lw.resultChan, 1)
+				require.Equal(t, watch.Modified, (<-lw.resultChan).Type)
+			} else {
+				require.Len(t, out, 1)
+				require.Equal(t, cache.Deleted, (<-out).Type())
+			}
+			require.NoError(t, lw.fetchAndProcessService())
+			require.Empty(t, out)
+		})
+	}
+}
