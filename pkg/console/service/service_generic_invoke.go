@@ -19,16 +19,13 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 	"strings"
 	"time"
 
 	hessian "github.com/apache/dubbo-go-hessian2"
 
-	dubbo "dubbo.apache.org/dubbo-go/v3"
 	"dubbo.apache.org/dubbo-go/v3/client"
 	dubboconstant "dubbo.apache.org/dubbo-go/v3/common/constant"
 	dubbogeneric "dubbo.apache.org/dubbo-go/v3/filter/generic"
@@ -36,12 +33,12 @@ import (
 	protocolbase "dubbo.apache.org/dubbo-go/v3/protocol/base"
 
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
+	"github.com/apache/dubbo-admin/pkg/common/util/genericinvoke"
 	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
 	"github.com/apache/dubbo-admin/pkg/console/model"
 	"github.com/apache/dubbo-admin/pkg/core/logger"
 	"github.com/apache/dubbo-admin/pkg/core/manager"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
-	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
 )
 
 const genericInvokeInstanceName = "dubbo-admin-generic-invoke"
@@ -88,13 +85,9 @@ var invokeGenericServiceRPC = func(callCtx context.Context, invocation genericIn
 		defer cancel()
 	}
 
-	// TODO: Cache generic invoke clients to avoid recreating the Dubbo instance/client on every call.
-	ins, err := dubbo.NewInstance(dubbo.WithName(genericInvokeInstanceName))
-	if err != nil {
-		return nil, err
-	}
-
+	// NewInstance resets the process-wide logger while other clients are active.
 	clientOpts := []client.ClientOption{
+		func(o *client.ClientOptions) { o.Application.Name = genericInvokeInstanceName },
 		client.WithClientSerialization(invocation.Serialization),
 	}
 	switch invocation.Protocol {
@@ -119,7 +112,7 @@ var invokeGenericServiceRPC = func(callCtx context.Context, invocation genericIn
 		referenceOpts = append(referenceOpts, client.WithRequestTimeout(timeout))
 	}
 
-	cli, err := ins.NewClient(clientOpts...)
+	cli, err := client.NewClient(clientOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -453,77 +446,14 @@ func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvoke
 		return nil, bizerror.New(bizerror.InternalError, "generic invoke failed, please check server logs")
 	}
 
+	normalized, err := genericinvoke.NormalizeResult(result)
+	if err != nil {
+		return nil, bizerror.New(bizerror.InternalError, "generic invocation completed but the result cannot be encoded")
+	}
 	return &model.ServiceGenericInvokeResp{
 		ElapsedMs: elapsedMs,
-		RawResult: normalizeJSONValue(reflect.ValueOf(result)),
+		RawResult: normalized,
 	}, nil
-}
-
-func normalizeJSONValue(value reflect.Value) any {
-	if !value.IsValid() {
-		return nil
-	}
-
-	for value.Kind() == reflect.Interface || value.Kind() == reflect.Pointer {
-		if value.IsNil() {
-			return nil
-		}
-		value = value.Elem()
-	}
-
-	if value.CanInterface() {
-		if _, ok := value.Interface().(json.Marshaler); ok {
-			return value.Interface()
-		}
-	}
-
-	switch value.Kind() {
-	case reflect.Map:
-		normalized := make(map[string]any, value.Len())
-		iter := value.MapRange()
-		for iter.Next() {
-			normalized[fmt.Sprint(normalizeJSONValue(iter.Key()))] = normalizeJSONValue(iter.Value())
-		}
-		return normalized
-	case reflect.Slice, reflect.Array:
-		normalized := make([]any, value.Len())
-		for index := 0; index < value.Len(); index++ {
-			normalized[index] = normalizeJSONValue(value.Index(index))
-		}
-		return normalized
-	case reflect.Struct:
-		return normalizeJSONStruct(value)
-	default:
-		if value.CanInterface() {
-			return value.Interface()
-		}
-		return fmt.Sprint(value)
-	}
-}
-
-func normalizeJSONStruct(value reflect.Value) map[string]any {
-	structType := value.Type()
-	normalized := make(map[string]any, structType.NumField())
-	for index := 0; index < structType.NumField(); index++ {
-		field := structType.Field(index)
-		if field.PkgPath != "" {
-			continue
-		}
-
-		fieldName := field.Name
-		if jsonTag := field.Tag.Get("json"); jsonTag != "" {
-			tagName := strings.TrimSpace(strings.Split(jsonTag, ",")[0])
-			if tagName == "-" {
-				continue
-			}
-			if tagName != "" {
-				fieldName = tagName
-			}
-		}
-
-		normalized[fieldName] = normalizeJSONValue(value.Field(index))
-	}
-	return normalized
 }
 
 func getGenericInvokeInstance(
@@ -534,7 +464,7 @@ func getGenericInvokeInstance(
 	instanceRes, exists, err := manager.GetByKey[*meshresource.InstanceResource](
 		ctx.ResourceManager(),
 		meshresource.InstanceKind,
-		coremodel.BuildResourceKey(mesh, instanceName),
+		meshresource.RegistryResourceKey(mesh, instanceName),
 	)
 	if err != nil {
 		logger.Errorf("get instance failed, mesh=%s, instance=%s, cause: %v", mesh, instanceName, err)
@@ -693,7 +623,7 @@ func findRPCInstanceByInstance(
 	rpcInstanceRes, exists, err := manager.GetByKey[*meshresource.RPCInstanceResource](
 		ctx.ResourceManager(),
 		meshresource.RPCInstanceKind,
-		coremodel.BuildResourceKey(instanceRes.Mesh, rpcInstanceName),
+		meshresource.RegistryResourceKey(instanceRes.Mesh, rpcInstanceName),
 	)
 	if err != nil {
 		logger.Errorf("get rpc instance failed, mesh=%s, instance=%s, cause: %v",

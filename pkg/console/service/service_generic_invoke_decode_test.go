@@ -24,6 +24,8 @@ import (
 	"testing"
 
 	hessian "github.com/apache/dubbo-go-hessian2"
+
+	"github.com/apache/dubbo-admin/pkg/common/util/genericinvoke"
 )
 
 func TestDecodeGenericInvokeChar(t *testing.T) {
@@ -449,7 +451,7 @@ func TestParseInt64TextExponentBounds(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseInt64Text(tt.input)
+			got, err := genericinvoke.ParseInt64Text(tt.input)
 
 			if tt.wantErr {
 				if err == nil {
@@ -511,7 +513,7 @@ func TestDecodeGenericInvokeArgsRejectsExcessiveExponent(t *testing.T) {
 func TestParseInt64TextDecimalSyntax(t *testing.T) {
 	for _, input := range []string{"0x1.8p1", "1_0.0", "0x1.0p9999999", "0x0.0p9999999", "0X1.8P1", "1.0p2", "1/1", "1e", "1e+", "1e1e1", ".", "+"} {
 		t.Run(input, func(t *testing.T) {
-			if got, err := parseInt64Text(input); err == nil {
+			if got, err := genericinvoke.ParseInt64Text(input); err == nil {
 				t.Fatalf("expected decimal syntax error for %q, got %d", input, got)
 			}
 		})
@@ -525,7 +527,7 @@ func TestParseInt64TextDecimalSyntax(t *testing.T) {
 		{"1.", 1}, {".0", 0}, {" +001.0 ", 1},
 	} {
 		t.Run(tt.input, func(t *testing.T) {
-			got, err := parseInt64Text(tt.input)
+			got, err := genericinvoke.ParseInt64Text(tt.input)
 			if err != nil || got != tt.want {
 				t.Fatalf("want %d, got %d, err %v", tt.want, got, err)
 			}

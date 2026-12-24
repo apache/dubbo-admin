@@ -61,19 +61,28 @@ func NewZKEndpointConnection(address string, auth bool) (*zk.Conn, error) {
 	if !auth {
 		return NewZKConnection(address)
 	}
-	user, password := os.Getenv("ZOOKEEPER_USERNAME"), os.Getenv("ZOOKEEPER_PASSWORD")
-	if user == "" || password == "" || strings.Contains(user, ":") {
-		return nil, fmt.Errorf("invalid ZooKeeper digest credentials")
+	credentials, err := ZKDigestCredentials()
+	if err != nil {
+		return nil, err
 	}
 	conn, err := NewZKConnection(address)
 	if err != nil {
 		return nil, err
 	}
-	if err = conn.AddAuth("digest", []byte(user+":"+password)); err != nil {
+	if err = conn.AddAuth("digest", credentials); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("ZooKeeper authentication failed: %w", err)
 	}
 	return conn, nil
+}
+
+// ZKDigestCredentials reads the identity shared by discovery and MCP.
+func ZKDigestCredentials() ([]byte, error) {
+	user, password := os.Getenv("ZOOKEEPER_USERNAME"), os.Getenv("ZOOKEEPER_PASSWORD")
+	if user == "" || password == "" || strings.Contains(user, ":") {
+		return nil, fmt.Errorf("invalid ZooKeeper digest credentials")
+	}
+	return []byte(user + ":" + password), nil
 }
 
 // ZKRuleACL grants only named SDK identities read access to newly created

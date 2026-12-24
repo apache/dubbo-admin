@@ -90,7 +90,7 @@ func (s *ServiceConsumerMetadataEventSubscriber) processUpsert(r *meshresource.S
 		logger.Warnf("skip processing service consumer metadata event because spec.consumerAppName is blank, res:%s", r.String())
 		return nil
 	}
-	_, exists, err := s.appStore.GetByKey(coremodel.BuildResourceKey(r.Mesh, r.Spec.ConsumerAppName))
+	_, exists, err := s.appStore.GetByKey(meshresource.RegistryResourceKey(r.Mesh, r.Spec.ConsumerAppName))
 	if err != nil {
 		logger.Errorf("get application resource failed, appName: %s, mesh: %s, cause: %s",
 			r.Spec.ConsumerAppName, r.Mesh, err.Error())
@@ -100,8 +100,7 @@ func (s *ServiceConsumerMetadataEventSubscriber) processUpsert(r *meshresource.S
 		logger.Infof("application resource already exists, appName: %s, mesh: %s", r.Spec.ConsumerAppName, r.Mesh)
 		return nil
 	}
-	appRes := meshresource.NewApplicationResourceWithAttributes(r.Spec.ConsumerAppName, r.Mesh)
-	appRes.Spec.Name = r.Spec.ConsumerAppName
+	appRes := BuildAppResource(r.Mesh, r.Spec.ConsumerAppName, 0)
 	if err := s.appStore.Add(appRes); err != nil {
 		logger.Errorf("add application resource failed, appName: %s, mesh: %s, cause: %s",
 			r.Spec.ConsumerAppName, r.Mesh, err.Error())

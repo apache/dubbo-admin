@@ -18,6 +18,9 @@
 package discovery
 
 import (
+	"fmt"
+	"unicode/utf8"
+
 	"github.com/duke-git/lancet/v2/strutil"
 
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
@@ -91,6 +94,12 @@ func (c *Config) Validate() error {
 	}
 	if strutil.IsBlank(c.ID) {
 		return bizerror.New(bizerror.InvalidArgument, "discovery id is needed")
+	}
+	// A ZooKeeper event key includes the mesh separator, a nanosecond
+	// timestamp with its dash and the shortest supported metadata ID.
+	const maxZKMeshLength = 255 - len("/") - len("1700000000000000000-") - len("zk:") - 32
+	if c.Type == Zookeeper && utf8.RuneCountInString(c.ID) > maxZKMeshLength {
+		return bizerror.New(bizerror.InvalidArgument, fmt.Sprintf("ZooKeeper discovery id must not exceed %d characters", maxZKMeshLength))
 	}
 	if strutil.IsBlank(c.Name) {
 		return bizerror.New(bizerror.InvalidArgument, "discovery name is needed")

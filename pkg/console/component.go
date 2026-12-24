@@ -39,6 +39,7 @@ import (
 	"github.com/apache/dubbo-admin/pkg/console/router"
 	"github.com/apache/dubbo-admin/pkg/core/logger"
 	"github.com/apache/dubbo-admin/pkg/core/runtime"
+	"github.com/apache/dubbo-admin/pkg/mcp/availability"
 )
 
 func init() {
@@ -109,6 +110,17 @@ func (c *consoleWebServer) Start(coreRt runtime.Runtime, stop <-chan struct{}) e
 	c.cs = consolectx.NewConsoleContext(coreRt)
 	if err := router.InitRouter(c.Engine, c.cs); err != nil {
 		return err
+	}
+	if source, ok := c.cs.(availability.IndexSource); ok && source.MCPAvailability() != nil {
+		ctx, cancel := context.WithCancel(c.cs.AppContext())
+		defer cancel()
+		var meshes []string
+		for _, cfg := range c.cs.Config().Discovery {
+			if cfg != nil {
+				meshes = append(meshes, cfg.ID)
+			}
+		}
+		go source.MCPAvailability().Watch(ctx, c.cs.ResourceManager(), source, meshes)
 	}
 	httpServer := c.startHttpServer(errChan)
 	select {

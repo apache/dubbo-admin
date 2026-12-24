@@ -26,16 +26,16 @@ func TestPlatformNacosParameters(t *testing.T) {
 	cfg := &discovery.Config{Type: discovery.Nacos2, Address: discovery.AddressConfig{Registry: "nacos://registry.apps.svc:8848"}, Properties: discovery.Properties{PlatformNacos: &discovery.PlatformNacos{Group: "orders", Namespace: "blue", Auth: true}}}
 	t.Setenv("NACOS_USERNAME", "operator")
 	t.Setenv("NACOS_PASSWORD", "")
-	if _, err := platformParameters(cfg); err == nil {
+	if _, err := PlatformNacosParameters(cfg); err == nil {
 		t.Fatal("accepted missing credentials")
 	}
 	t.Setenv("NACOS_PASSWORD", "test value")
-	p, err := platformParameters(cfg)
+	p, err := PlatformNacosParameters(cfg)
 	if err != nil || p.ClientConfig.Username != "operator" || p.ClientConfig.Password != "test value" || p.ClientConfig.NamespaceId != "blue" || p.ServerConfigs[0].Port != 8848 {
 		t.Fatal("invalid client settings", err)
 	}
 	cfg.Address.Registry += "?password=hidden"
-	if _, err = platformParameters(cfg); err == nil {
+	if _, err = PlatformNacosParameters(cfg); err == nil {
 		t.Fatal("accepted credentials in URL")
 	}
 }

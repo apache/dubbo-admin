@@ -163,6 +163,12 @@ func (b *eventBus) Unsubscribe(subscriber Subscriber) error {
 	return nil
 }
 
+func deliveryFailed(event Event) {
+	if change, ok := event.(*ResourceChangedEvent); ok && change.OnFailure != nil {
+		change.OnFailure()
+	}
+}
+
 func (b *eventBus) Send(event Event) {
 	if b.stopped.Load() {
 		return
@@ -186,14 +192,15 @@ func (b *eventBus) Send(event Event) {
 			select {
 			case st.ch <- event:
 			default:
+				deliveryFailed(event)
 				logger.Warnf("async subscriber %s channel full (cap=%d), event dropped: %v",
 					st.subscriber.Name(), cap(st.ch), event)
 			}
 			continue
 		}
 		if !st.async {
-			// TODO Do we need to support reprocess
 			if err := st.subscriber.ProcessEvent(event); err != nil {
+				deliveryFailed(event)
 				logger.Errorf("failed to process event in %s, cause: %s, event: %v",
 					st.subscriber.Name(), err.Error(), event)
 			}
@@ -232,6 +239,7 @@ func (b *eventBus) launchDrainer(st *subscriberState) {
 		defer close(st.done)
 		for event := range st.ch {
 			if err := st.subscriber.ProcessEvent(event); err != nil {
+				deliveryFailed(event)
 				logger.Errorf("async: failed to process event in %s, cause: %s, event: %v",
 					st.subscriber.Name(), err.Error(), event)
 			}

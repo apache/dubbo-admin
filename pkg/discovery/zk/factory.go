@@ -19,7 +19,6 @@ package zk
 
 import (
 	"encoding/json"
-	"strconv"
 	"strings"
 
 	"github.com/duke-git/lancet/v2/strutil"
@@ -29,6 +28,7 @@ import (
 	discoverycfg "github.com/apache/dubbo-admin/pkg/config/discovery"
 	"github.com/apache/dubbo-admin/pkg/core/controller"
 	"github.com/apache/dubbo-admin/pkg/core/discovery"
+	"github.com/apache/dubbo-admin/pkg/core/discovery/subscriber"
 	"github.com/apache/dubbo-admin/pkg/core/logger"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
@@ -60,7 +60,7 @@ func (f *Factory) NewListWatchers(config *discoverycfg.Config) ([]controller.Res
 	rpcInstanceLW, err := listerwatcher.NewListerWatcher(
 		meshresource.RPCInstanceKind,
 		toUpsertRPCInstanceResource,
-		toDeleteRPCInstanceResource,
+		nil, // The watch tracks RPC endpoints by path, including opaque znode IDs.
 		"/services",
 		config,
 	)
@@ -157,24 +157,34 @@ func zkConfigName(nodePath string) (string, bool) {
 }
 
 func toUpsertZKMetadataResource(mesh, nodePath, nodeData string) coremodel.Resource {
-	paths := strings.Split(nodePath, constants.PathSeparator)
-	if len(paths) < 5 {
-		return nil
-	}
-	res := meshresource.NewZKMetadataResourceWithAttributes(nodePath, mesh)
-	res.Spec = &meshproto.ZKMetadata{
-		NodePath: nodePath,
-		NodeData: nodeData,
-	}
-	return res
+	return zkMetadataResource(mesh, nodePath, &nodeData)
 }
 
 func toDeleteZKMetadataResource(mesh, nodePath string) coremodel.Resource {
+	return zkMetadataResource(mesh, nodePath, nil)
+}
+
+func zkMetadataResource(mesh, nodePath string, data *string) coremodel.Resource {
 	paths := strings.Split(nodePath, constants.PathSeparator)
-	if len(paths) < 5 {
+	if len(paths) == 4 {
+		if _, _, ok := subscriber.ZKApplicationMetadataPath(paths); !ok {
+			return nil
+		}
+		// Unlike Java metadata, Go revisions share their parent with unrelated
+		// nodes. A deletion carries only the path.
+		if data != nil {
+			var revision struct{ Services json.RawMessage }
+			if json.Unmarshal([]byte(*data), &revision) != nil || len(revision.Services) == 0 || revision.Services[0] != '{' {
+				return nil
+			}
+		}
+	} else if len(paths) < 5 || (paths[2] != "metadata" && (len(paths) != 5 || paths[3] != "providers")) {
 		return nil
 	}
-	return meshresource.NewZKMetadataResourceWithAttributes(nodePath, mesh)
+	if data == nil {
+		return meshresource.ToZKMetadataResource(mesh, nodePath, "")
+	}
+	return meshresource.ToZKMetadataResource(mesh, nodePath, *data)
 }
 
 type ZooKeeperInstance struct {
@@ -225,22 +235,4 @@ func toUpsertRPCInstanceResource(mesh, _, nodeData string) coremodel.Resource {
 		return nil
 	}
 	return meshresource.ToRPCInstance(mesh, zkInstance.Name, zkInstance.Address, zkInstance.Port, metadata)
-}
-
-func toDeleteRPCInstanceResource(mesh, nodePath string) coremodel.Resource {
-	paths := strings.Split(nodePath, constants.PathSeparator)
-	if len(paths) < 4 {
-		return nil
-	}
-	endpoint := paths[3]
-	appName := paths[2]
-	splits := strings.Split(endpoint, constants.ColonSeparator)
-	ip := splits[0]
-	port, err := strconv.ParseInt(splits[1], 10, 64)
-	if err != nil {
-		logger.Errorf("parse port failed, cause: %v, paths: %s", err, paths)
-		return nil
-	}
-	resName := meshresource.BuildInstanceResName(appName, ip, port)
-	return meshresource.NewRPCInstanceResourceWithAttributes(resName, mesh)
 }

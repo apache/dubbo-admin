@@ -67,7 +67,8 @@ func (r *RPCInstanceMetadataResource) ResourceMesh() string {
 }
 
 func (r *RPCInstanceMetadataResource) ResourceKey() string {
-	return coremodel.BuildResourceKey(r.Mesh, r.Name)
+	// Nacos reconciliation matches registrations by name prefix. Bound only the stored key.
+	return RegistryResourceKey(r.Mesh, r.Name)
 }
 
 func (r *RPCInstanceMetadataResource) ResourceMeta() metav1.ObjectMeta {

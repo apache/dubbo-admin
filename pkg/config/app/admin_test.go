@@ -20,13 +20,17 @@ package app
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/apache/dubbo-admin/pkg/config"
+	"github.com/apache/dubbo-admin/pkg/config/console"
 	configauth "github.com/apache/dubbo-admin/pkg/config/console/auth"
+	"github.com/apache/dubbo-admin/pkg/config/discovery"
+	"github.com/apache/dubbo-admin/pkg/config/store"
 	"github.com/apache/dubbo-admin/pkg/config/versioning"
 )
 
@@ -116,4 +120,43 @@ discovery:
 	cfg := DefaultAdminConfig()
 	err := config.Load(path, &cfg)
 	require.ErrorContains(t, err, "sessionSecret")
+}
+
+func TestAdminConfigRejectsNegativeMCPGrace(t *testing.T) {
+	cfg := DefaultAdminConfig()
+	cfg.MCP = &MCPConfig{Enabled: true, InactiveGraceSeconds: -1}
+	require.ErrorContains(t, cfg.Validate(), "mcp.inactiveGraceSeconds")
+}
+
+func TestMCPOAuthConfiguration(t *testing.T) {
+	for _, origin := range []string{
+		"", "/relative", "http://mcp.example", "https://user@mcp.example", "https://mcp.example/path",
+		"https://mcp.example?x=1", "https://mcp.example#fragment", "https://mcp.example#", "https://:8443", "https://mcp.example:bad",
+	} {
+		cfg := DefaultAdminConfig()
+		cfg.MCP = &MCPConfig{Enabled: true, OAuthIssuer: "https://id.example", PublicBaseURL: origin}
+		require.ErrorContains(t, cfg.Validate(), "mcp.publicBaseURL", origin)
+	}
+	for _, origin := range []string{"https://mcp.example:8443/", "http://localhost:8888", "http://[::1]:8888"} {
+		cfg := &MCPConfig{Enabled: true, OAuthIssuer: "https://id.example/tenant", PublicBaseURL: origin}
+		require.NoError(t, cfg.Validate())
+	}
+	require.NoError(t, (&MCPConfig{Enabled: true}).Validate())
+	require.ErrorContains(t, (&MCPConfig{Enabled: true, OAuthAudience: "admin"}).Validate(), "mcp.oauthIssuer")
+	require.ErrorContains(t, (&MCPConfig{Enabled: true, OAuthIssuer: "http://id.example", PublicBaseURL: "https://mcp.example"}).Validate(), "mcp.oauthIssuer")
+}
+
+func TestZooKeeperMySQLMeshLength(t *testing.T) {
+	t.Setenv(configauth.SessionSecretEnvVar, strings.Repeat("s", 32))
+	cfg := DefaultAdminConfig()
+	cfg.Console = console.DefaultConsoleConfig()
+	cfg.Store.Type = store.MySQL
+	zk := &discovery.Config{ID: strings.Repeat("界", 191), Name: "zk", Type: discovery.Zookeeper}
+	zk.Address.Registry = "zookeeper://localhost:2181"
+	cfg.Discovery = []*discovery.Config{zk}
+	require.NoError(t, cfg.Validate())
+	zk.ID += "x"
+	require.ErrorContains(t, cfg.Validate(), "191")
+	cfg.Store.Type = store.Postgres
+	require.NoError(t, cfg.Validate())
 }
