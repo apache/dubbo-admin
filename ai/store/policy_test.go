@@ -31,3 +31,14 @@ func TestPoliciesWithDefaultsPreserveOverrides(t *testing.T) {
 		t.Fatalf("lifecycle defaults = %#v", lifecycle)
 	}
 }
+
+func TestCleanupRetryAtRoundsUpToDatabasePrecision(t *testing.T) {
+	base := time.Unix(1000, 123456000)
+	for _, extra := range []time.Duration{0, 1, 499, 999} {
+		failedAt := base.Add(extra)
+		got := CleanupRetryAt(failedAt, 1)
+		if diff := got.Sub(failedAt.Add(derivedArtifactRetryBase)); diff < 0 || diff >= time.Microsecond || got.Nanosecond()%1000 != 0 {
+			t.Errorf("retry time for %v = %v", failedAt, got)
+		}
+	}
+}

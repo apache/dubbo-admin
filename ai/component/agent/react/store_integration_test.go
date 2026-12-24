@@ -568,7 +568,7 @@ func TestPreparedInteractionRepairsFinalAnswerBeforeNextTurn(t *testing.T) {
 	}
 	channels := ra.Interact(conversationstore.WithPreparedInteraction(ctx, prepared), &schema.UserInput{Content: "hello"}, "prepared-answer-repair-session")
 	text, final, err := collectInteraction(t, channels)
-	if err != nil || !strings.Contains(text, "repaired answer") || final == nil || !final.Degraded {
+	if err != nil || text != "repaired answer" || final == nil || !final.Degraded {
 		t.Fatalf("repaired interaction = %q, %+v, %v", text, final, err)
 	}
 	messages, err := baseStore.AllMemory(context.Background(), testutils.TestAccess(), "prepared-answer-repair-session")

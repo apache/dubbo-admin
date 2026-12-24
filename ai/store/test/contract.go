@@ -206,6 +206,38 @@ func (s *authorizedStore) AbortTurnForTurn(ctx context.Context, id string, turn 
 	return s.BackendStore.AbortTurnForTurn(ctx, s.access, id, turn)
 }
 
+// RunInteractionReplayContract verifies byte-exact results and opaque keys.
+// The writer and reader may use separate pools connected to the same database.
+func RunInteractionReplayContract(t *testing.T, writer, reader conversationstore.BackendStore) {
+	t.Helper()
+	ctx := context.Background()
+	s := withAccess(writer)
+	now := time.Now()
+	session := &conversationstore.Session{ID: fmt.Sprintf("replay-%d", now.UnixNano()), CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}
+	if err := s.Create(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+	replies := []struct{ key, answer string }{
+		{"March", strings.Repeat("界", 21845) + "X"}, // 65536 UTF-8 bytes
+		{"march", "ok\x00done"},
+	}
+	for _, reply := range replies {
+		p, err := s.BackendStore.PrepareInteraction(ctx, s.access, session.ID, reply.key, "hash-"+reply.key, time.Minute)
+		if err != nil || p == nil || p.Replayed {
+			t.Fatalf("prepare %q: %v", reply.key, err)
+		}
+		if err := s.BackendStore.CompleteInteraction(ctx, s.access, session.ID, p.InteractionID, p.TurnID, reply.answer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, reply := range replies {
+		p, err := reader.PrepareInteraction(ctx, s.access, session.ID, reply.key, "hash-"+reply.key, time.Minute)
+		if err != nil || p == nil || !p.Replayed || p.Result != reply.answer {
+			t.Fatalf("replay %q did not preserve the original %d bytes: %v", reply.key, len(reply.answer), err)
+		}
+	}
+}
+
 // RunStoreContractTests verifies behavior shared by every Store backend.
 // Backend-specific tests should call this function with their own constructor.
 func RunStoreContractTests(t *testing.T, newStore func() conversationstore.BackendStore, limit int) {
@@ -401,6 +433,49 @@ func RunStoreContractTests(t *testing.T, newStore func() conversationstore.Backe
 		}
 		if err := s.NextTurnForTurn(ctx, session.ID, first); !errors.Is(err, conversationstore.ErrTurnNotFound) {
 			t.Fatalf("repeated NextTurnForTurn(first) error = %v, want ErrTurnNotFound", err)
+		}
+	})
+
+	t.Run("replay preserves exact keys and answer bytes", func(t *testing.T) {
+		s := newStore()
+		RunInteractionReplayContract(t, s, s)
+	})
+
+	t.Run("standalone and prepared turns exclude each other", func(t *testing.T) {
+		ctx := context.Background()
+		s := withAccess(newStore())
+		now := time.Now()
+		session := &conversationstore.Session{ID: "mixed-turns", CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}
+		if err := s.Create(ctx, session); err != nil {
+			t.Fatal(err)
+		}
+		prepare := func(key string) (*conversationstore.PreparedInteraction, error) {
+			return s.BackendStore.PrepareInteraction(ctx, s.access, session.ID, key, "hash-"+key, time.Minute)
+		}
+		first, err := prepare("retry")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.BeginTurn(ctx, session.ID); !errors.Is(err, conversationstore.ErrSessionBusy) {
+			t.Fatalf("begin during prepared turn: %v", err)
+		}
+		if err := s.BackendStore.FailInteraction(ctx, s.access, session.ID, first.InteractionID, first.TurnID); err != nil {
+			t.Fatal(err)
+		}
+		turn, err := s.BeginTurn(ctx, session.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{"new", "retry"} {
+			if p, err := prepare(key); p != nil || !errors.Is(err, conversationstore.ErrSessionBusy) {
+				t.Fatalf("prepare %q during standalone turn = %+v, %v", key, p, err)
+			}
+		}
+		if err := s.AbortTurnForTurn(ctx, session.ID, turn); err != nil {
+			t.Fatal(err)
+		}
+		if p, err := prepare("retry"); err != nil || p == nil || p.InteractionID != first.InteractionID || p.TurnID == first.TurnID {
+			t.Fatalf("retry after release = %+v, %v", p, err)
 		}
 	})
 
@@ -715,11 +790,14 @@ func RunStoreContractTests(t *testing.T, newStore func() conversationstore.Backe
 		if err := s.BackendStore.MarkDerivedArtifactDeleted(ctx, security.SystemAccessContext(), second[0].ID); err != nil {
 			t.Fatal(err)
 		}
-		if pending, err := s.BackendStore.ListDerivedArtifactsForCleanup(ctx, security.SystemAccessContext(), failedAt.Add(2*time.Second), 1); err != nil || len(pending) != 0 {
+		retryAt := conversationstore.DerivedArtifactRetryAt(failedAt, 1)
+		if pending, err := s.BackendStore.ListDerivedArtifactsForCleanup(ctx, security.SystemAccessContext(), retryAt.Add(-time.Nanosecond), 1); err != nil || len(pending) != 0 {
 			t.Fatalf("artifact became eligible before retry = %#v, %v", pending, err)
 		}
 
-		retryAt := conversationstore.DerivedArtifactRetryAt(failedAt, 1)
+		if page, _, err := s.BackendStore.ListDerivedArtifactsForCleanupPage(ctx, security.SystemAccessContext(), retryAt.Add(-time.Nanosecond), conversationstore.CleanupCursor{}, 1); err != nil || len(page) != 0 {
+			t.Fatalf("artifact returned on an early retry page = %#v, %v", page, err)
+		}
 		retried, err := s.BackendStore.ListDerivedArtifactsForCleanup(ctx, security.SystemAccessContext(), retryAt, 1)
 		if err != nil || len(retried) != 1 || retried[0].ID != first[0].ID {
 			t.Fatalf("retry artifact batch = %#v, %v", retried, err)
