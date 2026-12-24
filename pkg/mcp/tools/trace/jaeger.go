@@ -358,9 +358,10 @@ func (p *jaegerProvider) searchByTraceID(ctx context.Context, query TraceSearchQ
 // matchesTraceSearch applies the search conditions to a trace that was resolved
 // by its identifier.
 //
-// The semantics follow the Jaeger query API: the service and the operation match
-// when the trace holds a span of that service or operation, and the tags match
-// when one span carries all of them.
+// The semantics follow the Jaeger query API: the service, the operation and the
+// tags have to be satisfied by the same span. Matching the predicates on
+// different spans would let a checkout trace match a reserve operation with an
+// error tag when only its inventory child ran reserve and failed.
 func matchesTraceSearch(summary TraceSummary, startMicros int64, raw jaegerTrace, query TraceSearchQuery) bool {
 	if query.MinDuration > 0 && summary.DurationMicros < query.MinDuration.Microseconds() {
 		return false
@@ -374,28 +375,26 @@ func matchesTraceSearch(summary TraceSummary, startMicros int64, raw jaegerTrace
 			return false
 		}
 	}
-	serviceMatched := query.Service == ""
-	operationMatched := query.Operation == ""
-	tagsMatched := len(query.Tags) == 0
+	if query.Service == "" && query.Operation == "" && len(query.Tags) == 0 {
+		return true
+	}
 	for _, rawSpan := range raw.Spans {
 		process := raw.Processes[rawSpan.ProcessID]
 		if rawSpan.Process != nil {
 			process = *rawSpan.Process
 		}
-		if !serviceMatched && process.ServiceName == query.Service {
-			serviceMatched = true
+		if query.Service != "" && process.ServiceName != query.Service {
+			continue
 		}
-		if !operationMatched && rawSpan.OperationName == query.Operation {
-			operationMatched = true
+		if query.Operation != "" && rawSpan.OperationName != query.Operation {
+			continue
 		}
-		if !tagsMatched && spanHasTags(rawSpan.Tags, query.Tags) {
-			tagsMatched = true
+		if len(query.Tags) > 0 && !spanHasTags(rawSpan.Tags, query.Tags) {
+			continue
 		}
-		if serviceMatched && operationMatched && tagsMatched {
-			break
-		}
+		return true
 	}
-	return serviceMatched && operationMatched && tagsMatched
+	return false
 }
 
 // spanHasTags reports whether the span carries all of the requested tags.

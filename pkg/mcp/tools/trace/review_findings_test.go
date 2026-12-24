@@ -616,6 +616,176 @@ func TestBuildDependencyEdgesSkipsFollowsFromRelations(t *testing.T) {
 	}
 }
 
+// traceFilterFixture is the trace from the review finding: checkout/pay succeeds
+// and its child inventory/reserve fails. The service, operation and error tag of
+// a combined filter are spread over two spans, so no single span satisfies all
+// three conditions.
+func traceFilterFixture() jaegerTrace {
+	return jaegerTrace{
+		TraceID: testSearchTraceID,
+		Spans: []jaegerSpan{
+			{
+				TraceID:       testSearchTraceID,
+				SpanID:        "01",
+				OperationName: "pay",
+				StartTime:     2000000,
+				Duration:      100000,
+				ProcessID:     "p1",
+			},
+			{
+				TraceID:       testSearchTraceID,
+				SpanID:        "02",
+				OperationName: "reserve",
+				References:    []jaegerReference{{RefType: "CHILD_OF", TraceID: testSearchTraceID, SpanID: "01"}},
+				StartTime:     2010000,
+				Duration:      50000,
+				Tags:          []jaegerKeyValue{{Key: "error", Type: "bool", Value: true}},
+				ProcessID:     "p2",
+			},
+		},
+		Processes: map[string]jaegerProcess{
+			"p1": {ServiceName: "checkout"},
+			"p2": {ServiceName: "inventory"},
+		},
+	}
+}
+
+// TestTraceSearchFilterRequiresSameSpanToSatisfyAllConditions protects the
+// combined trace search semantics on both query paths: without a trace id the
+// filters are applied by Jaeger on a single span, so the local filter used for
+// a trace id lookup has to require the same. Otherwise checkout would borrow
+// the reserve operation and error tag of its inventory child span.
+func TestTraceSearchFilterRequiresSameSpanToSatisfyAllConditions(t *testing.T) {
+	fixture := traceFilterFixture()
+	summary, startMicros := summarizeJaegerTrace(fixture)
+	encoded, err := json.Marshal(jaegerResponse{Data: []jaegerTrace{fixture}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/traces/" + fixture.TraceID:
+			_, _ = w.Write(encoded)
+		case "/api/traces":
+			query := r.URL.Query()
+			var tags map[string]string
+			if raw := query.Get("tags"); raw != "" {
+				if err := json.Unmarshal([]byte(raw), &tags); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+			}
+			data := []jaegerTrace{}
+			if traceMatchesSearchQuery(fixture, query.Get("service"), query.Get("operation"), tags) {
+				data = append(data, fixture)
+			}
+			body, err := json.Marshal(jaegerResponse{Data: data})
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write(body)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	provider := newSearchProvider(t, server.URL)
+
+	tests := []struct {
+		name    string
+		service string
+		op      string
+		tags    map[string]string
+		want    bool
+	}{
+		{
+			name:    "service from the root cannot borrow the child operation and error tag",
+			service: "checkout",
+			op:      "reserve",
+			tags:    map[string]string{"error": "true"},
+			want:    false,
+		},
+		{
+			name:    "service and operation of the root cannot borrow the child error tag",
+			service: "checkout",
+			op:      "pay",
+			tags:    map[string]string{"error": "true"},
+			want:    false,
+		},
+		{
+			name:    "failing child matches its own service operation and error tag",
+			service: "inventory",
+			op:      "reserve",
+			tags:    map[string]string{"error": "true"},
+			want:    true,
+		},
+		{
+			name:    "successful root matches its own service and operation",
+			service: "checkout",
+			op:      "pay",
+			want:    true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			query := TraceSearchQuery{Service: test.service, Operation: test.op, Tags: test.tags}
+			if got := matchesTraceSearch(summary, startMicros, fixture, query); got != test.want {
+				t.Fatalf("local match = %v, want %v", got, test.want)
+			}
+			for _, withTraceID := range []bool{false, true} {
+				searchQuery := query
+				if withTraceID {
+					searchQuery.TraceID = fixture.TraceID
+				}
+				result, err := provider.SearchTraces(context.Background(), searchQuery)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := result.Returned == 1
+				if got != test.want {
+					t.Fatalf("search with traceId=%v returned %d traces, want match=%v", withTraceID, result.Returned, test.want)
+				}
+			}
+		})
+	}
+}
+
+// traceMatchesSearchQuery emulates the Jaeger query API: service, operation and
+// tags have to be satisfied by the same span.
+func traceMatchesSearchQuery(trace jaegerTrace, service, operation string, tags map[string]string) bool {
+	for _, span := range trace.Spans {
+		process := trace.Processes[span.ProcessID]
+		if span.Process != nil {
+			process = *span.Process
+		}
+		if service != "" && process.ServiceName != service {
+			continue
+		}
+		if operation != "" && span.OperationName != operation {
+			continue
+		}
+		tagsMatched := true
+		for key, wanted := range tags {
+			found := false
+			for _, tag := range span.Tags {
+				if strings.EqualFold(tag.Key, key) && fmt.Sprint(tag.Value) == wanted {
+					found = true
+					break
+				}
+			}
+			if !found {
+				tagsMatched = false
+				break
+			}
+		}
+		if tagsMatched {
+			return true
+		}
+	}
+	return false
+}
+
 // jaegerTraceAt builds a minimal raw trace with a single span.
 func jaegerTraceAt(traceID string, startTime int64) jaegerTrace {
 	return jaegerTrace{
