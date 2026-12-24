@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"sync"
 	"time"
 
@@ -107,6 +108,8 @@ type informer struct {
 	// blockDeltas gives a way to stop all event distribution so that a late event handler
 	// can safely join the shared informer.
 	blockDeltas sync.Mutex
+	pending     map[string]*time.Timer
+	deltaKey    cache.KeyFunc
 	// Called whenever the ListAndWatch drops the connection with an error.
 	watchErrorHandler cache.WatchErrorHandler
 	// transform is an optional function that is called on each object before it is pushed into the queue.
@@ -187,8 +190,13 @@ func (s *informer) Run(stopCh <-chan struct{}) {
 		s.startedLock.Lock()
 		defer s.startedLock.Unlock()
 		zapLogr := zapr.NewLogger(logger.Logger())
+		var known cache.KeyListerGetter = s.indexer
+		if policy, ok := s.listerWatcher.(interface{ RetryFailedWrites() bool }); ok && policy.RetryFailedWrites() {
+			s.pending = make(map[string]*time.Timer)
+			known = s
+		}
 		fifo := cache.NewDeltaFIFOWithOptions(cache.DeltaFIFOOptions{
-			KnownObjects:          s.indexer,
+			KnownObjects:          known,
 			EmitDeltaTypeReplaced: true,
 			Transformer:           s.transform,
 			Logger:                &zapLogr,
@@ -206,10 +214,19 @@ func (s *informer) Run(stopCh <-chan struct{}) {
 			WatchErrorHandler: s.watchErrorHandler,
 		}
 
+		if s.pending != nil {
+			s.deltaKey = fifo.KeyOf
+		}
 		s.controller = cache.New(cfg)
 	}()
 
 	s.controller.Run(stopCh)
+	s.blockDeltas.Lock()
+	defer s.blockDeltas.Unlock()
+	for _, timer := range s.pending {
+		timer.Stop()
+	}
+	clear(s.pending)
 }
 
 func (s *informer) tryStart() bool {
@@ -227,12 +244,27 @@ func (s *informer) ShouldResync() bool {
 	return s.resyncCheckPeriod != 0
 }
 
-func (s *informer) retryWrite(delta cache.DeltaType, resource model.Resource) {
-	if retry, ok := s.listerWatcher.(interface {
-		RetryWrite(cache.DeltaType, model.Resource)
-	}); ok {
-		retry.RetryWrite(delta, resource)
+// DeltaFIFO must see failed additions too. Otherwise it drops a later
+// delete (including one discovered on relist) before it can cancel the retry.
+func (s *informer) ListKeys() []string {
+	s.blockDeltas.Lock()
+	defer s.blockDeltas.Unlock()
+	keys := s.indexer.ListKeys()
+	if len(s.pending) == 0 {
+		return keys
 	}
+	for key := range s.pending {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return slices.Compact(keys)
+}
+
+func (s *informer) GetByKey(key string) (interface{}, bool, error) {
+	s.blockDeltas.Lock()
+	defer s.blockDeltas.Unlock()
+	obj, found, err := s.indexer.GetByKey(key)
+	return obj, found || s.pending[key] != nil, err
 }
 
 // HandleDeltas is called for each delta when pop out from queue.
@@ -244,11 +276,62 @@ func (s *informer) HandleDeltas(obj interface{}, initial bool) error {
 	if !ok {
 		return errors.New("object given as Process argument is not Deltas")
 	}
+	if s.pending == nil {
+		return s.applyDeltas(deltas, initial, "")
+	}
+	key, err := s.deltaKey(deltas)
+	if err != nil {
+		return err
+	}
+	if timer := s.pending[key]; timer != nil {
+		timer.Stop()
+		delete(s.pending, key)
+	}
+	if err = s.applyDeltas(deltas, initial, key); err != nil {
+		s.retryLatest(key, *deltas.Newest(), initial)
+	}
+	return err
+}
+
+// Retry only the final state. A newer batch for the key supersedes this
+// timer, even if its callback was already waiting for the informer lock.
+func (s *informer) retryLatest(key string, delta cache.Delta, initial bool) {
+	delay := 100 * time.Millisecond
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		s.blockDeltas.Lock()
+		defer s.blockDeltas.Unlock()
+		if s.pending[key] != timer {
+			return
+		}
+		if err := s.applyDeltas(cache.Deltas{delta}, initial, key); err != nil {
+			delay = min(2*delay, 5*time.Second)
+			timer.Reset(delay)
+			return
+		}
+		delete(s.pending, key)
+	})
+	s.pending[key] = timer
+}
+
+func (s *informer) applyDeltas(deltas cache.Deltas, initial bool, key string) error {
 	// from oldest to newest
 	for _, d := range deltas {
+		// ZooKeeper deletes may carry only a path or a key-only tombstone.
+		// Resolve the last stored value, even on a retry after a failed lookup.
+		if d.Type == cache.Deleted && s.pending != nil {
+			old, exists, err := s.indexer.GetByKey(key)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				continue
+			}
+			d.Object = old
+		}
 		resource, err := s.toResource(d.Object)
 		if err != nil {
-			logger.Errorf("object from ListWatcher is not conformed to Resource, obj: %v, err: %v", obj, err)
+			logger.Errorf("cannot convert informer delta: %v", err)
 			return err
 		}
 		switch d.Type {
@@ -265,31 +348,21 @@ func (s *informer) HandleDeltas(obj interface{}, initial bool) error {
 					continue
 				}
 				if err := s.indexer.Update(resource); err != nil {
-					s.retryWrite(d.Type, resource)
 					logger.Errorf("failed to update resource in informer, cause: %v, resource: %s,", err, resource.String())
 					return err
 				}
 				s.EmitEvent(cache.Updated, previous, resource)
 			} else {
 				if err := s.indexer.Add(resource); err != nil {
-					s.retryWrite(d.Type, resource)
 					logger.Errorf("failed to add resource to informer, cause %v, resource: %s,", err, resource.String())
 					return err
 				}
 				s.EmitEvent(cache.Added, nil, resource)
 			}
 		case cache.Deleted:
-			// Incremental deletes may carry only a path. Preserve the last stored
-			// definition for subscribers just as a relist tombstone does.
-			if old, exists, err := s.indexer.Get(resource); err == nil && exists {
-				if previous, ok := old.(model.Resource); ok && previous.ResourceKey() == resource.ResourceKey() {
-					resource = previous
-				}
-			}
 			logger.Infof("informer processing delete delta, resource kind: %s, key: %s",
 				resource.ResourceKind().ToString(), resource.ResourceKey())
 			if err := s.indexer.Delete(resource); err != nil {
-				s.retryWrite(d.Type, resource)
 				logger.Errorf("failed to delete resource from informer, cause %v, resource: %s,", err, resource.String())
 				return err
 			}

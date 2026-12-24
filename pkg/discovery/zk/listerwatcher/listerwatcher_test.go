@@ -812,34 +812,44 @@ func TestInstanceRemovalPreservesSharedEndpoint(t *testing.T) {
 	require.Equal(t, []string{"test/old-data"}, store.ListKeys())
 }
 
-type failOnceOnWrite struct {
+type failingInstanceStore struct {
 	store.ResourceStore
-	attempts atomic.Int32
-	fail     cache.DeltaType
+	attempts     atomic.Int32
+	rejectAdd    atomic.Bool
+	readFailures atomic.Int32
+	fail         cache.DeltaType
 }
 
-func (s *failOnceOnWrite) Add(obj interface{}) error {
-	if s.fail == cache.Added && obj.(coremodel.Resource).ResourceKey() == "test/after" && s.attempts.Add(1) == 1 {
-		return fmt.Errorf("transient add failure")
+func (s *failingInstanceStore) Add(obj interface{}) error {
+	if s.fail == cache.Added && obj.(coremodel.Resource).ResourceKey() == "test/after" && (s.attempts.Add(1) == 1 || s.rejectAdd.Load()) {
+		return fmt.Errorf("add failure")
 	}
 	return s.ResourceStore.Add(obj)
 }
 
-func (s *failOnceOnWrite) Update(obj interface{}) error {
+func (s *failingInstanceStore) GetByKey(key string) (interface{}, bool, error) {
+	if key == "test/old-data" && s.readFailures.Load() > 0 {
+		s.readFailures.Add(-1)
+		return nil, false, fmt.Errorf("temporary read failure")
+	}
+	return s.ResourceStore.GetByKey(key)
+}
+
+func (s *failingInstanceStore) Update(obj interface{}) error {
 	if s.fail == cache.Updated && s.attempts.Add(1) == 1 {
 		return fmt.Errorf("transient update failure")
 	}
 	return s.ResourceStore.Update(obj)
 }
 
-func (s *failOnceOnWrite) Delete(obj interface{}) error {
+func (s *failingInstanceStore) Delete(obj interface{}) error {
 	if s.fail == cache.Deleted && s.attempts.Add(1) == 1 {
 		return fmt.Errorf("transient delete failure")
 	}
 	return s.ResourceStore.Delete(obj)
 }
 
-func startFailingInformer(t *testing.T, fail cache.DeltaType) (*fakeConnection, *failOnceOnWrite, changes) {
+func startFailingInformer(t *testing.T, fail cache.DeltaType) (*fakeConnection, *failingInstanceStore, changes) {
 	t.Helper()
 	c := newFakeConnection()
 	lw := newInstanceListerWatcher(c)
@@ -855,7 +865,7 @@ func startFailingInformer(t *testing.T, fail cache.DeltaType) (*fakeConnection, 
 	}
 	base := memory.NewMemoryResourceStore(lw.ResourceKind())
 	require.NoError(t, base.Init(nil))
-	s := &failOnceOnWrite{ResourceStore: base, fail: fail}
+	s := &failingInstanceStore{ResourceStore: base, fail: fail}
 	updates := make(changes, 16)
 	inf := controller.NewInformerWithOptions(lw, updates, s, controller.ResourceKeyFunc, controller.Options{})
 	stop, done := make(chan struct{}), make(chan struct{})
@@ -867,7 +877,7 @@ func startFailingInformer(t *testing.T, fail cache.DeltaType) (*fakeConnection, 
 	return c, s, updates
 }
 
-func TestInformerRelistsAfterFailedInstanceWrite(t *testing.T) {
+func TestInformerRetriesFailedInstanceWrite(t *testing.T) {
 	for _, fail := range []cache.DeltaType{cache.Added, cache.Updated} {
 		t.Run(string(fail), func(t *testing.T) {
 			c, s, updates := startFailingInformer(t, fail)
@@ -892,7 +902,7 @@ func TestInformerRelistsAfterFailedInstanceWrite(t *testing.T) {
 	}
 }
 
-func TestInformerRelistsAfterFailedInstanceDelete(t *testing.T) {
+func TestInformerRetriesFailedInstanceDelete(t *testing.T) {
 	c, s, updates := startFailingInformer(t, cache.Deleted)
 	c.mu.Lock()
 	delete(c.nodes, "/dubbo/old")
@@ -903,4 +913,58 @@ func TestInformerRelistsAfterFailedInstanceDelete(t *testing.T) {
 	require.Eventually(t, func() bool { return s.attempts.Load() == 2 && len(s.ListKeys()) == 1 }, 8*time.Second, 10*time.Millisecond)
 	require.Equal(t, []string{"test/before"}, s.ListKeys())
 	require.Equal(t, cache.Deleted, receive(t, updates).Type())
+}
+
+func TestFailedAddKeepsSiblingWatchAndCannotReviveRemovedInstance(t *testing.T) {
+	c, s, updates := startFailingInformer(t, cache.Added)
+	s.rejectAdd.Store(true)
+	c.mu.Lock()
+	c.nodes["/dubbo/kept"] = fakeNode{data: "after"}
+	// A write failure must not trigger another tree traversal.
+	c.readHook = func(path string) {
+		if path == "/dubbo" {
+			t.Error("unexpected relist")
+		}
+	}
+	c.mu.Unlock()
+	c.fire("/dubbo/kept", zk.WatchTypeData, &zk.Event{Type: zk.EventNodeDataChanged})
+	require.Equal(t, cache.Deleted, receive(t, updates).Type())
+	require.Eventually(t, func() bool { return s.attempts.Load() >= 2 }, 3*time.Second, 10*time.Millisecond)
+
+	c.mu.Lock()
+	c.nodes["/dubbo/old"] = fakeNode{data: "healthy"}
+	c.mu.Unlock()
+	c.fire("/dubbo/old", zk.WatchTypeData, &zk.Event{Type: zk.EventNodeDataChanged})
+	require.Equal(t, cache.Deleted, receive(t, updates).Type())
+	require.Equal(t, "test/healthy", receive(t, updates).NewObj().ResourceKey())
+
+	// Replace the failed endpoint before its store recovers.
+	c.mu.Lock()
+	c.nodes["/dubbo/kept"] = fakeNode{data: "latest"}
+	c.mu.Unlock()
+	c.fire("/dubbo/kept", zk.WatchTypeData, &zk.Event{Type: zk.EventNodeDataChanged})
+	// A key that was never stored must not emit a deletion.
+	event := receive(t, updates)
+	require.Equal(t, cache.Added, event.Type())
+	require.Equal(t, "test/latest", event.NewObj().ResourceKey())
+	s.rejectAdd.Store(false)
+	require.Never(t, func() bool { _, ok, _ := s.GetByKey("test/after"); return ok }, 500*time.Millisecond, 10*time.Millisecond)
+}
+
+func TestReconnectRecoversDeletionAfterLookupFailure(t *testing.T) {
+	for _, failures := range []int32{1, 2} {
+		t.Run(fmt.Sprint(failures), func(t *testing.T) {
+			c, s, updates := startFailingInformer(t, cache.Added)
+			s.readFailures.Store(failures)
+			c.mu.Lock()
+			delete(c.nodes, "/dubbo/old")
+			c.nodes["/dubbo"] = fakeNode{children: []string{"kept"}, cversion: 1}
+			c.mu.Unlock()
+			c.fire("/dubbo/kept", zk.WatchTypeData, nil)
+			e := receive(t, updates)
+			require.Equal(t, cache.Deleted, e.Type())
+			require.Equal(t, "test/old-data", e.OldObj().ResourceKey())
+			require.Equal(t, []string{"test/before"}, s.ListKeys())
+		})
+	}
 }

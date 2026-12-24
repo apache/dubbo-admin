@@ -188,15 +188,8 @@ func (lw *ListerWatcher[T]) toWatchEvent(event zkwatcher.ZookeeperEvent) *watch.
 	return &watch.Event{Type: typ, Object: res}
 }
 
-// The watch has already advanced. Relist the current tree instead of
-// replaying a write which may no longer describe the endpoint.
-func (lw *ListerWatcher[T]) RetryWrite(delta cache.DeltaType, res coremodel.Resource) {
-	lw.mu.Lock()
-	defer lw.mu.Unlock()
-	if lw.stream != nil {
-		lw.stream.watcher.Invalidate(fmt.Errorf("failed to apply %s for %s", delta, res.ResourceKey()))
-	}
-}
+// ZooKeeper has no periodic poll to repair missed writes.
+func (lw *ListerWatcher[T]) RetryFailedWrites() bool { return true }
 
 func (lw *ListerWatcher[T]) SkipUnchanged(delta cache.DeltaType) bool {
 	return delta == cache.Replaced
