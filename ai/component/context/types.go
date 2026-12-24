@@ -47,7 +47,14 @@ type SourceDescriptor struct {
 	RequiredPermission []string
 }
 type CollectRequest struct {
-	Access security.AccessContext
+	MatchContext    store.MatchContext
+	MemoryEnabled   bool
+	SummaryCalls    int
+	SummaryBacklog  bool
+	Summary         *store.Summary
+	HistorySnapshot store.HistorySnapshot
+	SummaryReason   string
+	Access          security.AccessContext
 	// SessionTenantID and SessionOwnerID come from the trusted Session/Turn
 	// snapshot. They identify the resource owner, which may differ from the
 	// acting subject when a same-tenant administrator is authorized.
@@ -64,7 +71,10 @@ type CollectRequest struct {
 	NotBefore       *time.Time
 	NotAfter        time.Time
 }
-type CollectResult struct{ Items []ContextItem }
+type CollectResult struct {
+	Items      []ContextItem
+	ReasonCode string
+}
 
 // Event.Kind expresses canonical provenance, never a caller-selected system role.
 type Event struct {
@@ -73,6 +83,12 @@ type Event struct {
 	Batch *store.ToolBatch
 }
 type ContextItem struct {
+	FilteredReason               string
+	Dependencies                 []store.MemoryDependency
+	SummarySequence              uint64
+	HistoryPrevious              uint64
+	HistorySequence              uint64
+	CoversThrough                uint64
 	Scope                        string
 	Trust                        string
 	Authority                    string
@@ -90,7 +106,13 @@ type ContextItem struct {
 
 // SourcePolicy is assigned at registration by the trusted composition root.
 type SourcePolicy struct {
-	Scope string
+	MaxTokens int
+	// SummaryDedup permits terminal-position deduplication without treating
+	// recovery details as complete Turns in history omission accounting.
+	SummaryDedup    bool
+	History         bool
+	HistoryCoverage bool
+	Scope           string
 	// Classifications are assigned by the server, never promoted by a Source.
 	Trust           string
 	Authority       string
@@ -138,6 +160,9 @@ type CompilationDecision struct {
 	EstimatedTokens                                     int
 }
 type CompilationReport struct {
+	SourceReasons                                                                []string
+	Summary                                                                      *SummaryReport
+	HistoryOmissions                                                             []HistoryOmission
 	ContextTokens                                                                int
 	InteractionID, CompilerVersion, PolicyVersion, TemplateRef, EstimatorVersion string
 	// InputTokens is a conservative UTF-8 JSON byte-count upper bound
@@ -147,7 +172,21 @@ type CompilationReport struct {
 	Degraded                                  bool
 	DegradationReasons                        []string
 }
+
+// HistoryOmission identifies a missing interval by opaque terminal cursors:
+// (After, Through]. It makes no assumption that sequence numbers are contiguous.
+type HistoryOmission struct {
+	After, Through uint64
+	ReasonCode     string
+}
+
+type SummaryReport struct {
+	SnapshotUpper, Target, AvailableCovered, SelectedCovered uint64
+	Calls                                                    int
+	Backlog, FragmentPending                                 bool
+}
 type CompiledRequest struct {
+	Dependencies                             []store.MemoryDependency
 	ContextTokens                            int
 	Model, Phase, TemplateRef, PolicyVersion string
 	Messages                                 []Message

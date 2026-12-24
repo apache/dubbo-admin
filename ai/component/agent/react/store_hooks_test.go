@@ -248,12 +248,10 @@ func TestAgentSpanInputMatchesSanitizedModelInput(t *testing.T) {
 }
 
 // The agent span is the trace root, so it has to carry the answer the user
-// actually received — and nothing else. When the persistence of the final
-// answer fails the interaction ends in an error and the user never receives
-// the answer, so the root span must not claim one: a trace that shows a
-// complete answer for an interaction that failed to deliver it misleads
-// exactly the investigation it is supposed to support.
-func TestAgentSpanOmitsAnAnswerThatWasNeverDelivered(t *testing.T) {
+// actually received — and nothing else. Upstream now delivers the generated
+// answer even when persisting it fails, so the span carries that delivered
+// answer and the failed write degrades the interaction instead of hiding it.
+func TestAgentSpanCarriesDegradedAnswerDeliveredToUser(t *testing.T) {
 	ctx := testutils.ContextWithTestAccess(context.Background())
 	baseStore := memorystore.NewMemoryStore(2)
 	now := time.Now()
@@ -289,20 +287,17 @@ func TestAgentSpanOmitsAnAnswerThatWasNeverDelivered(t *testing.T) {
 	}
 	ra.Stop()
 
-	// The user received nothing, because the answer was never persisted.
+	// The answer was delivered, so the failed persistence must not surface as
+	// an interaction error.
 	select {
 	case feedback := <-channels.UserRespChan:
-		t.Fatalf("user channel carries %v, want no answer", feedback)
+		if feedback == nil || !strings.Contains(feedback.Text(), "服务正常") {
+			t.Fatalf("user channel carries %v, want the delivered answer", feedback)
+		}
+	case gotErr := <-channels.ErrorChan:
+		t.Fatalf("failed answer write surfaced on the error channel: %v", gotErr)
 	default:
-	}
-	var gotErr error
-	select {
-	case gotErr = <-channels.ErrorChan:
-	default:
-		t.Fatal("no error on the error channel")
-	}
-	if !strings.Contains(gotErr.Error(), "failed to persist final answer") {
-		t.Fatalf("error = %v, want the persistence failure", gotErr)
+		t.Fatal("user channel carries no answer")
 	}
 
 	var agentSpan trace.ReadOnlySpan
@@ -318,8 +313,8 @@ func TestAgentSpanOmitsAnAnswerThatWasNeverDelivered(t *testing.T) {
 		if string(attr.Key) != "gen_ai.output.messages" {
 			continue
 		}
-		if strings.Contains(attr.Value.AsString(), "服务正常") {
-			t.Fatalf("agent span claims an answer the user never received: %s", attr.Value.AsString())
+		if !strings.Contains(attr.Value.AsString(), "服务正常") {
+			t.Fatalf("agent span omits the delivered answer: %s", attr.Value.AsString())
 		}
 	}
 }

@@ -58,6 +58,10 @@ type interactionTrace struct {
 	// set before the delivery, so it also covers an answer whose persistence
 	// failed and which therefore never reached the user.
 	FinalAnswer string
+	// FinalAnswerPersistenceFailed records a failed final-answer write so the
+	// interaction finalizer can repair or abort the turn instead of surfacing
+	// a persistence error to the user.
+	FinalAnswerPersistenceFailed bool
 	// Request parameters the agent configures for every model call, and the
 	// tool descriptions by tool name.
 	Temperature      float64

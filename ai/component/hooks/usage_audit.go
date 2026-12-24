@@ -1,3 +1,18 @@
+// Licensed to the Apache Software Foundation (ASF) under one or more
+// contributor license agreements.  See the NOTICE file distributed with
+// this work for additional information regarding copyright ownership.
+// The ASF licenses this file to You under the Apache License, Version 2.0
+// (the "License"); you may not use this file except in compliance with
+// the License.  You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package hooks
 
 import (
@@ -126,12 +141,20 @@ func newUsageAuditRecord(state State, options UsageAuditOptions, access security
 			provider = name
 		}
 		usage := conversationstore.UsageEvent{ID: uuid.NewString(), SchemaVersion: options.SchemaVersion, TenantID: access.Subject.TenantID, UserID: access.Subject.UserID, SessionID: state.SessionID, InteractionID: state.InteractionID, CallID: state.CallID, CallType: conversationstore.UsageCallModel, Provider: provider, Model: state.Model, PolicyVersion: options.PolicyVersion, AmountSource: conversationstore.UsageAmountUnknown, CostStatus: conversationstore.UsageCostUnknown, Status: status, ReasonCode: state.ReasonCode(), CreatedAt: now}
+		if state.CallType != "" {
+			usage.CallType = state.CallType
+		}
+		usage.Auxiliary = state.Auxiliary
 		if state.UsagePresent {
 			usage.AmountSource = conversationstore.UsageAmountProvider
 			usage.InputTokens = intPtr(state.InputTokens)
 			usage.OutputTokens = intPtr(state.OutputTokens)
 			usage.TotalTokens = intPtr(state.TotalTokens)
 		}
+		if state.CallType != "" {
+			usage.CallType = state.CallType
+		}
+		usage.Auxiliary = state.Auxiliary
 		if state.EstimatorVersion != "" {
 			usage.EstimatedInputTokens = intPtr(state.EstimatedInputTokens)
 		}
