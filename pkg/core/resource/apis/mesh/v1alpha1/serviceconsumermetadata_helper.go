@@ -33,7 +33,12 @@ func ToServiceConsumerMetadataByRawData(mesh string, data string) coremodel.Reso
 		logger.Errorf("parse service consumer metadata failed, cause: %v, raw data:\n %s", err, data)
 		return nil
 	}
-	return ToServiceConsumerMetadataByMap(metadataMap, mesh)
+	res := ToServiceConsumerMetadataByMap(metadataMap, mesh)
+	if res == nil {
+		return nil
+	}
+	res.Name = ZKMetadataName(mesh, "", res.Name)
+	return res
 }
 
 func ToServiceConsumerMetadataByMap(metadata map[string]string, mesh string) *ServiceConsumerMetadataResource {

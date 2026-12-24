@@ -40,6 +40,7 @@ func (gs *GormStore) buildIndices(resource model.Resource, indexers cache.Indexe
 		}
 		seen := make(map[string]bool, len(values))
 		for _, value := range values {
+			value, _ = serviceIndexPrefix(name, value)
 			if seen[value] {
 				continue
 			}

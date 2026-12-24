@@ -44,5 +44,9 @@ func ToServiceProviderMetadataResource(mesh, name, data string) coremodel.Resour
 }
 
 func ToServiceProviderMetadataRes(mesh, data string) coremodel.Resource {
-	return ToServiceProviderMetadataResource(mesh, "", data)
+	res := ToServiceProviderMetadataResource(mesh, "", data)
+	if provider, ok := res.(*ServiceProviderMetadataResource); ok {
+		provider.Name = ZKMetadataName(mesh, "", provider.Name)
+	}
+	return res
 }

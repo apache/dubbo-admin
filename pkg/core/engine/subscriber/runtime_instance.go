@@ -190,7 +190,7 @@ func (s *RuntimeInstanceEventSubscriber) getRelatedKubernetesInstance(
 	if hasRuntimeIdentity(rtInstanceRes) {
 		instanceResName := meshresource.BuildInstanceResName(rtInstanceRes.Spec.AppName, rtInstanceRes.Spec.Ip, rtInstanceRes.Spec.RpcPort)
 		if strutil.IsNotBlank(rtInstanceRes.Mesh) && constants.DefaultMesh != rtInstanceRes.Mesh {
-			res, exists, err := s.instanceStore.GetByKey(coremodel.BuildResourceKey(rtInstanceRes.Mesh, instanceResName))
+			res, exists, err := s.instanceStore.GetByKey(meshresource.RegistryResourceKey(rtInstanceRes.Mesh, instanceResName))
 			if err != nil {
 				return nil, err
 			}
