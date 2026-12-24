@@ -124,10 +124,11 @@ func TestNamingRetriesUnchangedServiceAfterFailedAdd(t *testing.T) {
 	case event := <-out:
 		require.Equal(t, cache.Added, event.Type())
 		require.Equal(t, "mesh/orders", event.NewObj().ResourceKey())
-		// Once persisted, the same poll must not produce an update.
+		// An unchanged poll reconciles subscribers without rewriting the service.
 		handler := inf.(interface{ HandleDeltas(interface{}, bool) error })
 		require.NoError(t, handler.HandleDeltas(cache.Deltas{{Type: cache.Updated, Object: event.NewObj()}}, false))
-		require.Empty(t, out)
+		require.NotEmpty(t, out)
+		require.Equal(t, cache.Sync, (<-out).Type())
 	case <-time.After(4 * time.Second):
 		t.Fatal("unchanged service was never retried after a failed store write")
 	}
@@ -300,7 +301,7 @@ func TestNamingRetryRequiresConfirmedAbsence(t *testing.T) {
 	lw := NewNacosServiceListerWatcher(&discovery.Config{ID: "mesh"}, n)
 	lw.resultChan = make(chan watch.Event, 4)
 	old := lw.toNacosServiceResource("orders", nil)
-	lw.RetryWrite(cache.Deleted, old)
+	lw.RetryDelete(old)
 	require.Error(t, lw.fetchAndProcessService())
 	require.Empty(t, lw.resultChan)
 	n.listErr = nil
@@ -308,7 +309,7 @@ func TestNamingRetryRequiresConfirmedAbsence(t *testing.T) {
 	require.Len(t, lw.resultChan, 1)
 	require.Equal(t, watch.Deleted, (<-lw.resultChan).Type)
 
-	lw.RetryWrite(cache.Deleted, old)
+	lw.RetryDelete(old)
 	n.names = []string{"orders"}
 	require.NoError(t, lw.fetchAndProcessService())
 	require.Len(t, lw.resultChan, 1)
@@ -319,7 +320,7 @@ func TestNamingFailedRefreshRetainsPendingDeletion(t *testing.T) {
 	n := &pollingNaming{names: []string{"orders"}, broken: "orders", subs: map[string]*vo.SubscribeParam{}}
 	lw := NewNacosServiceListerWatcher(&discovery.Config{ID: "mesh"}, n)
 	lw.resultChan = make(chan watch.Event, 2)
-	lw.RetryWrite(cache.Deleted, lw.toNacosServiceResource("orders", nil))
+	lw.RetryDelete(lw.toNacosServiceResource("orders", nil))
 	require.ErrorContains(t, lw.fetchAndProcessService(), "service unavailable")
 	require.Empty(t, lw.resultChan)
 	n.names = nil
@@ -335,6 +336,17 @@ type namingRouter struct {
 
 func (r namingRouter) ResourceKindRoute(kind coremodel.ResourceKind) (store.ResourceStore, error) {
 	return r.stores[kind], nil
+}
+
+func newNamingRouter(t *testing.T, derived coremodel.ResourceKind) namingRouter {
+	t.Helper()
+	r := namingRouter{stores: make(map[coremodel.ResourceKind]store.ResourceStore)}
+	for _, kind := range []coremodel.ResourceKind{meshresource.NacosServiceKind, derived, meshresource.LifecycleEventKind} {
+		st := memory.NewMemoryResourceStore(kind)
+		require.NoError(t, st.Init(nil))
+		r.stores[kind] = st
+	}
+	return r
 }
 
 type retryInstanceStore struct {
@@ -362,12 +374,7 @@ func TestNamingRecoversFailedInstanceDeletion(t *testing.T) {
 		{"empty service", false, false}, {"deleted service", true, false}, {"recreated service", true, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			r := namingRouter{stores: make(map[coremodel.ResourceKind]store.ResourceStore)}
-			for _, kind := range []coremodel.ResourceKind{meshresource.NacosServiceKind, meshresource.RPCInstanceKind, meshresource.LifecycleEventKind} {
-				s := memory.NewMemoryResourceStore(kind)
-				require.NoError(t, s.Init(nil))
-				r.stores[kind] = s
-			}
+			r := newNamingRouter(t, meshresource.RPCInstanceKind)
 			raw := r.stores[meshresource.NacosServiceKind]
 			rpc := &retryInstanceStore{ResourceStore: r.stores[meshresource.RPCInstanceKind]}
 			r.stores[meshresource.RPCInstanceKind] = rpc
@@ -400,4 +407,63 @@ func TestNamingRecoversFailedInstanceDeletion(t *testing.T) {
 			require.Equal(t, cache.Deleted, (<-out).Type())
 		})
 	}
+}
+
+func TestNamingUnchangedPollRepairsDerivedResources(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind coremodel.ResourceKind
+	}{
+		{"orders", meshresource.RPCInstanceKind},
+		{"consumers:Orders", meshresource.ServiceConsumerMetadataKind},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newNamingRouter(t, tc.kind)
+			lw := NewNacosServiceListerWatcher(&discovery.Config{ID: "mesh"}, &pollingNaming{})
+			service := lw.toNacosServiceResource(tc.name, []model.Instance{{
+				Ip: "127.0.0.1", Port: 20880,
+				Metadata: map[string]string{"interface": "Orders", "application": "buyer", "dubbo.endpoints": "[]"},
+			}})
+			raw := make(namingEvents, 4)
+			derived := make(namingEvents, 4)
+			sub := subscriber.NewNacosServiceEventSubscriber(derived, r)
+			inf := controller.NewInformerWithOptions(lw, raw, r.stores[lw.ResourceKind()], controller.ResourceKeyFunc, controller.Options{})
+			process := inf.(interface{ HandleDeltas(interface{}, bool) error }).HandleDeltas
+			require.NoError(t, process(cache.Deltas{{Type: cache.Added, Object: service}}, true))
+			// Drop the first instance event, or fail the first consumer write.
+			require.Len(t, raw, 1)
+			first := <-raw
+			if tc.kind == meshresource.ServiceConsumerMetadataKind {
+				r.stores[tc.kind] = &failFirstAdd{ResourceStore: r.stores[tc.kind]}
+				require.ErrorContains(t, sub.ProcessEvent(first), "temporary write failure")
+			}
+			require.Empty(t, r.stores[tc.kind].ListKeys())
+			for i := 0; i < 2; i++ {
+				require.NoError(t, process(cache.Deltas{{Type: cache.Updated, Object: service}}, false))
+				require.Len(t, raw, 1)
+				require.NoError(t, sub.ProcessEvent(<-raw))
+			}
+			require.Len(t, r.stores[tc.kind].ListKeys(), 1)
+			require.Len(t, derived, 1)
+			require.Equal(t, cache.Added, (<-derived).Type())
+		})
+	}
+}
+
+func TestNacosTerminalConsumerDeleteRetriesOnce(t *testing.T) {
+	r := newNamingRouter(t, meshresource.ServiceConsumerMetadataKind)
+	st := &retryInstanceStore{ResourceStore: r.stores[meshresource.ServiceConsumerMetadataKind]}
+	r.stores[meshresource.ServiceConsumerMetadataKind] = st
+	out := make(namingEvents, 4)
+	sub := subscriber.NewNacosServiceEventSubscriber(out, r)
+	lw := NewNacosServiceListerWatcher(&discovery.Config{ID: "mesh"}, &pollingNaming{})
+	const name = "consumers:demo.Orders::"
+	consumer := lw.toNacosServiceResource(name, []model.Instance{{Metadata: map[string]string{"application": "client", "interface": "demo.Orders"}}})
+	require.NoError(t, sub.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, consumer)))
+	require.Len(t, st.ListKeys(), 1)
+	removed := lw.toNacosServiceResource(name, nil)
+	require.NoError(t, sub.ProcessEvent(events.NewResourceChangedEvent(cache.Deleted, removed, nil)))
+	require.Equal(t, 2, st.attempts)
+	require.Empty(t, st.ListKeys())
+	require.Len(t, out, 2)
 }

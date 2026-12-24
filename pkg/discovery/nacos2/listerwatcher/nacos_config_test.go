@@ -370,7 +370,7 @@ func TestConfigRetrySkipsRepublishedKey(t *testing.T) {
 	lw, err := NewConfigListerWatcher(meshresource.ServiceProviderMetadataKind, &discovery.Config{ID: "mesh"}, client, meshresource.ToServiceProviderMetadataResource, true, "*", "dubbo")
 	require.NoError(t, err)
 	lw.resultChan = make(chan watch.Event, 4)
-	lw.RetryWrite(cache.Deleted, meshresource.ToServiceProviderMetadataResource("mesh", "old", item.Content))
+	lw.RetryDelete(meshresource.ToServiceProviderMetadataResource("mesh", "old", item.Content))
 	require.NoError(t, lw.fetchAndProcessConfigs())
 	require.Len(t, lw.resultChan, 1)
 	require.Equal(t, watch.Modified, (<-lw.resultChan).Type)
@@ -378,4 +378,33 @@ func TestConfigRetrySkipsRepublishedKey(t *testing.T) {
 	require.NoError(t, lw.fetchAndProcessConfigs())
 	require.Len(t, lw.resultChan, 1)
 	require.Equal(t, watch.Deleted, (<-lw.resultChan).Type)
+}
+
+type failedConfigUpdate struct{ store.ResourceStore }
+
+func (s failedConfigUpdate) Update(interface{}) error { return errors.New("update failed") }
+
+func TestConfigDeleteAfterFailedUpdateInSameBatch(t *testing.T) {
+	client := &configPages{pages: []model.ConfigPage{{}}}
+	lw, err := NewConfigListerWatcher(meshresource.ServiceProviderMetadataKind, &discovery.Config{ID: "mesh"}, client, meshresource.ToServiceProviderMetadataResource, true, "*", "dubbo")
+	require.NoError(t, err)
+	lw.resultChan = make(chan watch.Event, 1)
+	st := memory.NewMemoryResourceStore(lw.ResourceKind())
+	require.NoError(t, st.Init(nil))
+	old := meshresource.ToServiceProviderMetadataResource("mesh", "id", `{"canonicalName":"Orders"}`)
+	next := meshresource.ToServiceProviderMetadataResource("mesh", "id", `{"canonicalName":"Orders","methods":[{"name":"get"}]}`)
+	require.NoError(t, st.Add(old))
+	inf := controller.NewInformerWithOptions(lw, make(namingEvents, 2), failedConfigUpdate{st}, controller.ResourceKeyFunc, controller.Options{})
+	process := inf.(interface{ HandleDeltas(interface{}, bool) error }).HandleDeltas
+	fifo := cache.NewDeltaFIFOWithOptions(cache.DeltaFIFOOptions{KeyFunction: controller.ResourceKeyFunc, KnownObjects: st})
+	require.NoError(t, fifo.Update(next))
+	require.NoError(t, fifo.Delete(next))
+	_, err = fifo.Pop(process)
+	require.ErrorContains(t, err, "update failed")
+	require.NoError(t, lw.fetchAndProcessConfigs())
+	require.Len(t, lw.resultChan, 1)
+	removed := <-lw.resultChan
+	require.Equal(t, watch.Deleted, removed.Type)
+	require.NoError(t, process(cache.Deltas{{Type: cache.Deleted, Object: removed.Object}}, false))
+	require.Empty(t, st.ListKeys())
 }

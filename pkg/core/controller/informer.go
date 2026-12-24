@@ -219,14 +219,6 @@ func (s *informer) ShouldResync() bool {
 	return s.resyncCheckPeriod != 0
 }
 
-func (s *informer) retryWrite(delta cache.DeltaType, resource model.Resource) {
-	if retry, ok := s.listerWatcher.(interface {
-		RetryWrite(cache.DeltaType, model.Resource)
-	}); ok {
-		retry.RetryWrite(delta, resource)
-	}
-}
-
 // HandleDeltas is called for each delta when pop out from queue.
 func (s *informer) HandleDeltas(obj interface{}, initial bool) error {
 	s.blockDeltas.Lock()
@@ -236,11 +228,25 @@ func (s *informer) HandleDeltas(obj interface{}, initial bool) error {
 	if !ok {
 		return errors.New("object given as Process argument is not Deltas")
 	}
+	err := s.applyDeltas(deltas, initial)
+	// DeltaFIFO drops the entire batch on failure. A final deletion will
+	// never appear in another poll, even if an earlier write failed.
+	if err != nil && deltas.Newest().Type == cache.Deleted {
+		if retry, ok := s.listerWatcher.(interface{ RetryDelete(model.Resource) }); ok {
+			if res, convErr := s.toResource(deltas.Newest().Object); convErr == nil {
+				retry.RetryDelete(res)
+			}
+		}
+	}
+	return err
+}
+
+func (s *informer) applyDeltas(deltas cache.Deltas, initial bool) error {
 	// from oldest to newest
 	for _, d := range deltas {
 		resource, err := s.toResource(d.Object)
 		if err != nil {
-			logger.Errorf("object from ListWatcher is not conformed to Resource, obj: %v, err: %v", obj, err)
+			logger.Errorf("cannot convert informer delta: %v", err)
 			return err
 		}
 		switch d.Type {
@@ -254,17 +260,19 @@ func (s *informer) HandleDeltas(obj interface{}, initial bool) error {
 					model.Equal(previous.ResourceSpec(), resource.ResourceSpec()) &&
 					maps.Equal(previous.ResourceMeta().Labels, resource.ResourceMeta().Labels) &&
 					maps.Equal(previous.ResourceMeta().Annotations, resource.ResourceMeta().Annotations) {
+					// An unchanged poll can still repair dropped downstream events.
+					if d.Type == cache.Updated {
+						s.EmitEvent(cache.Sync, previous, previous)
+					}
 					continue
 				}
 				if err := s.indexer.Update(resource); err != nil {
-					s.retryWrite(d.Type, resource)
 					logger.Errorf("failed to update resource in informer, cause: %v, resource: %s,", err, resource.String())
 					return err
 				}
 				s.EmitEvent(cache.Updated, previous, resource)
 			} else {
 				if err := s.indexer.Add(resource); err != nil {
-					s.retryWrite(d.Type, resource)
 					logger.Errorf("failed to add resource to informer, cause %v, resource: %s,", err, resource.String())
 					return err
 				}
@@ -274,7 +282,6 @@ func (s *informer) HandleDeltas(obj interface{}, initial bool) error {
 			logger.Infof("informer processing delete delta, resource kind: %s, key: %s",
 				resource.ResourceKind().ToString(), resource.ResourceKey())
 			if err := s.indexer.Delete(resource); err != nil {
-				s.retryWrite(d.Type, resource)
 				logger.Errorf("failed to delete resource from informer, cause %v, resource: %s,", err, resource.String())
 				return err
 			}

@@ -304,10 +304,7 @@ func (lw *NacosServiceListerWatcher) toNacosServiceResource(serviceName string, 
 	return resource
 }
 
-func (lw *NacosServiceListerWatcher) RetryWrite(delta cache.DeltaType, res coremodel.Resource) {
-	if delta != cache.Deleted {
-		return
-	}
+func (lw *NacosServiceListerWatcher) RetryDelete(res coremodel.Resource) {
 	lw.failedDeletes.Store(res.ResourceMeta().Name, res)
 }
 

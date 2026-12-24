@@ -234,12 +234,9 @@ func (lw *ConfigListerWatcher[T]) fetchAndProcessConfigs() error {
 	return errors.Join(failures...)
 }
 
-// RetryWrite runs on the informer consumer. It must not acquire the
+// RetryDelete runs on the informer consumer. It must not acquire the
 // producer mutex while a callback is blocked sending another event.
-func (lw *ConfigListerWatcher[T]) RetryWrite(delta cache.DeltaType, res coremodel.Resource) {
-	if delta != cache.Deleted {
-		return
-	}
+func (lw *ConfigListerWatcher[T]) RetryDelete(res coremodel.Resource) {
 	lw.failedDeletes.Store(res.ResourceKey(), res)
 }
 
