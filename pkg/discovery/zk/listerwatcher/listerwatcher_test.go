@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/dubbo-admin/pkg/discovery/zk/zkwatcher"
 	"github.com/dubbogo/go-zookeeper/zk"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -967,4 +968,30 @@ func TestReconnectRecoversDeletionAfterLookupFailure(t *testing.T) {
 			require.Equal(t, []string{"test/before"}, s.ListKeys())
 		})
 	}
+}
+
+type countedInstance struct {
+	coremodel.Resource
+	calls *int
+}
+
+func (r countedInstance) ResourceKey() string {
+	*r.calls++
+	return r.Resource.ResourceKey()
+}
+
+func TestDeletingInstancesDoesNotScanOtherEndpoints(t *testing.T) {
+	const size = 100
+	calls := 0
+	w := resourceWatch{instances: map[string]coremodel.Resource{}, owners: map[string]map[string]struct{}{}, resultChan: make(chan watch.Event, size)}
+	for i := 0; i < size; i++ {
+		path := fmt.Sprintf("/services/demo/%d", i)
+		w.rememberInstance(path, countedInstance{meshresource.NewRPCInstanceResourceWithAttributes(fmt.Sprint(i), "mesh"), &calls})
+	}
+	for path := range w.instances {
+		w.updateInstance(zkwatcher.ZookeeperEvent{Type: zkwatcher.NodeDeleted, Path: path})
+	}
+	require.Len(t, w.resultChan, size)
+	require.Empty(t, w.owners)
+	require.LessOrEqual(t, calls, 2*size)
 }

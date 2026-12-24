@@ -121,13 +121,14 @@ func (lw *ListerWatcher[T]) List(_ metav1.ListOptions) (k8sruntime.Object, error
 	// Only RPC instances derive their identity from mutable znode data.
 	if lw.rk == meshresource.RPCInstanceKind {
 		stream.instances = make(map[string]coremodel.Resource)
+		stream.owners = make(map[string]map[string]struct{})
 	}
 	items := make([]coremodel.Resource, 0, len(snapshot))
 	for _, event := range snapshot {
 		if res := lw.toUpsertResourceFunc(lw.cfg.ID, event.Path, event.Data); res != nil {
 			items = append(items, res)
 			if stream.instances != nil {
-				stream.instances[event.Path] = res
+				stream.rememberInstance(event.Path, res)
 			}
 		}
 	}
@@ -238,7 +239,8 @@ type resourceWatch struct {
 	doneChan   chan struct{}
 	stopOnce   sync.Once
 	toEvent    func(zkwatcher.ZookeeperEvent) *watch.Event
-	instances  map[string]coremodel.Resource
+	instances  map[string]coremodel.Resource  // path -> last parsed instance
+	owners     map[string]map[string]struct{} // endpoint key -> advertising paths
 }
 
 func (w *resourceWatch) Stop() {
@@ -284,27 +286,41 @@ func (w *resourceWatch) send(event watch.Event) {
 	}
 }
 
-// RPC paths can contain opaque IDs. Use the last parsed endpoint on delete,
-// and restore a surviving owner if multiple paths advertise that endpoint.
+func (w *resourceWatch) rememberInstance(path string, res coremodel.Resource) {
+	key := res.ResourceKey()
+	if w.owners[key] == nil {
+		w.owners[key] = make(map[string]struct{})
+	}
+	w.owners[key][path] = struct{}{}
+	w.instances[path] = res
+}
+
+// RPC paths may be opaque. A disappearing path only removes the endpoint
+// when no other path in this watch generation still advertises it.
 func (w *resourceWatch) updateInstance(event zkwatcher.ZookeeperEvent) {
 	var next *watch.Event
 	if event.Type != zkwatcher.NodeDeleted {
 		next = w.toEvent(event)
 	}
-	old := w.instances[event.Path]
-	delete(w.instances, event.Path)
-	if old != nil && (next == nil || old.ResourceKey() != next.Object.(coremodel.Resource).ResourceKey()) {
-		change := watch.Event{Type: watch.Deleted, Object: old}
-		for _, other := range w.instances {
-			if other.ResourceKey() == old.ResourceKey() {
-				change = watch.Event{Type: watch.Modified, Object: other}
-				break
+	if old := w.instances[event.Path]; old != nil {
+		key := old.ResourceKey()
+		if next == nil || next.Object.(coremodel.Resource).ResourceKey() != key {
+			delete(w.instances, event.Path)
+			paths := w.owners[key]
+			delete(paths, event.Path)
+			if len(paths) == 0 {
+				delete(w.owners, key)
+				w.send(watch.Event{Type: watch.Deleted, Object: old})
+			} else {
+				for path := range paths {
+					w.send(watch.Event{Type: watch.Modified, Object: w.instances[path]})
+					break
+				}
 			}
 		}
-		w.send(change)
 	}
 	if next != nil {
-		w.instances[event.Path] = next.Object.(coremodel.Resource)
+		w.rememberInstance(event.Path, next.Object.(coremodel.Resource))
 		w.send(*next)
 	}
 }

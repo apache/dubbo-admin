@@ -276,8 +276,12 @@ func (s *informer) HandleDeltas(obj interface{}, initial bool) error {
 	if !ok {
 		return errors.New("object given as Process argument is not Deltas")
 	}
+	return s.applyDeltas(deltas, initial)
+}
+
+func (s *informer) applyDeltas(deltas cache.Deltas, initial bool) error {
 	if s.pending == nil {
-		return s.applyDeltas(deltas, initial, "")
+		return s.writeDeltas(deltas, initial, "")
 	}
 	key, err := s.deltaKey(deltas)
 	if err != nil {
@@ -287,7 +291,7 @@ func (s *informer) HandleDeltas(obj interface{}, initial bool) error {
 		timer.Stop()
 		delete(s.pending, key)
 	}
-	if err = s.applyDeltas(deltas, initial, key); err != nil {
+	if err = s.writeDeltas(deltas, initial, key); err != nil {
 		s.retryLatest(key, *deltas.Newest(), initial)
 	}
 	return err
@@ -304,7 +308,7 @@ func (s *informer) retryLatest(key string, delta cache.Delta, initial bool) {
 		if s.pending[key] != timer {
 			return
 		}
-		if err := s.applyDeltas(cache.Deltas{delta}, initial, key); err != nil {
+		if err := s.writeDeltas(cache.Deltas{delta}, initial, key); err != nil {
 			delay = min(2*delay, 5*time.Second)
 			timer.Reset(delay)
 			return
@@ -314,7 +318,7 @@ func (s *informer) retryLatest(key string, delta cache.Delta, initial bool) {
 	s.pending[key] = timer
 }
 
-func (s *informer) applyDeltas(deltas cache.Deltas, initial bool, key string) error {
+func (s *informer) writeDeltas(deltas cache.Deltas, initial bool, key string) error {
 	// from oldest to newest
 	for _, d := range deltas {
 		// ZooKeeper deletes may carry only a path or a key-only tombstone.
