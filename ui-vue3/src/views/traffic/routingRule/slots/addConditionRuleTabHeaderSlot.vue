@@ -14,26 +14,18 @@
   ~ See the License for the specific language governing permissions and
   ~ limitations under the License.
 -->
-
 <template>
-  <div class="__container_AppTabHeaderSlot">
-    <a-row>
-      <a-col :span="12">
-        <span class="header-desc"> {{ t('routingRuleDomain.createNewRoutingRule') }} </span>
-      </a-col>
-    </a-row>
-  </div>
+  <TabHeaderTitle
+    icon="BranchesOutlined"
+    :tooltip="t('routingRule')"
+    :title="t('routingRuleDomain.createNewRoutingRule')"
+    :mono="false"
+  />
 </template>
 
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
+import TabHeaderTitle from '@/components/TabHeaderTitle.vue'
+
 const { t } = useI18n()
 </script>
-<style lang="less" scoped>
-.__container_AppTabHeaderSlot {
-  .header-desc {
-    line-height: 30px;
-    vertical-align: center;
-  }
-}
-</style>

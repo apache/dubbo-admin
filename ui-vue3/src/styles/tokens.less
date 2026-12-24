@@ -1,0 +1,476 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+:root {
+  /* Brand & Dynamic Accent (synced at runtime from PRIMARY_COLOR) */
+  --da-primary: #17b392;
+  --da-primary-contrast: #ffffff;
+  --da-primary-soft: color-mix(in srgb, var(--da-primary) 10%, #ffffff);
+  --da-primary-soft-hover: color-mix(in srgb, var(--da-primary) 16%, #ffffff);
+  --da-primary-border: color-mix(in srgb, var(--da-primary) 28%, #ffffff);
+
+  /* Tonal Neutral Surfaces */
+  --da-bg-canvas: #f5f7fa;
+  --da-bg-surface: #ffffff;
+  --da-bg-subtle: #fafbfc;
+  --da-bg-hover: #f1f5f9;
+  --da-bg-muted: #e2e8f0;
+
+  /* Hairline Borders */
+  --da-border-subtle: #eef0f4;
+  --da-border-default: #e2e8f0;
+  --da-border-strong: #cbd5e1;
+
+  /* Ink Hierarchy (body/secondary/muted meet WCAG AA on light surfaces; faint is decorative/placeholder only) */
+  --da-text-primary: #0f172a;
+  --da-text-default: #1f2937;
+  --da-text-secondary: #475569;
+  --da-text-muted: #64748b;
+  --da-text-faint: #94a3b8;
+
+  /* Semantic Status Tints (WCAG AA >= 4.5:1 on tinted backgrounds) */
+  --da-success: #15803d;
+  --da-success-bg: #f0fdf4;
+  --da-success-border: #bbf7d0;
+  --da-warning: #b45309;
+  --da-warning-bg: #fffbeb;
+  --da-warning-border: #fde68a;
+  --da-danger: #b91c1c;
+  --da-danger-bg: #fef2f2;
+  --da-danger-border: #fecaca;
+  --da-info: #1d4ed8;
+  --da-info-bg: #eff6ff;
+  --da-info-border: #bfdbfe;
+
+  /* Shapes & Elevation */
+  --da-radius-sm: 6px;
+  --da-radius-md: 8px;
+  --da-radius-lg: 10px;
+  --da-radius-pill: 999px;
+  --da-shadow-hover: 0 4px 12px rgba(15, 23, 42, 0.06);
+  --da-shadow-overlay: 0 8px 24px rgba(15, 23, 42, 0.09);
+
+  /* Typography & Motion */
+  --da-font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC',
+    'Hiragino Sans GB', 'Microsoft YaHei', 'Helvetica Neue', Arial, sans-serif;
+  --da-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono',
+    monospace;
+  --da-duration-fast: 150ms;
+  --da-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Browser Surface Craft */
+body {
+  font-family: var(--da-font-sans);
+  color: var(--da-text-default);
+  background-color: var(--da-bg-canvas);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+::selection {
+  background: var(--da-primary-soft-hover);
+  color: var(--da-text-primary);
+}
+
+:focus-visible {
+  outline: 2px solid var(--da-primary);
+  outline-offset: 2px;
+}
+
+/* Subtle custom scrollbars aligned with Slate neutrals */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.45) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.4);
+  border-radius: var(--da-radius-pill);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.6);
+}
+
+/* Top Progress Bar */
+#nprogress .bar {
+  background: var(--da-primary) !important;
+  height: 2px !important;
+}
+
+#nprogress .peg {
+  box-shadow:
+    0 0 8px var(--da-primary),
+    0 0 4px var(--da-primary) !important;
+}
+
+/* Shared Precision Control Plane Primitives */
+.da-mono {
+  font-family: var(--da-font-mono);
+}
+
+.da-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.cell-empty {
+  color: var(--da-text-faint);
+}
+
+.da-rule-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 5px;
+  background: var(--da-primary-soft);
+  border: 1px solid var(--da-primary-border);
+  color: var(--da-primary);
+  font-family: var(--da-font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 20px;
+}
+
+.da-panel {
+  background: var(--da-bg-surface);
+  border: 1px solid var(--da-border-subtle);
+  border-radius: var(--da-radius-lg);
+  overflow: hidden;
+}
+
+.da-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 13px 18px;
+  background: var(--da-bg-subtle);
+  border-bottom: 1px solid var(--da-border-subtle);
+}
+
+.da-panel-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--da-text-primary);
+  line-height: 1.4;
+}
+
+.da-panel-body {
+  padding: 18px;
+}
+
+/* Unified clickable entity link inside tables & cards */
+.da-entity-link,
+.app-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 6px;
+  margin: -2px -6px;
+  border: none;
+  border-radius: var(--da-radius-sm);
+  background: transparent;
+  color: var(--da-primary);
+  font-size: inherit;
+  font-weight: 500;
+  line-height: inherit;
+  text-align: left;
+  cursor: pointer;
+  text-decoration: none;
+  word-break: break-word;
+  transition:
+    background-color var(--da-duration-fast) ease,
+    color var(--da-duration-fast) ease;
+
+  &:hover {
+    background: var(--da-primary-soft);
+    color: var(--da-primary);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+}
+
+/* Restrained neutral metadata pill */
+.da-meta-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 5px;
+  background: var(--da-bg-hover);
+  border: 1px solid var(--da-border-default);
+  color: var(--da-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 20px;
+}
+
+/* Soft semantic status badge with leading dot */
+.da-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 9px;
+  border-radius: var(--da-radius-pill);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 20px;
+  border: 1px solid transparent;
+
+  &::before {
+    content: '';
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  &.is-active {
+    background: var(--da-success-bg);
+    border-color: var(--da-success-border);
+    color: var(--da-success);
+
+    &::before {
+      background: var(--da-success);
+    }
+  }
+
+  &.is-inactive {
+    background: var(--da-bg-hover);
+    border-color: var(--da-border-default);
+    color: var(--da-text-muted);
+
+    &::before {
+      background: var(--da-text-faint);
+    }
+  }
+
+  &.is-warning {
+    background: var(--da-warning-bg);
+    border-color: var(--da-warning-border);
+    color: var(--da-warning);
+
+    &::before {
+      background: var(--da-warning);
+    }
+  }
+
+  &.is-danger {
+    background: var(--da-danger-bg);
+    border-color: var(--da-danger-border);
+    color: var(--da-danger);
+
+    &::before {
+      background: var(--da-danger);
+    }
+  }
+}
+
+/* Structured Key-Value Metadata Grid (mirrors Cluster Overview infra-grid) */
+.da-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.da-kv-item {
+  display: grid;
+  grid-template-columns: 156px minmax(0, 1fr);
+  align-items: center;
+  border-bottom: 1px solid var(--da-border-subtle);
+  border-right: 1px solid var(--da-border-subtle);
+  min-height: 44px;
+
+  &:nth-child(2n) {
+    border-right: none;
+  }
+
+  &.is-full {
+    grid-column: 1 / -1;
+    border-right: none;
+  }
+}
+
+.da-kv-key {
+  padding: 10px 14px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--da-text-muted);
+  background: var(--da-bg-subtle);
+  border-right: 1px solid var(--da-border-subtle);
+  height: 100%;
+  display: flex;
+  align-items: center;
+}
+
+.da-kv-val {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 14px;
+  font-size: 13px;
+  color: var(--da-text-default);
+  min-width: 0;
+  word-break: break-word;
+}
+
+/* Framed Code / YAML Editor Pane (mirrors Service Debug io-pane) */
+.da-editor-pane {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--da-border-default);
+  border-radius: var(--da-radius-md);
+  background: var(--da-bg-surface);
+  overflow: hidden;
+  width: 100%;
+}
+
+.da-editor-pane-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 14px;
+  min-height: 42px;
+  background: var(--da-bg-subtle);
+  border-bottom: 1px solid var(--da-border-subtle);
+}
+
+.da-editor-lang-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 4px;
+  background: var(--da-bg-hover);
+  border: 1px solid var(--da-border-default);
+  color: var(--da-text-secondary);
+  font-family: var(--da-font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+/* Consistent Sticky / Panel Action Footer */
+.da-action-footer {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 13px 20px;
+  background: var(--da-bg-subtle);
+  border-top: 1px solid var(--da-border-subtle);
+}
+
+/* Subtle Icon Action Button */
+.da-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: var(--da-radius-sm);
+  background: transparent;
+  color: var(--da-text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background-color var(--da-duration-fast) ease,
+    color var(--da-duration-fast) ease;
+
+  &:hover {
+    background: var(--da-bg-hover);
+    color: var(--da-primary);
+  }
+}
+
+/* Unified Tab Header Slot Typography */
+.da-tab-slot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  min-width: 0;
+}
+
+.da-tab-slot-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--da-radius-sm);
+  background: var(--da-primary-soft);
+  border: 1px solid var(--da-primary-border);
+  color: var(--da-primary);
+  font-size: 16px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.da-tab-slot-title {
+  font-size: 15.5px;
+  font-weight: 600;
+  color: var(--da-text-primary);
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+/* Flat-by-default override for legacy ._detail cards */
+._detail {
+  border: 1px solid var(--da-border-subtle) !important;
+  border-radius: var(--da-radius-lg) !important;
+  box-shadow: none !important;
+}
+
+@media (max-width: 960px) {
+  .da-kv-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .da-kv-item {
+    border-right: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -24,62 +24,49 @@
           @click="searchDomain.onSearch()"
         >
           <template #icon>
-            <Icon icon="material-symbols:refresh-rounded"></Icon>
+            <ReloadOutlined />
           </template>
           {{ $t('refresh') }}
         </a-button>
       </template>
-      <template #bodyCell="{ text, record, index, column }">
+      <template #bodyCell="{ text, record, column }">
         <template v-if="column.dataIndex === 'name'">
           <a-tooltip :title="text">
             <span
-              class="app-link"
+              class="da-entity-link da-mono"
               @click="
                 router.push(
                   `/resources/instances/detail/${record.name}/${record.ip}/${record.appName}`
                 )
               "
             >
-              <b>
-                <Icon
-                  style="margin-bottom: -2px"
-                  icon="material-symbols:attach-file-rounded"
-                ></Icon>
-                {{ text }}
-              </b>
+              {{ text }}
             </span>
           </a-tooltip>
         </template>
 
-        <template v-if="column.dataIndex === 'ip'">
-          <span>{{ text }}</span>
+        <template v-else-if="column.dataIndex === 'ip'">
+          <span class="da-mono da-tabular">{{ text }}</span>
         </template>
 
-        <template v-if="column.dataIndex === 'lifecycleState'">
-          <a-tag :color="INSTANCE_LIFECYCLE_COLOR[(text || 'UNKNOWN').toUpperCase()] || 'default'">
+        <template v-else-if="column.dataIndex === 'lifecycleState'">
+          <span
+            class="da-status-badge"
+            :class="statusBadgeClass(INSTANCE_LIFECYCLE_COLOR[(text || 'UNKNOWN').toUpperCase()])"
+          >
             {{ text }}
-          </a-tag>
+          </span>
         </template>
 
-        <template v-if="column.dataIndex === 'deployCluster'">
-          <a-tag color="grey">
-            {{ text }}
-          </a-tag>
+        <template v-else-if="column.dataIndex === 'deployCluster'">
+          <span v-if="text" class="da-meta-tag">{{ text }}</span>
         </template>
 
-        <template v-if="column.dataIndex === 'registerClusters'">
-          <a-tag v-for="t in text" color="grey">
-            {{ t }}
-          </a-tag>
+        <template v-else-if="column.dataIndex === 'registerClusters'">
+          <a-space :size="4" wrap>
+            <span v-for="t in text" :key="t" class="da-meta-tag">{{ t }}</span>
+          </a-space>
         </template>
-
-        <!-- <template v-if="column.dataIndex === 'registerTime'">
-          {{ formattedDate(text) }}
-        </template>
-
-        <template v-if="column.dataIndex === 'labels'">
-          <a-tag v-for="(value, key) in text" :key="key"> {{ key }}:{{ value }}</a-tag>
-        </template> -->
       </template>
     </search-table>
   </div>
@@ -91,9 +78,9 @@ import { searchInstances } from '@/api/service/instance'
 import SearchTable from '@/components/SearchTable.vue'
 import { SearchDomain } from '@/utils/SearchUtil'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
-import { INSTANCE_LIFECYCLE_COLOR, PRIMARY_COLOR } from '@/base/constants'
+import { INSTANCE_LIFECYCLE_COLOR, PRIMARY_COLOR, statusBadgeClass } from '@/base/constants'
 import router from '@/router'
-import { Icon } from '@iconify/vue'
+import { ReloadOutlined } from '@ant-design/icons-vue'
 import { queryMetrics } from '@/base/http/promQuery'
 import { isNumber } from 'lodash'
 import { bytesToHuman } from '@/utils/ByteUtil'

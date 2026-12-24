@@ -14,29 +14,19 @@
   ~ See the License for the specific language governing permissions and
   ~ limitations under the License.
 -->
-
 <template>
-  <div class="__container_AppTabHeaderSlot">
-    <a-row>
-      <a-col :span="12">
-        <span class="header-desc"> {{ t('edit') }} {{ route.params?.ruleName }} </span>
-      </a-col>
-    </a-row>
-  </div>
+  <TabHeaderTitle icon="BranchesOutlined" :tooltip="t('routingRule')" :title="ruleName" copyable>
+    <span class="da-meta-tag">{{ t('edit') }}</span>
+  </TabHeaderTitle>
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
+import TabHeaderTitle from '@/components/TabHeaderTitle.vue'
 
 const { t } = useI18n()
 const route = useRoute()
+const ruleName = computed(() => String(route.params?.ruleName || ''))
 </script>
-<style lang="less" scoped>
-.__container_AppTabHeaderSlot {
-  .header-desc {
-    line-height: 30px;
-    vertical-align: center;
-  }
-}
-</style>

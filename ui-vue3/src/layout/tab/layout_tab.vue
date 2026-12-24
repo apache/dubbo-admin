@@ -18,22 +18,29 @@
   <div class="__container_router_tab_index">
     <div :key="key" class="tab-layout-shell">
       <div v-if="tabRoute.meta.tab" class="header">
-        <a-row>
-          <a-col :span="1">
-            <span @click="router.replace(tabRoute.meta.back || '../')" style="float: left">
-              <Icon icon="material-symbols:keyboard-backspace-rounded" class="back" />
-            </span>
-          </a-col>
-          <a-col :span="18">
+        <div class="header-top">
+          <button
+            type="button"
+            class="back-btn"
+            :aria-label="$t('goBack')"
+            @click="router.replace(tabRoute.meta.back || '../')"
+          >
+            <ArrowLeftOutlined class="back" />
+          </button>
+          <div class="header-title-wrap">
             <TAB_HEADER_TITLE :route="tabRoute" />
-          </a-col>
-        </a-row>
-        <a-tabs @change="handleTabChange(activeKey)" v-model:activeKey="activeKey">
+          </div>
+        </div>
+        <a-tabs
+          class="header-tabs"
+          @change="handleTabChange(activeKey)"
+          v-model:activeKey="activeKey"
+        >
           <a-tab-pane :key="v.name" v-for="v in tabRouters.filter((x: any) => !x.meta.hidden)">
             <template #tab>
-              <span>
-                <Icon style="margin-bottom: -2px" :icon="v.meta.icon"></Icon>
-                {{ $t(v.name) }}
+              <span class="tab-label">
+                <NavIcon v-if="v.meta.icon" class="tab-icon" :icon="v.meta.icon" />
+                <span>{{ $t(v.name) }}</span>
               </span>
             </template>
           </a-tab-pane>
@@ -51,7 +58,8 @@
 
 <script setup lang="ts">
 import { computed, provide, reactive, ref } from 'vue'
-import { Icon } from '@iconify/vue'
+import { ArrowLeftOutlined } from '@ant-design/icons-vue'
+import NavIcon from '@/components/NavIcon.vue'
 import { useRoute, useRouter } from 'vue-router'
 import _ from 'lodash'
 
@@ -125,8 +133,7 @@ router.beforeEach((to, from, next) => {
     flex: 1;
     min-height: 0;
     overflow: auto;
-    padding-bottom: 20px;
-    transition: scroll-top 0.5s ease;
+    padding-bottom: 24px;
   }
 
   :deep(.tab-spin) {
@@ -135,20 +142,71 @@ router.beforeEach((to, from, next) => {
 
   :deep(.ant-tabs-nav) {
     margin: 0;
+
+    &::before {
+      border-bottom: none;
+    }
   }
 
   .header {
     flex-shrink: 0;
-    background: #fafafa;
-    padding: 20px 20px 0 20px;
-    border-radius: 10px;
-    margin-bottom: 20px;
+    background: var(--da-bg-surface);
+    border: 1px solid var(--da-border-subtle);
+    padding: 14px 18px 0;
+    border-radius: var(--da-radius-lg);
+    margin-bottom: 14px;
+  }
+
+  .header-top {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 6px;
+    min-width: 0;
+  }
+
+  .header-title-wrap {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .back-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    border: 1px solid var(--da-border-subtle);
+    border-radius: var(--da-radius-sm);
+    background: var(--da-bg-subtle);
+    color: var(--da-text-secondary);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition:
+      background-color var(--da-duration-fast) ease,
+      border-color var(--da-duration-fast) ease,
+      color var(--da-duration-fast) ease;
+
+    &:hover {
+      background: var(--da-primary-soft);
+      border-color: var(--da-primary-border);
+      color: var(--da-primary);
+    }
   }
 
   .back {
-    font-size: 24px;
-    margin-bottom: -2px;
-    color: v-bind('PRIMARY_COLOR');
+    font-size: 14px;
+  }
+
+  .tab-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13.5px;
+  }
+
+  .tab-icon {
+    font-size: 15px;
   }
 }
 </style>

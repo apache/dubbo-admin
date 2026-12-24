@@ -21,8 +21,6 @@
 </template>
 
 <script setup lang="ts">
-import { Icon } from '@iconify/vue'
-
 import { useRoute } from 'vue-router'
 const routeName = <string>useRoute().name
 </script>

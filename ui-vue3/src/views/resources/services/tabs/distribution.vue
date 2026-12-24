@@ -19,33 +19,37 @@
     <search-table :search-domain="searchDomain">
       <template #bodyCell="{ column, text }">
         <template v-if="column.dataIndex === 'appName'">
-          <span class="link" @click="router.push('/resources/applications/detail/' + text)">
-            <b>
-              <Icon style="margin-bottom: -2px" icon="material-symbols:attach-file-rounded"></Icon>
-              {{ text }}
-            </b>
+          <span
+            class="da-entity-link da-mono"
+            @click="router.push('/resources/applications/detail/' + text)"
+          >
+            {{ text }}
           </span>
         </template>
 
-        <template v-if="column.dataIndex === 'instanceName'">
-          <span class="link" @click="router.push('/resources/instances/detail/' + text)">
-            <b>
-              <Icon style="margin-bottom: -2px" icon="material-symbols:attach-file-rounded"></Icon>
-              {{ text }}
-            </b>
+        <template v-else-if="column.dataIndex === 'instanceName'">
+          <span
+            class="da-entity-link da-mono"
+            @click="router.push('/resources/instances/detail/' + text)"
+          >
+            {{ text }}
           </span>
         </template>
 
-        <template v-if="column.dataIndex === 'deployClusters'">
-          <a-tag v-for="t in text" :key="t" :color="PRIMARY_COLOR">
-            {{ t }}
-          </a-tag>
+        <template v-else-if="column.dataIndex === 'instanceCount'">
+          <span class="da-tabular">{{ text }}</span>
         </template>
 
-        <template v-if="column.dataIndex === 'registryClusters'">
-          <a-tag v-for="t in text" :key="t" :color="PRIMARY_COLOR">
-            {{ t }}
-          </a-tag>
+        <template v-else-if="column.dataIndex === 'deployClusters'">
+          <a-space :size="4" wrap>
+            <span v-for="t in text" :key="t" class="da-meta-tag">{{ t }}</span>
+          </a-space>
+        </template>
+
+        <template v-else-if="column.dataIndex === 'registryClusters'">
+          <a-space :size="4" wrap>
+            <span v-for="t in text" :key="t" class="da-meta-tag">{{ t }}</span>
+          </a-space>
         </template>
       </template>
     </search-table>
@@ -57,7 +61,6 @@ import { reactive, provide } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { getServiceDistribution } from '@/api/service/service'
 import { PRIMARY_COLOR } from '@/base/constants'
-import { Icon } from '@iconify/vue'
 import SearchTable from '@/components/SearchTable.vue'
 import { SearchDomain } from '@/utils/SearchUtil'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'

@@ -15,37 +15,36 @@
   ~ limitations under the License.
 -->
 <template>
-  <!--      example like blow-->
-  <div class="__container_AppTabHeaderSlot">
-    <a-row :gutter="12" align="middle">
-      <a-col flex="none">
-        <span class="header-desc">{{ $t('instanceDomain.name') }}: {{ route.params?.name }}</span>
-      </a-col>
-      <a-col flex="none">
-        <a-tag :color="lifecycleColor(instanceLifecycleState)">
-          {{ instanceLifecycleState }}
-        </a-tag>
-      </a-col>
-    </a-row>
-  </div>
+  <TabHeaderTitle
+    icon="CloudServerOutlined"
+    :tooltip="$t('instance')"
+    :title="instanceName"
+    copyable
+  >
+    <span class="da-status-badge" :class="lifecycleBadgeClass(instanceLifecycleState)">
+      {{ instanceLifecycleState }}
+    </span>
+  </TabHeaderTitle>
 </template>
 
 <script lang="ts" setup>
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import TabHeaderTitle from '@/components/TabHeaderTitle.vue'
 import { getInstanceDetail } from '@/api/service/instance'
-import { INSTANCE_LIFECYCLE_COLOR } from '@/base/constants'
+import { INSTANCE_LIFECYCLE_COLOR, statusBadgeClass } from '@/base/constants'
 
 const route = useRoute()
+const instanceName = computed(() => String(route.params?.name || ''))
 const instanceLifecycleState = ref('Unknown')
 
-const lifecycleColor = (state?: string) => {
-  return INSTANCE_LIFECYCLE_COLOR[(state || 'UNKNOWN').toUpperCase()] || 'default'
+const lifecycleBadgeClass = (state?: string) => {
+  return statusBadgeClass(INSTANCE_LIFECYCLE_COLOR[(state || 'UNKNOWN').toUpperCase()])
 }
 
 const fetchInstanceLifecycleState = async () => {
-  const instanceName = route.params?.name
-  if (!instanceName) {
+  const name = route.params?.name
+  if (!name) {
     instanceLifecycleState.value = 'Unknown'
     return
   }
@@ -53,7 +52,7 @@ const fetchInstanceLifecycleState = async () => {
   try {
     const { data } = await getInstanceDetail(
       {
-        instanceName,
+        instanceName: name,
         instanceIP: route.params?.pathId
       },
       {
@@ -70,11 +69,3 @@ watch(() => [route.params?.name, route.params?.pathId], fetchInstanceLifecycleSt
   immediate: true
 })
 </script>
-<style lang="less" scoped>
-.__container_AppTabHeaderSlot {
-  .header-desc {
-    line-height: 30px;
-    vertical-align: center;
-  }
-}
-</style>

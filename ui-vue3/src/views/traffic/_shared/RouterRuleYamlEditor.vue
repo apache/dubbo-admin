@@ -15,27 +15,45 @@
   ~ limitations under the License.
 -->
 <template>
-  <a-card>
-    <a-alert :message="hint" type="info" show-icon style="margin-bottom: 12px" />
-    <a-alert
-      v-if="loadError"
-      :message="loadError"
-      type="error"
-      show-icon
-      style="margin-bottom: 12px"
-    />
-    <div class="editor-box">
-      <a-spin :spinning="loadingDetail">
-        <MonacoEditor
-          v-if="!loadingDetail"
-          v-model:modelValue="yamlValue"
-          theme="vs-dark"
-          :height="520"
-          language="yaml"
-        />
-      </a-spin>
+  <div class="router-rule-workbench da-panel">
+    <div class="da-panel-header">
+      <TabHeaderTitle
+        :icon="ruleIcon"
+        :tooltip="ruleLabel"
+        :title="editing ? ruleName : t('routerRuleDomain.create', { rule: ruleLabel })"
+        :mono="editing"
+        :copyable="editing"
+      />
     </div>
-    <a-space style="margin-top: 16px">
+
+    <div class="workbench-body">
+      <a-alert :message="hint" type="info" show-icon class="workbench-alert" />
+      <a-alert
+        v-if="loadError"
+        :message="loadError"
+        type="error"
+        show-icon
+        class="workbench-alert"
+      />
+      <div class="da-editor-pane">
+        <div class="da-editor-pane-header">
+          <span class="da-editor-lang-badge">YAML</span>
+        </div>
+        <div class="editor-box">
+          <a-spin :spinning="loadingDetail">
+            <MonacoEditor
+              v-if="!loadingDetail"
+              v-model:modelValue="yamlValue"
+              theme="vs-dark"
+              :height="520"
+              language="yaml"
+            />
+          </a-spin>
+        </div>
+      </div>
+    </div>
+
+    <div class="da-action-footer">
       <a-button
         type="primary"
         :loading="loading"
@@ -51,8 +69,8 @@
       <a-button :disabled="loading || loadingDetail" @click="router.push(basePath)">
         {{ t('cancel') }}
       </a-button>
-    </a-space>
-  </a-card>
+    </div>
+  </div>
 </template>
 
 <script setup lang="ts">
@@ -62,6 +80,7 @@ import { useI18n } from 'vue-i18n'
 import yaml from 'js-yaml'
 import { message, Modal } from 'ant-design-vue'
 import MonacoEditor from '@/components/editor/MonacoEditor.vue'
+import TabHeaderTitle from '@/components/TabHeaderTitle.vue'
 import {
   addRouterRuleAPI,
   getRouterRuleAPI,
@@ -80,6 +99,9 @@ const loadError = ref('')
 const ruleName = computed(() => String(route.params.ruleName || ''))
 const editing = computed(() => ruleName.value.length > 0)
 const ruleLabel = computed(() => t(props.kind === 'affinity-rule' ? 'affinityRule' : 'scriptRule'))
+const ruleIcon = computed(() =>
+  props.kind === 'affinity-rule' ? 'ApartmentOutlined' : 'CodeOutlined'
+)
 const suffix = computed(() =>
   props.kind === 'affinity-rule' ? '.affinity-router' : '.script-router'
 )
@@ -203,10 +225,17 @@ async function save() {
 }
 </script>
 
-<style scoped>
+<style scoped lang="less">
+.workbench-body {
+  padding: 16px 18px 18px;
+}
+
+.workbench-alert {
+  margin-bottom: 12px;
+}
+
 .editor-box {
   min-height: 520px;
   overflow: hidden;
-  border-radius: 6px;
 }
 </style>

@@ -98,42 +98,81 @@ const version = (
 })
 
 const drawerStub = defineComponent({
-  props: ['items'],
-  emits: ['rollback'],
+  props: ['items', 'error'],
+  emits: ['rollback', 'diff-current', 'reload'],
   setup(props, { emit }) {
     return () =>
-      h(
-        'div',
-        { 'data-test': 'history-drawer' },
-        (props.items as RuleVersion[]).map((item) =>
-          h(
-            'button',
-            {
-              type: 'button',
-              'data-test': `rollback-${item.versionNo}`,
-              onClick: () => emit('rollback', item)
-            },
-            `rollback-${item.versionNo}`
-          )
+      h('div', { 'data-test': 'history-drawer' }, [
+        props.error
+          ? h('div', { 'data-test': 'history-error' }, [
+              props.error,
+              h(
+                'button',
+                { type: 'button', 'data-test': 'history-reload', onClick: () => emit('reload') },
+                'reload'
+              )
+            ])
+          : null,
+        ...(props.items as RuleVersion[]).map((item) =>
+          h('div', [
+            h(
+              'button',
+              {
+                type: 'button',
+                'data-test': `diff-${item.versionNo}`,
+                onClick: () => emit('diff-current', item)
+              },
+              `diff-${item.versionNo}`
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                'data-test': `rollback-${item.versionNo}`,
+                onClick: () => emit('rollback', item)
+              },
+              `rollback-${item.versionNo}`
+            )
+          ])
         )
-      )
+      ])
   }
 })
 
 const modalStub = defineComponent({
-  props: ['open'],
-  emits: ['ok'],
+  props: ['open', 'confirmLoading', 'closable', 'maskClosable', 'keyboard', 'cancelButtonProps'],
+  emits: ['ok', 'update:open'],
   setup(props, { emit, slots }) {
     return () =>
       props.open
-        ? h('div', { 'data-test': 'modal' }, [
-            slots.default?.(),
-            h(
-              'button',
-              { type: 'button', 'data-test': 'modal-ok', onClick: () => emit('ok') },
-              'ok'
-            )
-          ])
+        ? h(
+            'div',
+            {
+              'data-test': 'modal',
+              'data-loading': String(Boolean(props.confirmLoading)),
+              'data-closable': String(props.closable !== false),
+              'data-mask-closable': String(props.maskClosable !== false),
+              'data-keyboard': String(props.keyboard !== false),
+              'data-cancel-disabled': String(Boolean(props.cancelButtonProps?.disabled))
+            },
+            [
+              slots.default?.(),
+              h(
+                'button',
+                { type: 'button', 'data-test': 'modal-ok', onClick: () => emit('ok') },
+                'ok'
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  'data-test': 'modal-close',
+                  onClick: () => emit('update:open', false)
+                },
+                'close'
+              )
+            ]
+          )
         : null
   }
 })
@@ -172,6 +211,8 @@ const mountPanel = (props: Partial<InstanceType<typeof RuleHistoryPanelType>['$p
         'a-alert': { template: '<div />' },
         ATypographyText: { template: '<span><slot /></span>' },
         'a-typography-text': { template: '<span><slot /></span>' },
+        ATooltip: { template: '<span><slot /></span>' },
+        'a-tooltip': { template: '<span><slot /></span>' },
         AForm: { template: '<form><slot /></form>' },
         'a-form': { template: '<form><slot /></form>' },
         AFormItem: { template: '<label><slot /></label>' },
@@ -386,5 +427,379 @@ describe('RuleHistoryPanel', () => {
     await flushPromises()
 
     expect(message.error).toHaveBeenCalledWith('cannot roll back to a version identical to current')
+  })
+
+  it('disables Diff previous when viewing the earliest recorded version', async () => {
+    mocks.listRuleVersionsAPI.mockResolvedValue({
+      code: HTTP_STATUS.SUCCESS,
+      data: {
+        items: [version(2, true), version(1, false)],
+        total: 2,
+        latestRecordedVersionNo: 2,
+        latestRecordedDeleted: false
+      }
+    })
+    mocks.diffRuleVersionAPI.mockResolvedValue({
+      code: HTTP_STATUS.SUCCESS,
+      data: {
+        left: { versionNo: 1, specJson: '{"enabled":false}' },
+        right: { versionNo: 2, specJson: '{"enabled":true}' }
+      }
+    })
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.get('[data-test="diff-1"]').trigger('click')
+    await flushPromises()
+
+    const diffButtons = wrapper.findAll('.diff-pill')
+    expect(diffButtons[1].attributes('disabled')).toBeDefined()
+    await diffButtons[1].trigger('click')
+    expect(mocks.diffRuleVersionAPI).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not reopen closed diff modal and cancels in-flight previous switch when returning to current', async () => {
+    mocks.listRuleVersionsAPI.mockResolvedValue({
+      code: HTTP_STATUS.SUCCESS,
+      data: {
+        items: [version(2, true), version(1, false)],
+        total: 2,
+        latestRecordedVersionNo: 2,
+        latestRecordedDeleted: false
+      }
+    })
+    let resolvePrev1: (value: unknown) => void = () => undefined
+    let resolvePrev2: (value: unknown) => void = () => undefined
+    mocks.diffRuleVersionAPI
+      .mockResolvedValueOnce({
+        code: HTTP_STATUS.SUCCESS,
+        data: {
+          left: { versionNo: 2, specJson: '{"v":2}' },
+          right: { versionNo: 2, specJson: '{"v":2}' }
+        }
+      })
+      .mockReturnValueOnce(new Promise((resolve) => (resolvePrev1 = resolve)))
+      .mockReturnValueOnce(new Promise((resolve) => (resolvePrev2 = resolve)))
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.get('[data-test="diff-2"]').trigger('click')
+    await flushPromises()
+
+    // Click Previous, then immediately click back to Current before Previous resolves.
+    const diffButtons = wrapper.findAll('.diff-pill')
+    expect(diffButtons[1].attributes('disabled')).toBeUndefined()
+    await diffButtons[1].trigger('click')
+    await diffButtons[0].trigger('click')
+
+    resolvePrev1({
+      code: HTTP_STATUS.SUCCESS,
+      data: {
+        left: { versionNo: 2, specJson: '{"v":2}' },
+        right: { versionNo: 1, specJson: '{"v":1}' }
+      }
+    })
+    await flushPromises()
+
+    expect(wrapper.findAll('.diff-pill')[0].classes()).toContain('active')
+    expect(wrapper.findAll('.diff-pill')[1].classes()).not.toContain('active')
+
+    // Start Previous switch again, then close the modal before it resolves.
+    await wrapper.findAll('.diff-pill')[1].trigger('click')
+    await wrapper.get('[data-test="modal-close"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-test="modal"]').exists()).toBe(false)
+
+    resolvePrev2({
+      code: HTTP_STATUS.SUCCESS,
+      data: {
+        left: { versionNo: 2, specJson: '{"v":2}' },
+        right: { versionNo: 1, specJson: '{"v":1}' }
+      }
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="modal"]').exists()).toBe(false)
+  })
+
+  it('ignores a late diff response that resolves after a rollback completes', async () => {
+    mocks.listRuleVersionsAPI
+      .mockResolvedValueOnce({
+        code: HTTP_STATUS.SUCCESS,
+        data: {
+          items: [version(2, true), version(1, false)],
+          total: 2,
+          latestRecordedVersionNo: 2,
+          latestRecordedDeleted: false
+        }
+      })
+      .mockResolvedValueOnce({
+        code: HTTP_STATUS.SUCCESS,
+        data: {
+          items: [version(3, true), version(2, false), version(1, false)],
+          total: 3,
+          latestRecordedVersionNo: 3,
+          latestRecordedDeleted: false
+        }
+      })
+    let resolveLateDiff: (value: unknown) => void = () => undefined
+    mocks.diffRuleVersionAPI.mockReturnValueOnce(
+      new Promise((resolve) => (resolveLateDiff = resolve))
+    )
+    mocks.rollbackRuleVersionAPI.mockResolvedValueOnce({
+      code: HTTP_STATUS.SUCCESS,
+      data: {
+        rolledBackFromVersionNo: 1,
+        versionNo: 3,
+        source: 'ROLLBACK'
+      }
+    })
+
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    // Start diff-1 (remains pending), then roll back to v1 and finish rollback.
+    await wrapper.get('[data-test="diff-1"]').trigger('click')
+    await wrapper.get('[data-test="rollback-1"]').trigger('click')
+    await nextTick()
+    await wrapper.get('[data-test="rollback-reason"]').setValue('restore v1')
+    await wrapper.get('[data-test="modal-ok"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.emitted('rollback-success')).toEqual([[3]])
+    expect(wrapper.find('[data-test="modal"]').exists()).toBe(false)
+
+    // Late pre-rollback diff resolves after rollback finished; modal must stay closed.
+    resolveLateDiff({
+      code: HTTP_STATUS.SUCCESS,
+      data: {
+        left: { versionNo: 1, specJson: '{"v":1}' },
+        right: { versionNo: 2, specJson: '{"v":2}' }
+      }
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="modal"]').exists()).toBe(false)
+  })
+
+  it('locks rollback modal during submission and still completes same-rule rollback if drawer closes', async () => {
+    mocks.listRuleVersionsAPI.mockResolvedValue({
+      code: HTTP_STATUS.SUCCESS,
+      data: {
+        items: [version(2, true), version(1, false)],
+        total: 2,
+        latestRecordedVersionNo: 2,
+        latestRecordedDeleted: false
+      }
+    })
+    let resolveRollback: (value: unknown) => void = () => undefined
+    mocks.rollbackRuleVersionAPI.mockReturnValueOnce(
+      new Promise((resolve) => (resolveRollback = resolve))
+    )
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.get('[data-test="rollback-1"]').trigger('click')
+    await nextTick()
+    await wrapper.get('[data-test="rollback-reason"]').setValue('restore v1')
+    await wrapper.get('[data-test="modal-ok"]').trigger('click')
+    await nextTick()
+
+    const modal = wrapper.get('[data-test="modal"]')
+    expect(modal.attributes('data-loading')).toBe('true')
+    expect(modal.attributes('data-closable')).toBe('false')
+    expect(modal.attributes('data-mask-closable')).toBe('false')
+    expect(modal.attributes('data-keyboard')).toBe('false')
+    expect(modal.attributes('data-cancel-disabled')).toBe('true')
+
+    // Even if the drawer closes while the rollback write is in flight, completing
+    // the write for the same rule must still emit rollback-success and release loading.
+    await wrapper.setProps({ open: false })
+    resolveRollback({
+      code: HTTP_STATUS.SUCCESS,
+      data: {
+        rolledBackFromVersionNo: 1,
+        versionNo: 3,
+        source: 'ROLLBACK'
+      }
+    })
+    await flushPromises()
+
+    expect(wrapper.emitted('rollback-success')).toEqual([[3]])
+    expect(wrapper.emitted('latest-recorded-version-no-change')?.at(-1)).toEqual([3])
+
+    // Reopening the drawer and rollback modal must not be stuck in loading.
+    await wrapper.setProps({ open: true })
+    await flushPromises()
+    await wrapper.get('[data-test="rollback-1"]').trigger('click')
+    await nextTick()
+    expect(wrapper.get('[data-test="modal"]').attributes('data-loading')).toBe('false')
+  })
+
+  it('reports history refresh failure separately after a successful rollback and allows history-only retry', async () => {
+    mocks.listRuleVersionsAPI
+      .mockResolvedValueOnce({
+        code: HTTP_STATUS.SUCCESS,
+        data: {
+          items: [version(2, true), version(1, false)],
+          total: 2,
+          latestRecordedVersionNo: 2,
+          latestRecordedDeleted: false
+        }
+      })
+      .mockRejectedValueOnce(new Error('network down'))
+      .mockResolvedValueOnce({
+        code: HTTP_STATUS.SUCCESS,
+        data: {
+          items: [version(3, true), version(2, false), version(1, false)],
+          total: 3,
+          latestRecordedVersionNo: 3,
+          latestRecordedDeleted: false
+        }
+      })
+    mocks.rollbackRuleVersionAPI.mockResolvedValueOnce({
+      code: HTTP_STATUS.SUCCESS,
+      data: {
+        rolledBackFromVersionNo: 1,
+        versionNo: 3,
+        source: 'ROLLBACK'
+      }
+    })
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.get('[data-test="rollback-1"]').trigger('click')
+    await nextTick()
+    await wrapper.get('[data-test="rollback-reason"]').setValue('restore v1')
+    await wrapper.get('[data-test="modal-ok"]').trigger('click')
+    await flushPromises()
+
+    expect(message.success).toHaveBeenCalledTimes(1)
+    expect(message.error).not.toHaveBeenCalled()
+    expect(message.warning).toHaveBeenCalledTimes(1)
+    expect(wrapper.emitted('rollback-success')).toEqual([[3]])
+    expect(wrapper.emitted('latest-recorded-version-no-change')?.at(-1)).toEqual([3])
+    expect(wrapper.find('[data-test="history-error"]').exists()).toBe(true)
+
+    await wrapper.get('[data-test="history-reload"]').trigger('click')
+    await flushPromises()
+
+    expect(mocks.rollbackRuleVersionAPI).toHaveBeenCalledTimes(1)
+    expect(mocks.listRuleVersionsAPI).toHaveBeenCalledTimes(3)
+    expect(wrapper.find('[data-test="history-error"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('rollback-3')
+  })
+
+  it('clears stale latest highlight in RuleHistoryDrawer when rollback refresh fails and restores it on retry', async () => {
+    mocks.listRuleVersionsAPI
+      .mockResolvedValueOnce({
+        code: HTTP_STATUS.SUCCESS,
+        data: {
+          items: [version(2, true), version(1, false)],
+          total: 2,
+          latestRecordedVersionNo: 2,
+          latestRecordedDeleted: false
+        }
+      })
+      .mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValueOnce({
+        code: HTTP_STATUS.SUCCESS,
+        data: {
+          items: [version(3, true), version(2, false), version(1, false)],
+          total: 3,
+          latestRecordedVersionNo: 3,
+          latestRecordedDeleted: false
+        }
+      })
+    mocks.rollbackRuleVersionAPI.mockResolvedValueOnce({
+      code: HTTP_STATUS.SUCCESS,
+      data: {
+        rolledBackFromVersionNo: 1,
+        versionNo: 3,
+        source: 'ROLLBACK'
+      }
+    })
+
+    const alertStub = {
+      props: ['message'],
+      template: '<div data-test="drawer-alert">{{ message }}<slot name="action" /></div>'
+    }
+    const buttonStub = {
+      props: { disabled: { type: Boolean, default: false } },
+      emits: ['click'],
+      template:
+        '<button type="button" :disabled="disabled" @click="$emit(\'click\', $event)"><slot /></button>'
+    }
+    const wrapper = mount(RuleHistoryPanel, {
+      props: {
+        open: true,
+        kind: 'condition-rule',
+        ruleName: 'demo-rule',
+        title: 'History'
+      },
+      global: {
+        plugins: [i18n],
+        stubs: {
+          MonacoEditor: true,
+          RuleDiffEditor: true,
+          AModal: modalStub,
+          'a-modal': modalStub,
+          ADrawer: {
+            props: ['open'],
+            template: '<div v-if="open"><slot name="title" /><slot /></div>'
+          },
+          'a-drawer': {
+            props: ['open'],
+            template: '<div v-if="open"><slot name="title" /><slot /></div>'
+          },
+          AAlert: alertStub,
+          'a-alert': alertStub,
+          ASpin: { template: '<div><slot /></div>' },
+          'a-spin': { template: '<div><slot /></div>' },
+          AEmpty: { template: '<div />' },
+          'a-empty': { template: '<div />' },
+          ASpace: { template: '<div><slot /></div>' },
+          'a-space': { template: '<div><slot /></div>' },
+          ATag: { template: '<span class="drawer-badge-stub"><slot /></span>' },
+          'a-tag': { template: '<span class="drawer-badge-stub"><slot /></span>' },
+          ATypographyText: { template: '<span><slot /></span>' },
+          'a-typography-text': { template: '<span><slot /></span>' },
+          ATooltip: { template: '<span><slot /></span>' },
+          'a-tooltip': { template: '<span><slot /></span>' },
+          AButton: buttonStub,
+          'a-button': buttonStub,
+          AForm: { template: '<form><slot /></form>' },
+          'a-form': { template: '<form><slot /></form>' },
+          AFormItem: { template: '<label><slot /></label>' },
+          'a-form-item': { template: '<label><slot /></label>' },
+          ATextarea: textAreaStub,
+          'a-textarea': textAreaStub
+        }
+      }
+    })
+    await flushPromises()
+
+    expect(wrapper.findAll('.history-item.current')).toHaveLength(1)
+    expect(wrapper.find('.history-item.current .version-pill').text()).toBe('v2')
+
+    // Roll back to v1 -> backend creates v3, then history refresh times out.
+    const v1RollbackBtn = wrapper.findAll('.history-item')[1].findAll('button').at(-1)
+    await v1RollbackBtn?.trigger('click')
+    await nextTick()
+    await wrapper.get('[data-test="rollback-reason"]').setValue('restore v1')
+    await wrapper.get('[data-test="modal-ok"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('.drawer-badge-stub').text()).toContain('v3')
+    expect(wrapper.findAll('.history-item.current')).toHaveLength(0)
+    expect(wrapper.findAll('.history-item .da-status-badge')).toHaveLength(0)
+
+    // Click reload inside the alert -> v3 loads and becomes the sole highlighted item.
+    await wrapper.get('[data-test="drawer-alert"] button').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.findAll('.history-item.current')).toHaveLength(1)
+    expect(wrapper.find('.history-item.current .version-pill').text()).toBe('v3')
+    expect(wrapper.findAll('.history-item .da-status-badge')).toHaveLength(1)
   })
 })
