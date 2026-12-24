@@ -5,7 +5,7 @@ spec:
   providers:
     dashscope:
       api_key: "${DASHSCOPE_API_KEY}"
-      base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+      base_url: "https://cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1"
       models:
         - name: "qwen-max"
           key: "qwen-max"

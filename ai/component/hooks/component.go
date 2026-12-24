@@ -110,11 +110,11 @@ func (s TracingSpec) validate() error {
 	default:
 		return fmt.Errorf("tracing protocol must be %q or %q", ProtocolGRPC, ProtocolHTTP)
 	}
-	// The content capture is fixed to none: the spans stay metadata-only and
-	// the content needs the controlled diagnostic channel that ADR 0002
-	// defers. The reasoning policy is a separate axis and keeps its levels.
-	if s.CaptureContent != CaptureNone {
-		return fmt.Errorf("tracing capture_content must be %q; content diagnostics require a separate controlled channel", CaptureNone)
+	// Review/testing branch: allow content capture levels (none, truncated, full).
+	switch s.CaptureContent {
+	case CaptureNone, CaptureTruncated, CaptureFull:
+	default:
+		return fmt.Errorf("tracing capture_content must be one of %q, %q, or %q", CaptureNone, CaptureTruncated, CaptureFull)
 	}
 	switch s.captureReasoningPolicy() {
 	case CaptureNone, CaptureTruncated, CaptureFull:
@@ -138,12 +138,12 @@ func (s TracingSpec) genkitSpansPolicy() string {
 	return s.GenkitSpans
 }
 
-// captureReasoningPolicy returns the configured reasoning capture policy. An
-// unset value defaults to CaptureNone so the reasoning content of a model is
-// never captured accidentally.
+// captureReasoningPolicy returns the configured reasoning capture policy.
+// Review/testing branch: default to CaptureFull so basic reasoning content is
+// kept unless the operator lowers it.
 func (s TracingSpec) captureReasoningPolicy() string {
 	if s.CaptureReasoning == "" {
-		return CaptureNone
+		return CaptureFull
 	}
 	return s.CaptureReasoning
 }

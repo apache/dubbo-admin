@@ -36,17 +36,29 @@ const (
 	genkitPathAttribute   = "genkit:path"
 )
 
+// The fields OpenTelemetry fills when an error is recorded on a span. Genkit
+// calls RecordError and SetStatus with the raw error, which can echo request
+// fragments or business strings, so the capture policy governs them too.
+const (
+	exceptionMessageAttribute    = "exception.message"
+	exceptionStacktraceAttribute = "exception.stacktrace"
+)
+
 // contentScrubbingExporter applies the capture policy to the content
-// attributes that Genkit writes on its own spans.
+// attributes that Genkit writes on its own spans, and to the error text it
+// attaches to native exception events and span status descriptions.
 //
 // The tracing hook is not the only writer of a trace. Genkit records the
 // request and the response of every model call on the span of its own action,
 // and those attributes bypass the hook: the Manager never sees them, so
 // neither the content policy nor the reasoning policy is applied to them.
-// Scrubbing them at the export boundary is what makes the policies hold for
-// the whole trace instead of for the part of it the hook owns.
+// Genkit also records the raw error on its failing spans through the standard
+// OpenTelemetry error path, which the hook does not see either. Scrubbing them
+// at the export boundary is what makes the policies hold for the whole trace
+// instead of for the part of it the hook owns.
 //
-// Only the Genkit attributes are touched. The attributes the hook writes —
+// Only the Genkit content attributes, the exception message and stack trace,
+// and the status description are touched. The attributes the hook writes —
 // gen_ai.input.messages, gen_ai.output.messages and the rest — are already
 // governed by the policies.
 type contentScrubbingExporter struct {
@@ -57,8 +69,8 @@ type contentScrubbingExporter struct {
 	dropGenkitSpans bool
 }
 
-// ExportSpans scrubs the Genkit content attributes of the batch and hands the
-// batch to the wrapped exporter.
+// ExportSpans scrubs the Genkit content attributes, exception event text and
+// status description of the batch and hands the batch to the wrapped exporter.
 //
 // The spans are copied before they are rewritten, because a recorded span is
 // read-only. The SDK's own span snapshot is used for the copy: it carries
@@ -72,6 +84,8 @@ func (e *contentScrubbingExporter) ExportSpans(ctx context.Context, spans []sdkt
 			continue
 		}
 		stubs[i].Attributes = e.scrubAttributes(stubs[i].Attributes)
+		stubs[i].Events = e.scrubEvents(stubs[i].Events)
+		stubs[i].Status = e.scrubStatus(stubs[i].Status)
 		kept = append(kept, stubs[i])
 	}
 	return e.inner.ExportSpans(ctx, kept.Snapshots())
@@ -143,6 +157,57 @@ func (e *contentScrubbingExporter) scrubAttributes(attrs []attribute.KeyValue) [
 		}
 	}
 	return scrubbed
+}
+
+// scrubEvents applies the capture policy to the exception message and stack
+// trace of a span's events, keeping the low-cardinality exception.type that
+// classifies the failure for diagnostics.
+func (e *contentScrubbingExporter) scrubEvents(events []sdktrace.Event) []sdktrace.Event {
+	if len(events) == 0 {
+		return events
+	}
+	scrubbed := make([]sdktrace.Event, len(events))
+	copy(scrubbed, events)
+	for i := range scrubbed {
+		scrubbed[i].Attributes = e.scrubEventAttributes(scrubbed[i].Attributes)
+	}
+	return scrubbed
+}
+
+func (e *contentScrubbingExporter) scrubEventAttributes(attrs []attribute.KeyValue) []attribute.KeyValue {
+	scrubbed := make([]attribute.KeyValue, 0, len(attrs))
+	for _, attr := range attrs {
+		key := string(attr.Key)
+		if key != exceptionMessageAttribute && key != exceptionStacktraceAttribute {
+			scrubbed = append(scrubbed, attr)
+			continue
+		}
+		if e.captureContent == CaptureNone {
+			continue
+		}
+		if attr.Value.Type() != attribute.STRING {
+			scrubbed = append(scrubbed, attr)
+			continue
+		}
+		scrubbed = append(scrubbed, attribute.String(key, safeSpanString(attr.Value.AsString())))
+	}
+	return scrubbed
+}
+
+// scrubStatus applies the capture policy to the span status description.
+// Under capture_content=none the raw error text Genkit passes to SetStatus is
+// replaced with the same redacted description the hook uses; the status code
+// stays Error and the exception event keeps the error classification.
+func (e *contentScrubbingExporter) scrubStatus(status sdktrace.Status) sdktrace.Status {
+	if status.Description == "" {
+		return status
+	}
+	if e.captureContent == CaptureNone {
+		status.Description = redactedErrorText
+		return status
+	}
+	status.Description = safeSpanString(status.Description)
+	return status
 }
 
 // scrubGenkitRequest applies the reasoning policy to a serialized Genkit model

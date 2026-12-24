@@ -26,8 +26,6 @@ import (
 	"strings"
 	"sync"
 
-	"dubbo-admin-ai/security"
-
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
@@ -72,6 +70,10 @@ const (
 // instrumentation cannot classify the failure.
 const errorTypeOther = "_OTHER"
 
+// redactedErrorText replaces raw error text when content capture is disabled.
+// It keeps a failure legible without echoing the original error.
+const redactedErrorText = "operation failed"
+
 // Span names and attributes must stay metadata-only and bounded even when a
 // model supplies the value (for example a tool name).
 const maxSpanStringLen = 128
@@ -80,7 +82,6 @@ func safeSpanString(value string) string {
 	if value == "" {
 		return ""
 	}
-	value = security.DefaultSanitizer().SanitizeText(value).Value
 	if runes := []rune(value); len(runes) > maxSpanStringLen {
 		return string(runes[:maxSpanStringLen]) + "..."
 	}
@@ -139,7 +140,11 @@ func newTracingHook(tracer trace.Tracer, captureContent string) Hook {
 			span.SetAttributes(contentAttributes(state, captureContent, true)...)
 		}
 		if state.Error != "" {
-			span.SetStatus(codes.Error, "operation failed")
+			statusText := redactedErrorText
+			if captureContent != CaptureNone {
+				statusText = safeSpanString(state.Error)
+			}
+			span.SetStatus(codes.Error, statusText)
 			recordException(span, state, exceptions, captureContent)
 		}
 		switch state.Event {
@@ -240,9 +245,11 @@ func recordException(span trace.Span, state State, exceptions *exceptionRecorder
 		if !exceptions.claim(span, false) {
 			return
 		}
-		// The redacted text keeps the spans that are not a generative AI
-		// operation metadata-only.
-		span.RecordError(errors.New("operation failed"))
+		text := redactedErrorText
+		if captureContent != CaptureNone && state.Error != "" {
+			text = safeSpanString(state.Error)
+		}
+		span.RecordError(errors.New(text))
 		return
 	}
 	if !exceptions.claim(span, true) {

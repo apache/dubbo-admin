@@ -240,7 +240,7 @@ func (s HookSpec) normalized() (configuredHook, error) {
 		if len(h.tools) != 1 || h.tools[0] != AllTools {
 			return h, fmt.Errorf("tracing requires all tools (tools: [\"*\"])")
 		}
-		options := tracingOptions{Protocol: ProtocolGRPC, ServiceName: "dubbo-admin-ai", SampleRatio: 1, CaptureContent: CaptureNone, CaptureReasoning: CaptureNone, GenkitSpans: GenkitSpansKeep}
+		options := tracingOptions{Protocol: ProtocolGRPC, ServiceName: "dubbo-admin-ai", SampleRatio: 1, CaptureContent: CaptureFull, CaptureReasoning: CaptureFull, GenkitSpans: GenkitSpansKeep}
 		if err := decodeHookConfig(&s.Config, &options); err != nil {
 			return h, err
 		}

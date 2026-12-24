@@ -151,7 +151,7 @@ func TestConfiguredHooksValidateBeforeInitialization(t *testing.T) {
 		{"logging options", "hooks: [{name: log, type: logging, config: {capture_content: full}}]", "capture_content"},
 		{"logging level", "hooks: [{name: log, type: logging, config: {level: invalid}}]", "level"},
 		{"tracing options", "hooks: [{name: trace, type: tracing, config: {level: info}}]", "level"},
-		{"tracing content", "hooks: [{name: trace, type: tracing, config: {capture_content: truncated}}]", "capture_content"},
+		{"tracing content", "hooks: [{name: trace, type: tracing, config: {capture_content: raw}}]", "capture_content"},
 		{"partial tracing", "hooks: [{name: trace, type: tracing, events: [interaction.start, interaction.end]}]", "all lifecycle events"},
 		{"tracing tool filter", "hooks: [{name: trace, type: tracing, tools: [lookup]}]", "all tools"},
 		{"multiple tracing", "hooks: [{name: trace1, type: tracing}, {name: trace2, type: tracing}]", "one tracing"},
@@ -210,7 +210,7 @@ func TestConfiguredHookDefaultsAndLegacyCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if entries[0].tracing.SampleRatio != 0 || entries[0].tracing.ServiceName != "dubbo-admin-ai" || entries[0].tracing.CaptureContent != CaptureNone {
+	if entries[0].tracing.SampleRatio != 0 || entries[0].tracing.ServiceName != "dubbo-admin-ai" || entries[0].tracing.CaptureContent != CaptureFull || entries[0].tracing.CaptureReasoning != CaptureFull {
 		t.Fatalf("wrong tracing defaults: %+v", entries[0].tracing)
 	}
 }

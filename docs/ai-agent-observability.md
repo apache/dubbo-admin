@@ -214,7 +214,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
 | **成本不在 Admin 侧计算** | Admin 只给出「模型名 + token 数」，成本由企业自己的 API 网关或后端平台核算。 |
 | **内容不采集** | `capture_content` 被上游 #1594 的敏感数据边界**固定**为 `none`（schema 里是 `const`，配置成别的值启动即报错），`capture_reasoning` 默认也是 `none`。**看不到**提示词与思考过程是默认行为，不是故障。异常事件同样遵守该边界：默认只带 `exception.type`，不记录 `exception.message`。 |
 | **思考内容由适配层补齐，且只在策略允许时注入** | genkit v1.2.0 的 `compat_oai` 插件不把 OpenAI 兼容响应的 `reasoning_content` 映射成 `ai.NewReasoningPart`，所以本实现在适配层补上：`ai/component/models/reasoning.go` 的 middleware 读出响应里的 `reasoning_content`，`reasoningModel` 把它作为 reasoning part 追加到消息上，采集策略才有内容可过滤。追加受 hooks 组件的 `capture_reasoning` 策略约束：只有 `truncated` / `full` 才把 reasoning part 注入 `ModelResponse`，`none`（默认）或 tracing 关闭时**根本不注入**——`contentScrubbingExporter` 只保护它自己安装的 TracerProvider，不注入才能保证其他 Genkit 消费者（开发 trace store、其他 SpanProcessor）看不到原文。 |
-| **Genkit 自身的 span 由导出器兜底** | `otel.SetTracerProvider` 让 genkit 与本实现共用同一个导出 provider，而 genkit v1.2.0 的 `core/tracing` 会直接在 span 上写 `genkit:input` / `genkit:output`，不经过 Manager 的采集策略。`ai/component/hooks/exporter.go` 的 `contentScrubbingExporter` 在导出边界上处理这两个属性：内容采集关闭时整个丢弃，开启时按策略过滤 reasoning 部分并按预算截断。 |
+| **Genkit 自身的 span 由导出器兜底** | `otel.SetTracerProvider` 让 genkit 与本实现共用同一个导出 provider，而 genkit v1.2.0 的 `core/tracing` 会直接在 span 上写 `genkit:input` / `genkit:output` 并调用 `RecordError` / `SetStatus` 写入原始错误文本，这些都不经过 Manager 的采集策略。`ai/component/hooks/exporter.go` 的 `contentScrubbingExporter` 在导出边界上统一处理：内容采集关闭时丢弃 `genkit:input` / `genkit:output`、异常事件的 `exception.message` / `exception.stacktrace`，并把 span status description 替换为固定脱敏文案，同时保留低基数的 `exception.type` 与 Error 状态用于诊断；开启内容采集时按策略过滤 reasoning 部分、掩码截断并保留异常信息。 |
 
 ---
 

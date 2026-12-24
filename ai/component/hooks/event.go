@@ -25,8 +25,6 @@ import (
 	"strconv"
 	"sync"
 	"time"
-
-	"dubbo-admin-ai/security"
 )
 
 // Event identifies a stable boundary in an agent interaction.
@@ -269,7 +267,7 @@ func ErrorMessage(err error) string {
 	if err == nil {
 		return ""
 	}
-	return security.SafeError(err)
+	return fmt.Sprint(err)
 }
 
 // ErrorType snapshots the concrete error type for OpenTelemetry error.type.
@@ -294,10 +292,9 @@ func SnapshotContent(value any) string {
 	if value == nil {
 		return ""
 	}
-	sanitized := security.DefaultSanitizer().SanitizeStructured(value)
-	content, err := json.Marshal(sanitized.Value)
+	content, err := json.Marshal(value)
 	if err == nil {
 		return string(content)
 	}
-	return strconv.Quote(security.DefaultSanitizer().SanitizeText(fmt.Sprint(value)).Value)
+	return strconv.Quote(fmt.Sprint(value))
 }

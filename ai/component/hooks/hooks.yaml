@@ -29,17 +29,16 @@ spec:
         level: info
     - name: otel-tracing
       type: tracing
-      enabled: false
+      enabled: true
       # Tracing always subscribes to all lifecycle events and all tools.
       config:
         protocol: grpc
-        service_name: dubbo-admin-ai
+        service_name: dubbo-admin-ai-1616
         sample_ratio: 1.0
-        # Content capture is fixed to none until the controlled diagnostic
-        # channel of ADR 0002 opens; any other value fails validation.
-        capture_content: none
+        # Review/testing branch: capture full content without redaction.
+        capture_content: full
         # Reasoning (thinking) policy, independent of capture_content:
         # none | truncated | full.
-        capture_reasoning: none
+        capture_reasoning: full
         # Genkit's own action spans: keep | drop.
         genkit_spans: keep

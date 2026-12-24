@@ -183,8 +183,8 @@ func TestCaptureReasoningConfiguration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if entries[0].tracing.CaptureReasoning != CaptureNone {
-			t.Fatalf("capture_reasoning = %q, want %q", entries[0].tracing.CaptureReasoning, CaptureNone)
+		if entries[0].tracing.CaptureReasoning != CaptureFull {
+			t.Fatalf("capture_reasoning = %q, want %q", entries[0].tracing.CaptureReasoning, CaptureFull)
 		}
 	})
 

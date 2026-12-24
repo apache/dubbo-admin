@@ -147,7 +147,11 @@ records the request and the response of a model call on the span of its own
 action, and those attributes never reach the hook, so the exporter applies the
 same policies to them: a content attribute of Genkit is dropped when
 `capture_content` is `none`, and its reasoning parts follow the
-`capture_reasoning` policy.
+`capture_reasoning` policy. Genkit also records raw error text on its failing
+spans through the standard exception event and span status description; the
+exporter drops `exception.message` and `exception.stacktrace` under
+`capture_content: none`, redacts the status description, and keeps
+`exception.type` and the Error status for diagnostics.
 
 The reasoning policy is applied to the messages of a model and to nothing
 else. The arguments and the result of a tool call are business data: a tool

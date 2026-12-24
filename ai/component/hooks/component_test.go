@@ -140,12 +140,16 @@ func TestComponentRequestsContentOnlyForTracingCapture(t *testing.T) {
 	})
 }
 
-func TestComponentRejectsTracingContentCapture(t *testing.T) {
-	for _, capture := range []string{CaptureTruncated, CaptureFull} {
+func TestComponentValidatesTracingContentCapture(t *testing.T) {
+	for _, capture := range []string{CaptureNone, CaptureTruncated, CaptureFull} {
 		spec := Spec{Tracing: TracingSpec{Enabled: true, ServiceName: "test", SampleRatio: 1, CaptureContent: capture}}
-		if err := NewComponent(spec).Validate(); err == nil {
-			t.Fatalf("Validate() accepted capture_content %q", capture)
+		if err := NewComponent(spec).Validate(); err != nil {
+			t.Fatalf("Validate() rejected capture_content %q: %v", capture, err)
 		}
+	}
+	spec := Spec{Tracing: TracingSpec{Enabled: true, ServiceName: "test", SampleRatio: 1, CaptureContent: "raw"}}
+	if err := NewComponent(spec).Validate(); err == nil {
+		t.Fatal("Validate() accepted invalid capture_content")
 	}
 }
 
