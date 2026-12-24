@@ -39,21 +39,15 @@ type Config struct {
 	UsageAudit conversationstore.UsageAuditPolicy
 }
 
-type opener func(Config) (conversationstore.BackendStore, io.Closer, error)
-
 // Open selects a storage implementation while the component keeps only the
 // shared Store contract and an optional closer.
 func Open(config Config) (conversationstore.BackendStore, io.Closer, error) {
-	if config.Backend == "" {
-		config.Backend = "memory"
-	}
-	openers := map[string]opener{
-		"memory": openMemory,
-		"gorm":   openGorm,
-	}
-	open, ok := openers[config.Backend]
-	if !ok {
+	switch config.Backend {
+	case "", "memory":
+		return openMemory(config)
+	case "gorm":
+		return openGorm(config)
+	default:
 		return nil, nil, fmt.Errorf("unsupported memory backend %q", config.Backend)
 	}
-	return open(config)
 }
