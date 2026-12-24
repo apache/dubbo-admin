@@ -699,13 +699,16 @@ func TestToolProgressIsNotAnswerText(t *testing.T) {
 	if stream.ContentStarted || !strings.Contains(w.Body.String(), "event: tool_progress") {
 		t.Fatal(w.Body.String())
 	}
-	msg := <-channels.UserRespChan
-	if msg.Index() != 0 {
-		t.Fatal("progress consumed a content index")
+	channels.Send(schema.NewStreamFeedback("!"))
+	channels.Send(schema.StreamEnd())
+	for i := 0; i < 3; i++ {
+		h.writeFeedback(stream, <-channels.UserRespChan)
 	}
-	h.writeFeedback(stream, msg)
-	if strings.Count(w.Body.String(), "event: content_block_delta") != 1 || !strings.Contains(w.Body.String(), `"text":"answer"`) {
-		t.Fatal(w.Body.String())
+	body := w.Body.String()
+	// Start, both text deltas and stop belong to the same block.
+	if strings.Count(body, `"index":0`) != 4 || strings.Count(body, "event: content_block_delta") != 2 ||
+		!strings.Contains(body, "event: content_block_stop") || !strings.Contains(body, `"text":"answer"`) {
+		t.Fatal(body)
 	}
 }
 

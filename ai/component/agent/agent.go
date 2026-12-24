@@ -93,13 +93,10 @@ func (chans *Channels) SetTraceID(traceID string) { chans.traceID = traceID }
 
 func (chans *Channels) TraceID() string { return chans.traceID }
 
-// Send assigns the next content-block index to the feedback and forwards it to
-// the consumer. Sends for one interaction run sequentially (the strategy drives
-// its steps on a single goroutine), so the counter needs no locking and never
-// bleeds across sessions.
+// Send keeps all text fragments and their closing event on the same block.
 func (chans *Channels) Send(sf *schema.StreamFeedback) {
-	if !sf.IsProgress() {
-		sf.SetIndex(chans.nextIndex)
+	sf.SetIndex(chans.nextIndex)
+	if sf.IsDone() && !sf.IsFinal() {
 		chans.nextIndex++
 	}
 	chans.UserRespChan <- sf
