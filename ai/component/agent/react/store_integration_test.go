@@ -1,3 +1,18 @@
+// Licensed to the Apache Software Foundation (ASF) under one or more
+// contributor license agreements.  See the NOTICE file distributed with
+// this work for additional information regarding copyright ownership.
+// The ASF licenses this file to You under the Apache License, Version 2.0
+// (the "License"); you may not use this file except in compliance with
+// the License.  You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package react
 
 import (
@@ -31,6 +46,31 @@ type failingMessageStore struct {
 	conversationstore.Store
 	addCalls int
 	failOn   int
+}
+
+type persistentFinalAnswerFailureStore struct {
+	conversationstore.Store
+	addCalls int
+}
+
+func (s *persistentFinalAnswerFailureStore) AddHistoryToTurn(ctx context.Context, access security.AccessContext, sessionID string, turnID uint64, messages ...*ai.Message) error {
+	s.addCalls++
+	if s.addCalls == 2 {
+		return errors.New("injected persistent history write failure")
+	}
+	return s.Store.AddHistoryToTurn(ctx, access, sessionID, turnID, messages...)
+}
+
+func (s *persistentFinalAnswerFailureStore) CompleteInteraction(context.Context, security.AccessContext, string, string, uint64, string) error {
+	return errors.New("injected completion failure")
+}
+
+func (s *persistentFinalAnswerFailureStore) AbortTurnForTurn(context.Context, security.AccessContext, string, uint64) error {
+	return errors.New("injected abort failure")
+}
+
+func (s *persistentFinalAnswerFailureStore) FailInteraction(context.Context, security.AccessContext, string, string, uint64) error {
+	return errors.New("injected cleanup failure")
 }
 
 func (s *failingMessageStore) AddHistoryToTurn(ctx context.Context, access security.AccessContext, sessionID string, turnID uint64, messages ...*ai.Message) error {
@@ -398,14 +438,18 @@ func setPersistenceTimeout(t *testing.T, timeout time.Duration) {
 // collectInteraction drains an interaction until it finishes, returning the
 // streamed text and the first non-nil error. Channels stay open after Done so
 // the post-done drain cannot miss a buffered event.
-func collectInteraction(t *testing.T, channels *agent.Channels) (string, error) {
+func collectInteraction(t *testing.T, channels *agent.Channels) (string, *schema.Observation, error) {
 	t.Helper()
 	var text strings.Builder
+	var final *schema.Observation
 	var interactionErr error
 	timeout := time.After(10 * time.Second)
 	for {
 		select {
 		case feedback := <-channels.UserRespChan:
+			if feedback.IsFinal() {
+				final, _ = feedback.Final().(*schema.Observation)
+			}
 			text.WriteString(feedback.Text())
 		case err := <-channels.ErrorChan:
 			if err != nil && interactionErr == nil {
@@ -425,19 +469,143 @@ func collectInteraction(t *testing.T, channels *agent.Channels) (string, error) 
 						interactionErr = err
 					}
 				default:
-					return text.String(), interactionErr
+					return text.String(), final, interactionErr
 				}
 			}
 		case <-timeout:
 			t.Fatal("interaction did not finish")
-			return text.String(), interactionErr
+			return text.String(), final, interactionErr
+		}
+	}
+}
+
+func TestInteractKeepsAnswerVisibleWhenFinalAnswerWriteFails(t *testing.T) {
+	ctx := testutils.ContextWithTestAccess(context.Background())
+	baseStore := memorystore.NewMemoryStore(10)
+	createAgentSession(t, baseStore, "final-answer-failure-session")
+	// Call 1 persists the user message; call 2 is the final answer.
+	store := &failingMessageStore{Store: baseStore, failOn: 2}
+	script := &scriptPrompt{resps: []*ai.ModelResponse{textResp("answer survives storage failure"), textResp("next answer")}}
+	ra := &ReActAgent{
+		registry:           genkit.Init(ctx),
+		messageStore:       store,
+		actPrompt:          script,
+		answerPrompt:       script,
+		maxIterations:      1,
+		contextWindowTurns: 5,
+	}
+
+	channels := ra.Interact(ctx, &schema.UserInput{Content: "hello"}, "final-answer-failure-session")
+	text, final, err := collectInteraction(t, channels)
+	if err != nil {
+		t.Fatalf("interaction surfaced the degraded persistence failure: %v", err)
+	}
+	if !strings.Contains(text, "answer survives storage failure") || final == nil || final.DegradationReason != schema.DegradationReasonPersistenceUnavailable {
+		t.Fatalf("streamed text = %q, final = %+v", text, final)
+	}
+
+	messages, err := baseStore.AllMemory(context.Background(), testutils.TestAccess(), "final-answer-failure-session")
+	if err != nil {
+		t.Fatalf("AllMemory() error = %v", err)
+	}
+	if len(messages) != 0 {
+		t.Fatalf("partial Turn was retained after the final answer write failed: %#v", messages)
+	}
+
+	channels = ra.Interact(ctx, &schema.UserInput{Content: "next question"}, "final-answer-failure-session")
+	text, final, err = collectInteraction(t, channels)
+	if err != nil || !strings.Contains(text, "next answer") || final == nil || final.Degraded {
+		t.Fatalf("next interaction = %q, %+v, %v", text, final, err)
+	}
+	messages, err = baseStore.AllMemory(context.Background(), testutils.TestAccess(), "final-answer-failure-session")
+	if err != nil || len(messages) != 2 || messages[0].Role != ai.RoleUser || messages[1].Role != ai.RoleModel {
+		t.Fatalf("next Turn history = %#v, %v", messages, err)
+	}
+}
+
+func TestInteractKeepsAnswerVisibleWhenFinalizationAlsoFails(t *testing.T) {
+	for _, prepared := range []bool{false, true} {
+		name := "legacy"
+		if prepared {
+			name = "prepared"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := testutils.ContextWithTestAccess(context.Background())
+			baseStore := memorystore.NewMemoryStore(10)
+			sessionID := "persistent-final-answer-failure-" + name
+			createAgentSession(t, baseStore, sessionID)
+			store := &persistentFinalAnswerFailureStore{Store: baseStore}
+			script := &scriptPrompt{resps: []*ai.ModelResponse{textResp("answer survives persistent storage failure")}}
+			ra := &ReActAgent{
+				registry:           genkit.Init(ctx),
+				messageStore:       store,
+				actPrompt:          script,
+				answerPrompt:       script,
+				maxIterations:      1,
+				contextWindowTurns: 5,
+			}
+			if prepared {
+				preparedInteraction, err := baseStore.PrepareInteraction(ctx, testutils.TestAccess(), sessionID, "request", "hash", time.Minute)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx = conversationstore.WithPreparedInteraction(ctx, preparedInteraction)
+			}
+
+			text, final, err := collectInteraction(t, ra.Interact(ctx, &schema.UserInput{Content: "hello"}, sessionID))
+			if err != nil {
+				t.Fatalf("persistent finalization failure surfaced as an interaction error: %v", err)
+			}
+			if !strings.Contains(text, "answer survives persistent storage failure") || final == nil || !final.Degraded || final.DegradationReason != schema.DegradationReasonPersistenceUnavailable {
+				t.Fatalf("streamed text = %q, final = %+v", text, final)
+			}
+		})
+	}
+}
+
+func TestPreparedInteractionRepairsFinalAnswerBeforeNextTurn(t *testing.T) {
+	ctx := testutils.ContextWithTestAccess(context.Background())
+	baseStore := memorystore.NewMemoryStore(10)
+	createAgentSession(t, baseStore, "prepared-answer-repair-session")
+	store := &failingMessageStore{Store: baseStore, failOn: 2}
+	script := &scriptPrompt{resps: []*ai.ModelResponse{textResp("repaired answer"), textResp("next answer")}}
+	ra := &ReActAgent{registry: genkit.Init(ctx), messageStore: store, actPrompt: script, answerPrompt: script, maxIterations: 1, contextWindowTurns: 5}
+	prepared, err := baseStore.PrepareInteraction(ctx, testutils.TestAccess(), "prepared-answer-repair-session", "first", "first", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	channels := ra.Interact(conversationstore.WithPreparedInteraction(ctx, prepared), &schema.UserInput{Content: "hello"}, "prepared-answer-repair-session")
+	text, final, err := collectInteraction(t, channels)
+	if err != nil || !strings.Contains(text, "repaired answer") || final == nil || !final.Degraded {
+		t.Fatalf("repaired interaction = %q, %+v, %v", text, final, err)
+	}
+	messages, err := baseStore.AllMemory(context.Background(), testutils.TestAccess(), "prepared-answer-repair-session")
+	if err != nil || len(messages) != 2 || messages[0].Role != ai.RoleUser || messages[1].Role != ai.RoleModel || messages[1].Text() != "repaired answer" {
+		t.Fatalf("repaired history = %#v, %v", messages, err)
+	}
+
+	next, err := baseStore.PrepareInteraction(ctx, testutils.TestAccess(), "prepared-answer-repair-session", "second", "second", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	channels = ra.Interact(conversationstore.WithPreparedInteraction(ctx, next), &schema.UserInput{Content: "next question"}, "prepared-answer-repair-session")
+	_, _, err = collectInteraction(t, channels)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(script.messages) != 2 || len(script.messages[1]) != 3 {
+		t.Fatalf("next model input = %#v", script.messages)
+	}
+	for i, role := range []ai.Role{ai.RoleUser, ai.RoleModel, ai.RoleUser} {
+		if script.messages[1][i].Role != role {
+			t.Fatalf("next model roles = %#v", script.messages[1])
 		}
 	}
 }
 
 func TestInteractionLongerThanPersistenceBudgetStillPersists(t *testing.T) {
 	// The interaction outlives its write budget; each write must still receive
-	// a fresh budget instead of inheriting one created at interaction start.
+	// a fresh budget instead of inheriting the expired interaction lease.
 	setPersistenceTimeout(t, 50*time.Millisecond)
 
 	ctx := testutils.ContextWithTestAccess(context.Background())
@@ -469,7 +637,7 @@ func TestInteractionLongerThanPersistenceBudgetStillPersists(t *testing.T) {
 	}
 
 	channels := ra.Interact(ctx, &schema.UserInput{Content: "hello"}, "long-interaction-session")
-	text, err := collectInteraction(t, channels)
+	text, _, err := collectInteraction(t, channels)
 	if err != nil {
 		t.Fatalf("interaction failed after outliving the write budget: %v", err)
 	}
@@ -541,7 +709,7 @@ func TestUserMessageWriteHasItsOwnBudget(t *testing.T) {
 
 	started := time.Now()
 	channels := ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "hello"}, "user-write-budget-session")
-	_, err := collectInteraction(t, channels)
+	_, _, err := collectInteraction(t, channels)
 	if err == nil {
 		t.Fatal("the stalled user message write did not fail the interaction")
 	}
@@ -555,44 +723,6 @@ func TestUserMessageWriteHasItsOwnBudget(t *testing.T) {
 	}
 	// Nothing was recorded: the write never completed.
 	assertNoStoredMessages(t, base, "user-write-budget-session")
-}
-
-// A storage failure must not hide the answer from the user. The answer was
-// produced, so it is streamed, the interaction does not fail, and the turn
-// still closes so the next question keeps the rest of the conversation.
-func TestFinalAnswerIsDeliveredWhenPersistenceFails(t *testing.T) {
-	base := memorystore.NewMemoryStore(2)
-	createAgentSession(t, base, "answer-failure-session")
-	// The user message is the first write and the final answer the second.
-	store := &failingMessageStore{Store: base, failOn: 2}
-
-	script := &scriptPrompt{resps: []*ai.ModelResponse{textResp("answer that must reach the user")}}
-	ra := &ReActAgent{
-		registry:      genkit.Init(context.Background()),
-		messageStore:  store,
-		actPrompt:     script,
-		answerPrompt:  script,
-		maxIterations: 1,
-		bufferSize:    8,
-	}
-
-	channels := ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "hello"}, "answer-failure-session")
-	text, err := collectInteraction(t, channels)
-	if err != nil {
-		t.Fatalf("the failed answer write failed the interaction: %v", err)
-	}
-	if !strings.Contains(text, "answer that must reach the user") {
-		t.Fatalf("streamed text = %q, want the final answer", text)
-	}
-	// The turn must still close, otherwise the next question in this session
-	// starts without the history of this one.
-	messages, err := base.AllMemory(context.Background(), testutils.TestAccess(), "answer-failure-session")
-	if err != nil {
-		t.Fatalf("AllMemory() error = %v", err)
-	}
-	if !strings.Contains(strings.Join(messageTextList(messages), "\n"), "hello") {
-		t.Fatalf("the conversation was dropped: %v", messageTextList(messages))
-	}
 }
 
 // A failed turn close must not lock the session. A session allows one active
@@ -616,7 +746,7 @@ func TestTurnCloseFailureDoesNotLockTheSession(t *testing.T) {
 	}
 
 	channels := ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "hello"}, "turn-close-failure-session")
-	text, err := collectInteraction(t, channels)
+	text, _, err := collectInteraction(t, channels)
 	if err != nil {
 		t.Fatalf("the failed turn close failed the interaction: %v", err)
 	}
@@ -630,7 +760,7 @@ func TestTurnCloseFailureDoesNotLockTheSession(t *testing.T) {
 	ra.actPrompt = second
 	ra.answerPrompt = second
 	channels = ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "second question"}, "turn-close-failure-session")
-	text, err = collectInteraction(t, channels)
+	text, _, err = collectInteraction(t, channels)
 	if err != nil {
 		t.Fatalf("the second question failed after a failed turn close: %v", err)
 	}
@@ -657,255 +787,12 @@ func TestTurnLimitReachedStillReachesTheUser(t *testing.T) {
 	}
 
 	channels := ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "hello"}, "turn-limit-session")
-	_, err := collectInteraction(t, channels)
+	_, _, err := collectInteraction(t, channels)
 	if err == nil {
 		t.Fatal("the full session did not reach the user")
 	}
 	if !errors.Is(err, conversationstore.ErrTurnLimitReached) {
 		t.Fatalf("failure = %v, want a turn limit error", err)
-	}
-}
-
-// A failed answer write must not leave a user turn that nothing answers: the
-// next question's context window would read it as an open question, and the
-// model could answer it again or contradict the answer the user already saw. A
-// short placeholder stands in for the answer - in history only.
-func TestFailedAnswerWriteLeavesPlaceholderInHistory(t *testing.T) {
-	base := memorystore.NewMemoryStore(2)
-	createAgentSession(t, base, "answer-placeholder-session")
-	// The user message is the first write and the final answer the second; the
-	// placeholder that follows is the third and succeeds.
-	store := &failingMessageStore{Store: base, failOn: 2}
-
-	script := &scriptPrompt{resps: []*ai.ModelResponse{textResp("answer that could not be saved")}}
-	ra := &ReActAgent{
-		registry:      genkit.Init(context.Background()),
-		messageStore:  store,
-		actPrompt:     script,
-		answerPrompt:  script,
-		maxIterations: 1,
-		bufferSize:    8,
-	}
-
-	channels := ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "hello"}, "answer-placeholder-session")
-	text, err := collectInteraction(t, channels)
-	if err != nil {
-		t.Fatalf("the failed answer write failed the interaction: %v", err)
-	}
-	if !strings.Contains(text, "answer that could not be saved") {
-		t.Fatalf("streamed text = %q, want the final answer", text)
-	}
-	if strings.Contains(text, answerPersistFailurePlaceholder) {
-		t.Fatalf("streamed text = %q, the placeholder must never reach the user", text)
-	}
-
-	messages, err := base.AllMemory(context.Background(), testutils.TestAccess(), "answer-placeholder-session")
-	if err != nil {
-		t.Fatalf("AllMemory() error = %v", err)
-	}
-	if got, want := messageTextList(messages), []string{"hello", answerPersistFailurePlaceholder}; fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Fatalf("persisted history = %v, want %v", got, want)
-	}
-	if messages[1].Role != ai.RoleModel {
-		t.Fatalf("placeholder role = %q, want an assistant message", messages[1].Role)
-	}
-}
-
-// gatedPlaceholderStore fails the final answer write (the second history
-// write) and holds the placeholder write (the third) open until the test
-// releases it. It also records whether the turn was closed before the
-// placeholder landed.
-type gatedPlaceholderStore struct {
-	conversationstore.Store
-	addCalls                int
-	placeholderEntered      chan struct{}
-	placeholderDone         chan struct{}
-	releasePlaceholder      chan struct{}
-	turnClosed              chan struct{}
-	closedBeforePlaceholder atomic.Bool
-}
-
-func (s *gatedPlaceholderStore) AddHistoryToTurn(ctx context.Context, access security.AccessContext, sessionID string, turnID uint64, messages ...*ai.Message) error {
-	s.addCalls++
-	switch s.addCalls {
-	case 2:
-		return errors.New("injected history write failure")
-	case 3:
-		close(s.placeholderEntered)
-		defer close(s.placeholderDone)
-		select {
-		case <-s.releasePlaceholder:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	return s.Store.AddHistoryToTurn(ctx, access, sessionID, turnID, messages...)
-}
-
-func (s *gatedPlaceholderStore) NextTurnForTurn(ctx context.Context, access security.AccessContext, sessionID string, turnID uint64) error {
-	select {
-	case <-s.placeholderDone:
-	default:
-		s.closedBeforePlaceholder.Store(true)
-	}
-	err := s.Store.NextTurnForTurn(ctx, access, sessionID, turnID)
-	close(s.turnClosed)
-	return err
-}
-
-// The answer has already been generated when its write fails, so the fallback
-// placeholder write must not delay it by another full persistence timeout. The
-// answer is streamed before the placeholder write, which still completes before
-// the turn is closed.
-func TestFinalAnswerIsDeliveredBeforePlaceholderWriteCompletes(t *testing.T) {
-	const sessionID = "placeholder-delay-session"
-	const answer = "answer delivered without waiting for the placeholder"
-	base := memorystore.NewMemoryStore(4)
-	createAgentSession(t, base, sessionID)
-	store := &gatedPlaceholderStore{
-		Store:              base,
-		placeholderEntered: make(chan struct{}),
-		placeholderDone:    make(chan struct{}),
-		releasePlaceholder: make(chan struct{}),
-		turnClosed:         make(chan struct{}),
-	}
-	released := false
-	releaseGate := func() {
-		if released {
-			return
-		}
-		released = true
-		close(store.releasePlaceholder)
-	}
-
-	script := &scriptPrompt{resps: []*ai.ModelResponse{textResp(answer)}}
-	ra := &ReActAgent{
-		registry:      genkit.Init(context.Background()),
-		messageStore:  store,
-		actPrompt:     script,
-		answerPrompt:  script,
-		maxIterations: 1,
-		bufferSize:    8,
-	}
-
-	channels := ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "hello"}, sessionID)
-	t.Cleanup(func() {
-		releaseGate()
-		select {
-		case <-channels.Done():
-		case <-time.After(5 * time.Second):
-		}
-	})
-
-	select {
-	case <-store.placeholderEntered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the placeholder write never started")
-	}
-	// The placeholder write is now held open; the generated answer must
-	// already have reached the consumer.
-	select {
-	case feedback := <-channels.UserRespChan:
-		if feedback == nil || !strings.Contains(feedback.Text(), answer) {
-			t.Fatalf("first feedback = %#v, want the final answer", feedback)
-		}
-	case err := <-channels.ErrorChan:
-		t.Fatalf("interaction failed: %v", err)
-	case <-time.After(time.Second):
-		t.Fatal("final answer was delayed by the blocked placeholder write")
-	}
-	// Cleanup stays ordered: the turn must not close while its placeholder
-	// write is still in flight.
-	select {
-	case <-store.turnClosed:
-		t.Fatal("turn was closed while the placeholder write was still blocked")
-	case <-channels.Done():
-		t.Fatal("interaction finished while the placeholder write was still blocked")
-	default:
-	}
-
-	releaseGate()
-	if _, err := collectInteraction(t, channels); err != nil {
-		t.Fatalf("interaction failed: %v", err)
-	}
-	if store.closedBeforePlaceholder.Load() {
-		t.Fatal("turn closed before the placeholder was persisted")
-	}
-	select {
-	case <-store.turnClosed:
-	default:
-		t.Fatal("the turn was never closed")
-	}
-	messages, err := base.AllMemory(context.Background(), testutils.TestAccess(), sessionID)
-	if err != nil {
-		t.Fatalf("AllMemory() error = %v", err)
-	}
-	if got, want := messageTextList(messages), []string{"hello", answerPersistFailurePlaceholder}; fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Fatalf("persisted history = %v, want %v", got, want)
-	}
-	// The degraded turn was closed rather than left active, so the session
-	// remains usable for the next question.
-	next, err := base.BeginTurn(context.Background(), testutils.TestAccess(), sessionID)
-	if err != nil {
-		t.Fatalf("BeginTurn() after degraded turn error = %v, want the session usable", err)
-	}
-	if err := base.AbortTurnForTurn(context.Background(), testutils.TestAccess(), sessionID, next); err != nil {
-		t.Fatalf("AbortTurnForTurn() error = %v", err)
-	}
-}
-
-// failingWritesAfterFirstStore fails every history write after the first one,
-// so the answer and the placeholder that stands in for it both fail.
-type failingWritesAfterFirstStore struct {
-	conversationstore.Store
-	addCalls int
-}
-
-func (s *failingWritesAfterFirstStore) AddHistoryToTurn(ctx context.Context, access security.AccessContext, sessionID string, turnID uint64, messages ...*ai.Message) error {
-	s.addCalls++
-	if s.addCalls > 1 {
-		return errors.New("injected history write failure")
-	}
-	return s.Store.AddHistoryToTurn(ctx, access, sessionID, turnID, messages...)
-}
-
-// The placeholder is a best effort. When it fails too, the interaction still
-// succeeds and the answer still reaches the user - the placeholder must not
-// become a new way to lose the reply.
-func TestFailedPlaceholderWriteStillDeliversTheAnswer(t *testing.T) {
-	base := memorystore.NewMemoryStore(2)
-	createAgentSession(t, base, "placeholder-failure-session")
-	store := &failingWritesAfterFirstStore{Store: base}
-
-	script := &scriptPrompt{resps: []*ai.ModelResponse{textResp("answer that must reach the user")}}
-	ra := &ReActAgent{
-		registry:      genkit.Init(context.Background()),
-		messageStore:  store,
-		actPrompt:     script,
-		answerPrompt:  script,
-		maxIterations: 1,
-		bufferSize:    8,
-	}
-
-	channels := ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "hello"}, "placeholder-failure-session")
-	text, err := collectInteraction(t, channels)
-	if err != nil {
-		t.Fatalf("the failed placeholder write failed the interaction: %v", err)
-	}
-	if !strings.Contains(text, "answer that must reach the user") {
-		t.Fatalf("streamed text = %q, want the final answer", text)
-	}
-	if strings.Contains(text, answerPersistFailurePlaceholder) {
-		t.Fatalf("streamed text = %q, the placeholder must never reach the user", text)
-	}
-	// The turn still closes, so the session stays usable; only this turn's
-	// answer is missing from history.
-	messages, err := base.AllMemory(context.Background(), testutils.TestAccess(), "placeholder-failure-session")
-	if err != nil {
-		t.Fatalf("AllMemory() error = %v", err)
-	}
-	if got := messageTextList(messages); fmt.Sprint(got) != fmt.Sprint([]string{"hello"}) {
-		t.Fatalf("persisted history = %v, want only the user message", got)
 	}
 }
 
@@ -947,7 +834,7 @@ func TestBeginTurnHasItsOwnBudget(t *testing.T) {
 
 	started := time.Now()
 	channels := ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "hello"}, "begin-turn-budget-session")
-	_, err := collectInteraction(t, channels)
+	_, _, err := collectInteraction(t, channels)
 	if err == nil {
 		t.Fatal("the stalled BeginTurn did not fail the interaction")
 	}
@@ -996,7 +883,7 @@ func TestFailedAnswerWriteEmitsDegradeEvent(t *testing.T) {
 	}
 
 	channels := ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "hello"}, "answer-degrade-session")
-	if _, err := collectInteraction(t, channels); err != nil {
+	if _, _, err := collectInteraction(t, channels); err != nil {
 		t.Fatalf("the failed answer write failed the interaction: %v", err)
 	}
 	if got := degradeEvents.Load(); got != 1 {
@@ -1040,7 +927,7 @@ func TestFailedTurnCloseEmitsDegradeEvent(t *testing.T) {
 	}
 
 	channels := ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "hello"}, "turn-close-degrade-session")
-	if _, err := collectInteraction(t, channels); err != nil {
+	if _, _, err := collectInteraction(t, channels); err != nil {
 		t.Fatalf("the failed turn close failed the interaction: %v", err)
 	}
 	if got := degradeEvents.Load(); got != 1 {

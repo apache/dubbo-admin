@@ -29,9 +29,44 @@ import (
 
 	"dubbo-admin-ai/security"
 	conversationstore "dubbo-admin-ai/store"
+	storetest "dubbo-admin-ai/store/test"
 
 	"github.com/firebase/genkit/go/ai"
 )
+
+func TestMemoryStore_ExplicitMemoryQuotaRelease(t *testing.T) {
+	storetest.RunExplicitMemoryQuotaReleaseTests(t, func() conversationstore.BackendStore {
+		return NewMemoryStore()
+	}, func(t *testing.T, backend conversationstore.BackendStore, _ security.AccessContext) {
+		backend.(*MemoryStore).quota.MaxTenantBytes = 1
+	})
+}
+
+func TestMemoryStore_RecordTurnMemoryDependenciesIgnoresEmptyInput(t *testing.T) {
+	s := NewMemoryStore()
+	ctx := context.Background()
+	access := security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "owner", AuthMethod: security.AuthMethodStatic})
+	if err := s.Create(ctx, access, &conversationstore.Session{ID: "empty-dependencies", TenantID: "tenant", OwnerID: "owner", Version: 1, Status: conversationstore.SessionStatusActive, CreatedAt: time.Now(), UpdatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := s.PrepareInteraction(ctx, access, "empty-dependencies", "empty", "empty", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := s.sessionBytesLocked("empty-dependencies")
+	if err := s.RecordTurnMemoryDependencies(ctx, access, "empty-dependencies", prepared.TurnID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if after := s.sessionBytesLocked("empty-dependencies"); after != before {
+		t.Fatalf("empty dependencies changed session bytes: before=%d after=%d", before, after)
+	}
+	if dependencies := s.history["empty-dependencies"].active[prepared.TurnID].dependencies; len(dependencies) != 0 {
+		t.Fatalf("empty dependencies = %+v", dependencies)
+	}
+	if err := s.RecordTurnMemoryDependencies(ctx, access, "empty-dependencies", prepared.TurnID+1, nil); !errors.Is(err, conversationstore.ErrTurnNotFound) {
+		t.Fatalf("empty dependencies skipped active Turn validation: %v", err)
+	}
+}
 
 func TestAuditRecordsRetainCallIdentifiers(t *testing.T) {
 	s := NewMemoryStore()
