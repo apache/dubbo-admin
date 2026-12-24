@@ -1991,29 +1991,6 @@ func scopeSessions(query *gorm.DB, access security.AccessContext) *gorm.DB {
 	return query
 }
 
-func deleteSessionData(tx *gorm.DB, sessionID string) error {
-	if err := tx.Where("session_id = ?", sessionID).Delete(&ToolBatchModel{}).Error; err != nil {
-		return err
-	}
-	var turns []TurnModel
-	if err := tx.Where("session_id = ?", sessionID).Find(&turns).Error; err != nil {
-		return err
-	}
-	if len(turns) > 0 {
-		ids := make([]uint64, 0, len(turns))
-		for i := range turns {
-			ids = append(ids, turns[i].ID)
-		}
-		if err := tx.Where("turn_id IN ?", ids).Delete(&MessageModel{}).Error; err != nil {
-			return err
-		}
-	}
-	if err := tx.Where("session_id = ?", sessionID).Delete(&TurnModel{}).Error; err != nil {
-		return err
-	}
-	return tx.Where("id = ?", sessionID).Delete(&SessionModel{}).Error
-}
-
 func sessionModelFromDomain(session *conversationstore.Session) SessionModel {
 	return SessionModel{
 		TemplateRef: session.TemplateRef,

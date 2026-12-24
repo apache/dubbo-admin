@@ -129,10 +129,7 @@ type InteractionModel struct {
 func (InteractionModel) TableName() string { return "ai_interactions" }
 
 func (m *InteractionModel) replayResult() string {
-	if m.ResultPayload != nil {
-		return string(m.ResultPayload)
-	}
-	return m.Result
+	return storedAnswer(m.Result, m.ResultPayload)
 }
 
 type DerivedArtifactModel struct {
