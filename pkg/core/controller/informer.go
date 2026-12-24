@@ -20,7 +20,9 @@ package controller
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"sync"
 	"time"
 
@@ -106,6 +108,8 @@ type informer struct {
 	// blockDeltas gives a way to stop all event distribution so that a late event handler
 	// can safely join the shared informer.
 	blockDeltas sync.Mutex
+	pending     map[string]*time.Timer
+	deltaKey    cache.KeyFunc
 	// Called whenever the ListAndWatch drops the connection with an error.
 	watchErrorHandler cache.WatchErrorHandler
 	// transform is an optional function that is called on each object before it is pushed into the queue.
@@ -166,23 +170,33 @@ func (s *informer) SetObjectType(objectType runtime.Object) error {
 
 func (s *informer) Run(stopCh <-chan struct{}) {
 	defer utilruntime.HandleCrash()
+	if !s.tryStart() {
+		klog.Warningf("The informer has started, run more than once is not allowed")
+		return
+	}
 	defer func() {
 		s.startedLock.Lock()
 		defer s.startedLock.Unlock()
 		s.stopped = true // Don't want any new listeners
 	}()
 
-	if s.HasStarted() {
-		klog.Warningf("The informer has started, run more than once is not allowed")
-		return
+	// Individual watches can be replaced on a relist. The informer owns
+	// the shared connection until its controller actually exits.
+	if closer, ok := s.listerWatcher.(interface{ Close() }); ok {
+		defer closer.Close()
 	}
 
 	func() {
 		s.startedLock.Lock()
 		defer s.startedLock.Unlock()
 		zapLogr := zapr.NewLogger(logger.Logger())
+		var known cache.KeyListerGetter = s.indexer
+		if policy, ok := s.listerWatcher.(interface{ RetryFailedWrites() bool }); ok && policy.RetryFailedWrites() {
+			s.pending = make(map[string]*time.Timer)
+			known = s
+		}
 		fifo := cache.NewDeltaFIFOWithOptions(cache.DeltaFIFOOptions{
-			KnownObjects:          s.indexer,
+			KnownObjects:          known,
 			EmitDeltaTypeReplaced: true,
 			Transformer:           s.transform,
 			Logger:                &zapLogr,
@@ -200,17 +214,29 @@ func (s *informer) Run(stopCh <-chan struct{}) {
 			WatchErrorHandler: s.watchErrorHandler,
 		}
 
+		if s.pending != nil {
+			s.deltaKey = fifo.KeyOf
+		}
 		s.controller = cache.New(cfg)
-		s.started = true
 	}()
 
 	s.controller.Run(stopCh)
+	s.blockDeltas.Lock()
+	defer s.blockDeltas.Unlock()
+	for _, timer := range s.pending {
+		timer.Stop()
+	}
+	clear(s.pending)
 }
 
-func (s *informer) HasStarted() bool {
+func (s *informer) tryStart() bool {
 	s.startedLock.Lock()
 	defer s.startedLock.Unlock()
-	return s.started
+	if s.started {
+		return false
+	}
+	s.started = true
+	return true
 }
 
 // ShouldResync if the informer's resyncPeriod is non-zero, resync will be periodically triggered.
@@ -218,8 +244,31 @@ func (s *informer) ShouldResync() bool {
 	return s.resyncCheckPeriod != 0
 }
 
+// DeltaFIFO must see failed additions too. Otherwise it drops a later
+// delete (including one discovered on relist) before it can cancel the retry.
+func (s *informer) ListKeys() []string {
+	s.blockDeltas.Lock()
+	defer s.blockDeltas.Unlock()
+	keys := s.indexer.ListKeys()
+	if len(s.pending) == 0 {
+		return keys
+	}
+	for key := range s.pending {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return slices.Compact(keys)
+}
+
+func (s *informer) GetByKey(key string) (interface{}, bool, error) {
+	s.blockDeltas.Lock()
+	defer s.blockDeltas.Unlock()
+	obj, found, err := s.indexer.GetByKey(key)
+	return obj, found || s.pending[key] != nil, err
+}
+
 // HandleDeltas is called for each delta when pop out from queue.
-func (s *informer) HandleDeltas(obj interface{}, _ bool) error {
+func (s *informer) HandleDeltas(obj interface{}, initial bool) error {
 	s.blockDeltas.Lock()
 	defer s.blockDeltas.Unlock()
 
@@ -227,21 +276,100 @@ func (s *informer) HandleDeltas(obj interface{}, _ bool) error {
 	if !ok {
 		return errors.New("object given as Process argument is not Deltas")
 	}
+	err := s.applyDeltas(deltas, initial)
+	// DeltaFIFO drops the entire batch on failure. A final deletion will
+	// never appear in another poll, even if an earlier write failed.
+	if err != nil && deltas.Newest().Type == cache.Deleted {
+		if retry, ok := s.listerWatcher.(interface{ RetryDelete(model.Resource) }); ok {
+			if res, convErr := s.toResource(deltas.Newest().Object); convErr == nil {
+				retry.RetryDelete(res)
+			}
+		}
+	}
+	return err
+}
+
+func (s *informer) applyDeltas(deltas cache.Deltas, initial bool) error {
+	if s.pending == nil {
+		return s.writeDeltas(deltas, initial, "")
+	}
+	key, err := s.deltaKey(deltas)
+	if err != nil {
+		return err
+	}
+	if timer := s.pending[key]; timer != nil {
+		timer.Stop()
+		delete(s.pending, key)
+	}
+	if err = s.writeDeltas(deltas, initial, key); err != nil {
+		s.retryLatest(key, *deltas.Newest(), initial)
+	}
+	return err
+}
+
+// Retry only the final state. A newer batch for the key supersedes this
+// timer, even if its callback was already waiting for the informer lock.
+func (s *informer) retryLatest(key string, delta cache.Delta, initial bool) {
+	delay := 100 * time.Millisecond
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		s.blockDeltas.Lock()
+		defer s.blockDeltas.Unlock()
+		if s.pending[key] != timer {
+			return
+		}
+		if err := s.writeDeltas(cache.Deltas{delta}, initial, key); err != nil {
+			delay = min(2*delay, 5*time.Second)
+			timer.Reset(delay)
+			return
+		}
+		delete(s.pending, key)
+	})
+	s.pending[key] = timer
+}
+
+func (s *informer) writeDeltas(deltas cache.Deltas, initial bool, key string) error {
 	// from oldest to newest
 	for _, d := range deltas {
+		// ZooKeeper deletes may carry only a path or a key-only tombstone.
+		// Resolve the last stored value, even on a retry after a failed lookup.
+		if d.Type == cache.Deleted && s.pending != nil {
+			old, exists, err := s.indexer.GetByKey(key)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				continue
+			}
+			d.Object = old
+		}
 		resource, err := s.toResource(d.Object)
 		if err != nil {
-			logger.Errorf("object from ListWatcher is not conformed to Resource, obj: %v, err: %v", obj, err)
+			logger.Errorf("cannot convert informer delta: %v", err)
 			return err
 		}
 		switch d.Type {
 		case cache.Sync, cache.Replaced, cache.Added, cache.Updated:
 			if old, exists, err := s.indexer.Get(resource); err == nil && exists {
+				// Only suppress a repeat once the store contains the desired state.
+				// Initial delivery still rebuilds downstream resources on restart.
+				previous := old.(model.Resource)
+				if filter, ok := s.listerWatcher.(interface{ SkipUnchanged(cache.DeltaType) bool }); ok &&
+					!initial && filter.SkipUnchanged(d.Type) &&
+					model.Equal(previous.ResourceSpec(), resource.ResourceSpec()) &&
+					maps.Equal(previous.ResourceMeta().Labels, resource.ResourceMeta().Labels) &&
+					maps.Equal(previous.ResourceMeta().Annotations, resource.ResourceMeta().Annotations) {
+					// An unchanged poll can still repair dropped downstream events.
+					if d.Type == cache.Updated {
+						s.EmitEvent(cache.Sync, previous, previous)
+					}
+					continue
+				}
 				if err := s.indexer.Update(resource); err != nil {
 					logger.Errorf("failed to update resource in informer, cause: %v, resource: %s,", err, resource.String())
 					return err
 				}
-				s.EmitEvent(cache.Updated, old.(model.Resource), resource)
+				s.EmitEvent(cache.Updated, previous, resource)
 			} else {
 				if err := s.indexer.Add(resource); err != nil {
 					logger.Errorf("failed to add resource to informer, cause %v, resource: %s,", err, resource.String())
@@ -290,6 +418,13 @@ func (s *informer) toResource(obj interface{}) (model.Resource, error) {
 // EmitEvent emits an event to the event bus.
 func (s *informer) EmitEvent(typ cache.DeltaType, oldObj model.Resource, newObj model.Resource) {
 	event := events.NewResourceChangedEvent(typ, oldObj, newObj)
+	if source, ok := s.listerWatcher.(interface{ RetryNotification(model.Resource, func()) }); ok && typ == cache.Deleted {
+		// The store has already removed this key. DeltaFIFO would discard a
+		// second delete, so retry only the notification, after a fresh scan.
+		event.OnFailure = func() {
+			source.RetryNotification(oldObj, func() { s.EmitEvent(typ, oldObj, nil) })
+		}
+	}
 	s.emitter.Send(event)
 }
 

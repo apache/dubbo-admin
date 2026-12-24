@@ -140,7 +140,7 @@ func (s *ServiceProviderMetadataEventSubscriber) ensureApplication(r *meshresour
 		logger.Warnf("skip processing application sync because spec.providerAppName is blank, res:%s", r.String())
 		return nil
 	}
-	_, exists, err := s.appStore.GetByKey(coremodel.BuildResourceKey(r.Mesh, r.Spec.ProviderAppName))
+	_, exists, err := s.appStore.GetByKey(meshresource.RegistryResourceKey(r.Mesh, r.Spec.ProviderAppName))
 	if err != nil {
 		logger.Errorf("get application resource failed, appName: %s, mesh: %s, cause: %s",
 			r.Spec.ProviderAppName, r.Mesh, err.Error())
@@ -150,8 +150,7 @@ func (s *ServiceProviderMetadataEventSubscriber) ensureApplication(r *meshresour
 		return nil
 	}
 
-	appRes := meshresource.NewApplicationResourceWithAttributes(r.Spec.ProviderAppName, r.Mesh)
-	appRes.Spec.Name = r.Spec.ProviderAppName
+	appRes := BuildAppResource(r.Mesh, r.Spec.ProviderAppName, 0)
 	if err := s.appStore.Add(appRes); err != nil {
 		logger.Errorf("add application resource failed, appName: %s, mesh: %s, cause: %s",
 			r.Spec.ProviderAppName, r.Mesh, err.Error())
@@ -180,7 +179,8 @@ func (s *ServiceProviderMetadataEventSubscriber) syncService(mesh, serviceName, 
 		providers = append(providers, res)
 	}
 
-	rawOldRes, exists, err := s.serviceStore.GetByKey(coremodel.BuildResourceKey(mesh, serviceKey))
+	name := meshresource.ZKMetadataName(mesh, "", serviceKey)
+	rawOldRes, exists, err := s.serviceStore.GetByKey(coremodel.BuildResourceKey(mesh, name))
 	if err != nil {
 		return err
 	}
@@ -205,7 +205,7 @@ func (s *ServiceProviderMetadataEventSubscriber) syncService(mesh, serviceName, 
 		return nil
 	}
 
-	newRes := meshresource.NewServiceResourceWithAttributes(serviceKey, mesh)
+	newRes := meshresource.NewServiceResourceWithAttributes(name, mesh)
 	newRes.Spec = buildServiceSpec(serviceName, version, group, providers)
 	if !exists {
 		if err := s.serviceStore.Add(newRes); err != nil {

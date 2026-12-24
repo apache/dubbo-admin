@@ -19,6 +19,7 @@ package v1alpha1
 
 import (
 	"encoding/json"
+	"strings"
 
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
 	"github.com/apache/dubbo-admin/pkg/common/constants"
@@ -33,6 +34,9 @@ func ToServiceProviderMetadataResource(mesh, name, data string) coremodel.Resour
 		logger.Errorf("cannot unmarshal service provider metadata %s in %s, cause: %s, raw content:\n %s,", name, mesh, err, data)
 		return nil
 	}
+	if strings.TrimSpace(metadataSpec.CanonicalName) == "" {
+		return nil
+	}
 	metadataSpec.ServiceName = metadataSpec.CanonicalName
 	metadataSpec.ProviderAppName = metadataSpec.Parameters[constants.Application]
 	metadataSpec.Version = metadataSpec.Parameters[constants.VersionKey]
@@ -44,5 +48,9 @@ func ToServiceProviderMetadataResource(mesh, name, data string) coremodel.Resour
 }
 
 func ToServiceProviderMetadataRes(mesh, data string) coremodel.Resource {
-	return ToServiceProviderMetadataResource(mesh, "", data)
+	res := ToServiceProviderMetadataResource(mesh, "", data)
+	if provider, ok := res.(*ServiceProviderMetadataResource); ok {
+		provider.Name = ZKMetadataName(mesh, "", provider.Name)
+	}
+	return res
 }

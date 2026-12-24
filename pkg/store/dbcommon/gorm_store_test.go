@@ -26,6 +26,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -34,6 +35,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 
 	storecfg "github.com/apache/dubbo-admin/pkg/config/store"
+	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	"github.com/apache/dubbo-admin/pkg/core/resource/model"
 	"github.com/apache/dubbo-admin/pkg/core/store/index"
 )
@@ -1774,4 +1776,79 @@ func TestGormStore_UpdateIndex_UpdatesInDB(t *testing.T) {
 		Count(&count).Error
 	assert.NoError(t, err)
 	assert.Equal(t, int64(1), count, "New index entry should exist")
+}
+
+func TestServiceIndexSharedPrefix(t *testing.T) {
+	base, cleanup := setupTestStore(t)
+	defer cleanup()
+	services := NewGormStore(meshresource.ServiceKind, "", base.pool)
+	require.NoError(t, services.Init(nil))
+	prefix := strings.Repeat("订", 255)
+	var input []interface{}
+	for _, name := range []string{prefix, prefix + "AB", prefix + "AC"} {
+		key := meshresource.BuildServiceIdentityKey(name, "v1", "retail")
+		r := meshresource.NewServiceResourceWithAttributes(meshresource.ZKMetadataName("mesh", "", key), "mesh")
+		r.Spec.Name, r.Spec.Version, r.Spec.Group = name, "v1", "retail"
+		input = append(input, r)
+	}
+	require.NoError(t, services.Replace(input, ""))
+	require.ElementsMatch(t, []string{prefix, prefix + "AB", prefix + "AC"}, services.ListIndexFuncValues(index.ByServiceName))
+	for _, obj := range input {
+		want := obj.(*meshresource.ServiceResource)
+		rows, err := services.ByIndex(index.ByServiceName, want.Spec.Name)
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		require.JSONEq(t, want.String(), rows[0].(*meshresource.ServiceResource).String())
+	}
+	for query, count := range map[string]int{prefix: 3, prefix + "A": 2, prefix + "AB": 1, prefix + "X": 0} {
+		rows, err := services.ListByIndexes([]index.IndexCondition{{IndexName: index.ByServiceName, Operator: index.HasPrefix, Value: query}})
+		require.NoError(t, err)
+		require.Len(t, rows, count)
+	}
+}
+
+func TestMySQLBoundsOnlyIndexedName(t *testing.T) {
+	db, err := gorm.Open(mysql.New(mysql.Config{SkipInitializeWithVersion: true}), &gorm.Config{DryRun: true, DisableAutomaticPing: true})
+	require.NoError(t, err)
+	s := NewGormStore(meshresource.ZKMetadataKind, "", &ConnectionPool{db: db})
+	for _, n := range []int{191, 192, 250, 251} {
+		path := "/dubbo/" + strings.Repeat("订", n-len("/dubbo/"))
+		res := meshresource.ToZKMetadataResource("mesh", path, "data")
+		row, err := s.storageModel(res)
+		require.NoError(t, err)
+		require.Equal(t, res.ResourceKey(), row.ResourceKey)
+		require.Equal(t, string([]rune(res.Name)[:min(191, len([]rune(res.Name)))]), row.Name)
+		got, err := row.ToResource()
+		require.NoError(t, err)
+		require.JSONEq(t, res.String(), got.String())
+	}
+}
+
+func TestProviderApplicationIndexDistinguishesLongSharedPrefixes(t *testing.T) {
+	base, closeDB := setupTestStore(t)
+	defer closeDB()
+	open := func() *GormStore {
+		providers := NewGormStore(meshresource.ServiceProviderMetadataKind, "", base.pool)
+		require.NoError(t, providers.Init(nil))
+		return providers
+	}
+	providers := open()
+	prefix := strings.Repeat("应", 255)
+	want := map[string]string{}
+	for _, app := range []string{prefix, prefix + "甲", prefix + "乙"} {
+		data := fmt.Sprintf(`{"canonicalName":"Orders","parameters":{"application":%q}}`, app)
+		provider := meshresource.ToServiceProviderMetadataRes("mesh", data)
+		require.NoError(t, providers.Add(provider))
+		want[app] = provider.ResourceKey()
+	}
+	for _, s := range []*GormStore{providers, open()} {
+		for app, key := range want {
+			rows, err := s.ByIndex(index.ByServiceProviderAppName, app)
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			row := rows[0].(*meshresource.ServiceProviderMetadataResource)
+			require.Equal(t, key, row.ResourceKey())
+			require.Equal(t, app, row.Spec.ProviderAppName)
+		}
+	}
 }
