@@ -1,5 +1,8 @@
 # admin console
 
+For upgrades that share a MySQL or PostgreSQL store across replicas, follow the
+[GORM store HA upgrade procedure](gorm-store-ha-upgrade.md).
+
 The architecture of microservcice based on Dubbo consists of two main components:
 
 - The **`Dubbo Admin`** can configures and monitor the data plane from a global perspective. The Dubbo Admin can be divided into two parts internally: console and control-plane
