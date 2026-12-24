@@ -677,8 +677,12 @@ func TestCreateSessionRetryAfterLostResponse(t *testing.T) {
 	if rows, err := manager.ListSessions(context.Background(), testutils.TestAccess()); err != nil || len(rows) != 1 {
 		t.Fatalf("sessions = %d, err=%v", len(rows), err)
 	}
-	if create("second", 200) == id || create("", 200) == create("", 200) {
-		t.Fatal("independent creations reused an ID")
+	if create("second", 200) == id {
+		t.Fatal("different keys reused a session")
+	}
+	first, second := create("", 200), create("", 200)
+	if first == second {
+		t.Fatal("requests without a key reused a session")
 	}
 }
 

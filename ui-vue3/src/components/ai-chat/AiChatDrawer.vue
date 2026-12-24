@@ -380,8 +380,7 @@ function hasPendingDraft() {
   return turn && !turn.accepted && turn.text === chatInputRef.value?.inputMessage
 }
 
-function failureText(turn: PendingTurn, fallback: string) {
-  const reason = turn.errorText ?? fallback
+function failureText(turn: PendingTurn, reason: string) {
   const match = turn.contextJSON ? JSON.parse(turn.contextJSON)?.matchContext : undefined
   const selection = [match?.projectRef, match?.taskType].filter(Boolean).join(' / ')
   if (turn.question && !turn.detached && !selection) return reason
@@ -459,7 +458,10 @@ function switchSession(sessionId: string, transcript: ChatMessage[], syncing = f
     // its own question until replay tells us which pair was committed.
     turn.detached = !turn.userMessageId && transcript.length > turn.completedBefore
     if (!turn.detached && turn.question) messages.value.push(turn.question)
-    messages.value.push({ ...failure, content: failureText(turn, failure.content) })
+    messages.value.push({
+      ...failure,
+      content: failureText(turn, turn.errorText ?? failure.content)
+    })
     pendingTurn.value = turn
   }
   if (syncing) return
@@ -596,6 +598,74 @@ async function refreshAfterReplay(turn: PendingTurn, signal: AbortSignal) {
   }
 }
 
+// Keep streaming presentation independent from draft ownership and replay.
+async function consumeReply(
+  stream: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  aiMessage: ChatMessage,
+  showPartial: boolean,
+  resetWatchdog: () => void
+): Promise<boolean> {
+  let persisted = true
+  for await (const event of readChatEvents(stream, signal)) {
+    signal.throwIfAborted()
+    resetWatchdog()
+    switch (event.type) {
+      case 'tool_progress':
+        usingTools.value = true
+        break
+      case 'content_block_start':
+        if (aiMessage.content) aiMessage.content += '\n\n'
+        break
+      case 'content_block_delta':
+        if (event.delta?.type !== 'text_delta' || typeof event.delta.text !== 'string') break
+        usingTools.value = false
+        aiMessage.content += event.delta.text
+        if (showPartial) {
+          messages.value[messages.value.length - 1] = { ...aiMessage }
+          throttledScrollToBottom()
+        }
+        break
+      case 'message_delta':
+        usageInfo.value = event.usage ?? event.final?.usage ?? usageInfo.value
+        if (event.final?.degradation_reason === 'PERSISTENCE_UNAVAILABLE') {
+          persisted = false
+          message.warning(resolvedLabels.value.persistenceDegraded)
+        }
+        break
+      case 'error':
+        throw new Error(
+          event.error?.message || event.message || resolvedLabels.value.unknownStreamError
+        )
+    }
+  }
+  signal.throwIfAborted()
+  if (!aiMessage.content.trim()) throw new InvalidChatStream()
+  return persisted
+}
+
+function replyFailure(error: unknown, aborted: boolean, timedOut: boolean): string {
+  const labels = resolvedLabels.value
+  if (aborted) return timedOut ? labels.replyTimedOut : labels.replyStopped
+  if (error instanceof InvalidChatStream) return labels.parseStreamError
+  const formatted = props.formatError?.(error)
+  if (formatted) return formatted
+  const cause = error as {
+    message?: unknown
+    response?: { data?: { message?: unknown; error?: unknown } }
+  } | null
+  const data = cause?.response?.data
+  if (data) {
+    const detail = data.message || data.error
+    return typeof detail === 'string' && detail ? detail : labels.requestFailed
+  }
+  const detail = cause?.message
+  if (typeof detail !== 'string' || !detail) return labels.requestFailed
+  if (detail.includes('Failed to fetch') || detail.includes('NetworkError'))
+    return labels.networkError
+  return detail.includes('HTTP error') ? labels.serverError : detail
+}
+
 async function sendMessage(replay?: PendingTurn) {
   const inputMsg = replay?.text ?? chatInputRef.value?.inputMessage ?? ''
   if (!inputMsg.trim() || isLoading.value || lifetime.signal.aborted) return
@@ -669,7 +739,7 @@ async function sendMessage(replay?: PendingTurn) {
   activeReply.value = reply
   let idleTimer: ReturnType<typeof setTimeout> | undefined
   let timedOut = false
-  let persisted = true
+  let persisted: boolean
   function resetWatchdog() {
     clearTimeout(idleTimer)
     idleTimer = setTimeout(() => {
@@ -720,40 +790,13 @@ async function sendMessage(replay?: PendingTurn) {
       emit('request-accepted', context)
     }
 
-    for await (const event of readChatEvents(stream, reply.signal)) {
-      reply.signal.throwIfAborted()
-      resetWatchdog()
-      switch (event.type) {
-        case 'tool_progress':
-          usingTools.value = true
-          break
-        case 'content_block_start':
-          if (aiMessage.content) aiMessage.content += '\n\n'
-          break
-        case 'content_block_delta':
-          if (event.delta?.type !== 'text_delta' || typeof event.delta.text !== 'string') break
-          usingTools.value = false
-          aiMessage.content += event.delta.text
-          if (!turn.partial && !alreadySaved) {
-            messages.value[messages.value.length - 1] = { ...aiMessage }
-            throttledScrollToBottom()
-          }
-          break
-        case 'message_delta':
-          usageInfo.value = event.usage ?? event.final?.usage ?? usageInfo.value
-          if (event.final?.degradation_reason === 'PERSISTENCE_UNAVAILABLE') {
-            persisted = false
-            message.warning(resolvedLabels.value.persistenceDegraded)
-          }
-          break
-        case 'error':
-          throw new Error(
-            event.error?.message || event.message || resolvedLabels.value.unknownStreamError
-          )
-      }
-    }
-    reply.signal.throwIfAborted()
-    if (!aiMessage.content.trim()) throw new InvalidChatStream()
+    persisted = await consumeReply(
+      stream,
+      reply.signal,
+      aiMessage,
+      !turn.partial && !alreadySaved,
+      resetWatchdog
+    )
     if (alreadySaved) {
       // The committed pair is already in the right place. Drop only our placeholder.
       messages.value.pop()
@@ -774,34 +817,13 @@ async function sendMessage(replay?: PendingTurn) {
     }
     pendingTurn.value = undefined
     announceChange()
-  } catch (error: any) {
+  } catch (error) {
     if (lifetime.signal.aborted) return
-    // 处理错误响应
-    const formattedError = reply.signal.aborted
-      ? timedOut
-        ? resolvedLabels.value.replyTimedOut
-        : resolvedLabels.value.replyStopped
-      : error instanceof InvalidChatStream
-        ? resolvedLabels.value.parseStreamError
-        : props.formatError?.(error)
     if (!reply.signal.aborted && unavailable(error)) {
       retireSession(currentSessionId.value, true, inputMsg)
       return
     }
-    let errorMessage = formattedError || resolvedLabels.value.requestFailed
-    if (!formattedError && error?.response?.data) {
-      // JSON 格式的错误响应，直接使用 message 字段
-      errorMessage = error.response.data.message || error.response.data.error || errorMessage
-    } else if (!formattedError && typeof error?.message === 'string') {
-      // 普通的 Error 对象
-      if (error.message.includes('Failed to fetch') || error.message.includes('NetworkError')) {
-        errorMessage = resolvedLabels.value.networkError
-      } else if (error.message.includes('HTTP error')) {
-        errorMessage = resolvedLabels.value.serverError
-      } else {
-        errorMessage = error.message
-      }
-    }
+    const errorMessage = replyFailure(error, reply.signal.aborted, timedOut)
 
     // A replay can omit tool progress and start with the actual answer.
     // Prefer that version, but never shorten a matching prefix or splice two

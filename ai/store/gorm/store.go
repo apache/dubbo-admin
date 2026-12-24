@@ -1703,10 +1703,7 @@ func (s *GormStore) ChatHistory(ctx context.Context, access security.AccessConte
 			groups[row.TurnID] = append(groups[row.TurnID], msg)
 		}
 		for _, t := range turns {
-			if t.ResultPayload != nil {
-				t.Result = string(t.ResultPayload)
-			}
-			if turn, ok := conversationstore.VisibleChatTurn(t.ID, t.CreatedAt, groups[t.ID], t.InteractionID, t.Result); ok {
+			if turn, ok := conversationstore.VisibleChatTurn(t.ID, t.CreatedAt, groups[t.ID], t.InteractionID, storedAnswer(t.Result, t.ResultPayload)); ok {
 				history = append(history, turn)
 			}
 		}

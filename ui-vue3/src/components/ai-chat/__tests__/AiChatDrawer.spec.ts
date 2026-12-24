@@ -1144,6 +1144,28 @@ describe('AiChatDrawer', () => {
     expect(wrapper.text()).toContain(rawHTML)
   })
 
+  it.each([
+    [{ response: { data: { message: 'Request unavailable' } } }, 'Request unavailable'],
+    [{ response: { data: { error: { code: 12 } } } }, DEFAULT_AI_CHAT_LABELS.requestFailed],
+    [new Error('Failed to fetch'), DEFAULT_AI_CHAT_LABELS.networkError]
+  ] as const)(
+    'renders a text error and keeps the rejected draft for %j',
+    async (error, expected) => {
+      const wrapper = mountDrawerWithMessages({
+        createSession: vi.fn().mockResolvedValue('session-1'),
+        sendChatMessage: vi.fn().mockRejectedValue(error)
+      })
+      const input = wrapper.findComponent(ChatInputStub)
+      const draft = input.vm.$.exposed as { inputMessage: { value: string } }
+      draft.inputMessage.value = 'try again'
+      await input.find('.send-message').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain(expected)
+      expect(draft.inputMessage.value).toBe('try again')
+      wrapper.unmount()
+    }
+  )
+
   it('escapes raw HTML in error messages', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined)
     const rawHTML = '<img src="x" onerror="alert(1)">'
