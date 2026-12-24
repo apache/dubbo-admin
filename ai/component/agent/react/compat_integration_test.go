@@ -20,12 +20,22 @@ package react
 import (
 	"context"
 	"encoding/json"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"dubbo-admin-ai/component/memory"
 	"dubbo-admin-ai/component/memory/summary"
 	"dubbo-admin-ai/component/models"
+	"dubbo-admin-ai/component/tools"
+	"dubbo-admin-ai/runtime"
 	"dubbo-admin-ai/store"
 	"dubbo-admin-ai/testutils"
+
+	"github.com/firebase/genkit/go/ai"
+	"github.com/firebase/genkit/go/genkit"
+	"github.com/firebase/genkit/go/plugins/compat_oai"
 )
 
 func compatIntPtr(v int) *int { return &v }
@@ -121,6 +131,151 @@ func TestCompiledRequestsApplyProviderCompat(t *testing.T) {
 			}
 			requireRequestAbsent(t, body, "reasoning_effort")
 		})
+	}
+}
+
+// TestSummaryModelUsesItsOwnProviderCompat proves each request is shaped by
+// the compatibility profile of the model it is addressed to. A separately
+// configured summary model points at its own endpoint, whose wire spelling must
+// not inherit the main model's provider profile.
+func TestSummaryModelUsesItsOwnProviderCompat(t *testing.T) {
+	mainProvider := &providerFixture{}
+	summaryProvider := &providerFixture{}
+	mainServer := httptest.NewServer(mainProvider)
+	t.Cleanup(mainServer.Close)
+	summaryServer := httptest.NewServer(summaryProvider)
+	t.Cleanup(summaryServer.Close)
+
+	const (
+		mainProviderName    = "primary"
+		summaryProviderName = "aux"
+		mainModel           = mainProviderName + "/model"
+		summaryModel        = summaryProviderName + "/summary"
+	)
+	mainPlugin := &compat_oai.OpenAICompatible{Provider: mainProviderName, APIKey: "test", BaseURL: mainServer.URL + "/v1"}
+	summaryPlugin := &compat_oai.OpenAICompatible{Provider: summaryProviderName, APIKey: "test", BaseURL: summaryServer.URL + "/v1"}
+	g := genkit.Init(context.Background(), genkit.WithPlugins(mainPlugin, summaryPlugin))
+	genkit.RegisterAction(g, mainPlugin.DefineModel(mainProviderName, "model", ai.ModelOptions{Supports: &compat_oai.BasicText}))
+	genkit.RegisterAction(g, summaryPlugin.DefineModel(summaryProviderName, "summary", ai.ModelOptions{Supports: &compat_oai.BasicText}))
+
+	rt := runtime.NewRuntime()
+	rt.SetGenkitRegistry(g)
+	memoryComponentRaw, err := memory.NewMemoryComponentFromSpec(*memory.DefaultMemorySpec())
+	if err != nil {
+		t.Fatalf("create memory component: %v", err)
+	}
+	memoryComponent := memoryComponentRaw.(*memory.MemoryComponent)
+	if err := memoryComponent.Init(rt); err != nil {
+		t.Fatalf("initialize memory component: %v", err)
+	}
+	t.Cleanup(func() { _ = memoryComponent.Stop() })
+	rt.RegisterComponent(memoryComponent)
+	toolsComponent, err := tools.NewToolsComponent(tools.ToolConfig{})
+	if err != nil {
+		t.Fatalf("create tools component: %v", err)
+	}
+	rt.RegisterComponent(toolsComponent)
+	modelsComponent, err := models.NewModelsComponent(mainModel, mainProviderName+"/embed", map[string]models.ProviderConfig{
+		mainProviderName: {
+			APIKey:  "test",
+			BaseURL: mainServer.URL + "/v1",
+			Compat: &models.Compat{
+				ThinkingFormat:      models.ThinkingFormatQwen,
+				ThinkingBudgetField: "thinking_budget",
+				ThinkingBudget:      compatIntPtr(1024),
+				MaxTokensField:      "max_completion_tokens",
+			},
+			Models: []models.ModelInfo{{Name: "model", Key: "model", Type: "chat"}},
+		},
+		summaryProviderName: {
+			APIKey:  "test",
+			BaseURL: summaryServer.URL + "/v1",
+			// No compat block: the conservative defaults spell the output limit
+			// as max_tokens and carry reasoning_effort.
+			Models: []models.ModelInfo{{Name: "summary", Key: "summary", Type: "chat"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create models component: %v", err)
+	}
+	rt.RegisterComponent(modelsComponent)
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "policy.txt"), []byte("Shared policy"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	spec := AgentSpec{
+		AgentType: "react", Model: mainModel, PromptBasePath: dir, PromptFile: "policy.txt",
+		MaxIterations: 1, ChannelBufferSize: 16, MaxTokens: 512, Timeout: 5,
+		Temperature: 0.7, TopP: 0.9, ReasoningEffort: "high",
+	}
+	spec.ConversationSummary.Enabled = true
+	spec.ConversationSummary.Model = summaryModel
+	agentComponentRaw, err := NewAgentComponent(spec)
+	if err != nil {
+		t.Fatalf("create agent component: %v", err)
+	}
+	agentComponent := agentComponentRaw.(*AgentComponent)
+	if err := agentComponent.Init(rt); err != nil {
+		t.Fatalf("initialize agent component: %v", err)
+	}
+	ra := agentComponent.Agent
+	t.Cleanup(ra.Stop)
+
+	conversationStore, err := memoryComponent.GetStore()
+	if err != nil {
+		t.Fatalf("get conversation store: %v", err)
+	}
+	backend, ok := conversationStore.(store.BackendStore)
+	if !ok {
+		t.Fatalf("conversation store %T does not support interactions", conversationStore)
+	}
+	createAgentSession(t, conversationStore, "compiled")
+	runCompiledInteraction(t, ra, backend, "compat")
+
+	ctx := testutils.ContextWithTestAccess(context.Background())
+	if _, err := ra.generateSummary(ctx, summary.GenerateRequest{
+		ActiveTurn:    1,
+		Access:        testutils.TestAccess(),
+		SessionID:     "compiled",
+		InteractionID: "summary-compat",
+		Model:         summaryModel,
+		OutputTokens:  768,
+		Batch:         store.SummaryBatch{Text: "summary evidence"},
+	}); err != nil {
+		t.Fatalf("generate summary: %v", err)
+	}
+
+	requests := func(provider *providerFixture) []map[string]any {
+		provider.mu.Lock()
+		defer provider.mu.Unlock()
+		return append([]map[string]any(nil), provider.requests...)
+	}
+	mainRequests := requests(mainProvider)
+	if len(mainRequests) != 1 {
+		t.Fatalf("main provider requests = %d, want 1", len(mainRequests))
+	}
+	summaryRequests := requests(summaryProvider)
+	if len(summaryRequests) != 1 {
+		t.Fatalf("summary provider requests = %d, want 1", len(summaryRequests))
+	}
+
+	mainBody := mainRequests[0]
+	requireRequestNumber(t, mainBody, "max_completion_tokens", 512)
+	requireRequestAbsent(t, mainBody, "max_tokens")
+	requireRequestNumber(t, mainBody, "thinking_budget", 1024)
+	if mainBody["enable_thinking"] != true {
+		t.Fatalf("main enable_thinking = %v, want true; body: %s", mainBody["enable_thinking"], mustJSON(mainBody))
+	}
+	requireRequestAbsent(t, mainBody, "reasoning_effort")
+
+	summaryBody := summaryRequests[0]
+	requireRequestNumber(t, summaryBody, "max_tokens", 768)
+	requireRequestAbsent(t, summaryBody, "max_completion_tokens")
+	requireRequestAbsent(t, summaryBody, "enable_thinking")
+	requireRequestAbsent(t, summaryBody, "thinking_budget")
+	if summaryBody["reasoning_effort"] != "high" {
+		t.Fatalf("summary reasoning_effort = %v, want high; body: %s", summaryBody["reasoning_effort"], mustJSON(summaryBody))
 	}
 }
 

@@ -75,8 +75,9 @@ func (ra *ReActAgent) buildPrompts(g *genkit.Genkit, spec *AgentSpec, model stri
 
 	actSystemPrompt := assembleSystemPrompt(string(sharedPolicy), actPolicy)
 	answerSystemPrompt := assembleSystemPrompt(string(sharedPolicy), finalAnswerPolicy)
-	act = buildPrompt(g, "react_act", actSystemPrompt, spec, model, toolRefs, ra.compat)
-	answer = buildPrompt(g, "react_answer", answerSystemPrompt, spec, model, nil, ra.compat)
+	compat := ra.compatFor(model)
+	act = buildPrompt(g, "react_act", actSystemPrompt, spec, model, toolRefs, compat)
+	answer = buildPrompt(g, "react_answer", answerSystemPrompt, spec, model, nil, compat)
 	return act, answer, nil
 }
 

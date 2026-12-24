@@ -70,6 +70,10 @@ type ReActAgent struct {
 	// construction so every model call in the loop spells the same fields the
 	// same way.
 	compat models.ResolvedCompat
+	// compatResolver resolves the endpoint compatibility settings for the model
+	// a request selects, so a separately configured summary model does not
+	// inherit the main model's profile. Nil keeps compat for every request.
+	compatResolver func(model string) models.ResolvedCompat
 	// reasoningEffort is the configured abstraction level ("", or one of
 	// models.ReasoningEffortLevels). It is fixed for the agent's lifetime but
 	// must be repeated on every call because the compat block decides how to
@@ -192,6 +196,22 @@ func NewReActAgentWithStore(g *genkit.Genkit, messageStore conversationstore.Mes
 		return nil, err
 	}
 	return ra, nil
+}
+
+// SetCompatResolver installs the lookup used to resolve compatibility settings
+// for each request's selected model. It must be called before interactions
+// start; a nil resolver keeps the profile supplied to the constructor.
+func (ra *ReActAgent) SetCompatResolver(resolve func(model string) models.ResolvedCompat) {
+	ra.compatResolver = resolve
+}
+
+// compatFor returns the compatibility settings for a request addressed to
+// model.
+func (ra *ReActAgent) compatFor(model string) models.ResolvedCompat {
+	if ra.compatResolver != nil {
+		return ra.compatResolver(model)
+	}
+	return ra.compat
 }
 
 // Interact runs one interaction asynchronously and returns immediately with the

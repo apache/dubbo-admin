@@ -142,6 +142,9 @@ func (a *AgentComponent) Init(rt *runtime.Runtime) error {
 	if err != nil {
 		return fmt.Errorf("failed to create ReAct agent: %w", err)
 	}
+	// The main loop and a separately configured summary model can point at
+	// different endpoints, so each request resolves the profile of its model.
+	reactAgent.SetCompatResolver(mc.CompatFor)
 
 	a.Agent = reactAgent
 

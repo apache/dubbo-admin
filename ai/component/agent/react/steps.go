@@ -188,7 +188,7 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 				return false, validationErr
 			}
 		}
-		adapter := compiledPrompt{registry: ra.registry, request: compiled, compat: ra.compat, reasoningEffort: ra.reasoningEffort}
+		adapter := compiledPrompt{registry: ra.registry, request: compiled, compat: ra.compatFor(compiled.Model), reasoningEffort: ra.reasoningEffort}
 		view, renderErr := adapter.Render(ctx, nil)
 		if renderErr != nil {
 			return false, renderErr
