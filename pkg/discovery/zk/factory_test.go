@@ -121,6 +121,8 @@ func TestRegistryInstanceKeysMatchAcrossSources(t *testing.T) {
 		key := meshresource.RegistryResourceKey(mesh, name)
 		require.LessOrEqual(t, utf8.RuneCountInString(key), 255)
 		require.Equal(t, key, rpc.ResourceKey())
+		// A delete may have only the endpoint name, without a parsed spec.
+		require.Equal(t, key, meshresource.NewRPCInstanceResourceWithAttributes(name, mesh).ResourceKey())
 		require.Equal(t, name, rpc.Spec.Name)
 		for _, instance := range []*meshresource.InstanceResource{meshresource.FromRPCInstance(rpc), meshresource.FromRuntimeInstance(rt)} {
 			require.Equal(t, key, instance.ResourceKey())

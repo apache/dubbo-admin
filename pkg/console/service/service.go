@@ -798,7 +798,7 @@ func isArgumentRoute(condition string) bool {
 
 func GetServiceDetail(ctx consolectx.Context, req *model.ServiceDetailReq) (*model.ServiceDetailResp, error) {
 	identity := meshresource.BuildServiceIdentityKey(req.ServiceName, req.Version, req.Group)
-	serviceKey := coremodel.BuildResourceKey(req.Mesh, meshresource.ZKMetadataName(req.Mesh, "", identity))
+	serviceKey := meshresource.RegistryResourceKey(req.Mesh, identity)
 	serviceRes, exists, err := manager.GetByKey[*meshresource.ServiceResource](
 		ctx.ResourceManager(),
 		meshresource.ServiceKind,
@@ -934,13 +934,4 @@ func GraphServices(ctx consolectx.Context, req *model.ServiceGraphReq) (*model.G
 		Nodes: nodes,
 		Edges: edges,
 	}, nil
-}
-
-func sortedKeys(items map[string]struct{}) []string {
-	keys := make([]string, 0, len(items))
-	for key := range items {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	return keys
 }
