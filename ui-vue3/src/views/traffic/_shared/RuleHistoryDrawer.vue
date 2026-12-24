@@ -49,13 +49,13 @@
           v-for="item in items"
           :key="item.versionNo"
           class="history-item"
-          :class="{ current: item.isLatestRecorded }"
+          :class="{ current: isLatestItem(item) }"
         >
           <div class="history-head">
             <a-space :size="6" wrap>
               <span class="version-pill da-mono">v{{ item.versionNo }}</span>
               <span class="da-meta-tag">{{ sourceLabel(item.source) }}</span>
-              <span v-if="item.isLatestRecorded" class="da-status-badge is-active">{{
+              <span v-if="isLatestItem(item)" class="da-status-badge is-active">{{
                 t('ruleVersionDomain.latestRecorded')
               }}</span>
             </a-space>
@@ -104,7 +104,7 @@ import type { RuleVersion } from '@/api/service/traffic'
 import dayjs from 'dayjs'
 import { useI18n } from 'vue-i18n'
 
-defineProps<{
+const props = defineProps<{
   open: boolean
   title: string
   items: RuleVersion[]
@@ -116,6 +116,11 @@ defineProps<{
 defineEmits(['update:open', 'view-json', 'diff-current', 'rollback', 'reload'])
 
 const { t } = useI18n()
+
+const isLatestItem = (item: RuleVersion) =>
+  props.latestRecordedVersionNo !== undefined
+    ? item.versionNo === props.latestRecordedVersionNo
+    : item.isLatestRecorded
 
 const sourceLabels: Record<string, string> = {
   ADMIN: 'ruleVersionDomain.sourceAdmin',

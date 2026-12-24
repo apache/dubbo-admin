@@ -689,4 +689,117 @@ describe('RuleHistoryPanel', () => {
     expect(wrapper.find('[data-test="history-error"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('rollback-3')
   })
+
+  it('clears stale latest highlight in RuleHistoryDrawer when rollback refresh fails and restores it on retry', async () => {
+    mocks.listRuleVersionsAPI
+      .mockResolvedValueOnce({
+        code: HTTP_STATUS.SUCCESS,
+        data: {
+          items: [version(2, true), version(1, false)],
+          total: 2,
+          latestRecordedVersionNo: 2,
+          latestRecordedDeleted: false
+        }
+      })
+      .mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValueOnce({
+        code: HTTP_STATUS.SUCCESS,
+        data: {
+          items: [version(3, true), version(2, false), version(1, false)],
+          total: 3,
+          latestRecordedVersionNo: 3,
+          latestRecordedDeleted: false
+        }
+      })
+    mocks.rollbackRuleVersionAPI.mockResolvedValueOnce({
+      code: HTTP_STATUS.SUCCESS,
+      data: {
+        rolledBackFromVersionNo: 1,
+        versionNo: 3,
+        source: 'ROLLBACK'
+      }
+    })
+
+    const alertStub = {
+      props: ['message'],
+      template: '<div data-test="drawer-alert">{{ message }}<slot name="action" /></div>'
+    }
+    const buttonStub = {
+      props: { disabled: { type: Boolean, default: false } },
+      emits: ['click'],
+      template:
+        '<button type="button" :disabled="disabled" @click="$emit(\'click\', $event)"><slot /></button>'
+    }
+    const wrapper = mount(RuleHistoryPanel, {
+      props: {
+        open: true,
+        kind: 'condition-rule',
+        ruleName: 'demo-rule',
+        title: 'History'
+      },
+      global: {
+        plugins: [i18n],
+        stubs: {
+          MonacoEditor: true,
+          RuleDiffEditor: true,
+          AModal: modalStub,
+          'a-modal': modalStub,
+          ADrawer: {
+            props: ['open'],
+            template: '<div v-if="open"><slot name="title" /><slot /></div>'
+          },
+          'a-drawer': {
+            props: ['open'],
+            template: '<div v-if="open"><slot name="title" /><slot /></div>'
+          },
+          AAlert: alertStub,
+          'a-alert': alertStub,
+          ASpin: { template: '<div><slot /></div>' },
+          'a-spin': { template: '<div><slot /></div>' },
+          AEmpty: { template: '<div />' },
+          'a-empty': { template: '<div />' },
+          ASpace: { template: '<div><slot /></div>' },
+          'a-space': { template: '<div><slot /></div>' },
+          ATag: { template: '<span class="drawer-badge-stub"><slot /></span>' },
+          'a-tag': { template: '<span class="drawer-badge-stub"><slot /></span>' },
+          ATypographyText: { template: '<span><slot /></span>' },
+          'a-typography-text': { template: '<span><slot /></span>' },
+          ATooltip: { template: '<span><slot /></span>' },
+          'a-tooltip': { template: '<span><slot /></span>' },
+          AButton: buttonStub,
+          'a-button': buttonStub,
+          AForm: { template: '<form><slot /></form>' },
+          'a-form': { template: '<form><slot /></form>' },
+          AFormItem: { template: '<label><slot /></label>' },
+          'a-form-item': { template: '<label><slot /></label>' },
+          ATextarea: textAreaStub,
+          'a-textarea': textAreaStub
+        }
+      }
+    })
+    await flushPromises()
+
+    expect(wrapper.findAll('.history-item.current')).toHaveLength(1)
+    expect(wrapper.find('.history-item.current .version-pill').text()).toBe('v2')
+
+    // Roll back to v1 -> backend creates v3, then history refresh times out.
+    const v1RollbackBtn = wrapper.findAll('.history-item')[1].findAll('button').at(-1)
+    await v1RollbackBtn?.trigger('click')
+    await nextTick()
+    await wrapper.get('[data-test="rollback-reason"]').setValue('restore v1')
+    await wrapper.get('[data-test="modal-ok"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('.drawer-badge-stub').text()).toContain('v3')
+    expect(wrapper.findAll('.history-item.current')).toHaveLength(0)
+    expect(wrapper.findAll('.history-item .da-status-badge')).toHaveLength(0)
+
+    // Click reload inside the alert -> v3 loads and becomes the sole highlighted item.
+    await wrapper.get('[data-test="drawer-alert"] button').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.findAll('.history-item.current')).toHaveLength(1)
+    expect(wrapper.find('.history-item.current .version-pill').text()).toBe('v3')
+    expect(wrapper.findAll('.history-item .da-status-badge')).toHaveLength(1)
+  })
 })
