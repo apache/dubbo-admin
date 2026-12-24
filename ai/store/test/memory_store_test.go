@@ -67,6 +67,24 @@ func TestMemoryStore_DisableMemoryForMultipleUsersAtFullQuota(t *testing.T) {
 	}
 }
 
+func TestMemoryStore_DisableEmptyMemoryAtFullEntityQuota(t *testing.T) {
+	quota := conversationstore.DefaultQuotaPolicy()
+	quota.MaxInMemoryEntities = 2
+	m := memorystore.NewMemoryStoreWithPolicy(quota)
+	ctx := context.Background()
+	existing := testutils.TestAccess()
+	if _, err := m.SaveMemory(ctx, existing, conversationstore.MemoryWrite{Generation: 1, StateVersion: 1, ScopeType: "user", MemoryType: "preference", FactKey: "response.language", Value: "Chinese"}); err != nil {
+		t.Fatal(err)
+	}
+	emptyUser := existing
+	emptyUser.Subject.UserID = "empty-user"
+	off := false
+	settings, err := m.ChangeMemorySettings(ctx, emptyUser, conversationstore.MemoryMutation{Generation: 1, StateVersion: 1, Enabled: &off}, false)
+	if err != nil || settings.Enabled {
+		t.Fatalf("empty-user disable at full entity quota = %+v, %v", settings, err)
+	}
+}
+
 func TestMemoryStore_QuotaContract(t *testing.T) {
 	RunQuotaContractTests(t, func(quota conversationstore.QuotaPolicy) conversationstore.BackendStore {
 		return memorystore.NewMemoryStoreWithPolicy(quota)

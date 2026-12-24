@@ -35,19 +35,20 @@ import (
 // interactionTrace holds per-interaction hook metadata and token accounting.
 // It does not drive the loop or retain model/tool payloads.
 type interactionTrace struct {
-	ModelCallID    string
-	Compilation    *comp.CompilationReport
-	Session        string
-	InteractionID  string
-	Iteration      int
-	Stage          string
-	Model          string
-	hookManager    *hooks.Manager
-	Usage          *ai.GenerationUsage
-	FallbackUsed   bool
-	FallbackReason string
-	Degraded       bool
-	FinalAnswer    string
+	ModelCallID                  string
+	Compilation                  *comp.CompilationReport
+	Session                      string
+	InteractionID                string
+	Iteration                    int
+	Stage                        string
+	Model                        string
+	hookManager                  *hooks.Manager
+	Usage                        *ai.GenerationUsage
+	FallbackUsed                 bool
+	FallbackReason               string
+	Degraded                     bool
+	FinalAnswer                  string
+	FinalAnswerPersistenceFailed bool
 }
 
 func emitStageEnd(s *interactionTrace, ctx context.Context, startedAt time.Time, err error) {

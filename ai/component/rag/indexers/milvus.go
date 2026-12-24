@@ -247,7 +247,6 @@ func (idx *MilvusIndexer) StorePrepared(ctx context.Context, prepared PreparedDo
 	if idx.client == nil {
 		return nil, fmt.Errorf("milvus client is not initialized")
 	}
-
 	_ = indexer.GetImplSpecificOptions(&CommonIndexerOptions{}, opts...)
 
 	// Prepare data for insertion
