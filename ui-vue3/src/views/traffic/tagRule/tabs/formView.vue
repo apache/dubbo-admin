@@ -16,117 +16,121 @@
 -->
 
 <template>
-  <div class="__container_app_detail">
-    <a-flex>
-      <a-card class="_detail">
-        <a-descriptions :column="2" layout="vertical" title="">
-          <!-- ruleName -->
-          <a-descriptions-item
-            :label="$t('flowControlDomain.ruleName')"
-            :labelStyle="{ fontWeight: 'bold' }"
-          >
-            <p @click="copyIt(tagRuleDetail.key)" class="description-item-content with-card">
-              {{ tagRuleDetail.key }}
+  <div class="tag-rule-detail">
+    <section class="da-panel">
+      <header class="da-panel-header">
+        <h3 class="da-panel-title">{{ $t('detailDomain.basicInfo') }}</h3>
+        <a-space :size="8">
+          <span v-if="latestRecordedVersionNo !== undefined" class="da-meta-tag da-mono">
+            {{
+              $t('ruleVersionDomain.latestRecordedVersionBadge', {
+                versionNo: latestRecordedVersionNo
+              })
+            }}
+          </span>
+          <a-button size="small" @click="isHistoryOpen = true">
+            {{ $t('flowControlDomain.versionRecords') }}
+          </a-button>
+        </a-space>
+      </header>
+
+      <div class="da-kv-grid">
+        <div class="da-kv-item">
+          <span class="da-kv-key">{{ $t('flowControlDomain.ruleName') }}</span>
+          <div class="da-kv-val">
+            <span class="da-mono">{{ tagRuleDetail.key || '—' }}</span>
+            <button
+              v-if="tagRuleDetail.key"
+              type="button"
+              class="da-icon-btn"
+              :title="$t('copy')"
+              @click="copyIt(tagRuleDetail.key)"
+            >
               <CopyOutlined />
-            </p>
-          </a-descriptions-item>
+            </button>
+          </div>
+        </div>
 
-          <!-- ruleGranularity -->
-          <a-descriptions-item
-            :label="$t('flowControlDomain.ruleGranularity')"
-            :labelStyle="{ fontWeight: 'bold' }"
-          >
-            <a-typography-paragraph>
-              {{ tagRuleDetail.scope }}
-            </a-typography-paragraph>
-          </a-descriptions-item>
+        <div class="da-kv-item">
+          <span class="da-kv-key">{{ $t('flowControlDomain.ruleGranularity') }}</span>
+          <div class="da-kv-val">
+            <span v-if="tagRuleDetail.scope" class="da-meta-tag">{{ tagRuleDetail.scope }}</span>
+            <span v-else class="cell-empty">—</span>
+          </div>
+        </div>
 
-          <!-- actionObject -->
-          <a-descriptions-item
-            :label="$t('flowControlDomain.actionObject')"
-            :labelStyle="{ fontWeight: 'bold' }"
-          >
-            <p @click="copyIt(actionObj)" class="description-item-content with-card">
-              {{ actionObj }}
+        <div class="da-kv-item">
+          <span class="da-kv-key">{{ $t('flowControlDomain.actionObject') }}</span>
+          <div class="da-kv-val">
+            <span class="da-mono">{{ actionObj || '—' }}</span>
+            <button
+              v-if="actionObj"
+              type="button"
+              class="da-icon-btn"
+              :title="$t('copy')"
+              @click="copyIt(actionObj)"
+            >
               <CopyOutlined />
-            </p>
-          </a-descriptions-item>
+            </button>
+          </div>
+        </div>
 
-          <!-- effectTime -->
-          <!--          <a-descriptions-item-->
-          <!--            :label="$t('flowControlDomain.effectTime')"-->
-          <!--            :labelStyle="{ fontWeight: 'bold' }"-->
-          <!--          >-->
-          <!--            <a-typography-paragraph> 20230/12/19 22:09:34</a-typography-paragraph>-->
-          <!--          </a-descriptions-item>-->
-
-          <!-- faultTolerantProtection -->
-          <!--          <a-descriptions-item-->
-          <!--            :label="$t('flowControlDomain.faultTolerantProtection')"-->
-          <!--            :labelStyle="{ fontWeight: 'bold' }"-->
-          <!--          >-->
-          <!--            <a-typography-paragraph>-->
-          <!--              {{ $t('flowControlDomain.opened') }}-->
-          <!--            </a-typography-paragraph>-->
-          <!--          </a-descriptions-item>-->
-
-          <!-- enabledState -->
-          <a-descriptions-item
-            :label="$t('flowControlDomain.enabledState')"
-            :labelStyle="{ fontWeight: 'bold' }"
-          >
-            <a-typography-paragraph>
+        <div class="da-kv-item">
+          <span class="da-kv-key">{{ $t('flowControlDomain.enabledState') }}</span>
+          <div class="da-kv-val">
+            <span
+              class="da-status-badge"
+              :class="tagRuleDetail.enabled ? 'is-active' : 'is-inactive'"
+            >
               {{
                 tagRuleDetail.enabled
                   ? $t('flowControlDomain.enabled')
                   : $t('flowControlDomain.disabled')
               }}
-            </a-typography-paragraph>
-          </a-descriptions-item>
+            </span>
+          </div>
+        </div>
 
-          <!-- runTimeEffective -->
-          <a-descriptions-item
-            :label="$t('flowControlDomain.runTimeEffective')"
-            :labelStyle="{ fontWeight: 'bold' }"
-            :contentStyle="{ verticalAlign: 'middle' }"
-          >
-            <span>{{
-              tagRuleDetail.runtime
-                ? $t('flowControlDomain.opened')
-                : $t('flowControlDomain.closed')
-            }}</span>
-          </a-descriptions-item>
-          <a-descriptions-item
-            :label="$t('flowControlDomain.versionRecords')"
-            :labelStyle="{ fontWeight: 'bold' }"
-            :contentStyle="{ verticalAlign: 'middle' }"
-          >
-            <a-tag v-if="latestRecordedVersionNo !== undefined">{{
-              $t('ruleVersionDomain.latestRecordedVersionBadge', {
-                versionNo: latestRecordedVersionNo
-              })
-            }}</a-tag>
-            <a-button
-              type="text"
-              style="color: #0a90d5; height: auto; padding: 0"
-              @click="isHistoryOpen = true"
+        <div class="da-kv-item is-full">
+          <span class="da-kv-key">{{ $t('flowControlDomain.runTimeEffective') }}</span>
+          <div class="da-kv-val">
+            <span
+              class="da-status-badge"
+              :class="tagRuleDetail.runtime ? 'is-active' : 'is-inactive'"
             >
-              {{ $t('flowControlDomain.versionRecords') }}
-            </a-button>
-          </a-descriptions-item>
+              {{
+                tagRuleDetail.runtime
+                  ? $t('flowControlDomain.opened')
+                  : $t('flowControlDomain.closed')
+              }}
+            </span>
+          </div>
+        </div>
+      </div>
+    </section>
 
-          <!-- priority -->
-          <!--          <a-descriptions-item-->
-          <!--            :label="$t('flowControlDomain.priority')"-->
-          <!--            :labelStyle="{ fontWeight: 'bold' }"-->
-          <!--          >-->
-          <!--            <a-typography-paragraph>-->
-          <!--              {{ '未设置' }}-->
-          <!--            </a-typography-paragraph>-->
-          <!--          </a-descriptions-item>-->
-        </a-descriptions>
-      </a-card>
-    </a-flex>
+    <section
+      v-for="(item, index) in tagRuleDetail.tags"
+      :key="index"
+      class="da-panel tag-item-panel"
+    >
+      <header class="da-panel-header">
+        <div class="tag-item-head">
+          <span class="da-meta-tag da-tabular">#{{ index + 1 }}</span>
+          <span class="da-panel-title da-mono">{{ item.name }}</span>
+        </div>
+      </header>
+      <div class="da-panel-body tag-item-body">
+        <span class="match-label">{{ $t('flowControlDomain.actuatingRange') }}</span>
+        <div v-if="item.match?.length" class="chip-wrap">
+          <span v-for="(scope, sIdx) in item.match" :key="sIdx" class="da-rule-chip">
+            {{ scope.key }}: {{ Object.keys(scope.value)[0] }}={{ Object.values(scope.value)[0] }}
+          </span>
+        </div>
+        <span v-else class="cell-empty">—</span>
+      </div>
+    </section>
+
     <RuleHistoryPanel
       v-model:open="isHistoryOpen"
       :title="tagRuleDetail.key || ruleName"
@@ -134,37 +138,11 @@
       :rule-name="ruleName"
       @latest-recorded-version-no-change="latestRecordedVersionNo = $event"
     />
-
-    <a-card
-      v-for="(item, index) in tagRuleDetail.tags"
-      :key="index"
-      :title="`标签【${index + 1}】`"
-      style="margin-top: 10px"
-      class="_detail"
-    >
-      <a-space align="center">
-        <a-typography-title :level="5">
-          {{ $t('flowControlDomain.labelName') }}:
-          <a-typography-text class="labelName">
-            {{ item.name }}
-          </a-typography-text>
-        </a-typography-title>
-      </a-space>
-      <a-space align="start" style="width: 100%">
-        <a-typography-title :level="5"
-          >{{ $t('flowControlDomain.actuatingRange') }}:
-        </a-typography-title>
-        <a-tag v-for="(scope, index) in item.match" :key="index" color="#2db7f5">
-          {{ scope.key }}: {{ Object.keys(scope.value)[0] }}={{ Object.values(scope.value)[0] }}
-        </a-tag>
-      </a-space>
-    </a-card>
   </div>
 </template>
 
 <script lang="ts" setup>
 import { CopyOutlined } from '@ant-design/icons-vue'
-import useClipboard from 'vue-clipboard3'
 import { message } from 'ant-design-vue'
 import {
   type ComponentInternalInstance,
@@ -174,60 +152,48 @@ import {
   reactive,
   ref
 } from 'vue'
-import { PRIMARY_COLOR } from '@/base/constants'
 import { getTagRuleDetailAPI } from '@/api/service/traffic'
 import { useRoute } from 'vue-router'
 import { HTTP_STATUS } from '@/base/http/constants'
+import { copyText } from '@/utils/clipboard'
 import RuleHistoryPanel from '../../_shared/RuleHistoryPanel.vue'
 
-const route = useRoute()
-const ruleName = computed(() => String(route.params?.ruleName || ''))
 const {
   appContext: {
     config: { globalProperties }
   }
 } = getCurrentInstance() as ComponentInternalInstance
+const route = useRoute()
+const ruleName = computed(() => String(route.params?.ruleName || ''))
 
-const toClipboard = useClipboard().toClipboard
 const isHistoryOpen = ref(false)
 const latestRecordedVersionNo = ref<number | undefined>(undefined)
 
-function copyIt(v: string) {
-  message.success(globalProperties.$t('messageDomain.success.copy'))
-  toClipboard(v)
+async function copyIt(v: string) {
+  try {
+    await copyText(v)
+    message.success(globalProperties.$t('messageDomain.success.copy'))
+  } catch {
+    message.error(globalProperties.$t('overviewDomain.copyFailed'))
+  }
 }
 
+const tagRuleDetail: any = reactive({
+  key: '',
+  scope: '',
+  enabled: false,
+  runtime: false,
+  tags: []
+})
+
 const actionObj = computed(() => {
-  const arr = tagRuleDetail.key.split(':')
-  return arr[0] ? arr[0] : ''
+  const key = tagRuleDetail.key || ''
+  return typeof key === 'string' ? key.split(':')[0] || '' : ''
 })
 
-// Route details
-const tagRuleDetail = reactive({
-  configVersion: 'v3.0',
-  scope: 'application',
-  key: 'shop-user',
-  enabled: true,
-  runtime: true,
-  tags: [
-    {
-      name: 'gray',
-      match: [
-        {
-          key: 'version',
-          value: {
-            exact: 'v1'
-          }
-        }
-      ]
-    }
-  ]
-})
-
-// Get label routing details
 const getTagRuleDetail = async () => {
   const res = await getTagRuleDetailAPI(ruleName.value)
-  if (res.code === HTTP_STATUS.SUCCESS) {
+  if (res?.code === HTTP_STATUS.SUCCESS) {
     Object.assign(tagRuleDetail, res.data || {})
   }
 }
@@ -238,13 +204,33 @@ onMounted(() => {
 </script>
 
 <style lang="less" scoped>
-.description-item-content {
-  &.no-card {
-    padding-left: 20px;
-  }
+.tag-rule-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
 
-  &.with-card:hover {
-    color: v-bind('PRIMARY_COLOR');
-  }
+.tag-item-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tag-item-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.match-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--da-text-muted);
+}
+
+.chip-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 </style>

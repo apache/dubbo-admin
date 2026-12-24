@@ -25,8 +25,10 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
+	"github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
 	"k8s.io/client-go/tools/cache"
 
@@ -65,16 +67,8 @@ func NewGormStore(kind model.ResourceKind, address string, pool *ConnectionPool)
 
 // Init initializes the GORM store by migrating the schema and registering indexers
 func (gs *GormStore) Init(_ runtime.BuilderContext) error {
-	// Perform table migration
-	db := gs.pool.GetDB()
-	// Use Scopes to set the table name dynamically for migration
-	if err := db.Scopes(TableScope(gs.kind.ToString())).AutoMigrate(&ResourceModel{}); err != nil {
-		return fmt.Errorf("failed to migrate schema for %s: %w", gs.kind.ToString(), err)
-	}
-
-	// Migrate resource_indices table (shared across all resource kinds)
-	if err := db.AutoMigrate(&ResourceIndexModel{}); err != nil {
-		return fmt.Errorf("failed to migrate resource_indices: %w", err)
+	if err := retryInitOperation(gs.migrate); err != nil {
+		return err
 	}
 
 	// Register indexers for the resource kind
@@ -84,13 +78,60 @@ func (gs *GormStore) Init(_ runtime.BuilderContext) error {
 	}
 
 	// Backfill resource_indices from existing ResourceModel rows so that
-	// ListByIndexes/HasPrefix work correctly after restarts or upgrades.
+	// ListByIndexes/HasPrefix work correctly after restarts or upgrades. An
+	// older release that rebuilds a whole kind does not use this lock protocol,
+	// so mixed-version writable upgrades must follow docs/gorm-store-ha-upgrade.md.
 	if err := gs.backfillIndices(); err != nil {
 		return fmt.Errorf("failed to backfill indices for %s: %w", gs.kind.ToString(), err)
 	}
 
 	logger.Infof("GORM store initialized for resource kind: %s", gs.kind.ToString())
 	return nil
+}
+
+func (gs *GormStore) migrate() error {
+	db := gs.pool.GetDB()
+	if err := db.Scopes(TableScope(gs.kind.ToString())).AutoMigrate(&ResourceModel{}); err != nil {
+		return fmt.Errorf("failed to migrate schema for %s: %w", gs.kind.ToString(), err)
+	}
+	if err := db.AutoMigrate(&ResourceIndexModel{}); err != nil {
+		return fmt.Errorf("failed to migrate resource_indices: %w", err)
+	}
+	return nil
+}
+
+// Only retry idempotent startup operations. Re-running AutoMigrate after a
+// concurrent CREATE rechecks the schema, including any remaining indexes.
+func retryInitOperation(run func() error) error {
+	for attempt := 0; ; attempt++ {
+		err := run()
+		if err == nil || attempt >= 3 || !isInitConflict(err) {
+			return err
+		}
+		time.Sleep((10 * time.Millisecond) << attempt)
+	}
+}
+
+func isInitConflict(err error) bool {
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) {
+		switch mysqlErr.Number {
+		case 1050, 1060, 1061, 1205, 1213: // Duplicate table/column/index, lock timeout, deadlock.
+			return true
+		}
+		return false
+	}
+	var pgErr interface{ SQLState() string }
+	if errors.As(err, &pgErr) {
+		switch pgErr.SQLState() {
+		case "42P07", "42701", "42710", "23505", "40P01", "40001":
+			// Concurrent CREATE can race on the catalog entry for a serial sequence.
+			return true
+		}
+		return false
+	}
+	// SQLite exposes its error type only in CGO builds.
+	return strings.HasSuffix(err.Error(), "already exists") || strings.HasSuffix(err.Error(), "database is locked")
 }
 
 // Start starts the GORM store and monitors for shutdown signal
@@ -154,7 +195,7 @@ func (gs *GormStore) Add(obj interface{}) error {
 		if err := tx.Scopes(TableScope(gs.kind.ToString())).Create(m).Error; err != nil {
 			return err
 		}
-		if err := gs.persistIndexEntriesTx(tx, resource, nil); err != nil {
+		if err := gs.insertResourceIndices(tx, resource); err != nil {
 			return fmt.Errorf("failed to persist index entries for %s: %w", resource.ResourceKey(), err)
 		}
 		return nil
@@ -170,19 +211,6 @@ func (gs *GormStore) Update(obj interface{}) error {
 
 	if resource.ResourceKind() != gs.kind {
 		return fmt.Errorf("resource kind mismatch: expected %s, got %s", gs.kind, resource.ResourceKind())
-	}
-
-	// Get old resource for index update
-	oldResource, exists, err := gs.GetByKey(resource.ResourceKey())
-	if err != nil {
-		return err
-	}
-	if !exists {
-		return store.ErrorResourceNotFound(
-			resource.ResourceKind().ToString(),
-			resource.ResourceMeta().Name,
-			resource.ResourceMesh(),
-		)
 	}
 
 	m, err := gs.storageModel(resource)
@@ -212,7 +240,7 @@ func (gs *GormStore) Update(obj interface{}) error {
 			)
 		}
 
-		if err := gs.persistIndexEntriesTx(tx, resource, oldResource.(model.Resource)); err != nil {
+		if err := gs.reconcileIndices(tx, resource, gs.GetIndexers()); err != nil {
 			return fmt.Errorf("failed to persist index entries for %s: %w", resource.ResourceKey(), err)
 		}
 		return nil
@@ -360,7 +388,11 @@ func (gs *GormStore) Replace(list []interface{}, _ string) error {
 		var indexEntries []ResourceIndexModel
 		indexers := gs.GetIndexers()
 		for _, resource := range resources {
-			indexEntries = appendIndexEntries(indexEntries, resource, indexers)
+			entries, err := gs.buildIndices(resource, indexers)
+			if err != nil {
+				return err
+			}
+			indexEntries = append(indexEntries, entries...)
 		}
 
 		if len(indexEntries) > 0 {
@@ -421,19 +453,16 @@ func (gs *GormStore) IndexKeys(indexName, indexedValue string) ([]string, error)
 		return nil, fmt.Errorf("index %s does not exist", indexName)
 	}
 
-	resources, err := gs.findByIndex(indexName, indexedValue)
-	if err != nil {
-		return nil, err
-	}
+	return gs.indexKeysFromDB(indexName, indexedValue, false)
+}
 
-	keys := make([]string, 0, len(resources))
-	for _, obj := range resources {
-		if resource, ok := obj.(model.Resource); ok {
-			keys = append(keys, resource.ResourceKey())
-		}
-	}
-
-	return keys, nil
+func (gs *GormStore) indexKeysWhere(indexName, predicate, value string) ([]string, error) {
+	keys := []string{}
+	err := gs.pool.GetDB().Model(&ResourceIndexModel{}).
+		Where("resource_kind = ? AND index_name = ?", gs.kind.ToString(), indexName).
+		Where(predicate, value).
+		Distinct("resource_key").Pluck("resource_key", &keys).Error
+	return keys, err
 }
 
 func (gs *GormStore) ListIndexFuncValues(indexName string) []string {
@@ -530,6 +559,10 @@ func (gs *GormStore) GetByKeys(keys []string) ([]model.Resource, error) {
 		resources = append(resources, resource)
 	}
 
+	// Match the byte order used to select page keys, regardless of DB collation.
+	sort.Slice(resources, func(i, j int) bool {
+		return resources[i].ResourceKey() < resources[j].ResourceKey()
+	})
 	return resources, nil
 }
 
@@ -538,17 +571,7 @@ func (gs *GormStore) ListByIndexes(indexes []index.IndexCondition) ([]model.Reso
 	if err != nil {
 		return nil, err
 	}
-
-	resources, err := gs.GetByKeys(keys)
-	if err != nil {
-		return nil, err
-	}
-
-	sort.Slice(resources, func(i, j int) bool {
-		return resources[i].ResourceKey() < resources[j].ResourceKey()
-	})
-
-	return resources, nil
+	return gs.GetByKeys(keys)
 }
 
 func (gs *GormStore) PageListByIndexes(indexes []index.IndexCondition, pq model.PageReq) (*model.PageData[model.Resource], error) {
@@ -579,11 +602,7 @@ func (gs *GormStore) PageListByIndexes(indexes []index.IndexCondition, pq model.
 }
 
 func (gs *GormStore) findByIndex(indexName, indexedValue string) ([]interface{}, error) {
-	if !gs.IndexExists(indexName) {
-		return nil, fmt.Errorf("index %s does not exist", indexName)
-	}
-
-	keys, err := gs.indexKeysFromDB(indexName, indexedValue, false)
+	keys, err := gs.IndexKeys(indexName, indexedValue)
 	if err != nil {
 		return nil, err
 	}
@@ -651,82 +670,8 @@ func (gs *GormStore) getKeysByIndexes(indexes []index.IndexCondition) ([]string,
 	return result, nil
 }
 
-// persistIndexEntriesTx writes index entries for a resource within an existing transaction.
-// If oldResource is not nil, first deletes its old entries scoped by resource_kind.
-func (gs *GormStore) persistIndexEntriesTx(tx *gorm.DB, resource model.Resource, oldResource model.Resource) error {
-	if oldResource != nil {
-		if err := tx.Where("resource_kind = ? AND resource_key = ?", gs.kind.ToString(), oldResource.ResourceKey()).
-			Delete(&ResourceIndexModel{}).Error; err != nil {
-			return err
-		}
-	}
-
-	entries := appendIndexEntries(nil, resource, gs.GetIndexers())
-	if len(entries) == 0 {
-		return nil
-	}
-
-	return tx.Create(&entries).Error
-}
-
-func appendIndexEntries(entries []ResourceIndexModel, resource model.Resource, indexers cache.Indexers) []ResourceIndexModel {
-	for indexName, indexFunc := range indexers {
-		values, err := indexFunc(resource)
-		if err != nil {
-			continue
-		}
-		for _, v := range values {
-			value, _ := serviceIndexPrefix(indexName, v)
-			entries = append(entries, ResourceIndexModel{
-				ResourceKind: resource.ResourceKind().ToString(),
-				IndexName:    indexName,
-				IndexValue:   value,
-				ResourceKey:  resource.ResourceKey(),
-				Operator:     string(index.Equals),
-			})
-		}
-	}
-	return entries
-}
-
-// backfillIndices rebuilds resource_indices from existing ResourceModel rows.
-// Called at Init time so that ListByIndexes works correctly after restarts or upgrades.
-func (gs *GormStore) backfillIndices() error {
-	db := gs.pool.GetDB()
-
-	// Load all existing resources for this kind
-	var models []ResourceModel
-	if err := db.Scopes(TableScope(gs.kind.ToString())).Find(&models).Error; err != nil {
-		return err
-	}
-	if len(models) == 0 {
-		return nil
-	}
-
-	return db.Transaction(func(tx *gorm.DB) error {
-		// Drop stale index rows for this kind and rebuild from scratch
-		if err := tx.Where("resource_kind = ?", gs.kind.ToString()).
-			Delete(&ResourceIndexModel{}).Error; err != nil {
-			return err
-		}
-
-		indexers := gs.GetIndexers()
-		var entries []ResourceIndexModel
-		for _, m := range models {
-			resource, err := m.ToResource()
-			if err != nil {
-				logger.Warnf("backfillIndices: failed to deserialize resource %s: %v", m.ResourceKey, err)
-				continue
-			}
-			entries = appendIndexEntries(entries, resource, indexers)
-		}
-
-		if len(entries) == 0 {
-			return nil
-		}
-		return tx.CreateInBatches(&entries, 100).Error
-	})
-}
+// Use a single explicit escape character across MySQL, PostgreSQL and SQLite.
+var prefixEscaper = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_", "\\", "!\\")
 
 // Store a searchable prefix for long service indexes. A full-width match
 // is only a candidate: different versions or groups may share that prefix.
@@ -759,15 +704,10 @@ func (gs *GormStore) indexKeysFromDB(name, value string, prefix bool) ([]string,
 		}
 		return keys, nil
 	}
-	db := gs.pool.GetDB().Model(&ResourceIndexModel{}).
-		Where("resource_kind = ? AND index_name = ?", gs.kind.ToString(), name)
 	if prefix {
-		db = db.Where("index_value LIKE ?", value+"%")
-	} else {
-		db = db.Where("index_value = ?", value)
+		return gs.indexKeysWhere(name, "index_value LIKE ? ESCAPE '!'", prefixEscaper.Replace(value)+"%")
 	}
-	err := db.Distinct("resource_key").Pluck("resource_key", &keys).Error
-	return keys, err
+	return gs.indexKeysWhere(name, "index_value = ?", value)
 }
 
 // Each application name, service name or identity index has one value per resource. Read only
@@ -786,7 +726,7 @@ func (gs *GormStore) expandServiceIndex(name string, prefixes []string) (map[str
 	}
 	result := make(map[string]string, len(rows))
 	for _, row := range rows {
-		r, err := row.ToResource()
+		r, err := indexResource(&row)
 		if err != nil {
 			return nil, err
 		}

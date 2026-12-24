@@ -16,19 +16,14 @@
 -->
 <template>
   <div class="__container_services">
-    <Icon
-      icon="material-symbols:arrow-back-ios-new-rounded"
-      v-if="route.name !== 'search'"
-      @click="backSearch"
-      class="icon-back"
-    />
+    <LeftOutlined v-if="route.name !== 'search'" @click="backSearch" class="icon-back" />
     <LayoutTab></LayoutTab>
   </div>
 </template>
 
 <script setup lang="ts">
 import LayoutTab from '@/layout/tab/layout_tab.vue'
-import { Icon } from '@iconify/vue'
+import { LeftOutlined } from '@ant-design/icons-vue'
 import { useRoute, useRouter } from 'vue-router'
 
 const route = useRoute()

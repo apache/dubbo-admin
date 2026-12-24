@@ -43,11 +43,15 @@ func (f *mysqlStoreFactory) Support(s storecfg.Type) bool {
 // New creates a new MySQL store instance for the specified resource kind
 func (f *mysqlStoreFactory) New(kind model.ResourceKind, cfg *storecfg.Config) (store.ManagedResourceStore, error) {
 	// Get or create connection pool with MySQL dialector
+	limits, err := cfg.PoolConfig()
+	if err != nil {
+		return nil, err
+	}
 	pool, err := dbcommon.GetOrCreatePool(
 		mysql.Open(cfg.Address),
 		storecfg.MySQL,
 		cfg.Address,
-		dbcommon.DefaultConnectionPoolConfig(),
+		limits,
 	)
 	if err != nil {
 		return nil, err

@@ -25,7 +25,7 @@
               <a-flex justify="end" style="width: 100%">
                 <a-button
                   type="text"
-                  style="color: #0a90d5"
+                  style="color: var(--da-primary)"
                   @click="isDrawerOpened = !isDrawerOpened"
                 >
                   字段说明
@@ -106,11 +106,7 @@
                 <a-form layout="horizontal">
                   <a-space style="width: 100%" direction="vertical" size="large">
                     <a-flex justify="end">
-                      <Icon
-                        @click="deleteTagItem(tagItemIndex)"
-                        class="action-icon"
-                        icon="tdesign:delete"
-                      />
+                      <DeleteOutlined @click="deleteTagItem(tagItemIndex)" class="action-icon" />
                     </a-flex>
                     <a-form-item label="标签名" required>
                       <a-input placeholder="隔离环境名" v-model:value="tagItem.tagName" />
@@ -151,14 +147,12 @@
                                 </template>
                                 <template v-else-if="column.key === 'operation'">
                                   <a-space align="center">
-                                    <Icon
-                                      icon="tdesign:remove"
+                                    <MinusCircleOutlined
                                       class="action-icon"
                                       @click="deleteLabelItem(tagItemIndex, labelItemIndex)"
                                     />
-                                    <Icon
+                                    <PlusCircleOutlined
                                       class="action-icon"
-                                      icon="tdesign:add"
                                       @click="addLabelItem(tagItemIndex)"
                                     />
                                   </a-space>
@@ -238,12 +232,17 @@ import {
   ref,
   watch
 } from 'vue'
-import { DoubleLeftOutlined, DoubleRightOutlined } from '@ant-design/icons-vue'
+import {
+  DeleteOutlined,
+  DoubleLeftOutlined,
+  DoubleRightOutlined,
+  MinusCircleOutlined,
+  PlusCircleOutlined
+} from '@ant-design/icons-vue'
 import useClipboard from 'vue-clipboard3'
 import { message } from 'ant-design-vue'
 import { PRIMARY_COLOR } from '@/base/constants'
 import { useRoute, useRouter } from 'vue-router'
-import { Icon } from '@iconify/vue'
 import { addTagRuleAPI, getTagRuleDetailAPI, updateTagRuleAPI } from '@/api/service/traffic'
 import { isNil } from 'lodash'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
@@ -582,26 +581,26 @@ const addTagRule = async () => {
 
   .bottom-action-footer {
     width: 100%;
-    background-color: white;
-    height: 50px;
+    background: var(--da-bg-subtle);
+    border: 1px solid var(--da-border-subtle);
+    border-radius: var(--da-radius-md);
+    margin-top: 12px;
+    padding: 12px 20px;
     display: flex;
     align-items: center;
-    padding-left: 20px;
-    box-shadow: 0 -2px 4px rgba(0, 0, 0, 0.1); /* 添加顶部阴影 */
   }
 
   .sliderBox {
-    margin-left: 5px;
-    max-height: 530px;
+    margin-left: 12px;
+    max-height: 540px;
     overflow: auto;
+    border: 1px solid var(--da-border-subtle);
+    border-radius: var(--da-radius-lg);
   }
 
-  &:deep(.left.ant-col) {
-    transition: all 0.5s ease;
-  }
-
+  &:deep(.left.ant-col),
   &:deep(.right.ant-col) {
-    transition: all 0.5s ease;
+    transition: all var(--da-duration-fast) ease;
   }
 }
 </style>

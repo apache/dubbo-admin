@@ -14,33 +14,31 @@
   ~ See the License for the specific language governing permissions and
   ~ limitations under the License.
 -->
-
 <template>
-  <div class="__container_AppTabHeaderSlot">
-    <a-row>
-      <a-col :span="20">
-        <span class="header-desc">
-          {{
-            route.params?.isEdit === '1'
-              ? $t('dynamicConfigDomain.updateByFormView')
-              : $t('dynamicConfigDomain.detailByFormView')
-          }}
-          {{ route.params?.pathId }}
-        </span>
-      </a-col>
-    </a-row>
-  </div>
+  <TabHeaderTitle
+    icon="SlidersOutlined"
+    :tooltip="$t('dynamicConfig')"
+    :title="displayTitle"
+    :mono="!isCreate"
+    :copyable="!isCreate"
+  >
+    <span v-if="!isCreate && isEdit" class="da-meta-tag">{{ $t('edit') }}</span>
+  </TabHeaderTitle>
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
 import { useRoute } from 'vue-router'
+import { useI18n } from 'vue-i18n'
+import TabHeaderTitle from '@/components/TabHeaderTitle.vue'
+
 const route = useRoute()
+const { t } = useI18n()
+const pathId = computed(() => String(route.params?.pathId || ''))
+const isCreate = computed(() => pathId.value === '_tmp')
+const isEdit = computed(() => route.params?.isEdit === '1')
+const displayTitle = computed(() => {
+  if (isCreate.value) return t('add') + ' ' + t('dynamicConfig')
+  return pathId.value
+})
 </script>
-<style lang="less" scoped>
-.__container_AppTabHeaderSlot {
-  .header-desc {
-    line-height: 30px;
-    vertical-align: center;
-  }
-}
-</style>

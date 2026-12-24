@@ -21,7 +21,6 @@ import (
 	"database/sql"
 	"fmt"
 	"sync"
-	"time"
 
 	"gorm.io/gorm"
 
@@ -37,23 +36,19 @@ var (
 )
 
 // ConnectionPoolConfig defines connection pool configuration
-type ConnectionPoolConfig struct {
-	MaxIdleConns    int           // Maximum number of idle connections
-	MaxOpenConns    int           // Maximum number of open connections
-	ConnMaxLifetime time.Duration // Maximum lifetime of a connection
-	ConnMaxIdleTime time.Duration // Maximum idle time of a connection
-}
+type ConnectionPoolConfig = storecfg.ConnectionPoolConfig
 
 // ConnectionPool manages database connections with connection pooling
 type ConnectionPool struct {
-	db        *gorm.DB
-	sqlDB     *sql.DB
-	address   string
-	storeType storecfg.Type
-	mu        sync.RWMutex
-	refCount  int       // Reference counter for the number of stores using this pool
-	closeOnce sync.Once // Ensure Close is called only once
-	closed    bool      // Track if the pool is closed
+	explicitConfig *ConnectionPoolConfig // guarded by poolsMutex; nil until the first explicit request
+	db             *gorm.DB
+	sqlDB          *sql.DB
+	address        string
+	storeType      storecfg.Type
+	mu             sync.RWMutex
+	refCount       int       // Reference counter for the number of stores using this pool
+	closeOnce      sync.Once // Ensure Close is called only once
+	closed         bool      // Track if the pool is closed
 }
 
 // GetOrCreatePool returns or creates a connection pool for the given store type and address
@@ -72,15 +67,17 @@ func GetOrCreatePool(dialector gorm.Dialector, storeType storecfg.Type, address 
 
 	// Check if pool already exists
 	if existingPool, exists := pools[poolKey]; exists {
-		// Increment reference count when reusing existing pool
+		if config != nil {
+			if existingPool.explicitConfig != nil && *existingPool.explicitConfig != *config {
+				return nil, fmt.Errorf("conflicting connection pool configuration for %s", storeType)
+			}
+			if existingPool.explicitConfig == nil {
+				existingPool.configure(config)
+			}
+		}
 		existingPool.refCount++
 		logger.Infof("Reusing %s connection pool: address=%s, refCount=%d", storeType, address, existingPool.refCount)
 		return existingPool, nil
-	}
-
-	// Create new pool
-	if config == nil {
-		config = DefaultConnectionPoolConfig()
 	}
 
 	pool, err := NewConnectionPool(dialector, storeType, address, config)
@@ -90,9 +87,7 @@ func GetOrCreatePool(dialector gorm.Dialector, storeType storecfg.Type, address 
 
 	// Store the pool
 	pools[poolKey] = pool
-	logger.Infof("%s connection pool created successfully: address=%s, maxIdleConns=%d, maxOpenConns=%d",
-		storeType, address, config.MaxIdleConns, config.MaxOpenConns)
-
+	logger.Infof("%s connection pool created successfully", storeType)
 	return pool, nil
 }
 
@@ -110,12 +105,21 @@ func RemovePool(storeType storecfg.Type, address string) {
 
 // DefaultConnectionPoolConfig returns default connection pool configuration
 func DefaultConnectionPoolConfig() *ConnectionPoolConfig {
-	return &ConnectionPoolConfig{
-		MaxIdleConns:    10,               // Default: 10 idle connections
-		MaxOpenConns:    100,              // Default: 100 max open connections
-		ConnMaxLifetime: time.Hour,        // Default: 1 hour max lifetime
-		ConnMaxIdleTime: 10 * time.Minute, // Default: 10 minutes max idle time
+	return storecfg.DefaultConnectionPoolConfig()
+}
+
+// configure takes a snapshot so later caller mutations cannot change the policy.
+func (p *ConnectionPool) configure(config *ConnectionPoolConfig) {
+	if config == nil {
+		config = DefaultConnectionPoolConfig()
+	} else {
+		snapshot := *config
+		p.explicitConfig = &snapshot
 	}
+	p.sqlDB.SetMaxOpenConns(config.MaxOpenConns)
+	p.sqlDB.SetMaxIdleConns(config.MaxIdleConns)
+	p.sqlDB.SetConnMaxLifetime(config.ConnMaxLifetime)
+	p.sqlDB.SetConnMaxIdleTime(config.ConnMaxIdleTime)
 }
 
 // NewConnectionPool creates a new connection pool
@@ -130,19 +134,15 @@ func NewConnectionPool(dialector gorm.Dialector, storeType storecfg.Type, addres
 		return nil, fmt.Errorf("failed to get underlying sql.DB: %w", err)
 	}
 
-	// Configure connection pool
-	sqlDB.SetMaxIdleConns(config.MaxIdleConns)
-	sqlDB.SetMaxOpenConns(config.MaxOpenConns)
-	sqlDB.SetConnMaxLifetime(config.ConnMaxLifetime)
-	sqlDB.SetConnMaxIdleTime(config.ConnMaxIdleTime)
-
-	return &ConnectionPool{
+	pool := &ConnectionPool{
 		db:        db,
 		sqlDB:     sqlDB,
 		address:   address,
 		storeType: storeType,
 		refCount:  1, // Initial reference count
-	}, nil
+	}
+	pool.configure(config)
+	return pool, nil
 }
 
 // GetDB returns the gorm.DB instance

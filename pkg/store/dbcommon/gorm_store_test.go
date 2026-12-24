@@ -1800,7 +1800,7 @@ func TestServiceIndexSharedPrefix(t *testing.T) {
 		require.Len(t, rows, 1)
 		require.JSONEq(t, want.String(), rows[0].(*meshresource.ServiceResource).String())
 	}
-	for query, count := range map[string]int{prefix: 3, prefix + "A": 2, prefix + "AB": 1, prefix + "X": 0} {
+	for query, count := range map[string]int{"%": 0, "_": 0, prefix: 3, prefix + "A": 2, prefix + "AB": 1, prefix + "X": 0} {
 		rows, err := services.ListByIndexes([]index.IndexCondition{{IndexName: index.ByServiceName, Operator: index.HasPrefix, Value: query}})
 		require.NoError(t, err)
 		require.Len(t, rows, count)
@@ -1841,7 +1841,20 @@ func TestProviderApplicationIndexDistinguishesLongSharedPrefixes(t *testing.T) {
 		require.NoError(t, providers.Add(provider))
 		want[app] = provider.ResourceKey()
 	}
-	for _, s := range []*GormStore{providers, open()} {
+	// All three rows share a bounded index value. Opening another store
+	// must leave healthy index rows in place.
+	indexIDs := func() []uint {
+		var ids []uint
+		require.NoError(t, base.pool.GetDB().Model(&ResourceIndexModel{}).
+			Where("index_name = ? AND index_value = ?", index.ByServiceProviderAppName, prefix).
+			Order("id").Pluck("id", &ids).Error)
+		return ids
+	}
+	before := indexIDs()
+	require.Len(t, before, len(want))
+	replica := open()
+	require.Equal(t, before, indexIDs())
+	for _, s := range []*GormStore{providers, replica} {
 		for app, key := range want {
 			rows, err := s.ByIndex(index.ByServiceProviderAppName, app)
 			require.NoError(t, err)

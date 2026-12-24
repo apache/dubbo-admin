@@ -20,16 +20,26 @@
       <template #bodyCell="{ column, record, text }">
         <template v-if="column.dataIndex === 'serviceName'">
           <a-tooltip :title="text">
-            <span class="app-link" @click="viewDistribution(text, record.group, record.version)">
-              <b>
-                <Icon
-                  style="margin-bottom: -2px"
-                  icon="material-symbols:attach-file-rounded"
-                ></Icon>
-                {{ text }}
-              </b>
+            <span
+              class="da-entity-link da-mono"
+              @click="viewDistribution(text, record.group, record.version)"
+            >
+              {{ text }}
             </span>
           </a-tooltip>
+        </template>
+        <template v-else-if="column.dataIndex === 'version' || column.dataIndex === 'group'">
+          <span v-if="text" class="da-meta-tag da-mono">{{ text }}</span>
+          <span v-else class="cell-empty">—</span>
+        </template>
+        <template
+          v-else-if="
+            column.dataIndex === 'avgQPS' ||
+            column.dataIndex === 'avgRT' ||
+            column.dataIndex === 'requestTotal'
+          "
+        >
+          <span class="da-tabular">{{ text }}</span>
         </template>
       </template>
     </search-table>
@@ -44,7 +54,6 @@ import { SearchDomain } from '@/utils/SearchUtil'
 import SearchTable from '@/components/SearchTable.vue'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
 import { PRIMARY_COLOR } from '@/base/constants'
-import { Icon } from '@iconify/vue'
 import { queryMetrics } from '@/base/http/promQuery'
 import { promQueryList } from '@/utils/PromQueryUtil'
 
