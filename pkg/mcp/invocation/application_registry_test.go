@@ -44,6 +44,7 @@ import (
 type fixedDiscovery struct {
 	registry.ServiceDiscovery
 	instance  registry.ServiceInstance
+	extra     []registry.ServiceInstance
 	destroyed atomic.Int32
 	listens   atomic.Int32
 	refresh   func()
@@ -58,7 +59,7 @@ func (d *fixedDiscovery) watch(_ string, refresh func()) (func(), error) {
 	return func() {}, nil
 }
 func (d *fixedDiscovery) GetInstances(string) []registry.ServiceInstance {
-	return []registry.ServiceInstance{d.instance}
+	return append([]registry.ServiceInstance{d.instance}, d.extra...)
 }
 
 type delayedReport struct {
@@ -156,6 +157,24 @@ func TestApplicationReferenceRecoversWithoutNewRegistryEvent(t *testing.T) {
 	require.Len(t, before, 1)
 	source.refresh()
 	require.Same(t, before[0], safe.list(rpc)[0])
+	// A bad sibling must neither mask a valid provider nor create an invoker.
+	valid := source.instance
+	bad := &registry.DefaultServiceInstance{ServiceName: "orders", Host: "127.0.0.1", Port: port, Healthy: true, Enable: true, Weight: 100,
+		Metadata: map[string]string{constant.ExportedServicesRevisionPropertyName: "r1", constant.MetadataStorageTypePropertyName: constant.RemoteMetadataStorageType, constant.ServiceInstanceEndpoints: "[null]"}}
+	source.instance, source.extra = bad, []registry.ServiceInstance{valid}
+	source.refresh()
+	require.Len(t, safe.list(rpc), 1)
+	require.Same(t, before[0], safe.list(rpc)[0])
+	source.extra = nil
+	for _, raw := range []string{"[null]", "[", "null", `[{"protocol":"tri","port":65536}]`, `[{"port":1234}]`} {
+		bad.Metadata[constant.ServiceInstanceEndpoints] = raw
+		source.refresh()
+		require.Empty(t, safe.list(rpc), raw)
+	}
+	_, err = call()
+	require.ErrorContains(t, err, "not-executed")
+	require.EqualValues(t, 1, provider.attempts.Load())
+	source.instance = valid
 	for _, rev := range []string{"disabled", "weight-zero", "invalid-method-policy"} {
 		source.instance.GetMetadata()[constant.ExportedServicesRevisionPropertyName] = rev
 		source.refresh()

@@ -444,16 +444,20 @@ func registryOptions(registryURL *url.URL, key referenceKey) ([]registry.Option,
 	}
 	removeParams("username", "password")
 
-	group := queryValue("group", constant.RegistryGroupKey)
+	var group string
 	namespace := queryValue("namespace", constant.RegistryNamespaceKey)
 	if registryURL.Scheme == constant.NacosKey {
 		group = query.Get(constant.NacosGroupKey)
 		namespace = query.Get(constant.NacosNamespaceID)
 		removeParams(constant.NacosGroupKey, constant.NacosNamespaceID, platformNacosKey)
-	}
-	if key.platform.Group != "" {
-		group, namespace = key.platform.Group, key.platform.Namespace
-		params[platformNacosKey] = "true"
+		if key.platform.Group != "" {
+			group, namespace = key.platform.Group, key.platform.Namespace
+			params[platformNacosKey] = "true"
+		}
+	} else {
+		// ZooKeeper discovery uses the SDK defaults /dubbo (interfaces
+		// and metadata) and /services (instances), even with a URL group.
+		removeParams(constant.MetadataReportGroupKey)
 	}
 	if group != "" {
 		opts = append(opts, registry.WithGroup(group))

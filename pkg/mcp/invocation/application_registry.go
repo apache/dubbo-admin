@@ -428,6 +428,9 @@ func (s *applicationSubscription) resolveLocked(app string, instances []registry
 		if instance == nil || instance.GetServiceName() != app || !instance.IsEnable() || !instance.IsHealthy() {
 			continue
 		}
+		if !validInstanceEndpoints(instance.GetMetadata()[constant.ServiceInstanceEndpoints]) {
+			continue
+		}
 		revision := instance.GetMetadata()[constant.ExportedServicesRevisionPropertyName]
 		service, known := services[revision]
 		if !known {
@@ -467,6 +470,24 @@ func (s *applicationSubscription) resolveLocked(app string, instances []registry
 	s.providers[app] = group
 	s.notifyLocked()
 	return errors.Join(errs...)
+}
+
+// The SDK dereferences each decoded endpoint in ToURLs, including null
+// elements. Only absent metadata and an explicit empty array use the main port.
+func validInstanceEndpoints(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	var endpoints []*registry.Endpoint
+	if json.Unmarshal([]byte(raw), &endpoints) != nil || endpoints == nil {
+		return false
+	}
+	for _, endpoint := range endpoints {
+		if endpoint == nil || strings.TrimSpace(endpoint.Protocol) == "" || endpoint.Port < 1 || endpoint.Port > 65535 {
+			return false
+		}
+	}
+	return true
 }
 
 // Resolve once per revision. A registry may omit identity fields that

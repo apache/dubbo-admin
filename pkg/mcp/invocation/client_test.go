@@ -232,6 +232,20 @@ func TestNativeNacosParametersTakePrecedenceInBothModes(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestZooKeeperReferencesUseDiscoveryRoots(t *testing.T) {
+	addr, err := url.Parse("zookeeper://127.0.0.1:2181?group=orders&registry.group=other&metadata-report.group=archive")
+	require.NoError(t, err)
+	for _, mode := range []string{constant.RegistryTypeInterface, constant.RegistryTypeService} {
+		opts, err := registryOptions(addr, referenceKey{mode: mode, group: "business"})
+		require.NoError(t, err)
+		config := registry.NewOptions(opts...).Registry
+		require.Empty(t, config.Group)
+		for _, key := range []string{"group", constant.RegistryGroupKey, constant.MetadataReportGroupKey} {
+			require.NotContains(t, config.Params, key)
+		}
+	}
+}
+
 func TestZooKeeperInterfaceCacheSeparatesWireProtocols(t *testing.T) {
 	registryURL, err := url.Parse("zookeeper://admin:secret@127.0.0.1:2181?group=services&namespace=existing")
 	if err != nil {
@@ -245,7 +259,7 @@ func TestZooKeeperInterfaceCacheSeparatesWireProtocols(t *testing.T) {
 			t.Fatal(err)
 		}
 		config := registry.NewOptions(opts...).Registry
-		if config.Address != zkInterfaceProtocol+"://127.0.0.1:2181" || config.Group != "services" ||
+		if config.Address != zkInterfaceProtocol+"://127.0.0.1:2181" || config.Group != "" ||
 			config.Username != "admin" || config.Password != "secret" ||
 			config.Params[nativeRegistryNamespace] != "existing" || config.Namespace == "" || config.Namespace == previous {
 			t.Fatalf("unexpected %s registry options: %+v", protocol, config)
