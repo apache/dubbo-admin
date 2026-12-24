@@ -353,11 +353,12 @@ type retryInstanceStore struct {
 	store.ResourceStore
 	onFailure func()
 	attempts  int
+	reject    bool
 }
 
 func (s *retryInstanceStore) Delete(obj interface{}) error {
 	s.attempts++
-	if s.attempts == 1 {
+	if s.attempts == 1 || s.reject {
 		if s.onFailure != nil {
 			s.onFailure()
 		}
@@ -499,7 +500,13 @@ func TestNamingRetriesOnlyUndeliveredDeletesAfterACompleteScan(t *testing.T) {
 			if recreated {
 				require.Empty(t, out)
 				require.Len(t, lw.resultChan, 1)
-				require.Equal(t, watch.Modified, (<-lw.resultChan).Type)
+				update := <-lw.resultChan
+				require.Equal(t, watch.Modified, update.Type)
+				require.NoError(t, process(cache.Deltas{{Type: cache.Updated, Object: update.Object}}, false))
+				require.Len(t, out, 1)
+				require.Equal(t, cache.Added, (<-out).Type())
+				_, pending := lw.failedNotifications.Load("orders")
+				require.False(t, pending)
 			} else {
 				require.Len(t, out, 1)
 				require.Equal(t, cache.Deleted, (<-out).Type())
@@ -508,4 +515,55 @@ func TestNamingRetriesOnlyUndeliveredDeletesAfterACompleteScan(t *testing.T) {
 			require.Empty(t, out)
 		})
 	}
+}
+
+func TestConsumerRemovalIsRecordedOnlyAfterSuccessfulDelete(t *testing.T) {
+	r := newNamingRouter(t, meshresource.ServiceConsumerMetadataKind)
+	st := &retryInstanceStore{ResourceStore: r.stores[meshresource.ServiceConsumerMetadataKind], reject: true}
+	r.stores[meshresource.ServiceConsumerMetadataKind] = st
+	history := r.stores[meshresource.LifecycleEventKind]
+	sub := subscriber.NewNacosServiceEventSubscriber(make(namingEvents, 4), r)
+	lw := NewNacosServiceListerWatcher(&discovery.Config{ID: "mesh"}, &pollingNaming{})
+	consumer := lw.toNacosServiceResource("consumers:demo.Orders::", []model.Instance{{Metadata: map[string]string{"application": "client", "interface": "demo.Orders"}}})
+	require.NoError(t, sub.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, consumer)))
+	require.Len(t, history.ListKeys(), 1)
+	deletion := events.NewResourceChangedEvent(cache.Deleted, consumer, nil)
+	require.Error(t, sub.ProcessEvent(deletion))
+	require.Len(t, history.ListKeys(), 1, "a failed delete must not report a removal")
+	st.reject = false
+	require.NoError(t, sub.ProcessEvent(deletion))
+	require.NoError(t, sub.ProcessEvent(deletion))
+	require.Empty(t, st.ListKeys())
+	require.Len(t, history.ListKeys(), 2, "one addition and one removal")
+}
+
+func TestNamingFailedRecreationRetainsDeleteNotification(t *testing.T) {
+	naming := &pollingNaming{names: []string{"orders"}, subs: map[string]*vo.SubscribeParam{}}
+	lw := NewNacosServiceListerWatcher(&discovery.Config{ID: "mesh"}, naming)
+	lw.resultChan = make(chan watch.Event, 2)
+	raw := memory.NewMemoryResourceStore(lw.ResourceKind())
+	require.NoError(t, raw.Init(nil))
+	out := make(namingEvents, 2)
+	inf := controller.NewInformerWithOptions(lw, out, &failFirstAdd{ResourceStore: raw}, controller.ResourceKeyFunc, controller.Options{})
+	process := inf.(interface{ HandleDeltas(interface{}, bool) error }).HandleDeltas
+	calls := 0
+	lw.RetryNotification(lw.toNacosServiceResource("orders", nil), func() { calls++ })
+
+	require.NoError(t, lw.fetchAndProcessService())
+	require.Len(t, lw.resultChan, 1)
+	update := <-lw.resultChan
+	require.ErrorContains(t, process(cache.Deltas{{Type: cache.Updated, Object: update.Object}}, false), "temporary write failure")
+	require.Zero(t, calls)
+	naming.names = nil
+	require.NoError(t, lw.fetchAndProcessService())
+	require.Len(t, lw.resultChan, 1)
+	// No raw row was created. DeltaFIFO suppresses the second deletion.
+	fifo := cache.NewDeltaFIFOWithOptions(cache.DeltaFIFOOptions{KeyFunction: controller.ResourceKeyFunc, KnownObjects: raw})
+	require.NoError(t, fifo.Delete((<-lw.resultChan).Object))
+	fifo.Close()
+	_, err := fifo.Pop(process)
+	require.ErrorIs(t, err, cache.ErrFIFOClosed)
+	require.NoError(t, lw.fetchAndProcessService())
+	require.NoError(t, lw.fetchAndProcessService())
+	require.Equal(t, 1, calls)
 }

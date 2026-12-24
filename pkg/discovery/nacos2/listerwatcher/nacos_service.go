@@ -253,7 +253,6 @@ func (lw *NacosServiceListerWatcher) processNacosService(name string, started ti
 	if err != nil {
 		return fmt.Errorf("get service %s: %w", name, err)
 	}
-	lw.failedNotifications.Delete(name)
 	sub.last = resource
 	lw.send(watch.Modified, resource)
 	return nil
@@ -278,7 +277,6 @@ func (lw *NacosServiceListerWatcher) subscribeService(serviceName string) error 
 			}
 			sub.lastPush = time.Now()
 			resource := lw.toNacosServiceResource(serviceName, instances)
-			lw.failedNotifications.Delete(serviceName)
 			sub.last = resource
 			lw.send(watch.Modified, resource)
 		},
@@ -320,6 +318,10 @@ func (lw *NacosServiceListerWatcher) toNacosServiceResource(serviceName string, 
 
 func (lw *NacosServiceListerWatcher) RetryNotification(res coremodel.Resource, replay func()) {
 	lw.failedNotifications.Store(res.ResourceMeta().Name, replay)
+}
+
+func (lw *NacosServiceListerWatcher) ForgetNotification(res coremodel.Resource) {
+	lw.failedNotifications.Delete(res.ResourceMeta().Name)
 }
 
 func (lw *NacosServiceListerWatcher) RetryDelete(res coremodel.Resource) {

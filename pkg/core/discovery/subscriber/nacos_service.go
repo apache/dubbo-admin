@@ -163,6 +163,18 @@ func (n *NacosServiceEventSubscriber) processConsumerMetadata(old, current *mesh
 			continue
 		}
 		n.emitter.Send(events.NewResourceChangedEvent(cache.Deleted, prev, nil))
+		if eventType == cache.Deleted || eventType == cache.Updated {
+			RecordRegistryEvent(n.storeRouter, RegistryEventInput{
+				Mesh:        prev.Mesh,
+				Source:      "Nacos",
+				SourceType:  "nacos",
+				Category:    "metadata",
+				Action:      "consumer-removed",
+				Message:     fmt.Sprintf("Nacos consumer metadata removed: %s -> %s", prev.Spec.GetConsumerAppName(), name),
+				AppName:     prev.Spec.GetConsumerAppName(),
+				ServiceName: name,
+			})
+		}
 	}
 	for _, next := range desired {
 		if err := st.Add(next); err != nil {
@@ -339,26 +351,12 @@ func (n *NacosServiceEventSubscriber) recordNacosConsumerEvents(
 	eventType cache.DeltaType,
 	serviceName string,
 ) {
-	if eventType != cache.Added && eventType != cache.Updated && eventType != cache.Deleted {
+	if eventType != cache.Added && eventType != cache.Updated {
 		return
 	}
 
 	oldConsumers := buildNacosConsumerMap(oldServiceRes)
 	newConsumers := buildNacosConsumerMap(newServiceRes)
-
-	for key, item := range maputil.Minus(oldConsumers, newConsumers) {
-		RecordRegistryEvent(n.storeRouter, RegistryEventInput{
-			Mesh:        item.Mesh,
-			Source:      "Nacos",
-			SourceType:  "nacos",
-			Category:    "metadata",
-			Action:      "consumer-removed",
-			Message:     fmt.Sprintf("Nacos consumer metadata removed: %s -> %s", item.Spec.ConsumerAppName, serviceName),
-			AppName:     item.Spec.ConsumerAppName,
-			ServiceName: serviceName,
-		})
-		delete(oldConsumers, key)
-	}
 
 	for _, item := range maputil.Values(maputil.Minus(newConsumers, oldConsumers)) {
 		RecordRegistryEvent(n.storeRouter, RegistryEventInput{
