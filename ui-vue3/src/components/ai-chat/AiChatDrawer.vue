@@ -477,15 +477,13 @@ function forgetSession(recovered = '') {
   switchSession('', [])
 }
 
-function unavailable(error: unknown) {
+function inaccessibleStatus(error: unknown) {
   const err = error as
     | { code?: string; status?: number; response?: { status?: number; data?: { code?: string } } }
     | undefined
+  if ((err?.response?.data?.code ?? err?.code) !== 'RESOURCE_NOT_ACCESSIBLE') return
   const status = err?.response?.status ?? err?.status
-  return (
-    (status === 404 || status === 400) &&
-    (err?.response?.data?.code ?? err?.code) === 'RESOURCE_NOT_ACCESSIBLE'
-  )
+  if (status === 400 || status === 404) return status
 }
 
 function retireSession(id: string, external: boolean, fallback = '') {
@@ -517,12 +515,12 @@ async function deleteSession(sessionId: string, clearing = false) {
     if (lifetime.signal.aborted) return
     // An acknowledged delete may have lost its response. Keep the draft
     // unless the service confirms that this session is no longer available.
-    let gone = unavailable(error)
+    let gone = inaccessibleStatus(error)
     if (!gone && props.service.getSessionInfo) {
       try {
         await props.service.getSessionInfo(sessionId, lifetime.signal)
       } catch (check) {
-        gone = unavailable(check)
+        gone = inaccessibleStatus(check)
       }
     }
     if (lifetime.signal.aborted) return
@@ -819,11 +817,16 @@ async function sendMessage(replay?: PendingTurn) {
     announceChange()
   } catch (error) {
     if (lifetime.signal.aborted) return
-    if (!reply.signal.aborted && unavailable(error)) {
+    // Chat validates the selected project (404) before the session (400).
+    const status = reply.signal.aborted ? undefined : inaccessibleStatus(error)
+    if (status === 400) {
       retireSession(currentSessionId.value, true, inputMsg)
       return
     }
-    const errorMessage = replyFailure(error, reply.signal.aborted, timedOut)
+    const errorMessage =
+      status === 404
+        ? resolvedLabels.value.retrySelection
+        : replyFailure(error, reply.signal.aborted, timedOut)
 
     // A replay can omit tool progress and start with the actual answer.
     // Prefer that version, but never shorten a matching prefix or splice two
@@ -1006,7 +1009,7 @@ watch(
       }
     } catch (error) {
       if (signal.aborted) return
-      if (unavailable(error)) retireSession(id, true)
+      if (inaccessibleStatus(error)) retireSession(id, true)
       else message.error(resolvedLabels.value.loadSessionFailed)
     } finally {
       if (!signal.aborted) refreshTarget.value = undefined

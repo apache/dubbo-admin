@@ -357,6 +357,27 @@ describe('MVP real HTTP and Provider user flows', () => {
     )
   })
 
+  it('keeps the draft and session when the selected project is no longer available', () => {
+    send('earlier question').then((id) => {
+      select('chat-project', 'project-a')
+      // The selection is stale. Let the real handler reject the missing project.
+      cy.intercept({ method: 'POST', url: api + '/chat/stream', times: 1 }, (request) => {
+        request.body.matchContext.projectRef = 'missing'
+        request.continue()
+      }).as('missingProject')
+      cy.get('.ant-drawer textarea').type('follow-up{enter}')
+      cy.wait('@missingProject').its('response.statusCode').should('equal', 404)
+      cy.contains('.ant-drawer', 'earlier question').should('be.visible')
+      select('chat-project', 'project-b')
+      cy.get('.ant-drawer textarea').should('have.value', 'follow-up').type('{enter}')
+      cy.wait('@chat').then(({ request, response }) => {
+        expect(request.body.sessionID).to.equal(id)
+        expect(request.body.matchContext.projectRef).to.equal('project-b')
+        expect(response?.statusCode).to.equal(200)
+      })
+    })
+  })
+
   it('uses the original session after a lost creation response and a trip through history', () => {
     const field = '.ant-drawer textarea'
     send('existing conversation').then((id) => {

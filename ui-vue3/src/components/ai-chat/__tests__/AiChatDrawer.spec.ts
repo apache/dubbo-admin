@@ -1972,6 +1972,48 @@ describe('Drafts and history across tabs and retries', () => {
     { id: id + '-user', role: 'user', content: q, timestamp: id },
     { id: id + '-assistant', role: 'assistant', content: 'answer ' + id, timestamp: id }
   ]
+  it('keeps the session, draft and local answer when the selected project becomes unavailable', async () => {
+    vi.spyOn(message, 'warning').mockImplementation(vi.fn())
+    const service = historyService()
+    service.sendChatMessage
+      .mockResolvedValueOnce(
+        createMessageStream('local answer', {
+          degraded: true,
+          degradation_reason: 'PERSISTENCE_UNAVAILABLE'
+        })
+      )
+      .mockRejectedValueOnce(new AIAPIError('RESOURCE_NOT_ACCESSIBLE', 404))
+    const wrapper = mountConversation(service)
+    try {
+      await send(wrapper, 'first question')
+      let projectRef = 'project-a'
+      await wrapper.setProps({ collectContext: () => ({ matchContext: { projectRef } }) })
+      await send(wrapper, 'follow-up')
+      const draft = wrapper.get('textarea')
+      expect(draft.element.value).toBe('follow-up')
+      expect(rows(wrapper)[1]?.content).toBe('local answer')
+      expect(rows(wrapper).at(-1)?.content).toContain(DEFAULT_AI_CHAT_LABELS.retrySelection)
+
+      projectRef = 'project-b'
+      await draft.trigger('keydown', { key: 'Enter' })
+      await flushPromises()
+      expect(service.createSession).toHaveBeenCalledOnce()
+      expect(service.sendChatMessage.mock.calls.at(-1)?.slice(0, 3)).toEqual([
+        'follow-up',
+        'first',
+        { matchContext: { projectRef: 'project-b' } }
+      ])
+      await clickAction(wrapper, DEFAULT_AI_CHAT_LABELS.newChat)
+      service.getSessionInfo.mockResolvedValueOnce({
+        data: { session_id: 'first', messages: pair(2, 'follow-up') }
+      })
+      await load(wrapper)
+      expect(rows(wrapper).map((row) => row.content)).toContain('local answer')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it.each(['create', 'chat'])(
     'identifies the exact question and selection in a %s failure after the field changed',
     async (mode) => {
