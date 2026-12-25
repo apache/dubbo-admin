@@ -49,7 +49,7 @@ func (ra *ReActAgent) initCompiler(spec *AgentSpec, refs []ai.ToolRef) error {
 	for key := range spec.TemplateVariables {
 		variables[key] = comp.Variable{Required: true, MaxBytes: 4096}
 	}
-	t := comp.Template{ID: spec.TemplateID, Version: spec.TemplateVersion, Shared: string(shared), Act: actPolicy, Answer: finalAnswerPolicy, Variables: variables}
+	t := comp.Template{ID: spec.TemplateID, Version: spec.TemplateVersion, Shared: string(shared), Act: actPhasePolicy(ra.skillRules), Answer: finalAnswerPolicy, Variables: variables}
 	for _, ref := range refs {
 		allowed := len(spec.AllowedTools) == 0
 		for _, name := range spec.AllowedTools {

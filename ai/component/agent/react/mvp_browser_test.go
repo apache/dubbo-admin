@@ -62,7 +62,7 @@ func TestMVPBrowserServer(t *testing.T) {
 	spec.ConversationSummary.TriggerHeadroomTurns = 1
 	spec.ConversationSummary.MaxCalls = 2
 	spec.ConversationSummary.RecoveryMaxCalls = 8
-	agent, err := NewReActAgentWithStore(g, backend, spec, newToolTimeoutResolver(5, nil), nil, nil)
+	agent, err := NewReActAgentWithStore(g, backend, spec, newToolTimeoutResolver(5, nil), nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
