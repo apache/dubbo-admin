@@ -26,6 +26,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -44,9 +46,11 @@ import (
 	auditcfg "github.com/apache/dubbo-admin/pkg/config/audit"
 	consolecfg "github.com/apache/dubbo-admin/pkg/config/console"
 	configauth "github.com/apache/dubbo-admin/pkg/config/console/auth"
+	logcfg "github.com/apache/dubbo-admin/pkg/config/log"
 	versioningcfg "github.com/apache/dubbo-admin/pkg/config/versioning"
 	"github.com/apache/dubbo-admin/pkg/console/auth"
 	"github.com/apache/dubbo-admin/pkg/core/audit"
+	"github.com/apache/dubbo-admin/pkg/core/logger"
 	"github.com/apache/dubbo-admin/pkg/core/manager"
 	mesh "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
@@ -58,6 +62,21 @@ import (
 type auditContext struct {
 	*routerRuleAPITestContext
 	recorder audit.AuditService
+}
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "dubbo-admin-router-test-logs-")
+	if err != nil {
+		panic(err)
+	}
+	// gRPC's global logger is not mutex-protected. Initialize it before the
+	// test server starts so channelz logging cannot race with lazy Warnf init.
+	cfg := logcfg.DefaultLogConfig()
+	cfg.OutputPath = filepath.Join(dir, "dubbo-admin.log")
+	logger.Init(cfg)
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
 }
 
 func newAuditServer(t *testing.T, svc audit.AuditService, port int64) (*gin.Engine, *http.Cookie) {
