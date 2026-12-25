@@ -39,7 +39,8 @@ func TestRenderProfiles(t *testing.T) {
 		t.Run(profile, func(t *testing.T) {
 			settings := []string{"istio.mode=existing"}
 			if profile == "production" {
-				settings = append(settings, "nacos.address=nacos.example.org:8848,nacos.secret=existing-nacos")
+				t.Setenv("DUBBO_ADMIN_STORE_ADDRESS", "test-dsn")
+				settings = append(settings, "store.type=postgres,store.secret=admin-store", "nacos.address=nacos.example.org:8848,nacos.secret=existing-nacos")
 			}
 			o, err := LoadOptions(profile, "", settings)
 			if err != nil {
@@ -71,10 +72,10 @@ func TestRenderProfiles(t *testing.T) {
 					if err := yaml.UnmarshalStrict(content, &cfg); err != nil {
 						t.Fatal(err)
 					}
-					if err := cfg.Validate(); err != nil {
+					if err := validateRenderedConfig(cfg); err != nil {
 						t.Fatal(err)
 					}
-					if cfg.Console.Auth.Password != s.Password || len(cfg.Platform) != 1 || cfg.Platform[0].Endpoint != o.endpoint() {
+					if cfg.Store.Type != o.Store.Type || cfg.Console.Auth.Password != s.Password || len(cfg.Platform) != 1 || cfg.Platform[0].Endpoint != o.endpoint() {
 						t.Fatal("console configuration mismatch")
 					}
 					if profile == "demo" {
@@ -111,7 +112,7 @@ func TestPinnedCharts(t *testing.T) {
 	if path == "" {
 		t.Skip("set DUBBO_ISTIO_ARCHIVE to test offline Istio distribution")
 	}
-	o, err := LoadOptions("kubernetes", "", []string{"istio.archive=" + path, "replicas=2"})
+	o, err := LoadOptions("kubernetes", "", []string{"istio.archive=" + path, "replicas=2,store.type=mysql,store.secret=admin-store"})
 	if err != nil {
 		t.Fatal(err)
 	}

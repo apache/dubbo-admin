@@ -207,11 +207,14 @@ func (m manager) read(ctx context.Context) (*installation, error) {
 	if !ok || json.Unmarshal([]byte(raw), &state) != nil || state.Current.Namespace != m.system {
 		return nil, fmt.Errorf("invalid installation state in %s/%s", m.system, stateName)
 	}
+	// Read pre-store installations for upgrade. Render still validates every
+	// deployment, including rollback, against the current requirements.
+	legacyStore := state.Current.Store.Type == ""
 	state.Current.upgradeStoredDefaults()
 	if state.Previous != nil {
 		state.Previous.upgradeStoredDefaults()
 	}
-	if state.Current.Validate() != nil {
+	if state.Current.validate(legacyStore) != nil {
 		return nil, fmt.Errorf("invalid installation state in %s/%s", m.system, stateName)
 	}
 	return &state, nil
@@ -360,6 +363,20 @@ func (m manager) preflight(ctx context.Context, next installation, objects []*un
 			if obj == nil || !ready(obj) {
 				return fmt.Errorf("missing established Istio CRD %s", crd)
 			}
+		}
+	}
+	if secret := o.Store.Secret; secret != "" {
+		obj, err := m.get(ctx, resourceID{"v1", "Secret", o.Namespace, secret})
+		if err != nil {
+			return err
+		}
+		var value string
+		if obj != nil {
+			value, _, _ = unstructured.NestedString(obj.Object, "data", "DUBBO_ADMIN_STORE_ADDRESS")
+		}
+		dsn, err := base64.StdEncoding.DecodeString(value)
+		if err != nil || strings.TrimSpace(string(dsn)) == "" {
+			return fmt.Errorf("missing DUBBO_ADMIN_STORE_ADDRESS in store Secret %s/%s", o.Namespace, secret)
 		}
 	}
 	if secret := o.MetadataCenter.Secret; secret != "" {
