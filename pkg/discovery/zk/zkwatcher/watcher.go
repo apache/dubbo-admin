@@ -52,7 +52,7 @@ type RecursiveWatcher struct {
 	basePath  string
 	eventChan chan ZookeeperEvent
 	stopChan  chan struct{}
-	mu        sync.Mutex
+	stopOnce  sync.Once
 }
 
 // NewRecursiveWatcher create a new recursive watcher
@@ -74,9 +74,10 @@ func (rw *RecursiveWatcher) StartAsync() error {
 
 // Stop watching
 func (rw *RecursiveWatcher) Stop() {
-	logger.Infof("Stop watching path: %s", rw.basePath)
-	close(rw.stopChan)
-	close(rw.eventChan)
+	rw.stopOnce.Do(func() {
+		logger.Infof("Stop watching path: %s", rw.basePath)
+		close(rw.stopChan)
+	})
 }
 
 // EventChan return event channel
@@ -126,11 +127,15 @@ func (rw *RecursiveWatcher) watchDataChanges(path string) {
 			time.Sleep(time.Second)
 			continue
 		}
-		rw.eventChan <- ZookeeperEvent{
+		select {
+		case rw.eventChan <- ZookeeperEvent{
 			Type:     NodeCreated,
 			Path:     path,
 			Data:     string(data),
 			LeafNode: stat.NumChildren == 0,
+		}:
+		case <-rw.stopChan:
+			return
 		}
 
 		select {
@@ -144,10 +149,13 @@ func (rw *RecursiveWatcher) watchDataChanges(path string) {
 			} else if event.Type == zk.EventNodeDeleted {
 				// Node deleted, stop watching
 				logger.Debugf("node deleted: %s", path)
-				rw.eventChan <- ZookeeperEvent{
+				select {
+				case rw.eventChan <- ZookeeperEvent{
 					Type:     NodeDeleted,
 					Path:     path,
 					LeafNode: stat.NumChildren == 0,
+				}:
+				case <-rw.stopChan:
 				}
 				return
 			}

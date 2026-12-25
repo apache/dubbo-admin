@@ -42,6 +42,7 @@ import (
 // It uses GORM for database operations and persists all indices to the resource_indices table
 // This implementation is database-agnostic and works with any GORM-supported database
 type GormStore struct {
+	guard    store.WriteGuard
 	pool     *ConnectionPool // Shared connection pool with reference counting
 	kind     model.ResourceKind
 	address  string
@@ -157,6 +158,24 @@ func (gs *GormStore) Start(_ runtime.Runtime, stopCh <-chan struct{}) error {
 	return nil
 }
 
+// WithWriteGuard scopes only this view's writes, leaving the shared store
+// and writes from unrelated components unchanged.
+func (gs *GormStore) WithWriteGuard(guard store.WriteGuard) store.ResourceStore {
+	return &GormStore{pool: gs.pool, kind: gs.kind, address: gs.address, indexers: gs.GetIndexers(), guard: guard}
+}
+
+func (gs *GormStore) write(db *gorm.DB, apply func(*gorm.DB) error) error {
+	if gs.guard == nil {
+		return db.Transaction(apply)
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := apply(tx); err != nil {
+			return err
+		}
+		return gs.guard(tx)
+	})
+}
+
 // Add inserts a new resource into the database
 func (gs *GormStore) Add(obj interface{}) error {
 	resource, ok := obj.(model.Resource)
@@ -189,7 +208,7 @@ func (gs *GormStore) Add(obj interface{}) error {
 		return err
 	}
 
-	return db.Transaction(func(tx *gorm.DB) error {
+	return gs.write(db, func(tx *gorm.DB) error {
 		if err := tx.Scopes(TableScope(gs.kind.ToString())).Create(m).Error; err != nil {
 			return err
 		}
@@ -217,7 +236,7 @@ func (gs *GormStore) Update(obj interface{}) error {
 	}
 
 	db := gs.pool.GetDB()
-	return db.Transaction(func(tx *gorm.DB) error {
+	return gs.write(db, func(tx *gorm.DB) error {
 		result := tx.Scopes(TableScope(gs.kind.ToString())).Model(&ResourceModel{}).
 			Where("resource_key = ?", resource.ResourceKey()).
 			Updates(map[string]interface{}{
@@ -253,7 +272,7 @@ func (gs *GormStore) Delete(obj interface{}) error {
 	}
 
 	db := gs.pool.GetDB()
-	return db.Transaction(func(tx *gorm.DB) error {
+	return gs.write(db, func(tx *gorm.DB) error {
 		result := tx.Scopes(TableScope(gs.kind.ToString())).
 			Where("resource_key = ?", resource.ResourceKey()).
 			Delete(&ResourceModel{})
@@ -342,7 +361,7 @@ func (gs *GormStore) GetByKey(key string) (item interface{}, exists bool, err er
 // Replace atomically replaces all resources in the database with the provided list
 func (gs *GormStore) Replace(list []interface{}, _ string) error {
 	db := gs.pool.GetDB()
-	return db.Transaction(func(tx *gorm.DB) error {
+	return gs.write(db, func(tx *gorm.DB) error {
 		// Delete all existing records for this resource kind
 		if err := tx.Scopes(TableScope(gs.kind.ToString())).
 			Delete(&ResourceModel{}, "1=1").Error; err != nil {

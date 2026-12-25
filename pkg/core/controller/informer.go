@@ -18,6 +18,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -27,6 +28,7 @@ import (
 	"github.com/go-logr/zapr"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
@@ -46,6 +48,8 @@ type Informer interface {
 	// Adding event handlers to already stopped informers is not possible.
 	// An informer already stopped will never be started again.
 	IsStopped() bool
+	// HasSynced reports initial cache sync for the active run only.
+	HasSynced() bool
 
 	// SetTransform The TransformFunc is called for each object which is about to be stored.
 	//
@@ -64,6 +68,13 @@ type Options struct {
 	// ResyncPeriod is the default event handler resync period and resync check
 	// period. If unset/unspecified, these are defaulted to 0 (do not resync).
 	ResyncPeriod time.Duration
+	// RequireInitialSync waits for successful writes and subscriber delivery
+	// before allowing the initial discovery list to finish.
+	RequireInitialSync bool
+	// ActiveCheck fences writes from a leadership term that has expired.
+	ActiveCheck func() bool
+	// WriteGuard fences the source store and all derived subscriber writes.
+	WriteGuard store.WriteGuard
 }
 
 func ResourceKeyFunc(obj interface{}) (string, error) {
@@ -90,6 +101,7 @@ type informer struct {
 	indexer cache.Indexer
 	// controller is the underlying cache.Controller that pop cache.Delta from the fifo queue
 	controller cache.Controller
+	inventory  *checkedQueue
 	// listerWatcher is where we got our initial list of objects and where we perform a watch from.
 	listerWatcher cache.ListerWatcher
 	// emitter is used to emit events to events.EventBus
@@ -99,9 +111,15 @@ type informer struct {
 	objectType runtime.Object
 	// resyncCheckPeriod is how often we want the reflector's resync timer to fire so it can call
 	// ShouldResync to check if any of our listeners need a resync.
-	resyncCheckPeriod time.Duration
+	resyncCheckPeriod  time.Duration
+	requireInitialSync bool
+	activeCheck        func() bool
+	writeGuard         store.WriteGuard
 
 	started, stopped bool
+	synced           bool
+	pending          map[string]bool
+	stopCh           <-chan struct{}
 	startedLock      sync.Mutex
 	// blockDeltas gives a way to stop all event distribution so that a late event handler
 	// can safely join the shared informer.
@@ -121,11 +139,15 @@ func NewInformerWithOptions(
 	keyFunc cache.KeyFunc,
 	options Options) Informer {
 	return &informer{
-		indexer:           store,
-		listerWatcher:     lw,
-		emitter:           emitter,
-		keyFunc:           keyFunc,
-		resyncCheckPeriod: options.ResyncPeriod,
+		indexer:            store,
+		listerWatcher:      lw,
+		emitter:            emitter,
+		keyFunc:            keyFunc,
+		resyncCheckPeriod:  options.ResyncPeriod,
+		requireInitialSync: options.RequireInitialSync,
+		activeCheck:        options.ActiveCheck,
+		writeGuard:         options.WriteGuard,
+		pending:            make(map[string]bool),
 	}
 }
 
@@ -164,6 +186,69 @@ func (s *informer) SetObjectType(objectType runtime.Object) error {
 	return nil
 }
 
+// DeltaFIFO's KnownObjects.ListKeys cannot report a failed inventory.
+// Read it before mutating the queue so the reflector retries the full list.
+type checkedKeyLister interface {
+	ListKeysWithError() ([]string, error)
+	GetByKey(string) (any, bool, error)
+}
+
+type checkedQueue struct {
+	*cache.DeltaFIFO
+	checkedKeyLister
+	mu          sync.Mutex
+	known       map[string]struct{}
+	initialized bool
+}
+
+// DeltaFIFO calls ListKeys and the Pop callback under the same FIFO lock.
+// Once the initial inventory succeeds, track applied writes there instead
+// of taking a new snapshot while a popped key may still be in flight.
+func (q *checkedQueue) ListKeys() []string {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	keys := make([]string, 0, len(q.known))
+	for key := range q.known {
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+func (q *checkedQueue) inventory() error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !q.initialized {
+		keys, err := q.ListKeysWithError()
+		if err != nil {
+			return fmt.Errorf("list known informer keys: %w", err)
+		}
+		q.initialized = true
+		for _, key := range keys {
+			q.known[key] = struct{}{}
+		}
+	}
+	return nil
+}
+
+func (q *checkedQueue) Replace(items []any, version string) error {
+	if err := q.inventory(); err != nil {
+		return err
+	}
+	return q.DeltaFIFO.Replace(items, version)
+}
+
+// record runs inside the FIFO's Pop callback. Track each successful delta
+// even if a subsequent delta in the same batch fails.
+func (q *checkedQueue) record(key string, kind cache.DeltaType) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if kind == cache.Deleted {
+		delete(q.known, key)
+	} else {
+		q.known[key] = struct{}{}
+	}
+}
+
 func (s *informer) Run(stopCh <-chan struct{}) {
 	defer utilruntime.HandleCrash()
 	defer func() {
@@ -181,13 +266,23 @@ func (s *informer) Run(stopCh <-chan struct{}) {
 		s.startedLock.Lock()
 		defer s.startedLock.Unlock()
 		zapLogr := zapr.NewLogger(logger.Logger())
-		fifo := cache.NewDeltaFIFOWithOptions(cache.DeltaFIFOOptions{
+		options := cache.DeltaFIFOOptions{
 			KnownObjects:          s.indexer,
 			EmitDeltaTypeReplaced: true,
 			Transformer:           s.transform,
 			Logger:                &zapLogr,
 			KeyFunction:           s.keyFunc,
-		})
+		}
+		var fifo cache.Queue
+		if lister, ok := s.indexer.(checkedKeyLister); ok && s.requireInitialSync {
+			queue := &checkedQueue{checkedKeyLister: lister, known: make(map[string]struct{})}
+			options.KnownObjects = queue
+			queue.DeltaFIFO = cache.NewDeltaFIFOWithOptions(options)
+			s.inventory = queue
+			fifo = queue
+		} else {
+			fifo = cache.NewDeltaFIFOWithOptions(options)
+		}
 
 		// We turn off the resync mechanism because we don't want to re-list all objects.
 		cfg := &cache.Config{
@@ -201,10 +296,37 @@ func (s *informer) Run(stopCh <-chan struct{}) {
 		}
 
 		s.controller = cache.New(cfg)
+		s.stopCh = stopCh
 		s.started = true
 	}()
 
-	s.controller.Run(stopCh)
+	// DeltaFIFO holds its lock while applying changes to the store. Wait for
+	// initial sync off the HTTP path so probes never wait on that lock.
+	ctrl := s.controller
+	go func() {
+		if !cache.WaitForCacheSync(stopCh, ctrl.HasSynced) {
+			return
+		}
+		s.startedLock.Lock()
+		defer s.startedLock.Unlock()
+		if s.stopCh == stopCh && !s.stopped {
+			s.synced = true
+		}
+	}()
+	ctrl.Run(stopCh)
+}
+
+func (s *informer) HasSynced() bool {
+	s.startedLock.Lock()
+	defer s.startedLock.Unlock()
+	// The original run's stop channel closes on leadership loss, even
+	// before Run returns. A late sync cannot qualify a subsequent term.
+	select {
+	case <-s.stopCh:
+		return false
+	default:
+		return s.synced && len(s.pending) == 0 && !s.stopped
+	}
 }
 
 func (s *informer) HasStarted() bool {
@@ -219,7 +341,7 @@ func (s *informer) ShouldResync() bool {
 }
 
 // HandleDeltas is called for each delta when pop out from queue.
-func (s *informer) HandleDeltas(obj interface{}, _ bool) error {
+func (s *informer) HandleDeltas(obj interface{}, isInInitialList bool) error {
 	s.blockDeltas.Lock()
 	defer s.blockDeltas.Unlock()
 
@@ -227,39 +349,129 @@ func (s *informer) HandleDeltas(obj interface{}, _ bool) error {
 	if !ok {
 		return errors.New("object given as Process argument is not Deltas")
 	}
-	// from oldest to newest
-	for _, d := range deltas {
-		resource, err := s.toResource(d.Object)
-		if err != nil {
-			logger.Errorf("object from ListWatcher is not conformed to Resource, obj: %v, err: %v", obj, err)
+	ctx := wait.ContextForChannel(s.stopCh)
+	for _, delta := range deltas {
+		key := ""
+		if s.requireInitialSync {
+			switch obj := delta.Object.(type) {
+			case cache.DeletedFinalStateUnknown:
+				key = obj.Key
+			case model.Resource:
+				key = obj.ResourceKey()
+			}
+		}
+		initial := s.requireInitialSync && (isInInitialList || s.isPending(key))
+		err := s.processDelta(ctx, delta, initial)
+		invalid := initial && errors.Is(err, events.ErrInvalidData)
+		if err != nil && !invalid {
 			return err
 		}
-		switch d.Type {
-		case cache.Sync, cache.Replaced, cache.Added, cache.Updated:
-			if old, exists, err := s.indexer.Get(resource); err == nil && exists {
-				if err := s.indexer.Update(resource); err != nil {
-					logger.Errorf("failed to update resource in informer, cause: %v, resource: %s,", err, resource.String())
-					return err
-				}
-				s.EmitEvent(cache.Updated, old.(model.Resource), resource)
-			} else {
-				if err := s.indexer.Add(resource); err != nil {
-					logger.Errorf("failed to add resource to informer, cause %v, resource: %s,", err, resource.String())
-					return err
-				}
-				s.EmitEvent(cache.Added, nil, resource)
-			}
-		case cache.Deleted:
-			logger.Infof("informer processing delete delta, resource kind: %s, key: %s",
-				resource.ResourceKind().ToString(), resource.ResourceKey())
-			if err := s.indexer.Delete(resource); err != nil {
-				logger.Errorf("failed to delete resource from informer, cause %v, resource: %s,", err, resource.String())
-				return err
-			}
-			s.EmitEvent(cache.Deleted, resource, nil)
+		// Invalid subscriber data still has a persisted source row.
+		if s.inventory != nil && !(invalid && delta.Type == cache.Deleted) {
+			s.inventory.record(key, delta.Type)
+		}
+		if invalid {
+			// Release Pop's queue lock. Only a new value or deletion for
+			// this key can repair the initial list, possibly in this batch.
+			s.startedLock.Lock()
+			s.pending[key] = true
+			s.startedLock.Unlock()
+			continue
+		}
+		if initial {
+			s.startedLock.Lock()
+			delete(s.pending, key)
+			s.startedLock.Unlock()
 		}
 	}
 	return nil
+}
+
+func (s *informer) isPending(key string) bool {
+	s.startedLock.Lock()
+	defer s.startedLock.Unlock()
+	return s.pending[key]
+}
+
+// Keep transient retries on the failed stage. For initial deletion the
+// stored source row is the next leader's replay record until all derived
+// changes are acknowledged.
+func (s *informer) processDelta(ctx context.Context, delta cache.Delta, initial bool) error {
+	emitter, acknowledged := s.emitter.(events.InitialEmitter)
+	deferDelete := initial && acknowledged && delta.Type == cache.Deleted
+	var event events.Event
+	delivered := false
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if s.activeCheck != nil && !s.activeCheck() {
+			return context.Canceled
+		}
+		var err error
+		if event == nil {
+			event, err = s.applyDelta(delta, deferDelete)
+			event = events.WithWriteGuard(event, s.writeGuard)
+		}
+		if event != nil && !delivered {
+			if !initial || !acknowledged {
+				s.emitter.Send(event)
+				return nil
+			}
+			err = emitter.SendInitial(ctx, event)
+			delivered = err == nil
+		}
+		if delivered && deferDelete {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			err = events.DeleteInitial(s.indexer, event.OldObj())
+		}
+		if err == nil {
+			return nil
+		}
+		logger.Errorf("failed to process informer delta %s: %v", delta.Type, err)
+		if !initial || errors.Is(err, events.ErrInvalidData) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (s *informer) applyDelta(delta cache.Delta, deferDelete bool) (events.Event, error) {
+	resource, err := s.toResource(delta.Object)
+	if err != nil || resource == nil {
+		return nil, err
+	}
+	switch delta.Type {
+	case cache.Sync, cache.Replaced, cache.Added, cache.Updated:
+		old, exists, err := s.indexer.Get(resource)
+		if err != nil {
+			return nil, err
+		}
+		if exists {
+			if err := s.indexer.Update(resource); err != nil {
+				return nil, err
+			}
+			return events.NewResourceChangedEvent(cache.Updated, old.(model.Resource), resource), nil
+		}
+		if err := s.indexer.Add(resource); err != nil {
+			return nil, err
+		}
+		return events.NewResourceChangedEvent(cache.Added, nil, resource), nil
+	case cache.Deleted:
+		if !deferDelete {
+			if err := s.indexer.Delete(resource); err != nil {
+				return nil, err
+			}
+		}
+		return events.NewResourceChangedEvent(cache.Deleted, resource, nil), nil
+	}
+	return nil, nil
 }
 
 func (s *informer) toResource(obj interface{}) (model.Resource, error) {
@@ -267,6 +479,15 @@ func (s *informer) toResource(obj interface{}) (model.Resource, error) {
 	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
 		logger.Debugf("informer resolved tombstone object during delete handling, key: %s", tombstone.Key)
 		object = tombstone.Obj
+		if object == nil {
+			// Replace can lose the object on a transient KnownObjects read
+			// failure. Re-read by key on each retry. Absence is success.
+			current, exists, err := s.indexer.GetByKey(tombstone.Key)
+			if err != nil || !exists {
+				return nil, err
+			}
+			object = current
+		}
 	}
 	if resource, ok := object.(model.Resource); ok {
 		return resource, nil
@@ -285,12 +506,6 @@ func (s *informer) toResource(obj interface{}) (model.Resource, error) {
 		return nil, bizerror.NewAssertionError("Resource", "nil")
 	}
 	return nil, bizerror.NewAssertionError("Resource", reflect.TypeOf(object).Name())
-}
-
-// EmitEvent emits an event to the event bus.
-func (s *informer) EmitEvent(typ cache.DeltaType, oldObj model.Resource, newObj model.Resource) {
-	event := events.NewResourceChangedEvent(typ, oldObj, newObj)
-	s.emitter.Send(event)
 }
 
 // IsStopped reports whether the informer has already been stopped.

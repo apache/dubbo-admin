@@ -19,6 +19,7 @@ package listerwatcher
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/duke-git/lancet/v2/convertor"
@@ -52,7 +53,8 @@ type ConfigListerWatcher[T coremodel.Resource] struct {
 	blurSearch     bool
 	searchExpr     string
 	nacosGroup     string
-	stopWatch      bool
+	stopOnce       sync.Once
+	stopChan       chan struct{}
 }
 
 func NewConfigListerWatcher(
@@ -81,7 +83,7 @@ func NewConfigListerWatcher(
 		blurSearch:     blurSearch,
 		searchExpr:     searchExpr,
 		nacosGroup:     nacosGroup,
-		stopWatch:      false,
+		stopChan:       make(chan struct{}),
 	}, nil
 }
 
@@ -97,10 +99,6 @@ func (lw *ConfigListerWatcher[T]) List(_ metav1.ListOptions) (k8sruntime.Object,
 
 func (lw *ConfigListerWatcher[T]) Watch(_ metav1.ListOptions) (watch.Interface, error) {
 	_, err := lw.scheduler.Every(lw.cfg.Properties.ConfigWatchPeriod).Seconds().Do(func() {
-		if lw.stopWatch {
-			logger.Debugf("stop watching %s in nacos %s", lw.rk, lw.nacosAddress())
-			lw.scheduler.Stop()
-		}
 		startTime := time.Now()
 		logger.Debugf("start fetching and processing all %s in nacos %s at %s", lw.rk, lw.nacosAddress(), startTime)
 		err := lw.fetchAndProcessConfigs()
@@ -133,8 +131,8 @@ func (lw *ConfigListerWatcher[T]) fetchAllConfigs() ([]coremodel.Resource, error
 		for _, item := range configPage.PageItems {
 			r := lw.toResourceFunc(lw.mesh(), item.DataId, item.Content)
 			if r == nil {
-				logger.Warnf("config %s convert to %s failed in %s, raw content: %s", item.DataId, lw.rk, lw.nacosAddress(), item.Content)
-				continue
+				// An omitted config would be treated as deleted by Replace.
+				return nil, fmt.Errorf("cannot convert Nacos config %q to %s in mesh %s", item.DataId, lw.rk, lw.mesh())
 			}
 			configList = append(configList, r)
 		}
@@ -186,9 +184,16 @@ func (lw *ConfigListerWatcher[T]) subscribeConfig(configKey string, group string
 		DataId: configKey,
 		Group:  group,
 		OnChange: func(namespace string, group string, dataId string, content string) {
-			lw.resultChan <- watch.Event{
+			resource := lw.toResourceFunc(lw.mesh(), dataId, content)
+			if resource == nil {
+				return
+			}
+			select {
+			case lw.resultChan <- watch.Event{
 				Type:   watch.Modified,
-				Object: lw.toResourceFunc(lw.mesh(), dataId, content),
+				Object: resource,
+			}:
+			case <-lw.stopChan:
 			}
 		},
 	})
@@ -205,9 +210,12 @@ func (lw *ConfigListerWatcher[T]) unsubscribeConfig(configKey string, group stri
 		DataId: configKey,
 		Group:  group,
 	})
-	lw.resultChan <- watch.Event{
+	select {
+	case lw.resultChan <- watch.Event{
 		Type:   watch.Deleted,
 		Object: lw.toResourceFunc(lw.mesh(), configKey, ""),
+	}:
+	case <-lw.stopChan:
 	}
 	if err != nil {
 		return bizerror.Wrap(err, bizerror.NacosError,
@@ -245,13 +253,21 @@ func (lw *ConfigListerWatcher[T]) processConfig(item nacosmodel.ConfigItem) {
 	res := lw.toResourceFunc(lw.mesh(), item.DataId, item.Content)
 	// if resource is nil, skip the event emitting and other operations
 	if res == nil {
-		logger.Warnf("config %s to resource failed, raw content: %s", item.DataId, item.Content)
+		// Keep the last valid value and subscription while the key exists.
+		if _, exists := lw.watchingCfg[item.DataId]; exists {
+			lw.watchingCfg[item.DataId] = true
+		}
+		logger.Warnf("cannot convert Nacos config %q to %s", item.DataId, lw.rk)
 		return
 	}
 	// emit event
-	lw.resultChan <- watch.Event{
+	select {
+	case lw.resultChan <- watch.Event{
 		Type:   watch.Modified,
 		Object: res,
+	}:
+	case <-lw.stopChan:
+		return
 	}
 	// subscribe config if not watched
 	if _, exists := lw.watchingCfg[item.DataId]; exists {
@@ -271,8 +287,11 @@ func (lw *ConfigListerWatcher[T]) ResourceKind() coremodel.ResourceKind {
 }
 
 func (lw *ConfigListerWatcher[T]) Stop() {
-	lw.configClient.CloseClient()
-	lw.stopWatch = true
+	lw.stopOnce.Do(func() {
+		close(lw.stopChan)
+		lw.scheduler.Stop()
+		lw.configClient.CloseClient()
+	})
 }
 
 func (lw *ConfigListerWatcher[T]) ResultChan() <-chan watch.Event {

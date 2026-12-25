@@ -64,7 +64,9 @@ func (z *ZKConfigEventSubscriber) AsyncEnabled() bool {
 	return true
 }
 
-func (z *ZKConfigEventSubscriber) ProcessEvent(event events.Event) error {
+func (z ZKConfigEventSubscriber) ProcessEvent(event events.Event) error {
+	z.storeRouter = store.GuardRouter(z.storeRouter, events.WriteGuardFor(event))
+	z.emitter = events.DerivedEmitter(event, z.emitter)
 	newObj, ok := event.NewObj().(*meshresource.ZKConfigResource)
 	if !ok && event.NewObj() != nil {
 		return bizerror.NewAssertionError(reflect.TypeOf(newObj), event.NewObj())
@@ -168,7 +170,7 @@ func processConfigUpsert[T coremodel.Resource](
 	newRuleRes := toRuleRes(configRes.Mesh, configRes.Name, configRes.Spec.NodeData)
 	if newRuleRes == nil {
 		logger.Errorf("cannot unmarshal config in zk %s, raw content: %s", configRes.Mesh, configRes.Spec.NodeData)
-		return bizerror.New(bizerror.ZKError, "cannot unmarshal rule")
+		return fmt.Errorf("%w: cannot unmarshal rule", events.ErrInvalidData)
 	}
 	st, err := router.ResourceKindRoute(newRuleRes.ResourceKind())
 	if err != nil {
@@ -181,7 +183,7 @@ func processConfigUpsert[T coremodel.Resource](
 		return err
 	}
 	if !exists {
-		err := st.Add(newRuleRes)
+		err := events.AddResource(emitter, st, newRuleRes)
 		if err != nil {
 			logger.Errorf("add rule %s to store failed, cause: %s", newRuleRes.ResourceKey(), err.Error())
 			return err

@@ -57,7 +57,9 @@ func (z *ZKMetadataEventSubscriber) AsyncEnabled() bool {
 	return true
 }
 
-func (z *ZKMetadataEventSubscriber) ProcessEvent(event events.Event) error {
+func (z ZKMetadataEventSubscriber) ProcessEvent(event events.Event) error {
+	z.storeRouter = store.GuardRouter(z.storeRouter, events.WriteGuardFor(event))
+	z.emitter = events.DerivedEmitter(event, z.emitter)
 	newObj, ok := event.NewObj().(*meshresource.ZKMetadataResource)
 	if !ok && event.NewObj() != nil {
 		return bizerror.NewAssertionError(reflect.TypeOf(newObj), event.NewObj())
@@ -96,7 +98,7 @@ func (z *ZKMetadataEventSubscriber) ProcessEvent(event events.Event) error {
 func (z *ZKMetadataEventSubscriber) processUpsert(metadataRes *meshresource.ZKMetadataResource) error {
 	paths := strings.Split(metadataRes.Spec.NodePath, constants.PathSeparator)
 	if len(paths) < 2 {
-		return bizerror.New(bizerror.ZKError, fmt.Sprintf("invalid zk metadata node path: %s", metadataRes.Spec.NodePath))
+		return fmt.Errorf("%w: invalid zk metadata node path: %s", events.ErrInvalidData, metadataRes.Spec.NodePath)
 	}
 	if paths[len(paths)-2] == constants.ProviderSide {
 		return processMetadataUpsert[*meshresource.ServiceProviderMetadataResource](
@@ -118,7 +120,7 @@ func processMetadataUpsert[T coremodel.Resource](
 	newMetadataRes := toMetadataRes(zkMetadataRes.Mesh, zkMetadataRes.Spec.NodeData)
 	if newMetadataRes == nil {
 		logger.Errorf("cannot unmarshal metadata in zk %s, raw content: %s", zkMetadataRes.Mesh, zkMetadataRes.Spec.NodeData)
-		return bizerror.New(bizerror.ZKError, "cannot unmarshal metadata")
+		return fmt.Errorf("%w: cannot unmarshal metadata", events.ErrInvalidData)
 	}
 	st, err := router.ResourceKindRoute(newMetadataRes.ResourceKind())
 	if err != nil {
@@ -131,7 +133,7 @@ func processMetadataUpsert[T coremodel.Resource](
 		return err
 	}
 	if !exists {
-		err := st.Add(newMetadataRes)
+		err := events.AddResource(emitter, st, newMetadataRes)
 		if err != nil {
 			logger.Errorf("add metadata %s to store failed, cause: %s", newMetadataRes.ResourceKey(), err.Error())
 			return err
