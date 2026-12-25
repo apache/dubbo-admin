@@ -59,8 +59,29 @@
                 },
                 "capture_content": {
                   "type": "string",
-                  "const": "none",
-                  "default": "none"
+                  "enum": [
+                    "none",
+                    "truncated",
+                    "full"
+                  ],
+                  "default": "full"
+                },
+                "capture_reasoning": {
+                  "type": "string",
+                  "enum": [
+                    "none",
+                    "truncated",
+                    "full"
+                  ],
+                  "default": "full"
+                },
+                "genkit_spans": {
+                  "type": "string",
+                  "enum": [
+                    "keep",
+                    "drop"
+                  ],
+                  "default": "keep"
                 }
               }
             }
@@ -147,8 +168,29 @@
         },
         "capture_content": {
           "type": "string",
-          "const": "none",
-          "default": "none"
+          "enum": [
+            "none",
+            "truncated",
+            "full"
+          ],
+          "default": "full"
+        },
+        "capture_reasoning": {
+          "type": "string",
+          "enum": [
+            "none",
+            "truncated",
+            "full"
+          ],
+          "default": "full"
+        },
+        "genkit_spans": {
+          "type": "string",
+          "enum": [
+            "keep",
+            "drop"
+          ],
+          "default": "keep"
         }
       }
     },

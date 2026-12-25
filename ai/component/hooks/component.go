@@ -45,16 +45,22 @@ const (
 	CaptureNone      = "none"
 	CaptureTruncated = "truncated"
 	CaptureFull      = "full"
-	ProtocolGRPC     = "grpc"
-	ProtocolHTTP     = "http/protobuf"
+	// GenkitSpansKeep exports the spans Genkit opens for its own actions;
+	// GenkitSpansDrop removes them.
+	GenkitSpansKeep = "keep"
+	GenkitSpansDrop = "drop"
+	ProtocolGRPC    = "grpc"
+	ProtocolHTTP    = "http/protobuf"
 )
 
 type TracingSpec struct {
-	Enabled        bool    `yaml:"enabled"`
-	Protocol       string  `yaml:"protocol"`
-	ServiceName    string  `yaml:"service_name"`
-	SampleRatio    float64 `yaml:"sample_ratio"`
-	CaptureContent string  `yaml:"capture_content"`
+	Enabled          bool    `yaml:"enabled"`
+	Protocol         string  `yaml:"protocol"`
+	ServiceName      string  `yaml:"service_name"`
+	SampleRatio      float64 `yaml:"sample_ratio"`
+	CaptureContent   string  `yaml:"capture_content"`
+	CaptureReasoning string  `yaml:"capture_reasoning"`
+	GenkitSpans      string  `yaml:"genkit_spans"`
 }
 
 type Component struct {
@@ -104,10 +110,43 @@ func (s TracingSpec) validate() error {
 	default:
 		return fmt.Errorf("tracing protocol must be %q or %q", ProtocolGRPC, ProtocolHTTP)
 	}
-	if s.CaptureContent != CaptureNone {
-		return fmt.Errorf("tracing capture_content must be %q; content diagnostics require a separate controlled channel", CaptureNone)
+	// capture_content accepts none, truncated and full. The shipped
+	// configuration on this branch defaults to full.
+	switch s.CaptureContent {
+	case CaptureNone, CaptureTruncated, CaptureFull:
+	default:
+		return fmt.Errorf("tracing capture_content must be one of %q, %q, or %q", CaptureNone, CaptureTruncated, CaptureFull)
+	}
+	switch s.captureReasoningPolicy() {
+	case CaptureNone, CaptureTruncated, CaptureFull:
+	default:
+		return fmt.Errorf("tracing capture_reasoning must be one of %q, %q, or %q", CaptureNone, CaptureTruncated, CaptureFull)
+	}
+	switch s.genkitSpansPolicy() {
+	case GenkitSpansKeep, GenkitSpansDrop:
+	default:
+		return fmt.Errorf("tracing genkit_spans must be %q or %q", GenkitSpansKeep, GenkitSpansDrop)
 	}
 	return nil
+}
+
+// genkitSpansPolicy returns whether the spans Genkit opens for its own
+// actions are exported. An unset value keeps them.
+func (s TracingSpec) genkitSpansPolicy() string {
+	if s.GenkitSpans == "" {
+		return GenkitSpansKeep
+	}
+	return s.GenkitSpans
+}
+
+// captureReasoningPolicy returns the configured reasoning capture policy.
+// An unset value defaults to CaptureFull on this branch so basic reasoning
+// content is kept unless the operator lowers it.
+func (s TracingSpec) captureReasoningPolicy() string {
+	if s.CaptureReasoning == "" {
+		return CaptureFull
+	}
+	return s.CaptureReasoning
 }
 
 func (c *Component) Init(rt *runtime.Runtime) error {
@@ -167,16 +206,37 @@ func (c *Component) Init(rt *runtime.Runtime) error {
 }
 
 func (c *Component) initTracing(rt *runtime.Runtime, spec TracingSpec) error {
+	// With capture_content: none no content reaches the spans, and the models
+	// component resolves the reasoning policy to none because the tracing
+	// registration does not capture content. capture_reasoning is still a
+	// valid configuration axis, but it has no effect in that combination, so
+	// say so at startup instead of letting the operator believe the reasoning
+	// is being captured.
+	if spec.CaptureContent == CaptureNone && spec.captureReasoningPolicy() != CaptureNone {
+		rt.GetLogger().Warn("tracing capture_reasoning has no effect while capture_content is none",
+			"capture_reasoning", spec.captureReasoningPolicy(), "capture_content", spec.CaptureContent)
+	}
 	exporter, err := newTraceExporter(rt.GetContext(), spec.exportProtocol())
 	if err != nil {
 		return fmt.Errorf("create OTLP trace exporter: %w", err)
 	}
+	// Genkit records the request and the response of a model call on the span
+	// of its own action, and those attributes never reach the Manager. The
+	// exporter applies the capture policies to them, so the policies hold for
+	// the whole trace.
+	scrubbing := &contentScrubbingExporter{
+		inner:            exporter,
+		captureContent:   spec.CaptureContent,
+		captureReasoning: spec.captureReasoningPolicy(),
+		dropGenkitSpans:  spec.genkitSpansPolicy() == GenkitSpansDrop,
+	}
 	res := resource.NewSchemaless(attribute.String("service.name", spec.ServiceName))
 	provider := sdktrace.NewTracerProvider(
-		sdktrace.WithBatcher(exporter), sdktrace.WithResource(res),
+		sdktrace.WithBatcher(scrubbing), sdktrace.WithResource(res),
 		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(spec.SampleRatio))),
 	)
 	registration := NewTracingRegistration(provider.Tracer("dubbo-admin-ai/hooks"), spec.CaptureContent)
+	registration.CaptureReasoning = spec.captureReasoningPolicy()
 	if err := c.manager.Register(registration); err != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -247,6 +307,29 @@ func stopTracerProvider(provider tracerProviderLifecycle, timeout time.Duration)
 }
 
 func (c *Component) GetManager() *Manager { return c.manager }
+
+// ReasoningPolicy reports the widest reasoning capture policy the registered
+// hooks that capture content declare, or CaptureNone when no hook captures
+// content or reasoning.
+//
+// The models component resolves this policy at initialization to decide
+// whether a reasoning part may enter a model response at all. With
+// CaptureNone - the value when tracing is disabled or when capture_content is
+// none - the reasoning content of a provider response never leaves the models
+// component, so consumers outside this component's scrubbing exporter (the
+// development trace store, other SpanProcessors) cannot see it.
+// CaptureTruncated and CaptureFull keep the part in the response; the capture
+// policy then governs what reaches a span.
+//
+// The hooks component initializes before the models component (see
+// registerFactorys in main.go), so the tracing registration is already in the
+// manager when the models component asks.
+func (c *Component) ReasoningPolicy() string {
+	if c == nil {
+		return CaptureNone
+	}
+	return c.manager.ReasoningPolicy()
+}
 
 // SetUsageAuditStore connects the privacy-safe recorder to a durable store.
 // It must be called before Init; the runtime owns component initialization.
