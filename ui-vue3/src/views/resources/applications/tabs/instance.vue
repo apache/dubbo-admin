@@ -21,12 +21,12 @@
         <a-flex gap="middle" :vertical="false" justify="space-between" align="center">
           <a-statistic :value="v.value" class="statistic">
             <template #prefix>
-              <Icon class="statistic-icon" icon="solar:target-line-duotone"></Icon>
+              <AimOutlined class="statistic-icon" />
             </template>
             <template #title> {{ $t(k.toString()) }}</template>
           </a-statistic>
           <div class="statistic-icon-big">
-            <Icon :icon="v.icon"></Icon>
+            <NavIcon :icon="v.icon" />
           </div>
         </a-flex>
       </a-card>
@@ -35,38 +35,51 @@
       <template #bodyCell="{ column, text, record }">
         <template v-if="column.dataIndex === 'name'">
           <a-tooltip :title="text">
-            <span class="app-link" @click="viewDetail(record)">{{ text }}</span>
+            <span class="da-entity-link da-mono" @click="viewDetail(record)">{{ text }}</span>
           </a-tooltip>
         </template>
-        <template v-if="column.dataIndex === 'deployState'">
-          <a-tag :color="INSTANCE_DEPLOY_COLOR[(text || 'UNKNOWN').toUpperCase()] || 'default'">
-            {{ text }}
-          </a-tag>
-        </template>
-        <template v-if="column.dataIndex === 'lifecycleState'">
-          <a-tag :color="INSTANCE_LIFECYCLE_COLOR[(text || 'UNKNOWN').toUpperCase()] || 'default'">
-            {{ text }}
-          </a-tag>
-        </template>
-        <template v-if="column.dataIndex === 'deployClusters'">
-          <a-tag>{{ text }}</a-tag>
-        </template>
-        <template v-if="column.dataIndex === 'registerState'">
-          <a-tag
-            :color="INSTANCE_REGISTER_COLOR[(text || 'UNREGISTERED').toUpperCase()] || 'default'"
+        <template v-else-if="column.dataIndex === 'deployState'">
+          <span
+            class="da-status-badge"
+            :class="statusBadgeClass(INSTANCE_DEPLOY_COLOR[(text || 'UNKNOWN').toUpperCase()])"
           >
             {{ text }}
-          </a-tag>
+          </span>
         </template>
-        <template v-if="column.dataIndex === 'registerCluster'">
-          <a-tag>{{ text }}</a-tag>
+        <template v-else-if="column.dataIndex === 'lifecycleState'">
+          <span
+            class="da-status-badge"
+            :class="statusBadgeClass(INSTANCE_LIFECYCLE_COLOR[(text || 'UNKNOWN').toUpperCase()])"
+          >
+            {{ text }}
+          </span>
         </template>
-        <template v-if="column.dataIndex === 'labels'">
-          <a-tag :color="PRIMARY_COLOR" v-for="(value, key) in text">{{ key }} : {{ value }}</a-tag>
+        <template v-else-if="column.dataIndex === 'deployClusters'">
+          <span v-if="text" class="da-meta-tag">{{ text }}</span>
+        </template>
+        <template v-else-if="column.dataIndex === 'registerState'">
+          <span
+            class="da-status-badge"
+            :class="
+              statusBadgeClass(INSTANCE_REGISTER_COLOR[(text || 'UNREGISTERED').toUpperCase()])
+            "
+          >
+            {{ text }}
+          </span>
+        </template>
+        <template v-else-if="column.dataIndex === 'registerCluster'">
+          <span v-if="text" class="da-meta-tag">{{ text }}</span>
+        </template>
+        <template v-else-if="column.dataIndex === 'labels'">
+          <a-space :size="4" wrap>
+            <span v-for="(value, key) in text" :key="key" class="da-meta-tag da-mono"
+              >{{ key }}={{ value }}</span
+            >
+          </a-space>
         </template>
 
-        <template v-if="column.dataIndex === 'registerTime'">
-          {{ formattedDate(text) }}
+        <template v-else-if="column.dataIndex === 'registerTime'">
+          <span class="da-tabular">{{ formattedDate(text) }}</span>
         </template>
       </template>
     </search-table>
@@ -79,9 +92,11 @@ import {
   INSTANCE_DEPLOY_COLOR,
   INSTANCE_LIFECYCLE_COLOR,
   INSTANCE_REGISTER_COLOR,
-  PRIMARY_COLOR
+  PRIMARY_COLOR,
+  statusBadgeClass
 } from '@/base/constants'
-import { Icon } from '@iconify/vue'
+import { AimOutlined } from '@ant-design/icons-vue'
+import NavIcon from '@/components/NavIcon.vue'
 import SearchTable from '@/components/SearchTable.vue'
 import { SearchDomain } from '@/utils/SearchUtil'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'

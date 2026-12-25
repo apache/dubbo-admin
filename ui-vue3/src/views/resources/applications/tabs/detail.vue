@@ -16,80 +16,69 @@
 -->
 <template>
   <div class="__container_app_detail">
-    <a-flex>
-      <a-card-grid>
-        <a-row :gutter="10">
-          <a-col :span="12">
-            <a-card class="_detail">
-              <a-descriptions class="description-column" :column="1">
-                <a-descriptions-item
-                  v-for="(v, key, idx) in detailMap.left"
-                  v-show="!!v"
-                  :labelStyle="{ fontWeight: 'bold', width: '100px' }"
-                  :label="$t('applicationDomain.' + key)"
-                >
-                  {{ typeof v === 'object' ? v[0] : v }}
-                </a-descriptions-item>
-              </a-descriptions>
-            </a-card>
-          </a-col>
-          <a-col :span="12">
-            <a-card class="_detail">
-              <a-descriptions class="description-column" :column="1">
-                <a-descriptions-item
-                  v-for="(v, key, idx) in detailMap.right"
-                  v-show="!!v"
-                  :labelStyle="{ fontWeight: 'bold', width: '100px' }"
-                  :label="$t('applicationDomain.' + key)"
-                >
-                  {{ v[0] }}
-                </a-descriptions-item>
-              </a-descriptions>
-            </a-card>
-          </a-col>
-        </a-row>
-
-        <a-card style="margin-top: 10px" class="_detail">
-          <a-descriptions class="description-column" :column="1">
-            <a-descriptions-item
-              v-for="(v, key, idx) in detailMap.bottom"
-              v-show="!!v"
-              :labelStyle="{ fontWeight: 'bold' }"
-              :label="$t('applicationDomain.' + key)"
+    <section class="da-panel">
+      <header class="da-panel-header">
+        <h3 class="da-panel-title">{{ $t('detailDomain.basicInfo') }}</h3>
+      </header>
+      <div class="da-kv-grid">
+        <div v-for="(v, key) in basicEntries" :key="key" class="da-kv-item">
+          <span class="da-kv-key">{{ $t('applicationDomain.' + key) }}</span>
+          <div class="da-kv-val">
+            <span v-if="formatScalar(v)" class="da-mono">{{ formatScalar(v) }}</span>
+            <span v-else class="cell-empty">—</span>
+            <button
+              v-if="key === 'appName' && formatScalar(v)"
+              type="button"
+              class="da-icon-btn"
+              :title="$t('copy')"
+              @click="copyIt(formatScalar(v))"
             >
-              <template v-if="v?.length < 3">
-                <p v-for="item in v" class="description-item-content no-card">
-                  {{ item }}
-                </p>
-              </template>
+              <CopyOutlined />
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
 
-              <a-card class="description-item-card" v-else>
-                <p
-                  v-for="item in v"
-                  @click="copyIt(item.toString())"
-                  class="description-item-content with-card"
+    <section class="da-panel">
+      <header class="da-panel-header">
+        <h3 class="da-panel-title">{{ $t('detailDomain.metadataList') }}</h3>
+      </header>
+      <div class="da-kv-grid">
+        <div v-for="(v, key) in metadataEntries" :key="key" class="da-kv-item is-full">
+          <span class="da-kv-key">{{ $t('applicationDomain.' + key) }}</span>
+          <div class="da-kv-val val-list-wrap">
+            <template v-if="toList(v).length">
+              <div class="chip-list">
+                <button
+                  v-for="(item, idx) in toList(v)"
+                  :key="idx"
+                  type="button"
+                  class="copyable-chip da-mono"
+                  :title="$t('copy')"
+                  @click="copyIt(item)"
                 >
-                  {{ item }}
-                  <CopyOutlined />
-                </p>
-              </a-card>
-            </a-descriptions-item>
-          </a-descriptions>
-        </a-card>
-      </a-card-grid>
-    </a-flex>
+                  <span>{{ item }}</span>
+                  <CopyOutlined class="chip-copy-icon" />
+                </button>
+              </div>
+            </template>
+            <span v-else class="cell-empty">—</span>
+          </div>
+        </div>
+      </div>
+    </section>
   </div>
 </template>
 
 <script setup lang="ts">
-import { PRIMARY_COLOR, PRIMARY_COLOR_T } from '@/base/constants'
 import { getApplicationDetail } from '@/api/service/app'
 import { computed, onMounted, reactive, getCurrentInstance } from 'vue'
 import { CopyOutlined } from '@ant-design/icons-vue'
-import useClipboard from 'vue-clipboard3'
 import { message } from 'ant-design-vue'
 import type { ComponentInternalInstance } from 'vue'
 import { useRoute } from 'vue-router'
+import { copyText } from '@/utils/clipboard'
 
 const route = useRoute()
 
@@ -99,22 +88,40 @@ const {
   appContext: {
     config: { globalProperties }
   }
-} = <ComponentInternalInstance>getCurrentInstance()
+} = getCurrentInstance() as ComponentInternalInstance
 
-let __ = PRIMARY_COLOR
-let PRIMARY_COLOR_20 = PRIMARY_COLOR_T('20')
-
-let detailMap = reactive({
-  left: {},
-  right: {},
-  bottom: {}
+const detailMap = reactive<{
+  basic: Record<string, any>
+  metadata: Record<string, any>
+}>({
+  basic: {},
+  metadata: {}
 })
 
+const basicEntries = computed(() =>
+  Object.fromEntries(Object.entries(detailMap.basic).filter(([, v]) => v !== undefined))
+)
+
+const metadataEntries = computed(() =>
+  Object.fromEntries(Object.entries(detailMap.metadata).filter(([, v]) => v !== undefined))
+)
+
+function toList(val: any): string[] {
+  if (!val) return []
+  if (Array.isArray(val)) return val.map((x) => String(x)).filter(Boolean)
+  return [String(val)]
+}
+
+function formatScalar(val: any): string {
+  if (val === null || val === undefined) return ''
+  if (Array.isArray(val)) return val.filter(Boolean).join(', ')
+  return String(val)
+}
+
 onMounted(async () => {
-  let appNameParam: any = route.params?.pathId
+  const appNameParam: any = route.params?.pathId
   apiData.detail = await getApplicationDetail(appNameParam)
-  console.log(apiData.detail)
-  let {
+  const {
     appName,
     rpcProtocols,
     dubboVersions,
@@ -126,34 +133,84 @@ onMounted(async () => {
     deployClusters,
     registerClusters,
     registerModes
-  } = apiData.detail.data
-  detailMap.left = {
+  } = apiData.detail.data || {}
+
+  detailMap.basic = {
     appName,
     appTypes,
-    serialProtocols
-  }
-  detailMap.right = {
     rpcProtocols,
+    serialProtocols,
     dubboPorts,
     dubboVersions
   }
-  detailMap.bottom = {
-    images,
-    workloads,
+  detailMap.metadata = {
     deployClusters,
     registerClusters,
-    registerModes
+    registerModes,
+    workloads,
+    images
   }
-  console.log(appName)
 })
-const toClipboard = useClipboard().toClipboard
 
-function copyIt(v: string) {
-  message.success(globalProperties.$t('messageDomain.success.copy'))
-  toClipboard(v)
+async function copyIt(v: string) {
+  try {
+    await copyText(v)
+    message.success(globalProperties.$t('messageDomain.success.copy'))
+  } catch {
+    message.error(globalProperties.$t('overviewDomain.copyFailed'))
+  }
 }
 </script>
 <style lang="less" scoped>
 .__container_app_detail {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.val-list-wrap {
+  justify-content: flex-start;
+}
+
+.chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.copyable-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: var(--da-radius-sm);
+  border: 1px solid var(--da-border-default);
+  background: var(--da-bg-subtle);
+  color: var(--da-text-default);
+  font-size: 12.5px;
+  cursor: pointer;
+  max-width: 100%;
+  word-break: break-all;
+  text-align: left;
+  transition:
+    border-color var(--da-duration-fast) ease,
+    background-color var(--da-duration-fast) ease,
+    color var(--da-duration-fast) ease;
+
+  &:hover {
+    border-color: var(--da-primary-border);
+    background: var(--da-primary-soft);
+    color: var(--da-primary);
+
+    .chip-copy-icon {
+      opacity: 1;
+    }
+  }
+}
+
+.chip-copy-icon {
+  font-size: 12px;
+  opacity: 0.55;
+  flex-shrink: 0;
 }
 </style>

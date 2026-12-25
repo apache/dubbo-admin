@@ -24,26 +24,41 @@
       </template>
       <template #bodyCell="{ text, column, record }">
         <template v-if="column.dataIndex === 'ruleName'">
-          <RouterLink class="rule-name-link" :to="`${basePath}/edit/${record.ruleName}`">
+          <RouterLink class="da-entity-link da-mono" :to="`${basePath}/edit/${record.ruleName}`">
             {{ text }}
           </RouterLink>
         </template>
+        <template v-else-if="column.dataIndex === 'scope'">
+          <span class="da-meta-tag">{{ text }}</span>
+        </template>
         <template v-else-if="column.dataIndex === 'enabled'">
-          {{ text ? t('enabled') : t('disabled') }}
+          <span class="da-status-badge" :class="text ? 'is-active' : 'is-inactive'">
+            {{ text ? t('enabled') : t('disabled') }}
+          </span>
         </template>
         <template v-else-if="column.dataIndex === 'operation'">
-          <a-button type="link" @click="router.push(`${basePath}/edit/${record.ruleName}`)">{{
-            t('edit')
-          }}</a-button>
-          <a-popconfirm
-            :title="t('routerRuleDomain.deleteConfirm', { ruleName: record.ruleName })"
-            :ok-button-props="{ loading: removingRuleName === record.ruleName }"
-            @confirm="remove(record.ruleName)"
-          >
-            <a-button type="link" danger :loading="removingRuleName === record.ruleName">
-              {{ t('delete') }}
-            </a-button>
-          </a-popconfirm>
+          <a-space :size="4">
+            <a-button
+              type="link"
+              size="small"
+              @click="router.push(`${basePath}/edit/${record.ruleName}`)"
+              >{{ t('edit') }}</a-button
+            >
+            <a-popconfirm
+              :title="t('routerRuleDomain.deleteConfirm', { ruleName: record.ruleName })"
+              :ok-button-props="{ loading: removingRuleName === record.ruleName }"
+              @confirm="remove(record.ruleName)"
+            >
+              <a-button
+                type="link"
+                size="small"
+                danger
+                :loading="removingRuleName === record.ruleName"
+              >
+                {{ t('delete') }}
+              </a-button>
+            </a-popconfirm>
+          </a-space>
         </template>
       </template>
     </search-table>

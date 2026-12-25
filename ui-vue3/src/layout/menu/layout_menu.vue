@@ -34,7 +34,7 @@ import { routes as defaultRoutes } from '@/router/defaultRoutes'
 import type { ItemType, MenuProps } from 'ant-design-vue'
 import type { ComponentInternalInstance } from 'vue'
 import { computed, getCurrentInstance, h, reactive } from 'vue'
-import { Icon } from '@iconify/vue'
+import NavIcon from '@/components/NavIcon.vue'
 import { useRoute, useRouter } from 'vue-router'
 import type { RouterMeta } from '@/router/RouterMeta'
 
@@ -77,7 +77,7 @@ function getItem(
   type?: 'group'
 ): ItemType {
   if (icon) {
-    icon = h(Icon, { icon: icon })
+    icon = typeof icon === 'string' ? h(NavIcon, { icon }) : icon
   }
 
   return {
@@ -138,13 +138,25 @@ const handleClick: MenuProps['onClick'] = (e) => {
 </script>
 <style lang="less" scoped>
 .__container_menu {
-  .icon-wrapper {
-    .icon {
-      font-size: 20px;
-      margin-right: 5px;
-      margin-bottom: -4px;
-      font-weight: 700;
-    }
+  :deep(.ant-menu-inline) {
+    border-inline-end: none !important;
+  }
+
+  :deep(.ant-menu-item),
+  :deep(.ant-menu-submenu-title) {
+    border-radius: var(--da-radius-sm);
+    margin-block: 2px;
+    font-size: 13.5px;
+    color: var(--da-text-secondary);
+  }
+
+  :deep(.ant-menu-item-selected) {
+    font-weight: 500;
+  }
+
+  :deep(.ant-menu-item-icon),
+  :deep(.da-nav-icon) {
+    font-size: 16px;
   }
 }
 </style>

@@ -43,11 +43,15 @@ func (f *postgresStoreFactory) Support(s storecfg.Type) bool {
 // New creates a new PostgreSQL store instance for the specified resource kind
 func (f *postgresStoreFactory) New(kind model.ResourceKind, cfg *storecfg.Config) (store.ManagedResourceStore, error) {
 	// Get or create connection pool with PostgreSQL dialector
+	limits, err := cfg.PoolConfig()
+	if err != nil {
+		return nil, err
+	}
 	pool, err := dbcommon.GetOrCreatePool(
 		postgres.Open(cfg.Address),
 		storecfg.Postgres,
 		cfg.Address,
-		dbcommon.DefaultConnectionPoolConfig(),
+		limits,
 	)
 	if err != nil {
 		return nil, err

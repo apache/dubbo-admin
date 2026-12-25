@@ -25,7 +25,7 @@
               <a-flex justify="end" style="width: 100%">
                 <a-button
                   type="text"
-                  style="color: #0a90d5"
+                  style="color: var(--da-primary)"
                   @click="isDrawerOpened = !isDrawerOpened"
                 >
                   {{ t('routingRuleDomain.fieldDesc') }}
@@ -408,27 +408,26 @@ const getVersionAndGroup = () => {
 
   .bottom-action-footer {
     width: 100%;
-    background-color: white;
-    height: 50px;
+    background: var(--da-bg-subtle);
+    border: 1px solid var(--da-border-subtle);
+    border-radius: var(--da-radius-md);
+    margin-top: 12px;
+    padding: 12px 20px;
     display: flex;
     align-items: center;
-    padding-left: 20px;
-    box-shadow: 0 -2px 4px rgba(0, 0, 0, 0.1);
-    /* 添加顶部阴影 */
   }
 
   .sliderBox {
-    margin-left: 5px;
-    max-height: 530px;
+    margin-left: 12px;
+    max-height: 540px;
     overflow: auto;
+    border: 1px solid var(--da-border-subtle);
+    border-radius: var(--da-radius-lg);
   }
 
-  &:deep(.left.ant-col) {
-    transition: all 0.5s ease;
-  }
-
+  &:deep(.left.ant-col),
   &:deep(.right.ant-col) {
-    transition: all 0.5s ease;
+    transition: all var(--da-duration-fast) ease;
   }
 }
 </style>

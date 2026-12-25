@@ -35,6 +35,14 @@ const props = defineProps({
   height: {
     type: [String, Number],
     default: '420px'
+  },
+  language: {
+    type: String as () => 'auto' | 'json' | 'yaml' | 'plaintext',
+    default: 'auto'
+  },
+  renderSideBySide: {
+    type: Boolean,
+    default: true
   }
 })
 
@@ -55,11 +63,14 @@ const isJsonDocument = (value: string) => {
     return false
   }
 }
-const editorLanguage = computed(() =>
-  isJsonDocument(props.original || '') && isJsonDocument(props.modified || '')
+const editorLanguage = computed(() => {
+  if (props.language !== 'auto') {
+    return props.language
+  }
+  return isJsonDocument(props.original || '') && isJsonDocument(props.modified || '')
     ? 'json'
     : 'plaintext'
-)
+})
 
 const disposeModels = () => {
   // The diff editor does not own models passed through setModel. Dispose the
@@ -87,12 +98,14 @@ onMounted(() => {
   }
   diffEditor = monaco.editor.createDiffEditor(editorEl.value, {
     automaticLayout: true,
-    renderSideBySide: true,
+    renderSideBySide: props.renderSideBySide,
     readOnly: true,
     minimap: { enabled: false },
     renderOverviewRuler: false,
     overviewRulerLanes: 0,
-    overviewRulerBorder: false
+    overviewRulerBorder: false,
+    scrollBeyondLastLine: false,
+    fontSize: 13
   })
   render()
 })
@@ -100,6 +113,13 @@ onMounted(() => {
 watch(
   () => [props.original, props.modified, editorLanguage.value],
   () => render()
+)
+
+watch(
+  () => props.renderSideBySide,
+  (sideBySide) => {
+    diffEditor?.updateOptions({ renderSideBySide: sideBySide })
+  }
 )
 
 onBeforeUnmount(() => {
@@ -112,5 +132,8 @@ onBeforeUnmount(() => {
 <style scoped lang="less">
 .rule-diff-editor {
   width: 100%;
+  border: 1px solid var(--da-border-default);
+  border-radius: var(--da-radius-md);
+  overflow: hidden;
 }
 </style>
