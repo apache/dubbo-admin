@@ -88,6 +88,14 @@ func TestShippedDashScopeCompat(t *testing.T) {
 	if resolved.MaxTokensField != "max_tokens" {
 		t.Errorf("max_tokens_field = %q, want max_tokens", resolved.MaxTokensField)
 	}
+	// Boolean-switch formats send enable_thinking on every request; the shipped
+	// config makes the default explicit so the wire behavior is visible.
+	if dashscope.Compat.EnableThinking != models.EnableThinkingAlways {
+		t.Errorf("enable_thinking = %q, want always", dashscope.Compat.EnableThinking)
+	}
+	if resolved.EnableThinking != models.EnableThinkingAlways {
+		t.Errorf("resolved enable_thinking = %q, want always", resolved.EnableThinking)
+	}
 	// The shipped config sets no cap: the endpoint decides how much it thinks.
 	// A budget field on its own would send nothing, and sending -1 would look
 	// like a guard while bounding nothing.
@@ -122,6 +130,10 @@ func TestShippedCompat_InheritedByModels(t *testing.T) {
 		if resolved.ThinkingFormat != models.ThinkingFormatQwen {
 			t.Errorf("model %q: thinking_format = %q, want qwen inherited from the provider",
 				m.Name, resolved.ThinkingFormat)
+		}
+		if resolved.EnableThinking != models.EnableThinkingAlways {
+			t.Errorf("model %q: enable_thinking = %q, want always inherited from the provider",
+				m.Name, resolved.EnableThinking)
 		}
 	}
 }
@@ -209,5 +221,47 @@ func TestCompatSchemaAcceptsTheAppliedFields(t *testing.T) {
 	if _, err := config.NewLoader("config.yaml").LoadComponent(
 		"testdata/applied_compat_fields.yaml"); err != nil {
 		t.Fatalf("the loader rejected a declared compat key: %v", err)
+	}
+}
+
+// The agent schema sets additionalProperties:false, so reasoning_effort has to
+// be declared there or a real agent config setting it fails to load. Its enum
+// must stay in step with the vocabulary AgentSpec.Validate checks.
+func TestAgentSchemaDeclaresReasoningEffortLevels(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "schema", "json", "agent.schema.json"))
+	if err != nil {
+		t.Fatalf("read agent schema: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("parse agent schema: %v", err)
+	}
+	properties, _ := doc["properties"].(map[string]any)
+	spec, _ := properties["spec"].(map[string]any)
+	specProperties, _ := spec["properties"].(map[string]any)
+	effort, ok := specProperties["reasoning_effort"].(map[string]any)
+	if !ok {
+		t.Fatal("agent schema is missing spec.reasoning_effort")
+	}
+	enumRaw, _ := effort["enum"].([]any)
+	got := make(map[string]bool, len(enumRaw))
+	for _, value := range enumRaw {
+		level, ok := value.(string)
+		if !ok {
+			t.Fatalf("reasoning_effort enum contains non-string %#v", value)
+		}
+		got[level] = true
+	}
+	want := map[string]bool{"": true}
+	for _, level := range models.ReasoningEffortLevels {
+		want[level] = true
+	}
+	if len(got) != len(want) {
+		t.Fatalf("reasoning_effort enum = %v, want %v", enumRaw, models.ReasoningEffortLevels)
+	}
+	for level := range want {
+		if !got[level] {
+			t.Errorf("reasoning_effort enum is missing %q", level)
+		}
 	}
 }

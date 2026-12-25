@@ -29,6 +29,7 @@ import (
 	"dubbo-admin-ai/component/memory/summary"
 	"dubbo-admin-ai/component/models"
 	"dubbo-admin-ai/component/tools"
+	"dubbo-admin-ai/config"
 	"dubbo-admin-ai/runtime"
 	"dubbo-admin-ai/store"
 	"dubbo-admin-ai/testutils"
@@ -51,6 +52,46 @@ func compiledCompatFixtureCompat(format models.ThinkingFormat) models.ResolvedCo
 		ThinkingBudget:      compatIntPtr(1024),
 		MaxTokensField:      "max_completion_tokens",
 	}, nil)
+}
+
+// shippedDashScopeCompat loads the DashScope provider compat from the shipped
+// models.yaml through the real config loader, so wire tests exercise the exact
+// profile production ships: the qwen switch, max_tokens and an explicit
+// enable_thinking: always.
+func shippedDashScopeCompat(t *testing.T) models.ResolvedCompat {
+	t.Helper()
+	modelsYAML := filepath.Join("..", "..", "models", "models.yaml")
+	schemaDir, err := filepath.Abs(filepath.Join("..", "..", "..", "schema", "json"))
+	if err != nil {
+		t.Fatalf("resolve schema dir: %v", err)
+	}
+	t.Setenv("SCHEMA_DIR", schemaDir)
+	loaded, err := config.NewLoader(modelsYAML).LoadComponent("models.yaml")
+	if err != nil {
+		t.Fatalf("load shipped models.yaml: %v", err)
+	}
+	var spec models.ModelsSpec
+	if err := loaded.Spec.Decode(&spec); err != nil {
+		t.Fatalf("decode shipped models spec: %v", err)
+	}
+	dashscope, ok := spec.Providers["dashscope"]
+	if !ok || dashscope.Compat == nil {
+		t.Fatal("shipped models.yaml has no dashscope compat block")
+	}
+	if err := dashscope.Compat.Validate("dashscope"); err != nil {
+		t.Fatalf("shipped dashscope compat is invalid: %v", err)
+	}
+	return models.ResolveCompat(dashscope.Compat, nil)
+}
+
+func singleProviderRequest(t *testing.T, provider *providerFixture) map[string]any {
+	t.Helper()
+	provider.mu.Lock()
+	defer provider.mu.Unlock()
+	if len(provider.requests) != 1 {
+		t.Fatalf("provider requests = %d, want 1", len(provider.requests))
+	}
+	return provider.requests[0]
 }
 
 func requireRequestNumber(t *testing.T, body map[string]any, key string, want float64) {
@@ -314,4 +355,62 @@ func TestSummaryRequestsApplyProviderCompat(t *testing.T) {
 	if body["enable_thinking"] != true {
 		t.Fatalf("enable_thinking = %v, want true; body: %s", body["enable_thinking"], mustJSON(body))
 	}
+}
+
+// TestShippedDashScopeCompatWithoutReasoningEffort pins the shipped default on
+// the wire. With no reasoning_effort configured, the DashScope compat still
+// sends enable_thinking: false on every request, uses max_tokens, and carries
+// neither reasoning_effort nor a thinking_budget.
+func TestShippedDashScopeCompatWithoutReasoningEffort(t *testing.T) {
+	compat := shippedDashScopeCompat(t)
+	if compat.ThinkingFormat != models.ThinkingFormatQwen {
+		t.Fatalf("shipped dashscope thinking_format = %q, want qwen", compat.ThinkingFormat)
+	}
+	if compat.MaxTokensField != "max_tokens" {
+		t.Fatalf("shipped dashscope max_tokens_field = %q, want max_tokens", compat.MaxTokensField)
+	}
+	if compat.EnableThinking != models.EnableThinkingAlways {
+		t.Fatalf("shipped dashscope enable_thinking = %q, want always", compat.EnableThinking)
+	}
+
+	assertBody := func(t *testing.T, body map[string]any, wantMaxTokens float64) {
+		t.Helper()
+		requireRequestNumber(t, body, "max_tokens", wantMaxTokens)
+		requireRequestAbsent(t, body, "max_completion_tokens")
+		if body["enable_thinking"] != false {
+			t.Fatalf("enable_thinking = %v, want false; body: %s", body["enable_thinking"], mustJSON(body))
+		}
+		requireRequestAbsent(t, body, "reasoning_effort")
+		requireRequestAbsent(t, body, "thinking_budget")
+	}
+
+	t.Run("compiled main request", func(t *testing.T) {
+		provider := &providerFixture{}
+		ra, backend, _, _, _ := compilerAgentFixtureWith(t, provider, compat, func(spec *AgentSpec) {
+			spec.ReasoningEffort = ""
+		})
+		runCompiledInteraction(t, ra, backend, "dashscope-default")
+		assertBody(t, singleProviderRequest(t, provider), 512)
+	})
+
+	t.Run("summary request", func(t *testing.T) {
+		provider := &providerFixture{summaries: true}
+		ra, _, _, _, _ := compilerAgentFixtureWith(t, provider, compat, func(spec *AgentSpec) {
+			spec.ReasoningEffort = ""
+			spec.ConversationSummary.Enabled = true
+		})
+		ctx := testutils.ContextWithTestAccess(context.Background())
+		if _, err := ra.generateSummary(ctx, summary.GenerateRequest{
+			ActiveTurn:    1,
+			Access:        testutils.TestAccess(),
+			SessionID:     "compiled",
+			InteractionID: "dashscope-summary",
+			Model:         ra.model,
+			OutputTokens:  768,
+			Batch:         store.SummaryBatch{Text: "summary evidence"},
+		}); err != nil {
+			t.Fatalf("generate summary: %v", err)
+		}
+		assertBody(t, singleProviderRequest(t, provider), 768)
+	})
 }

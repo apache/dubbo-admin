@@ -56,8 +56,7 @@ type EnableThinkingMode string
 
 const (
 	// EnableThinkingAlways sends the switch on every request, whatever the
-	// turn asked for. The default, and the behaviour before the setting
-	// existed.
+	// turn asked for. The default.
 	//
 	// Some endpoints reason by default and only an explicit false suppresses
 	// it, so the switch has to travel even when no reasoning was requested.
@@ -414,22 +413,20 @@ var reservedCompatFields = []struct {
 	},
 }
 
-// Validate checks the cross-field constraints that a JSON Schema cannot
-// express, and fails startup rather than letting a misconfiguration surface
-// as a confusing 400 mid-conversation. Every message names the offending
-// provider and states how to fix it.
-//
-// The reserved fields are checked last, so a mistake that has a more specific
-// explanation is reported with that explanation rather than with the generic
-// "not implemented yet".
 // Validate checks the fields of this block on their own: the value enums, the
-// sign of the budget, and the reserved fields.
+// sign of the budget, and the reserved fields. Every message names the
+// offending provider and states how to fix it, so a misconfiguration fails at
+// startup rather than surfacing as a confusing 400 mid-conversation.
 //
 // The rules that depend on how a provider block and a model block combine are
 // not decided here. A block is a partial description: a model may supply the
 // key a provider leaves out, and a model may turn on a capability the
 // provider leaves off. Those rules live in ResolvedCompat.Validate, which
 // sees the merged view.
+//
+// The reserved fields are checked last, so a mistake that has a more specific
+// explanation is reported with that explanation rather than with the generic
+// "not implemented yet".
 func (c *Compat) Validate(providerName string) error {
 	if c.ThinkingFormat != "" && !containsThinkingFormat(ValidThinkingFormats, c.ThinkingFormat) {
 		return fmt.Errorf(
@@ -765,14 +762,9 @@ func (c *Compat) effectiveThinkingTags() [2]string {
 	return c.ThinkingTags
 }
 
-// effectiveChatTemplateKey picks the inner key of chat_template_kwargs that
-// carries the thinking flag. The Qwen templates use enable_thinking, so that
-// is the default there. The generic chat-template format has no safe default
-// — vLLM serves model families that disagree on the name — so Validate
-// insists the operator picks one.
 // effectiveEnableThinking returns the configured thinking switch behaviour. An
-// unset value defaults to EnableThinkingAlways, which is the behaviour the
-// request path had before the setting existed.
+// unset value defaults to EnableThinkingAlways, so boolean-switch formats send
+// the switch on every request, including false when no reasoning was requested.
 func (c *Compat) effectiveEnableThinking() EnableThinkingMode {
 	if c.EnableThinking == "" {
 		return EnableThinkingAlways
@@ -780,6 +772,11 @@ func (c *Compat) effectiveEnableThinking() EnableThinkingMode {
 	return c.EnableThinking
 }
 
+// effectiveChatTemplateKey picks the inner key of chat_template_kwargs that
+// carries the thinking flag. The Qwen templates use enable_thinking, so that
+// is the default there. The generic chat-template format has no safe default
+// — vLLM serves model families that disagree on the name — so Validate
+// insists the operator picks one.
 func (c *Compat) effectiveChatTemplateKey() string {
 	if c.ChatTemplateKey != "" {
 		return c.ChatTemplateKey

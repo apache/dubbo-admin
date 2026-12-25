@@ -21,23 +21,26 @@ wire. It reads these fields:
 | `thinking_budget_field` + `thinking_budget` | Caps thinking tokens under a named key. Unset keeps the provider value, an explicit `0` cancels a provider-level cap, and only a positive resolved value travels. |
 | `chat_template_key` | The inner key of `chat_template_kwargs` that carries the thinking flag. |
 | `max_tokens_field` | `max_tokens` or `max_completion_tokens`. |
-| `enable_thinking` | When the boolean thinking switch travels. Defaults to `always`, which is the behaviour before this key existed. |
+| `enable_thinking` | When the boolean thinking switch travels. Defaults to `always`, so boolean-switch formats send the switch on every request — including `false` when no reasoning was requested. The shipped `dashscope` config sets it explicitly. |
 | `preserve_thinking` | Whether the endpoint keeps the thinking content of an earlier turn in the conversation. Travels inside `chat_template_kwargs`, next to the thinking flag. Defaults to `true`. |
 
 ## When the thinking switch travels
 
 The formats whose thinking switch is a boolean — `qwen`, `qwen-chat-template`,
 `chat-template`, and `deepseek`, whose `thinking:{type}` is a boolean in a
-different shape — send it on every request, whatever the turn asked for. The
-reason is in [What was measured](#what-was-measured): some endpoints reason by
-default, and only an explicit `false` suppresses it.
+different shape — send it on every request, whatever the turn asked for. A
+request that does not set `reasoning_effort` therefore carries
+`enable_thinking: false` (or the equivalent `false` shape for the other
+formats), not an omitted switch. The reason is in
+[What was measured](#what-was-measured): some endpoints reason by default, and
+only an explicit `false` suppresses it.
 
 That leaves no way to talk to a pure reasoning model, which may refuse a
 request carrying the switch. `enable_thinking` makes the choice explicit:
 
 | Value | The switch travels |
 | --- | --- |
-| `always` | On every request. The default, and the behaviour before this key existed. |
+| `always` | On every request, including `false` when the turn did not ask for reasoning. The default. |
 | `when_requested` | Only when the turn asked for reasoning. Otherwise the endpoint's own default applies. |
 | `never` | Never. The endpoint decides on its own whether to reason. |
 
@@ -46,8 +49,13 @@ their thinking switch is not a boolean. `deepseek` is gated like the other
 boolean formats: `thinking:{type:"enabled"}` counts as on and
 `thinking:{type:"disabled"}` as off.
 
-The default is unchanged, so a configuration that does not mention the key
-behaves exactly as it did before.
+The default is `always`: an unset `enable_thinking` sends the boolean switch
+on every request. That matches what the compat layer did before this setting
+existed, but it is an intentional change from the request path before the
+compat layer was added, which sent no thinking switch at all. The shipped
+`dashscope` compat block sets `enable_thinking: "always"` explicitly so the
+behavior is visible in configuration; set it to `when_requested` or `never`
+to leave the endpoint's own default alone.
 
 Everything else in `Compat` is **reserved**: parsed and validated, but not
 applied. See [Reserved fields](#reserved-fields).

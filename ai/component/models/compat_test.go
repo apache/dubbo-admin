@@ -442,6 +442,7 @@ func TestDashScopeMeasuredBehaviour(t *testing.T) {
 	dashscope := ResolveCompat(&Compat{
 		ThinkingFormat: ThinkingFormatQwen,
 		MaxTokensField: "max_tokens",
+		EnableThinking: EnableThinkingAlways,
 	}, nil)
 
 	t.Run("thinking switch is a top-level enable_thinking", func(t *testing.T) {

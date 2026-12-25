@@ -33,6 +33,13 @@ spec:
       compat:
         # Qwen spells the thinking switch as a top-level enable_thinking.
         thinking_format: "qwen"
+        # Boolean-switch formats send the switch on every request when
+        # enable_thinking is unset. "always" makes the shipped behavior
+        # explicit: a request without reasoning_effort sends
+        # enable_thinking: false rather than leaving the endpoint's own default
+        # (reasoning on) in place. Set when_requested or never to leave the
+        # endpoint's default alone.
+        enable_thinking: "always"
         # "max_tokens" is understood by a much wider set of endpoints than
         # "max_completion_tokens".
         max_tokens_field: "max_tokens"
