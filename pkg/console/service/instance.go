@@ -32,6 +32,7 @@ import (
 	"github.com/apache/dubbo-admin/pkg/common/constants"
 	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
 	"github.com/apache/dubbo-admin/pkg/console/model"
+	"github.com/apache/dubbo-admin/pkg/core/audit"
 	"github.com/apache/dubbo-admin/pkg/core/logger"
 	"github.com/apache/dubbo-admin/pkg/core/manager"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
@@ -172,11 +173,40 @@ func GetInstanceMetrics(ctx consolectx.Context, req *model.MetricsReq) ([]*model
 }
 
 func UpdateInstanceTrafficStatus(ctx consolectx.Context, mesh string, appName string, instanceIP string, newDisabled bool) error {
+	return UpdateInstanceTrafficWithAudit(ctx, mesh, appName, instanceIP, newDisabled, nil)
+}
+
+func UpdateInstanceTrafficWithAudit(ctx consolectx.Context, mesh, appName, instanceIP string, newDisabled bool, event *audit.AuditEvent) (err error) {
+	if event != nil {
+		event.ErrorMessage = "traffic change failed"
+		defer func() {
+			if err == nil {
+				event.Status = audit.StatusSuccess
+				event.AfterSnapshot = fmt.Sprintf(`{"trafficDisable":%t}`, newDisabled)
+			}
+		}()
+	}
 	conditionRuleName := appName + constants.ConditionRuleDotSuffix
 	conditionRuleRes, err := GetConditionRule(ctx, conditionRuleName, mesh)
 	if err != nil {
 		logger.Errorf("get condition rule for %s failed, cause: %s", appName, err)
 		return err
+	}
+	if conditionRuleRes != nil && conditionRuleRes.Spec != nil {
+		// The memory store may return a shared pointer. Never edit its live spec in place.
+		conditionRuleRes = conditionRuleRes.DeepCopyObject().(*meshresource.ConditionRouteResource)
+	}
+	if event != nil {
+		disabled := false
+		if conditionRuleRes != nil && conditionRuleRes.Spec != nil {
+			for _, condition := range conditionRuleRes.Spec.Conditions {
+				if isInstanceTrafficDisabled(condition, instanceIP) {
+					disabled = true
+					break
+				}
+			}
+		}
+		event.BeforeSnapshot = fmt.Sprintf(`{"trafficDisable":%t}`, disabled)
 	}
 	// if no condition rule for application exists
 	if conditionRuleRes == nil || conditionRuleRes.Spec == nil {

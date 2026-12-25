@@ -29,9 +29,11 @@ import (
 
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
+	"github.com/apache/dubbo-admin/pkg/console/middleware"
 	"github.com/apache/dubbo-admin/pkg/console/model"
 	"github.com/apache/dubbo-admin/pkg/console/service"
 	"github.com/apache/dubbo-admin/pkg/console/util"
+	"github.com/apache/dubbo-admin/pkg/core/audit"
 	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
 	"github.com/apache/dubbo-admin/pkg/core/versioning"
 )
@@ -102,7 +104,15 @@ func RollbackRuleVersion(cs consolectx.Context, kind coremodel.ResourceKind) gin
 		if !validateRuleVersionReasonLength(c, req.Reason) {
 			return
 		}
-		resp, err := service.RollbackRuleVersion(cs, ruleRef(c, kind), versionNo, req.Reason, currentUser(c))
+		opts := mutationOptions(c)
+		resp, err := service.RollbackRuleVersionWithOptions(cs, ruleRef(c, kind), versionNo, req.Reason, opts)
+		if opts.Audit != nil {
+			if err != nil {
+				opts.Audit.ErrorMessage = "rollback failed"
+			} else {
+				opts.Audit.Status = audit.StatusSuccess
+			}
+		}
 		if writeVersioningError(c, err) {
 			return
 		}
@@ -119,7 +129,7 @@ func validateRuleVersionReasonLength(c *gin.Context, reason string) bool {
 }
 
 func mutationOptions(c *gin.Context) service.RuleMutationOptions {
-	return service.RuleMutationOptions{Author: currentUser(c)}
+	return service.RuleMutationOptions{Author: currentUser(c), Audit: middleware.Operation(c)}
 }
 
 func ruleRef(c *gin.Context, kind coremodel.ResourceKind) service.RuleRef {

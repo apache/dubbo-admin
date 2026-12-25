@@ -27,6 +27,7 @@ import (
 
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
+	"github.com/apache/dubbo-admin/pkg/console/middleware"
 	"github.com/apache/dubbo-admin/pkg/console/model"
 	"github.com/apache/dubbo-admin/pkg/console/service"
 	"github.com/apache/dubbo-admin/pkg/console/util"
@@ -122,7 +123,7 @@ func InstanceConfigTrafficDisablePUT(ctx consolectx.Context) gin.HandlerFunc {
 				bizerror.Wrap(err, bizerror.InvalidArgument, "parse trafficDisable failed")))
 			return
 		}
-		err = service.UpdateInstanceTrafficStatus(ctx, mesh, appName, instanceIP, disableTraffic)
+		err = service.UpdateInstanceTrafficWithAudit(ctx, mesh, appName, instanceIP, disableTraffic, middleware.Operation(c))
 		if err != nil {
 			util.HandleServiceError(c, err)
 			return

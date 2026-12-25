@@ -24,6 +24,7 @@ import (
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 	"github.com/apache/dubbo-admin/pkg/config/app"
 	"github.com/apache/dubbo-admin/pkg/console/counter"
+	"github.com/apache/dubbo-admin/pkg/core/audit"
 	"github.com/apache/dubbo-admin/pkg/core/lock"
 	"github.com/apache/dubbo-admin/pkg/core/logger"
 	"github.com/apache/dubbo-admin/pkg/core/runtime"
@@ -132,6 +133,7 @@ func (sb *SmartBootstrapper) gatherComponents() ([]runtime.Component, error) {
 		{"DiagnosticsServer", diagnostics.DiagnosticsServer},
 		{"DistributedLock", lock.DistributedLockComponent},
 		{"RuleVersioning", versioning.ComponentType},
+		{"OperationAudit", audit.ComponentType},
 	}
 
 	for _, comp := range optionalComps {

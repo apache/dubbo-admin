@@ -23,6 +23,7 @@ import (
 
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 	"github.com/apache/dubbo-admin/pkg/config"
+	auditcfg "github.com/apache/dubbo-admin/pkg/config/audit"
 	"github.com/apache/dubbo-admin/pkg/config/console"
 	"github.com/apache/dubbo-admin/pkg/config/diagnostics"
 	"github.com/apache/dubbo-admin/pkg/config/discovery"
@@ -57,6 +58,7 @@ type AdminConfig struct {
 	// RuleVersioning records lightweight audit history for governor-managed traffic rules.
 	// Live rule state remains in ResourceManager/registry.
 	RuleVersioning *versioning.Config `json:"ruleVersioning,omitempty" yaml:"ruleVersioning,omitempty"`
+	Audit          *auditcfg.Config   `json:"audit,omitempty" yaml:"audit,omitempty"`
 }
 
 var _ = &AdminConfig{}
@@ -71,6 +73,7 @@ var DefaultAdminConfig = func() AdminConfig {
 		Diagnostics:    diagnostics.DefaultDiagnosticsConfig(),
 		EventBus:       &eventBusCfg,
 		RuleVersioning: versioning.Default(),
+		Audit:          auditcfg.Default(),
 	}
 }
 
@@ -107,6 +110,9 @@ func (c *AdminConfig) PreProcess() error {
 	if c.RuleVersioning == nil {
 		c.RuleVersioning = versioning.Default()
 	}
+	if c.Audit == nil {
+		c.Audit = auditcfg.Default()
+	}
 	return multierr.Combine(
 		c.Engine.PreProcess(),
 		discoveryPreProcess(),
@@ -116,6 +122,7 @@ func (c *AdminConfig) PreProcess() error {
 		c.Diagnostics.PreProcess(),
 		c.Log.PreProcess(),
 		c.RuleVersioning.PreProcess(),
+		c.Audit.PreProcess(),
 	)
 }
 
@@ -134,6 +141,9 @@ func (c *AdminConfig) PostProcess() error {
 	if c.RuleVersioning == nil {
 		c.RuleVersioning = versioning.Default()
 	}
+	if c.Audit == nil {
+		c.Audit = auditcfg.Default()
+	}
 	return multierr.Combine(
 		c.Engine.PostProcess(),
 		discoveryPostProcess(),
@@ -143,6 +153,7 @@ func (c *AdminConfig) PostProcess() error {
 		c.Diagnostics.PostProcess(),
 		c.Log.PostProcess(),
 		c.RuleVersioning.PostProcess(),
+		c.Audit.PostProcess(),
 	)
 }
 
@@ -226,6 +237,11 @@ func (c *AdminConfig) Validate() error {
 		c.RuleVersioning = versioning.Default()
 	} else if err := c.RuleVersioning.Validate(); err != nil {
 		return bizerror.Wrap(err, bizerror.ConfigError, "versioning config validation failed")
+	}
+	if c.Audit == nil {
+		c.Audit = auditcfg.Default()
+	} else if err := c.Audit.Validate(); err != nil {
+		return bizerror.Wrap(err, bizerror.ConfigError, "audit config validation failed")
 	}
 	return nil
 }
