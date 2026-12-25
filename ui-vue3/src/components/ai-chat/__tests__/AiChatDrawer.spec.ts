@@ -1972,6 +1972,53 @@ describe('Drafts and history across tabs and retries', () => {
     { id: id + '-user', role: 'user', content: q, timestamp: id },
     { id: id + '-assistant', role: 'assistant', content: 'answer ' + id, timestamp: id }
   ]
+
+  it('keeps a local-only answer in order after a rejected project selection', async () => {
+    vi.spyOn(message, 'warning').mockImplementation(vi.fn())
+    const service = historyService()
+    const reply = (id: number, local = false) => ({
+      userMessageId: id + '-user',
+      stream: createMessageStream(
+        'answer ' + id,
+        local ? { degraded: true, degradation_reason: 'PERSISTENCE_UNAVAILABLE' } : undefined
+      )
+    })
+    service.sendChatMessage
+      .mockResolvedValueOnce(reply(1))
+      .mockRejectedValueOnce(new AIAPIError('RESOURCE_NOT_ACCESSIBLE', 404))
+      .mockResolvedValueOnce(reply(2, true))
+      .mockResolvedValueOnce(reply(3))
+    const wrapper = mountConversation(service)
+    try {
+      let projectRef: string | undefined
+      await wrapper.setProps({ collectContext: () => ({ matchContext: { projectRef } }) })
+      await send(wrapper, 'Q1')
+      projectRef = 'project-a'
+      await send(wrapper, 'Q2')
+      projectRef = 'project-b'
+      await wrapper.get('textarea').trigger('keydown', { key: 'Enter' })
+      await flushPromises()
+      projectRef = undefined
+      await send(wrapper, 'Q3')
+
+      await clickAction(wrapper, DEFAULT_AI_CHAT_LABELS.newChat)
+      service.getSessionInfo.mockResolvedValueOnce({
+        data: { session_id: 'first', messages: [...pair(1, 'Q1'), ...pair(3, 'Q3')] }
+      })
+      await load(wrapper)
+      expect(rows(wrapper).map((m) => m.content)).toEqual([
+        'Q1',
+        'answer 1',
+        'Q2',
+        'answer 2',
+        'Q3',
+        'answer 3'
+      ])
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('keeps the session, draft and local answer when the selected project becomes unavailable', async () => {
     vi.spyOn(message, 'warning').mockImplementation(vi.fn())
     const service = historyService()

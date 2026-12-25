@@ -543,6 +543,12 @@ function retryLastMessage() {
   return sendMessage(pendingTurn.value)
 }
 
+function visiblePairCount() {
+  return messages.value.filter(
+    (row) => row.role === 'assistant' && (!row.type || row.type === 'normal')
+  ).length
+}
+
 function prepareTurn(text: string): PendingTurn {
   const contextJSON = JSON.stringify(props.collectContext?.())
   const previous = pendingTurn.value
@@ -557,9 +563,6 @@ function prepareTurn(text: string): PendingTurn {
     return previous
   }
   // An answer retained after a failed write may never reach server history.
-  const visiblePairs = messages.value.filter(
-    (row) => row.role === 'assistant' && (!row.type || row.type === 'normal')
-  ).length
   const localPairs = localAnswers.get(currentSessionId.value)?.length ?? 0
   return {
     text,
@@ -568,7 +571,7 @@ function prepareTurn(text: string): PendingTurn {
     accepted: false,
     draftRevision,
     partial: '',
-    completedBefore: (visiblePairs - localPairs) * 2
+    completedBefore: (visiblePairCount() - localPairs) * 2
   }
 }
 
@@ -809,7 +812,8 @@ async function sendMessage(replay?: PendingTurn) {
       retained.push({
         question: turn.question,
         answer: aiMessage,
-        position: messages.value.length - 2
+        // History omits failed attempts. Count only completed pairs before this one.
+        position: (visiblePairCount() - 1) * 2
       })
       localAnswers.set(id, retained)
     }
