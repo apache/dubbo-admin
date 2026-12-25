@@ -24,6 +24,9 @@ metadataCenter:
 # Null fields inherit the selected profile. Explicit values override it.
 profile: default
 replicas: null
+store:
+  type: memory # Multiple Admin replicas require mysql or postgres.
+  secret: "" # Release namespace Secret with key DUBBO_ADMIN_STORE_ADDRESS
 requests:
   cpu: null
   memory: null

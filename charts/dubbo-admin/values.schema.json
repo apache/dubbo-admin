@@ -11,6 +11,7 @@
     "nacos",
     "controllerTLSRevision",
     "profile",
+    "store",
     "requests",
     "zookeeper",
     "prometheus",
@@ -32,6 +33,15 @@
       "type": "string",
       "maxLength": 63,
       "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+    },
+    "store": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "secret"],
+      "properties": {
+        "type": {"type": "string", "enum": ["memory", "mysql", "postgres"]},
+        "secret": {"type": "string", "maxLength": 253, "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"}
+      }
     },
     "metadataCenter": {
       "type": "object",

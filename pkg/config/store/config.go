@@ -18,7 +18,10 @@
 package store
 
 import (
+	"crypto/sha256"
 	"fmt"
+	"os"
+	"strings"
 	"time"
 
 	set "github.com/duke-git/lancet/v2/datastructure/set"
@@ -33,6 +36,8 @@ var _ config.Config = &Config{}
 type Type = string
 
 const (
+	AddressEnvVar = "DUBBO_ADMIN_STORE_ADDRESS"
+
 	Memory   Type = "memory"
 	MySQL    Type = "mysql"
 	Postgres Type = "postgres"
@@ -59,8 +64,25 @@ func (c *Config) Validate() error {
 	if c.Type == Memory {
 		return nil
 	}
+	if strings.TrimSpace(c.Address) == "" {
+		c.Address = os.Getenv(AddressEnvVar)
+		if strings.TrimSpace(c.Address) == "" {
+			return bizerror.New(bizerror.ConfigError, "store.address or "+AddressEnvVar+" is required")
+		}
+	}
 	_, err := c.PoolConfig()
 	return err
+}
+
+func (c *Config) Sanitize() {
+	if c.Address != "" {
+		c.Address = config.SanitizedValue
+	}
+}
+
+// PoolKey distinguishes connection settings without logging the DSN.
+func (c *Config) PoolKey() string {
+	return fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(c.Address)))
 }
 
 // ConnectionPoolConfig holds the effective database/sql limits.

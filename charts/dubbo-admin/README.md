@@ -34,7 +34,7 @@ Run `./dubbo-admin profile list` for resource requests and component defaults, `
 | `dev` | 1 | 50m / 96Mi | Nacos |
 | `default` | 1 | 100m / 128Mi | Nacos |
 | `demo` | 1 | 100m / 128Mi | Nacos, ZooKeeper, Prometheus, Grafana and Jaeger |
-| `production` | 2 | 250m / 256Mi | External authenticated Nacos or explicitly disabled |
+| `production` | 2 | 250m / 256Mi | Shared Admin database and external authenticated Nacos or explicitly disabled Nacos |
 
 After labeling both namespaces, choose one of these alternative first installs.
 
@@ -45,6 +45,28 @@ helm upgrade --install dubbo-admin ./dubbo-admin-*.tgz -n dubbo-system --wait --
 ```
 
 Use `managed`, `existing` or `disabled` for each component's `mode`. Managed registries and observability backends are single-instance, ephemeral evaluation services. Use an isolated cluster. Do not publish their ports. Production requires at least two replicas and rejects these ephemeral services. `platform-production.yaml` disables Nacos. Size `replicas`, `requests.cpu` and `requests.memory` for your workload and plan external storage and backups separately.
+
+### Shared Admin storage and upgrades
+
+A single Admin replica defaults to `store.type=memory` and loses sessions on restart. Every profile with more than one Admin replica requires `store.type=mysql` or `store.type=postgres` and `store.secret`. Configure the store before scaling up. In a federated installation only the console site needs it.
+
+Provision a database for this installation with permissions to migrate tables and indexes and read and write rows. All Admin Pods must use the same writable database and the same `dubbo-admin-config` session secret. The store also holds Admin resources. Back up and migrate existing data before changing databases.
+
+Label both namespaces as described above. Create the Secret in the Admin namespace before installing or upgrading. The production example selects PostgreSQL and uses this Secret name. Put the complete driver DSN in a protected file without a trailing newline. Use `parseTime=true` for MySQL. Keep credentials out of values files and command arguments.
+
+```sh
+kubectl -n dubbo-system create secret generic dubbo-admin-store \
+  --from-file=DUBBO_ADMIN_STORE_ADDRESS=/secure/admin.dsn
+```
+
+For an existing release, keep your original settings in `current.yaml` and add the store on upgrade. Substitute `mysql` if applicable.
+
+```sh
+helm upgrade dubbo-admin ./dubbo-admin-*.tgz -n dubbo-system -f current.yaml \
+  --set store.type=postgres,store.secret=dubbo-admin-store
+```
+
+The installer and live Helm operations check the Secret key. Offline rendering checks the reference only. Restart all Admin Pods after rotating the Secret in place. When upgrading from cookie-only sessions, drain old replicas before resuming traffic so all requests enforce revocation. Users must sign in again. Keep shared storage configured on rollback.
 
 ### Managed xDS with ZooKeeper
 
@@ -115,7 +137,7 @@ From the source checkout, run `release/platform/test-zookeeper.sh` to build and 
 
 ## Select values before installation
 
-- Run `helm show values ./dubbo-admin-*.tgz`. Set `apps` for the enrolled namespace and `cluster` and `network` for identity. Use `replicas=2` for two Admin and controller replicas with disruption budgets. The trial Nacos instance stays single-replica and ephemeral. Enforce NetworkPolicy.
+- Run `helm show values ./dubbo-admin-*.tgz`. Set `apps` for the enrolled namespace and `cluster` and `network` for identity. Configure shared Admin storage before setting `replicas=2` for two Admin and controller replicas with disruption budgets. The trial Nacos instance stays single-replica and ephemeral. Enforce NetworkPolicy.
 - Set `nacos.mode=disabled` to omit Nacos. Set `nacos.mode=existing`, `nacos.address=host:8848` and `nacos.secret` for an external registry. Supply `NACOS_USERNAME` and `NACOS_PASSWORD` in the named Secret in both namespaces. Set `nacos.traditional=true` to enable a traditional catalog with its own group. By default only managed standalone Nacos enables this catalog.
 - Set `source=nacos` or `source=zookeeper` to select an enabled managed registry. The default is `kubernetes`. Use the Pod template label `dubbo.apache.org/source` to override it per application.
 - `images.repository` is a registry prefix. `images.tag` defaults to the chart app version. Provide `images.pullSecret` in both namespaces if needed. Mirror or preload the matching sample image separately.

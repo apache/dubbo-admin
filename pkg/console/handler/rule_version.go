@@ -24,10 +24,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
+	"github.com/apache/dubbo-admin/pkg/console/auth"
 	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
 	"github.com/apache/dubbo-admin/pkg/console/model"
 	"github.com/apache/dubbo-admin/pkg/console/service"
@@ -158,9 +158,8 @@ func parsePositiveInt64(raw string) (int64, error) {
 }
 
 func currentUser(c *gin.Context) string {
-	session := sessions.Default(c)
-	if user, ok := session.Get("user").(string); ok && strings.TrimSpace(user) != "" {
-		return user
+	if principal, ok := auth.PrincipalFromContext(c); ok && strings.TrimSpace(principal.Subject) != "" {
+		return principal.Subject
 	}
 	return "system:unknown"
 }

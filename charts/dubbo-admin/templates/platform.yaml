@@ -3,6 +3,12 @@
 {{- $_ := set $v "replicas" (default $defaults.replicas $v.replicas) -}}
 {{- $production := eq $v.profile "production" -}}
 {{- if and $production (lt (int $v.replicas) 2) }}{{ fail "production requires at least two replicas" }}{{ end -}}
+{{- if eq $v.store.type "memory" -}}
+  {{- if gt (int $v.replicas) 1 }}{{ fail "multiple Admin replicas require store.type=mysql or postgres and store.secret" }}{{ end -}}
+  {{- if $v.store.secret }}{{ fail "store.secret requires store.type=mysql or postgres" }}{{ end -}}
+{{- else if not $v.store.secret -}}
+  {{- fail "store.secret must name an existing Secret in the release namespace" -}}
+{{- end -}}
 {{- $requests := dict "CPU" (default $defaults.cpu $v.requests.cpu) "Memory" (default $defaults.memory $v.requests.memory) -}}
 {{- range $key := list "nacos" "zookeeper" "prometheus" "grafana" "jaeger" -}}
   {{- $cfg := index $v $key -}}
@@ -81,6 +87,12 @@
 {{- $system := lookup "v1" "Namespace" "" $ns -}}
 {{- if $system -}}
   {{- if or (ne (get ($system.metadata.labels | default dict) "istio-injection") "disabled") (get ($system.metadata.labels | default dict) "istio.io/rev") }}{{ fail "label the release namespace istio-injection=disabled" }}{{ end -}}
+  {{- if $v.store.secret -}}
+    {{- $store := lookup "v1" "Secret" $ns $v.store.secret -}}
+    {{- if not (and $store $store.data $store.data.DUBBO_ADMIN_STORE_ADDRESS ($store.data.DUBBO_ADMIN_STORE_ADDRESS | b64dec | trim)) -}}
+      {{- fail (printf "missing DUBBO_ADMIN_STORE_ADDRESS in store Secret %s/%s" $ns $v.store.secret) -}}
+    {{- end -}}
+  {{- end -}}
   {{- if $z.secret -}}
     {{- $creds := lookup "v1" "Secret" $ns $z.secret -}}
     {{- if not (and $creds $creds.data.ZOOKEEPER_USERNAME $creds.data.ZOOKEEPER_PASSWORD) }}{{ fail "missing ZooKeeper credentials" }}{{ end -}}
@@ -166,6 +178,7 @@
 {{- $nacos := dict "Mode" $n.mode "Address" $address "Group" $n.group "Namespace" $n.namespace "Secret" $n.secret
       "Traditional" $traditional "TraditionalGroup" $n.traditionalGroup -}}
 {{- $params := dict "ReportBackend" $backend "ReportSecret" $secret "Template" .Template "Namespace" $ns "Apps" $v.apps "Source" $v.source "Network" $v.network "Cluster" $v.cluster "Replicas" (int $v.replicas)
+      "Store" (dict "Type" $v.store.type "Secret" $v.store.secret)
       "Zookeeper" (dict "XDS" $zkXDS "Traditional" $zkTraditional "XDSSecret" $z.xdsSecret "Mode" $z.mode "Address" $zkAddress "Secret" $z.secret)
       "Prometheus" (dict "Mode" $v.prometheus.mode "URL" $v.prometheus.url)
       "Grafana" (dict "Mode" $v.grafana.mode "URL" $v.grafana.url)

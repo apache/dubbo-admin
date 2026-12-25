@@ -88,7 +88,8 @@ func (f *flags) topology() ([]sitePlan, error) {
 				return nil, err
 			}
 		}
-		o, err := parseOptions("", site.Values)
+		// Validate after assigning the console site below.
+		o, err := decodeOptions("", site.Values, true)
 		if err != nil {
 			return nil, fmt.Errorf("context %s: %w", site.Context, err)
 		}

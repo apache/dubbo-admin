@@ -95,17 +95,39 @@ Run `./dubbo-admin profile list` for resource requests and component defaults, `
 | `dev` | 1 | 50m / 96Mi | Nacos |
 | `default` | 1 | 100m / 128Mi | Nacos |
 | `demo` | 1 | 100m / 128Mi | Nacos, ZooKeeper, Prometheus, Grafana and Jaeger |
-| `production` | 2 | 250m / 256Mi | External authenticated Nacos or explicitly disabled |
+| `production` | 2 | 250m / 256Mi | Shared Admin database and external authenticated Nacos or explicitly disabled Nacos |
 
 Choose one command for a new installation. Append `--dry-run` for a preview.
 
 ```sh
 ./install.sh --profile demo
 ./install.sh -f platform-dev-zookeeper.yaml -f platform-observability.yaml --set jaeger.mode=disabled
-./install.sh -f platform-production.yaml
+./install.sh -f platform-production.yaml --set existingNamespaces=true
 ```
 
 Use `managed`, `existing` or `disabled` for each component's `mode`. Managed registries and observability backends are single-instance, ephemeral evaluation services. Use an isolated cluster. Do not publish their ports. Production requires at least two replicas and rejects these ephemeral services. `platform-production.yaml` disables Nacos. Size `replicas`, `requests.cpu` and `requests.memory` for your workload and plan external storage and backups separately.
+
+### Shared Admin storage and upgrades
+
+A single Admin replica defaults to `store.type=memory` and loses sessions on restart. Every profile with more than one Admin replica requires `store.type=mysql` or `store.type=postgres` and `store.secret`. Configure the store before scaling up. In a federated installation only the console site needs it.
+
+Provision a database for this installation with permissions to migrate tables and indexes and read and write rows. All Admin Pods must use the same writable database and the same `dubbo-admin-config` session secret. The store also holds Admin resources. Back up and migrate existing data before changing databases.
+
+For a new CLI installation, pre-create and label both namespaces as described above and set `existingNamespaces=true`. Preserve the existing namespace ownership on upgrades. Create the Secret in the Admin namespace before installing or upgrading. The production example selects PostgreSQL and uses this Secret name. Put the complete driver DSN in a protected file without a trailing newline. Use `parseTime=true` for MySQL. Keep credentials out of values files and command arguments.
+
+```sh
+kubectl -n dubbo-system create secret generic dubbo-admin-store \
+  --from-file=DUBBO_ADMIN_STORE_ADDRESS=/secure/admin.dsn
+```
+
+For an existing release, keep your original settings in `current.yaml` and add the store on upgrade. Substitute `mysql` if applicable.
+
+```sh
+./dubbo-admin upgrade -f current.yaml \
+  --set store.type=postgres,store.secret=dubbo-admin-store
+```
+
+The installer and live Helm operations check the Secret key. Offline rendering checks the reference only. Restart all Admin Pods after rotating the Secret in place. When upgrading from cookie-only sessions, drain old replicas before resuming traffic so all requests enforce revocation. Users must sign in again. Keep shared storage configured on rollback.
 
 ### Managed xDS with ZooKeeper
 
