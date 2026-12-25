@@ -50,10 +50,14 @@ spec:
         protocol: grpc
         service_name: dubbo-admin-ai-1616
         sample_ratio: 1.0
-        # Review/testing branch: capture full content without redaction.
+        # Content capture policy: none | truncated | full.
+        # This review/testing branch defaults to full, so model messages, tool
+        # arguments/results, Genkit input/output and exception messages follow
+        # the policy below instead of being dropped.
         capture_content: full
         # Reasoning (thinking) policy, independent of capture_content:
-        # none | truncated | full.
+        # none | truncated | full. Defaults to full on this branch; it has no
+        # effect while capture_content is none.
         capture_reasoning: full
         # Genkit's own action spans: keep | drop.
         genkit_spans: keep

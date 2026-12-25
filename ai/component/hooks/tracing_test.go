@@ -654,6 +654,41 @@ func TestTracingHookRecordsAgentAndToolExceptionEvents(t *testing.T) {
 	}
 }
 
+// TestTracingHookRecordsInvokeAgentExceptionForCancel pins that a cancelled
+// interaction records the agent operation-specific exception event on the
+// cancellation event, deduplicated against the following interaction.end. It
+// must not fall back to the standard exception event, which is reserved for
+// the non-GenAI iteration and stage spans.
+func TestTracingHookRecordsInvokeAgentExceptionForCancel(t *testing.T) {
+	manager, recorder := newRecordingTracer(t)
+	interactionCtx := manager.Emit(context.Background(), State{
+		Event: EventInteractionStart, InteractionID: "interaction", SessionID: "session",
+	})
+	interaction := State{
+		Event: EventInteractionCancel, InteractionID: "interaction", SessionID: "session",
+		Error: "context canceled", ErrorType: "context.canceledError", ErrorCode: "cancelled",
+	}
+	manager.Emit(interactionCtx, interaction)
+	interaction.Event = EventInteractionEnd
+	manager.Emit(interactionCtx, interaction)
+
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("ended spans = %d, want 1", len(spans))
+	}
+	event := findSpanEvent(t, spans[0], "gen_ai.invoke_agent.exception")
+	assertEventAttribute(t, event, "exception.type", "context.canceledError")
+	if countSpanEvents(spans[0], "gen_ai.invoke_agent.exception") != 1 {
+		t.Fatalf("invoke agent exception events = %d, want 1", countSpanEvents(spans[0], "gen_ai.invoke_agent.exception"))
+	}
+	if countSpanEvents(spans[0], "exception") != 0 {
+		t.Fatalf("generic exception events = %d, want 0", countSpanEvents(spans[0], "exception"))
+	}
+	if spans[0].Status().Code != codes.Error {
+		t.Fatalf("span status = %v, want ERROR", spans[0].Status().Code)
+	}
+}
+
 func assertSpanFloatAttribute(t *testing.T, attrs []attribute.KeyValue, key string, want float64) {
 	t.Helper()
 	for _, attr := range attrs {

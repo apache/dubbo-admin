@@ -428,18 +428,32 @@ func TestRegisterModelBindsTheResolvedPolicy(t *testing.T) {
 
 // TestReasoningPolicyIsResolvedFromTheHooksComponent pins the explicit wiring:
 // the models component asks the hooks component for its policy instead of
-// reading a package-level switch.
+// reading a package-level switch. It also pins that capture_content gates the
+// policy: a hook that captures no content cannot advertise a reasoning policy.
 func TestReasoningPolicyIsResolvedFromTheHooksComponent(t *testing.T) {
-	for _, policy := range []string{hooks.CaptureFull, hooks.CaptureTruncated, hooks.CaptureNone} {
-		t.Run(policy, func(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		captureContent string
+		policy         string
+		want           string
+	}{
+		{name: "content none reasoning full", captureContent: hooks.CaptureNone, policy: hooks.CaptureFull, want: hooks.CaptureNone},
+		{name: "content none reasoning truncated", captureContent: hooks.CaptureNone, policy: hooks.CaptureTruncated, want: hooks.CaptureNone},
+		{name: "content full reasoning full", captureContent: hooks.CaptureFull, policy: hooks.CaptureFull, want: hooks.CaptureFull},
+		{name: "content full reasoning truncated", captureContent: hooks.CaptureFull, policy: hooks.CaptureTruncated, want: hooks.CaptureTruncated},
+		{name: "content full reasoning none", captureContent: hooks.CaptureFull, policy: hooks.CaptureNone, want: hooks.CaptureNone},
+		{name: "content truncated reasoning full", captureContent: hooks.CaptureTruncated, policy: hooks.CaptureFull, want: hooks.CaptureFull},
+		{name: "content truncated reasoning truncated", captureContent: hooks.CaptureTruncated, policy: hooks.CaptureTruncated, want: hooks.CaptureTruncated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			rt := runtime.NewRuntime()
 			component := hooks.NewComponent(hooks.Spec{Tracing: hooks.TracingSpec{
 				Enabled:          true,
 				Protocol:         hooks.ProtocolGRPC,
 				ServiceName:      "test",
 				SampleRatio:      0,
-				CaptureContent:   hooks.CaptureNone,
-				CaptureReasoning: policy,
+				CaptureContent:   tc.captureContent,
+				CaptureReasoning: tc.policy,
 			}})
 			if err := component.Init(rt); err != nil {
 				t.Fatalf("init the hooks component: %v", err)
@@ -451,8 +465,8 @@ func TestReasoningPolicyIsResolvedFromTheHooksComponent(t *testing.T) {
 			})
 			rt.RegisterComponent(component)
 
-			if got := resolveReasoningPolicy(rt); got != policy {
-				t.Fatalf("resolved policy = %q, want %q", got, policy)
+			if got := resolveReasoningPolicy(rt); got != tc.want {
+				t.Fatalf("resolved policy = %q, want %q", got, tc.want)
 			}
 		})
 	}
@@ -468,7 +482,7 @@ func TestTracingDisabledKeepsReasoningOutOfTheResponse(t *testing.T) {
 		Protocol:         hooks.ProtocolGRPC,
 		ServiceName:      "test",
 		SampleRatio:      0,
-		CaptureContent:   hooks.CaptureNone,
+		CaptureContent:   hooks.CaptureFull,
 		CaptureReasoning: hooks.CaptureFull,
 	}})
 	if err := component.Init(rt); err != nil {

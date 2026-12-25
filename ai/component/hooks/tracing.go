@@ -259,12 +259,10 @@ func recordException(span trace.Span, state State, exceptions *exceptionRecorder
 		attribute.String("exception.type", exceptionType(state)),
 	}
 	// exception.message follows the content policy. A provider or tool error
-	// can echo request fragments or business strings, so under the default
-	// capture_content=none the event stays metadata-only: exception.type and
+	// can echo request fragments or business strings, so under
+	// capture_content: none the event stays metadata-only: exception.type and
 	// the span status classify the failure without carrying its text. The
-	// message is a bounded, sanitized string only when content capture is
-	// enabled. The sanitizer alone is not enough here, because it masks
-	// secrets and does not remove the rest of a business error.
+	// message is a bounded string only when content capture is enabled.
 	if captureContent != CaptureNone {
 		attrs = append(attrs, attribute.String("exception.message", safeSpanString(state.Error)))
 	}
@@ -286,7 +284,7 @@ func genAIExceptionEventFor(event Event) string {
 		return genAIInferenceExceptionEvent
 	case EventToolCallError, EventToolCallEnd:
 		return genAIExecuteToolExceptionEvent
-	case EventInteractionError, EventInteractionEnd:
+	case EventInteractionError, EventInteractionCancel, EventInteractionEnd:
 		return genAIInvokeAgentExceptionEvent
 	default:
 		return ""
@@ -500,11 +498,6 @@ func stateAttributes(state State) []attribute.KeyValue {
 }
 
 func contentAttributes(state State, policy string, input bool) []attribute.KeyValue {
-	// Reserved until capture_content is unlocked: TracingSpec.validate fixes
-	// capture_content to none today, so no registration asks for content and
-	// this function always returns here. The truncated and full paths below
-	// stay implemented and tested for the controlled content channel that
-	// ADR 0002 defers.
 	if policy == CaptureNone {
 		return nil
 	}
@@ -522,11 +515,6 @@ func contentAttributes(state State, policy string, input bool) []attribute.KeyVa
 
 // truncateSemanticJSON shortens a captured content document to the content
 // budget.
-//
-// Reserved until capture_content is unlocked: with capture_content fixed to
-// none, contentAttributes returns before it calls this function and the
-// exporter's truncate keeps every document. It is kept and tested for the
-// controlled content channel that ADR 0002 defers.
 func truncateSemanticJSON(text, key string) string {
 	// The numbers keep their original notation. A 64 bit identifier - a
 	// snowflake, a trace ID - does not survive a round trip through float64:

@@ -19,6 +19,7 @@ package hooks
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -162,6 +163,283 @@ func TestGenkitContentAttributesFollowCapturePolicy(t *testing.T) {
 			}
 		})
 	}
+}
+
+// genkitPayloadCase describes a serialized Genkit payload with a reasoning
+// part and exposes the messages and the fields that must survive a rewrite.
+type genkitPayloadCase struct {
+	name      string
+	document  func(reasoning string) string
+	messages  func(t *testing.T, document string) []map[string]any
+	preserved func(t *testing.T, document string)
+}
+
+// TestScrubGenkitResponseAppliesReasoningPolicy pins the reasoning policy on
+// both payload shapes Genkit writes: a ModelResponse with a singular
+// top-level "message", and a generation payload such as
+// *ai.GenerateActionOptions with a top-level "messages" array. Every other
+// field, including unknown fields and large number literals, must survive the
+// rewrite.
+func TestScrubGenkitResponseAppliesReasoningPolicy(t *testing.T) {
+	const answer = "REVIEW_ANSWER_SENTINEL"
+	longReasoning := "REVIEW_REASONING_SENTINEL" + strings.Repeat("r", truncatedStringLimit)
+	cases := []genkitPayloadCase{
+		{
+			name: "model response",
+			document: func(reasoning string) string {
+				return `{"message":{"role":"model","metadata":{"keep":"message"},"content":` +
+					`[{"reasoning":"` + reasoning + `","metadata":{"signature":"c2ln"}},` +
+					`{"text":"` + answer + `"}]},` +
+					`"finishReason":"stop","usage":{"inputTokens":3,"outputTokens":4},` +
+					`"custom":{"completionId":1829374650192837465,"unknown":{"keep":true}}}`
+			},
+			messages: func(t *testing.T, document string) []map[string]any {
+				root := decodeGenkitJSONObject(t, document)
+				return []map[string]any{genkitJSONMessage(t, root["message"])}
+			},
+			preserved: func(t *testing.T, document string) {
+				root := decodeGenkitJSONObject(t, document)
+				if root["finishReason"] != "stop" {
+					t.Fatalf("finishReason = %v, want stop", root["finishReason"])
+				}
+				custom, ok := root["custom"].(map[string]any)
+				if !ok || custom["unknown"] == nil {
+					t.Fatalf("custom field was lost: %v", root["custom"])
+				}
+				if !strings.Contains(document, "1829374650192837465") {
+					t.Fatalf("large number was rewritten: %s", document)
+				}
+				if !strings.Contains(document, `"keep":"message"`) {
+					t.Fatalf("message metadata was lost: %s", document)
+				}
+			},
+		},
+		{
+			name: "messages array",
+			document: func(reasoning string) string {
+				return `{"messages":[` +
+					`{"role":"user","content":[{"text":"REVIEW_PROMPT_SENTINEL"}]},` +
+					`{"role":"model","metadata":{"keep":"message"},"content":[` +
+					`{"reasoning":"` + reasoning + `","metadata":{"signature":"c2ln"}},` +
+					`{"text":"` + answer + `"}]},` +
+					`{"role":"model","content":[{"reasoning":"` + reasoning + `"}]}` +
+					`],"model":"test/review-model","tools":["lookup"],"maxTurns":5,` +
+					`"unknownOptionsField":{"keep":true}}`
+			},
+			messages: func(t *testing.T, document string) []map[string]any {
+				root := decodeGenkitJSONObject(t, document)
+				rawMessages, ok := root["messages"].([]any)
+				if !ok {
+					t.Fatalf("messages is not an array: %v", root["messages"])
+				}
+				messages := make([]map[string]any, 0, len(rawMessages))
+				for _, raw := range rawMessages {
+					messages = append(messages, genkitJSONMessage(t, raw))
+				}
+				return messages
+			},
+			preserved: func(t *testing.T, document string) {
+				root := decodeGenkitJSONObject(t, document)
+				if root["model"] != "test/review-model" {
+					t.Fatalf("model = %v, want test/review-model", root["model"])
+				}
+				tools, ok := root["tools"].([]any)
+				if !ok || len(tools) != 1 || tools[0] != "lookup" {
+					t.Fatalf("tools = %v, want [lookup]", root["tools"])
+				}
+				if root["unknownOptionsField"] == nil {
+					t.Fatalf("unknown field was lost: %s", document)
+				}
+				if !strings.Contains(document, `"keep":"message"`) {
+					t.Fatalf("message metadata was lost: %s", document)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		for _, policy := range []string{CaptureNone, CaptureTruncated, CaptureFull} {
+			t.Run(tc.name+"/"+policy, func(t *testing.T) {
+				document := tc.document(longReasoning)
+				scrubbed := scrubGenkitResponse(document, policy)
+				tc.preserved(t, scrubbed)
+				if policy == CaptureFull {
+					if scrubbed != document {
+						t.Fatalf("full policy rewrote the document:\n got: %s\nwant: %s", scrubbed, document)
+					}
+				}
+				reasoningParts := 0
+				for _, message := range tc.messages(t, scrubbed) {
+					parts, ok := message["content"].([]any)
+					if !ok || len(parts) == 0 {
+						t.Fatalf("message content = %v, want a non-empty array", message["content"])
+					}
+					for _, rawPart := range parts {
+						part, ok := rawPart.(map[string]any)
+						if !ok {
+							t.Fatalf("part = %v, want an object", rawPart)
+						}
+						reasoning, hasReasoning := part["reasoning"]
+						if !hasReasoning {
+							continue
+						}
+						switch policy {
+						case CaptureNone:
+							t.Fatalf("part still carries reasoning under none: %v", part)
+						case CaptureTruncated:
+							reasoningText, ok := reasoning.(string)
+							if !ok {
+								t.Fatalf("reasoning = %v, want a string", reasoning)
+							}
+							reasoningParts++
+							if len(reasoningText) > truncatedStringLimit {
+								t.Fatalf("reasoning length = %d, want at most %d", len(reasoningText), truncatedStringLimit)
+							}
+							if !strings.HasSuffix(reasoningText, truncationEllipsis) {
+								t.Fatalf("reasoning = %q, want the truncation marker", reasoningText)
+							}
+						case CaptureFull:
+							reasoningParts++
+							if reasoning != longReasoning {
+								t.Fatalf("reasoning = %v, want the full reasoning content", reasoning)
+							}
+						}
+					}
+				}
+				if policy != CaptureNone && reasoningParts == 0 {
+					t.Fatal("the scrubbed payload lost every reasoning part")
+				}
+				if !strings.Contains(scrubbed, answer) {
+					t.Fatalf("the scrubbed payload lost the answer: %s", scrubbed)
+				}
+				if policy == CaptureNone && tc.name == "messages array" && !strings.Contains(scrubbed, reasoningOmittedText) {
+					t.Fatalf("the reasoning-only message lost its placeholder: %s", scrubbed)
+				}
+			})
+		}
+	}
+	if got := scrubGenkitResponse("not json", CaptureNone); got != "not json" {
+		t.Fatalf("non-JSON payload = %q, want it unchanged", got)
+	}
+}
+
+// TestScrubGenkitResponseReplacesReasoningOnlyContent pins the placeholder
+// for both payload shapes when the reasoning part was the only content of a
+// message.
+func TestScrubGenkitResponseReplacesReasoningOnlyContent(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		document string
+	}{
+		{name: "model response", document: `{"message":{"role":"model","content":[{"reasoning":"only thinking"}]}}`},
+		{name: "messages array", document: `{"messages":[{"role":"model","content":[{"reasoning":"only thinking"}]}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := decodeGenkitJSONObject(t, scrubGenkitResponse(tc.document, CaptureNone))
+			var message map[string]any
+			if raw, ok := root["message"]; ok {
+				message = genkitJSONMessage(t, raw)
+			} else {
+				messages, ok := root["messages"].([]any)
+				if !ok || len(messages) != 1 {
+					t.Fatalf("messages = %v, want one message", root["messages"])
+				}
+				message = genkitJSONMessage(t, messages[0])
+			}
+			parts, ok := message["content"].([]any)
+			if !ok || len(parts) != 1 {
+				t.Fatalf("content = %v, want one placeholder part", message["content"])
+			}
+			part, ok := parts[0].(map[string]any)
+			if !ok || part["text"] != reasoningOmittedText {
+				t.Fatalf("placeholder = %v, want text %q", parts[0], reasoningOmittedText)
+			}
+		})
+	}
+}
+
+// TestExporterScrubsGenkitContentAttributesWithMessagesArray pins the wiring
+// from the exporter attributes to the messages-array scrubber for both Genkit
+// content attributes.
+func TestExporterScrubsGenkitContentAttributesWithMessagesArray(t *testing.T) {
+	payload := `{"messages":[{"role":"model","content":[{"reasoning":"REVIEW_REASONING_SENTINEL"},{"text":"REVIEW_ANSWER_SENTINEL"}]}],"model":"test/review-model"}`
+	for _, key := range []string{genkitInputAttribute, genkitOutputAttribute} {
+		for _, policy := range []string{CaptureNone, CaptureTruncated, CaptureFull} {
+			t.Run(key+"/"+policy, func(t *testing.T) {
+				exporter := &contentScrubbingExporter{captureContent: CaptureFull, captureReasoning: policy}
+				attrs := exporter.scrubAttributes([]attribute.KeyValue{attribute.String(key, payload)})
+				if len(attrs) != 1 {
+					t.Fatalf("attributes = %d, want 1", len(attrs))
+				}
+				value := attrs[0].Value.AsString()
+				if !strings.Contains(value, "REVIEW_ANSWER_SENTINEL") {
+					t.Fatalf("scrubbed %s lost the answer: %s", key, value)
+				}
+				hasReasoning := strings.Contains(value, "REVIEW_REASONING_SENTINEL")
+				if policy == CaptureNone && hasReasoning {
+					t.Fatalf("scrubbed %s still carries reasoning under none: %s", key, value)
+				}
+				if policy == CaptureFull && value != payload {
+					t.Fatalf("full policy rewrote %s:\n got: %s\nwant: %s", key, value, payload)
+				}
+			})
+		}
+	}
+}
+
+// TestExporterTruncatesGenkitContentAttributes pins the capture_content:
+// truncated budget on the Genkit input and output attributes.
+func TestExporterTruncatesGenkitContentAttributes(t *testing.T) {
+	longText := "REVIEW_CONTENT_SENTINEL" + strings.Repeat("x", truncatedContentLimit)
+	documents := map[string]string{
+		genkitInputAttribute:  `{"messages":[{"role":"user","content":[{"text":"` + longText + `"}]}]}`,
+		genkitOutputAttribute: `{"message":{"role":"model","content":[{"text":"` + longText + `"}]}}`,
+	}
+	exporter := &contentScrubbingExporter{captureContent: CaptureTruncated, captureReasoning: CaptureFull}
+	attrs := exporter.scrubAttributes([]attribute.KeyValue{
+		attribute.String(genkitInputAttribute, documents[genkitInputAttribute]),
+		attribute.String(genkitOutputAttribute, documents[genkitOutputAttribute]),
+		attribute.String("other", "keep"),
+	})
+	got := make(map[string]string, len(attrs))
+	for _, attr := range attrs {
+		got[string(attr.Key)] = attr.Value.AsString()
+	}
+	if got["other"] != "keep" {
+		t.Fatalf("other attribute = %q, want keep", got["other"])
+	}
+	for key, original := range documents {
+		value := got[key]
+		if len(value) > truncatedContentLimit {
+			t.Fatalf("%s length = %d, want at most %d", key, len(value), truncatedContentLimit)
+		}
+		if len(value) >= len(original) {
+			t.Fatalf("%s was not shortened: got %d bytes, original %d", key, len(value), len(original))
+		}
+		if !strings.Contains(value, "REVIEW_CONTENT_SENTINEL") {
+			t.Fatalf("%s lost the content sentinel: %s", key, value)
+		}
+		if !json.Valid([]byte(value)) {
+			t.Fatalf("%s is not valid JSON after truncation: %s", key, value)
+		}
+	}
+}
+
+func decodeGenkitJSONObject(t *testing.T, document string) map[string]any {
+	t.Helper()
+	var value map[string]any
+	if err := json.Unmarshal([]byte(document), &value); err != nil {
+		t.Fatalf("decode %q: %v", document, err)
+	}
+	return value
+}
+
+func genkitJSONMessage(t *testing.T, raw any) map[string]any {
+	t.Helper()
+	message, ok := raw.(map[string]any)
+	if !ok {
+		t.Fatalf("message = %v, want an object", raw)
+	}
+	return message
 }
 
 // TestGenkitExceptionTextFollowsContentPolicy pins the content policy over

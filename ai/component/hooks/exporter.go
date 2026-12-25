@@ -20,8 +20,8 @@ package hooks
 import (
 	"context"
 	"encoding/json"
+	"strings"
 
-	"github.com/firebase/genkit/go/ai"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -113,10 +113,6 @@ func (e *contentScrubbingExporter) Shutdown(ctx context.Context) error {
 // truncate shortens a captured Genkit document when the policy asks for a
 // truncated payload. The document is the same one the hook path shortens, so
 // both paths keep the same budget.
-//
-// Reserved until capture_content is unlocked: capture_content is fixed to
-// none today, so this function keeps every document. It is kept and tested
-// for the controlled content channel that ADR 0002 defers.
 func (e *contentScrubbingExporter) truncate(document string, key string) string {
 	if e.captureContent != CaptureTruncated || len(document) <= truncatedContentLimit {
 		return document
@@ -127,11 +123,10 @@ func (e *contentScrubbingExporter) truncate(document string, key string) string 
 // scrubAttributes applies the capture policy to the Genkit content attributes
 // of a span and leaves every other attribute untouched.
 //
-// Reserved until capture_content is unlocked: TracingSpec.validate fixes
-// capture_content to none today, so the Genkit content attributes are always
-// dropped by the first branch and the reasoning scrubbing and truncation below
-// it are unreachable in a valid configuration. They stay implemented and
-// tested for the controlled content channel that ADR 0002 defers.
+// Under capture_content: none the Genkit content attributes are dropped.
+// Otherwise the reasoning parts are filtered or truncated according to
+// capture_reasoning and, for capture_content: truncated, the payload is
+// shortened to the same budget the hook path uses.
 func (e *contentScrubbingExporter) scrubAttributes(attrs []attribute.KeyValue) []attribute.KeyValue {
 	scrubbed := make([]attribute.KeyValue, 0, len(attrs))
 	for _, attr := range attrs {
@@ -213,92 +208,118 @@ func (e *contentScrubbingExporter) scrubStatus(status sdktrace.Status) sdktrace.
 // scrubGenkitRequest applies the reasoning policy to a serialized Genkit model
 // request.
 //
-// The document is the serialization of ai.ModelRequest, so the reasoning parts
-// are found with Genkit's own types instead of a hand-written guess at its
-// JSON shape. A document that does not parse is returned unchanged: a parsing
-// failure must never drop captured content.
-//
-// Reserved until capture_content is unlocked; see scrubAttributes.
+// The payload is a JSON object whose top-level "messages" array holds the
+// Genkit messages. The document is rewritten through generic JSON values so
+// every field the hooks package does not model is preserved, and a document
+// that does not parse is returned unchanged: a parsing failure must never drop
+// captured content.
 func scrubGenkitRequest(document string, policy string) string {
-	if policy == CaptureFull {
-		return document
-	}
-	var request ai.ModelRequest
-	if err := json.Unmarshal([]byte(document), &request); err != nil {
-		return document
-	}
-	changed := false
-	for _, message := range request.Messages {
-		if message == nil {
-			continue
-		}
-		content, partsChanged := scrubGenkitParts(message.Content, policy)
-		if partsChanged {
-			message.Content = content
-			changed = true
-		}
-	}
-	if !changed {
-		return document
-	}
-	encoded, err := json.Marshal(request)
-	if err != nil {
-		return document
-	}
-	return string(encoded)
+	return scrubGenkitPayload(document, policy, false)
 }
 
 // scrubGenkitResponse applies the reasoning policy to a serialized Genkit model
-// response.
+// response or generation payload.
 //
-// Reserved until capture_content is unlocked; see scrubAttributes.
+// A ModelResponse carries its content in a singular top-level "message"
+// object, while other payloads, such as *ai.GenerateActionOptions, carry a
+// top-level "messages" array. Both shapes are scrubbed, every other field
+// (including unknown ones) is preserved, and a document that does not parse is
+// returned unchanged.
 func scrubGenkitResponse(document string, policy string) string {
+	return scrubGenkitPayload(document, policy, true)
+}
+
+// scrubGenkitPayload rewrites the Genkit reasoning parts of a serialized
+// payload according to policy.
+//
+// The payload is decoded into generic JSON values with number literals kept
+// verbatim, so fields the hooks package does not model survive the rewrite and
+// large identifiers do not lose precision. A reasoning part is a part whose
+// "reasoning" string is non-empty, which is how Genkit serializes
+// ai.PartReasoning. Under CaptureNone the part is removed and a message that
+// held nothing else gets the same placeholder the hook path uses; under
+// CaptureTruncated the part is kept with a shortened reasoning string.
+func scrubGenkitPayload(document string, policy string, scrubResponseMessage bool) string {
 	if policy == CaptureFull {
 		return document
 	}
-	var response ai.ModelResponse
-	if err := json.Unmarshal([]byte(document), &response); err != nil {
+	decoder := json.NewDecoder(strings.NewReader(document))
+	decoder.UseNumber()
+	var payload any
+	if err := decoder.Decode(&payload); err != nil {
 		return document
 	}
-	if response.Message == nil {
+	if decoder.More() {
 		return document
 	}
-	content, changed := scrubGenkitParts(response.Message.Content, policy)
+	object, ok := payload.(map[string]any)
+	if !ok {
+		return document
+	}
+	changed := false
+	if scrubResponseMessage {
+		if message, ok := object["message"].(map[string]any); ok {
+			if scrubGenkitJSONMessage(message, policy) {
+				changed = true
+			}
+		}
+	}
+	if messages, ok := object["messages"].([]any); ok {
+		for _, item := range messages {
+			message, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if scrubGenkitJSONMessage(message, policy) {
+				changed = true
+			}
+		}
+	}
 	if !changed {
 		return document
 	}
-	response.Message.Content = content
-	encoded, err := json.Marshal(response)
+	encoded, err := json.Marshal(object)
 	if err != nil {
 		return document
 	}
 	return string(encoded)
 }
 
-// scrubGenkitParts applies the reasoning policy to the parts of a Genkit
-// message and reports whether the message was changed.
-//
-// A reasoning part is a part of Genkit's own reasoning kind. Under the none
-// policy it is removed, and a message that held nothing else gets the same
-// placeholder the hook uses, so a reader does not mistake it for a message
-// without content. Under the truncated policy the part is kept and its text
-// is shortened.
-func scrubGenkitParts(parts []*ai.Part, policy string) ([]*ai.Part, bool) {
-	kept := make([]*ai.Part, 0, len(parts))
+// scrubGenkitJSONMessage applies the reasoning policy to the content parts of
+// one decoded Genkit message and reports whether it changed. Every other field
+// of the message and every non-reasoning part is left as it is.
+func scrubGenkitJSONMessage(message map[string]any, policy string) bool {
+	parts, ok := message["content"].([]any)
+	if !ok {
+		return false
+	}
+	kept := make([]any, 0, len(parts))
 	changed := false
-	for _, part := range parts {
-		if part == nil || part.Kind != ai.PartReasoning {
-			kept = append(kept, part)
+	for _, item := range parts {
+		part, ok := item.(map[string]any)
+		if !ok {
+			kept = append(kept, item)
+			continue
+		}
+		reasoning, ok := part["reasoning"].(string)
+		if !ok || reasoning == "" {
+			kept = append(kept, item)
 			continue
 		}
 		changed = true
 		if policy == CaptureTruncated {
-			part.Text, _ = truncateReasoningString(part.Text)
+			if truncated, shortened := truncateReasoningString(reasoning); shortened {
+				part["reasoning"] = truncated
+			}
 			kept = append(kept, part)
 		}
 	}
-	if changed && len(kept) == 0 {
-		kept = append(kept, ai.NewTextPart(reasoningOmittedText))
+	if !changed {
+		return false
 	}
-	return kept, changed
+	if len(kept) == 0 {
+		kept = append(kept, map[string]any{"text": reasoningOmittedText})
+	}
+	message["content"] = kept
+	return true
 }

@@ -110,7 +110,8 @@ func (s TracingSpec) validate() error {
 	default:
 		return fmt.Errorf("tracing protocol must be %q or %q", ProtocolGRPC, ProtocolHTTP)
 	}
-	// Review/testing branch: allow content capture levels (none, truncated, full).
+	// capture_content accepts none, truncated and full. The shipped
+	// configuration on this branch defaults to full.
 	switch s.CaptureContent {
 	case CaptureNone, CaptureTruncated, CaptureFull:
 	default:
@@ -139,8 +140,8 @@ func (s TracingSpec) genkitSpansPolicy() string {
 }
 
 // captureReasoningPolicy returns the configured reasoning capture policy.
-// Review/testing branch: default to CaptureFull so basic reasoning content is
-// kept unless the operator lowers it.
+// An unset value defaults to CaptureFull on this branch so basic reasoning
+// content is kept unless the operator lowers it.
 func (s TracingSpec) captureReasoningPolicy() string {
 	if s.CaptureReasoning == "" {
 		return CaptureFull
@@ -205,11 +206,12 @@ func (c *Component) Init(rt *runtime.Runtime) error {
 }
 
 func (c *Component) initTracing(rt *runtime.Runtime, spec TracingSpec) error {
-	// The content capture is fixed to none, so no content reaches the spans and
-	// the reasoning policy has nothing to filter. The configuration is
-	// accepted, because the reasoning policy is a separate axis, but it has no
-	// effect until the content capture is unlocked. Say so at startup instead
-	// of letting the operator believe the reasoning is being captured.
+	// With capture_content: none no content reaches the spans, and the models
+	// component resolves the reasoning policy to none because the tracing
+	// registration does not capture content. capture_reasoning is still a
+	// valid configuration axis, but it has no effect in that combination, so
+	// say so at startup instead of letting the operator believe the reasoning
+	// is being captured.
 	if spec.CaptureContent == CaptureNone && spec.captureReasoningPolicy() != CaptureNone {
 		rt.GetLogger().Warn("tracing capture_reasoning has no effect while capture_content is none",
 			"capture_reasoning", spec.captureReasoningPolicy(), "capture_content", spec.CaptureContent)
@@ -307,16 +309,17 @@ func stopTracerProvider(provider tracerProviderLifecycle, timeout time.Duration)
 func (c *Component) GetManager() *Manager { return c.manager }
 
 // ReasoningPolicy reports the widest reasoning capture policy the registered
-// hooks declare, or CaptureNone when no hook captures reasoning.
+// hooks that capture content declare, or CaptureNone when no hook captures
+// content or reasoning.
 //
 // The models component resolves this policy at initialization to decide
 // whether a reasoning part may enter a model response at all. With
-// CaptureNone - the default, and the value when tracing is disabled - the
-// reasoning content of a provider response never leaves the models component,
-// so consumers outside this component's scrubbing exporter (the development
-// trace store, other SpanProcessors) cannot see it. CaptureTruncated and
-// CaptureFull keep the part in the response; the capture policy then governs
-// what reaches a span.
+// CaptureNone - the value when tracing is disabled or when capture_content is
+// none - the reasoning content of a provider response never leaves the models
+// component, so consumers outside this component's scrubbing exporter (the
+// development trace store, other SpanProcessors) cannot see it.
+// CaptureTruncated and CaptureFull keep the part in the response; the capture
+// policy then governs what reaches a span.
 //
 // The hooks component initializes before the models component (see
 // registerFactorys in main.go), so the tracing registration is already in the

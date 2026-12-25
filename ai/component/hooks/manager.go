@@ -36,11 +36,11 @@ type Hook func(context.Context, State) context.Context
 type Registration struct {
 	Events []Event
 	Tools  []string
-	// CaptureContent opts into a sanitized payload snapshot. When true,
+	// CaptureContent opts into a captured payload snapshot. When true,
 	// State.Input and State.Output are materialized before the hook is called.
 	// Built-in hooks may use the unexported lazyContent field to defer
 	// serialization until a recording span or structured log is emitted;
-	// external hooks always receive eagerly-snapshotted, sanitized content.
+	// external hooks always receive eagerly-snapshotted content.
 	CaptureContent bool
 	// CaptureReasoning declares how the reasoning parts of the captured
 	// payloads are treated: CaptureNone drops them, CaptureTruncated keeps
@@ -184,7 +184,10 @@ func (m *Manager) HasHooks() bool {
 }
 
 // ReasoningPolicy reports the widest reasoning capture policy any registered
-// hook declares, and CaptureNone when no hook declares another policy.
+// hook that captures content declares, and CaptureNone when no hook declares
+// another policy. A registration that does not capture content is ignored:
+// its reasoning policy governs no content, so it is not part of the policy
+// this manager promises to the outside.
 //
 // It is the policy this manager promises to the outside, not the view any
 // single hook gets: Emit applies the policy per registration, so two hooks
@@ -198,6 +201,9 @@ func (m *Manager) ReasoningPolicy() string {
 	defer m.mu.RUnlock()
 	policy := CaptureNone
 	for _, reg := range m.registrations {
+		if !reg.captureContent {
+			continue
+		}
 		switch reg.captureReasoning {
 		case CaptureFull:
 			return CaptureFull

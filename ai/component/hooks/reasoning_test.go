@@ -267,6 +267,36 @@ func TestManagerAppliesCaptureReasoningPolicy(t *testing.T) {
 	}
 }
 
+// TestManagerReasoningPolicyIgnoresNonCapturingRegistrations pins that a hook
+// which does not capture content contributes no reasoning policy: its
+// capture_reasoning setting governs no content, so the manager must not
+// advertise reasoning capture because of it.
+func TestManagerReasoningPolicyIgnoresNonCapturingRegistrations(t *testing.T) {
+	manager := NewManager(nil)
+	if err := manager.Register(Registration{
+		Events:           []Event{EventModelCallEnd},
+		CaptureContent:   false,
+		CaptureReasoning: CaptureFull,
+		Hook:             func(ctx context.Context, _ State) context.Context { return ctx },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := manager.ReasoningPolicy(); got != CaptureNone {
+		t.Fatalf("ReasoningPolicy() = %q, want %q", got, CaptureNone)
+	}
+	if err := manager.Register(Registration{
+		Events:           []Event{EventModelCallEnd},
+		CaptureContent:   true,
+		CaptureReasoning: CaptureTruncated,
+		Hook:             func(ctx context.Context, _ State) context.Context { return ctx },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := manager.ReasoningPolicy(); got != CaptureTruncated {
+		t.Fatalf("ReasoningPolicy() = %q, want %q", got, CaptureTruncated)
+	}
+}
+
 func TestComponentRegistersCaptureReasoningPolicy(t *testing.T) {
 	c, err := componentFromHookYAML(t, "hooks: [{name: trace, type: tracing, config: {sample_ratio: 0, capture_reasoning: truncated}}]")
 	if err != nil {

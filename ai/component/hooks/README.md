@@ -20,8 +20,8 @@ spec:
         protocol: grpc # grpc | http/protobuf
         service_name: dubbo-admin-ai
         sample_ratio: 1.0
-        capture_content: none # payload capture is disabled by the baseline policy
-        capture_reasoning: none # none | truncated | full; opt-in model reasoning content
+        capture_content: full # none | truncated | full; defaults to full on this branch
+        capture_reasoning: full # none | truncated | full; independent reasoning policy
 ```
 
 ## Configuration-based registration
@@ -62,8 +62,9 @@ Only one tracing entry may be configured, even if disabled. It always observes
 all lifecycle events and tools to preserve complete span trees. Omit its
 `events` and `tools` selectors, or provide the full event set and `["*"]`.
 Partial selections are rejected before creating an exporter. Tracing parameters
-default to gRPC, service name `dubbo-admin-ai`, sampling ratio `1.0`, and content
-capture `none`. An explicit sampling ratio of `0` is preserved.
+default to gRPC, service name `dubbo-admin-ai`, sampling ratio `1.0`, content
+capture `full`, and reasoning capture `full` on this branch. An explicit
+sampling ratio of `0` is preserved.
 
 ### Compatibility with the previous configuration
 
@@ -100,44 +101,52 @@ export OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer%20token
 
 The default ports are conventionally 4317 for gRPC and 4318 for HTTP/protobuf.
 
-`capture_content` is fixed to `none`: normal telemetry must not contain model
-messages, model output, tool arguments, or tool results. A content-level
-diagnostic facility requires separate authorization, redaction, retention, and
-auditing and is not provided by this component. Configuring the previous
-`truncated` or `full` values now fails validation at startup; `hooks.schema.json`
-also constrains the field to `none`.
+`capture_content` accepts `none`, `truncated`, and `full`, and defaults to
+`full` on this branch. The policy governs every content attribute the hooks
+component emits, including model messages, model output, tool arguments and
+results, and the Genkit attributes and exception text described below:
+
+- `none` drops the content attributes and keeps the spans metadata-only.
+- `truncated` exports the content attributes with the document shortened to the
+  content budget and the reasoning policy applied first.
+- `full` exports the content attributes verbatim, with the reasoning policy
+  still applied to message documents.
 
 The same policy governs `exception.message` on the GenAI exception events. Under
 `capture_content: none` a failing model, tool, or agent span records only
-`exception.type` (plus the span status and `error.type`). A provider or tool
-error can echo request fragments or business strings, and the baseline
-Sanitizer only masks recognized secrets, so the message is recorded only when
-content capture is enabled. `exception.stacktrace` is never recorded; the hook
-only sees the error text, so a stack captured at this boundary would not
-identify where the failure happened.
+`exception.type` (plus the span status and `error.type`). Under `truncated` or
+`full` the exception event carries a bounded `exception.message`. A provider or
+tool error can echo request fragments or business strings, so operators that do
+not want that text in telemetry should set `capture_content: none`.
+`exception.stacktrace` is never recorded on the exception events the hook
+writes; the hook only sees the error text, so a stack captured at this boundary
+would not identify where the failure happened.
 
 The GenAI operation spans (`chat`, `execute_tool`, `invoke_agent`) record their
-operation-specific exception event only. The standard `exception` event is
+operation-specific exception event only. An interaction cancellation records
+`gen_ai.invoke_agent.exception` like an interaction error, and the following
+`interaction.end` is deduplicated against it. The standard `exception` event is
 reserved for the spans that are not GenAI operations (iteration and stage), so
 a failure is reported exactly once and is not duplicated for compatibility.
 
 `capture_reasoning` is an independent axis that controls only the model
 reasoning (thinking) content carried inside the message parts, which the
 OpenTelemetry generative AI conventions model as a `reasoning` part of
-`gen_ai.input.messages` and `gen_ai.output.messages`. It is orthogonal to
-`capture_content`:
+`gen_ai.input.messages` and `gen_ai.output.messages`. It defaults to `full` on
+this branch. It is orthogonal to `capture_content`:
 
 | `capture_content` | `capture_reasoning` | Effect |
 | --- | --- | --- |
-| `none` | any | No content attribute is exported at all |
+| `none` | any | No content attribute is exported at all; reasoning has no effect |
 | `truncated` / `full` | `none` | Messages are exported without any reasoning part |
 | `truncated` / `full` | `truncated` | Reasoning parts are kept, their content is truncated |
 | `truncated` / `full` | `full` | Reasoning parts are kept verbatim |
 
-Only the first row is reachable today: `capture_content` validates to `none`,
-so the `truncated` / `full` rows describe the reserved policy for the
-controlled diagnostic channel. `capture_reasoning` is accepted but logs a
-startup warning and has no effect while `capture_content` is `none`.
+When `capture_content` is `none`, `capture_reasoning` has no effect and the
+models component resolves the reasoning policy to `none`, so reasoning parts
+are not injected into model responses. Setting `capture_content: none` with a
+non-`none` `capture_reasoning` logs a startup warning so the operator does not
+believe reasoning is being captured.
 
 The reasoning policy is applied before the overall content truncation, so
 removing the reasoning parts also frees the content budget.
@@ -146,12 +155,15 @@ The policies govern the whole trace, not only the spans the hook owns. Genkit
 records the request and the response of a model call on the span of its own
 action, and those attributes never reach the hook, so the exporter applies the
 same policies to them: a content attribute of Genkit is dropped when
-`capture_content` is `none`, and its reasoning parts follow the
-`capture_reasoning` policy. Genkit also records raw error text on its failing
-spans through the standard exception event and span status description; the
-exporter drops `exception.message` and `exception.stacktrace` under
-`capture_content: none`, redacts the status description, and keeps
-`exception.type` and the Error status for diagnostics.
+`capture_content` is `none`, its reasoning parts follow the `capture_reasoning`
+policy for both ModelResponse payloads and payloads with a top-level `messages`
+array, and a `truncated` policy shortens the document to the content budget.
+Genkit also records raw error text on its failing spans through the standard
+exception event and span status description; the exporter drops
+`exception.message` and `exception.stacktrace` under `capture_content: none`,
+redacts the status description, and keeps `exception.type` and the Error status
+for diagnostics. Under `truncated` or `full` it keeps the bounded exception
+text and status description.
 
 The reasoning policy is applied to the messages of a model and to nothing
 else. The arguments and the result of a tool call are business data: a tool
