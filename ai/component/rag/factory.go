@@ -19,14 +19,14 @@ package rag
 
 import (
 	"context"
-	"dubbo-admin-ai/config"
-	"dubbo-admin-ai/runtime"
 	"dubbo-admin-ai/component/rag/indexers"
 	"dubbo-admin-ai/component/rag/loaders"
 	"dubbo-admin-ai/component/rag/mergers"
 	"dubbo-admin-ai/component/rag/query"
 	"dubbo-admin-ai/component/rag/rerankers"
 	"dubbo-admin-ai/component/rag/retrievers"
+	"dubbo-admin-ai/config"
+	"dubbo-admin-ai/runtime"
 	"fmt"
 
 	"github.com/cloudwego/eino-ext/components/document/transformer/splitter/markdown"
@@ -310,9 +310,9 @@ func BuildRAGFromSpecV2(ctx context.Context, g *genkit.Genkit, cfg *RAGSpec) (*R
 	if err == nil && rtv != nil {
 		// Single path (backward compatible)
 		retrievalPaths = append(retrievalPaths, &RetrievalPath{
-			Label:    "default",
+			Label:     "default",
 			Retriever: rtv,
-			Weight:   1.0,
+			Weight:    1.0,
 		})
 	}
 

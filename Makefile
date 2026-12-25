@@ -38,8 +38,11 @@ test: clean
 	go test ./... -short -gcflags=-l -coverprofile=coverage.txt -covermode=atomic
 	cd ai && go test ./... -short -gcflags=-l
 
+# Format the root module and the nested ai module. Use gofmt directly for ai
+# so files excluded by build tags (e.g. integration tests) are formatted too.
 fmt:
 	go fmt ./...
+	cd ai && gofmt -w .
 
 # Clean test generate files
 clean:

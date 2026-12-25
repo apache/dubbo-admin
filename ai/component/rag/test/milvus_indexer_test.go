@@ -20,8 +20,8 @@
 package ragtest
 
 import (
-	"github.com/milvus-io/milvus/client/v2/milvusclient"
 	"context"
+	"github.com/milvus-io/milvus/client/v2/milvusclient"
 	"os"
 	"testing"
 
@@ -46,17 +46,17 @@ func TestMilvusIndexerConfig(t *testing.T) {
 		{
 			name: "valid_config",
 			config: &indexers.MilvusConfig{
-				Address:      "localhost:19530",
-				Collection:   "test",
-				Dimension:    1536,
-				Embedder:     "text-embedding-v4",
-				BatchSize:    100,
-				EnableBM25:   false,
-				IDField:      "id",
-				DenseField:   "vector",
-				TextField:    "text",
-				SourceField:  "source",
-				TitleField:   "title",
+				Address:     "localhost:19530",
+				Collection:  "test",
+				Dimension:   1536,
+				Embedder:    "text-embedding-v4",
+				BatchSize:   100,
+				EnableBM25:  false,
+				IDField:     "id",
+				DenseField:  "vector",
+				TextField:   "text",
+				SourceField: "source",
+				TitleField:  "title",
 			},
 			wantErr: false,
 		},

@@ -27,8 +27,8 @@ import (
 
 // RRFConfig holds configuration for RRF merger.
 type RRFConfig struct {
-	K           int  // RRF constant (default: 60)
-	TopK        int  // Maximum results to return (0 = no limit)
+	K           int    // RRF constant (default: 60)
+	TopK        int    // Maximum results to return (0 = no limit)
 	IDField     string // Field to identify duplicates (default: "id")
 	EnableScore bool   // Include merge score in metadata
 }

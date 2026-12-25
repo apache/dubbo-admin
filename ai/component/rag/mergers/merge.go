@@ -39,10 +39,10 @@ const (
 // MergeConfig configures the unified merge layer.
 type MergeConfig struct {
 	// Deduplication
-	EnableDedup   bool         // Enable deduplication (default: true)
-	DedupMethod   DedupMethod  // Dedup method (default: "id")
+	EnableDedup    bool        // Enable deduplication (default: true)
+	DedupMethod    DedupMethod // Dedup method (default: "id")
 	DedupThreshold float64     // Similarity threshold (default: 0.95)
-	IDField       string       // Field to identify duplicates (default: "id")
+	IDField        string      // Field to identify duplicates (default: "id")
 
 	// Score normalization
 	NormalizeMethod string // "minmax" | "zscore" | "rank" | "softmax" | "sigmoid" | "log" | "none" (default: "minmax")
@@ -79,9 +79,9 @@ func DefaultMergeConfig() *MergeConfig {
 
 // MultiPathResult represents results from a single retrieval path.
 type MultiPathResult struct {
-	Label   SourceLabel         // Source label
-	Results []*schema.Document  // Retrieved documents
-	Weight  float64             // Weight for weighted fusion (default: 1.0)
+	Label   SourceLabel        // Source label
+	Results []*schema.Document // Retrieved documents
+	Weight  float64            // Weight for weighted fusion (default: 1.0)
 }
 
 // MergeLayer provides unified multi-path result merging with deduplication,
