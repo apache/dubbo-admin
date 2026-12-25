@@ -470,39 +470,6 @@ describe('AiChatDrawer', () => {
     expect(service.sendChatMessage).toHaveBeenCalledOnce()
   })
 
-  it('drops the trailing error bubble when retrying a failed session creation', async () => {
-    const service: ChatService<unknown> = {
-      createSession: vi
-        .fn()
-        .mockRejectedValueOnce(new Error('session failed'))
-        .mockResolvedValue('session-1'),
-      sendChatMessage: vi.fn().mockResolvedValue(createEmptyStream())
-    }
-    const wrapper = mountDrawer(service)
-    const input = wrapper.findComponent(ChatInputStub)
-    const exposed = input.vm.$.exposed as { inputMessage: { value: string } }
-
-    exposed.inputMessage.value = 'hello'
-    await input.find('.send-message').trigger('click')
-    await flushPromises()
-
-    const afterFailure = wrapper.findComponent(MessageListStub).props('messages') as Array<{
-      role: string
-      type?: string
-    }>
-    expect(afterFailure.map((item) => item.type)).toEqual(['error'])
-
-    await wrapper.find('.retry-message').trigger('click')
-    await flushPromises()
-
-    const afterRetry = wrapper.findComponent(MessageListStub).props('messages') as Array<{
-      role: string
-      type?: string
-    }>
-    expect(afterRetry.map((item) => item.role)).toEqual(['user', 'assistant'])
-    expect(afterRetry.some((item) => item.type === 'error')).toBe(false)
-  })
-
   it('does not retry the previous request after a context snapshot failure', async () => {
     let collectCalls = 0
     const collectContext = vi.fn(() => {
@@ -567,9 +534,10 @@ describe('AiChatDrawer', () => {
         .fn()
         .mockRejectedValueOnce(new Error('session failed'))
         .mockResolvedValue('session-2'),
-      sendChatMessage: vi.fn().mockResolvedValue(createEmptyStream())
+      sendChatMessage: vi.fn().mockResolvedValue(createMessageStream('answer'))
     }
     const wrapper = mountDrawer(service)
+    const messages = () => wrapper.findComponent(MessageListStub).props('messages')
     await wrapper.get('.new-chat').trigger('click')
     await flushPromises()
     await wrapper.get('.new-chat').trigger('click')
@@ -582,11 +550,18 @@ describe('AiChatDrawer', () => {
     composer.inputMessage.value = 'first send'
     await wrapper.get('.send-message').trigger('click')
     await flushPromises()
+    expect(messages()).toMatchObject([{ type: 'error' }])
     expect(composer.inputMessage.value).toBe('first send')
     await wrapper.get('.retry-message').trigger('click')
     await flushPromises()
     expect(service.createSession).toHaveBeenCalledTimes(2)
     expect(service.sendChatMessage).toHaveBeenCalledOnce()
+    expect(messages()).toMatchObject([
+      { role: 'user', content: 'first send' },
+      { role: 'assistant', content: 'answer' }
+    ])
+    expect(messages()).not.toContainEqual(expect.objectContaining({ type: 'error' }))
+    wrapper.unmount()
   })
 
   it('shows a persistence warning without hiding the generated answer', async () => {
