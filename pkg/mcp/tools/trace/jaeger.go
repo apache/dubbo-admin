@@ -260,7 +260,8 @@ func (p *jaegerProvider) SearchTraces(ctx context.Context, query TraceSearchQuer
 		// Jaeger parses minDuration with time.ParseDuration, so the value has to
 		// carry a unit. A bare microsecond count is rejected with a 400
 		// ("missing unit in duration"), so the duration is sent in its string
-		// form ("250ms") instead.
+		// form ("250ms") instead. Jaeger v1 applies this filter to span duration,
+		// not to the trace wall-clock duration.
 		values.Set("minDuration", query.MinDuration.String())
 	}
 	if query.Limit > 0 {
@@ -358,14 +359,16 @@ func (p *jaegerProvider) searchByTraceID(ctx context.Context, query TraceSearchQ
 // matchesTraceSearch applies the search conditions to a trace that was resolved
 // by its identifier.
 //
-// The semantics follow the Jaeger query API: the service, the operation and the
-// tags have to be satisfied by the same span. Matching the predicates on
-// different spans would let a checkout trace match a reserve operation with an
-// error tag when only its inventory child ran reserve and failed.
-func matchesTraceSearch(summary TraceSummary, startMicros int64, raw jaegerTrace, query TraceSearchQuery) bool {
-	if query.MinDuration > 0 && summary.DurationMicros < query.MinDuration.Microseconds() {
-		return false
-	}
+// The semantics follow the Jaeger v1 query API: service, operation, tags and
+// minDuration are span predicates and have to be satisfied by the same span.
+// Jaeger applies minDuration to span duration (memory validSpan and the
+// Elasticsearch/Cassandra duration indexes), not to the trace wall-clock
+// envelope. Checking the trace envelope here would accept a trace whose envelope
+// meets the threshold while every retained span is shorter. Matching service,
+// operation and tags on different spans would similarly let a checkout trace
+// match a reserve operation with an error tag when only its inventory child ran
+// reserve and failed.
+func matchesTraceSearch(_ TraceSummary, startMicros int64, raw jaegerTrace, query TraceSearchQuery) bool {
 	if startMicros > 0 {
 		startedAt := time.UnixMicro(startMicros)
 		if !query.StartTime.IsZero() && startedAt.Before(query.StartTime) {
@@ -375,10 +378,13 @@ func matchesTraceSearch(summary TraceSummary, startMicros int64, raw jaegerTrace
 			return false
 		}
 	}
-	if query.Service == "" && query.Operation == "" && len(query.Tags) == 0 {
+	if query.Service == "" && query.Operation == "" && len(query.Tags) == 0 && query.MinDuration <= 0 {
 		return true
 	}
 	for _, rawSpan := range raw.Spans {
+		if query.MinDuration > 0 && time.Duration(rawSpan.Duration)*time.Microsecond < query.MinDuration {
+			continue
+		}
 		process := raw.Processes[rawSpan.ProcessID]
 		if rawSpan.Process != nil {
 			process = *rawSpan.Process
@@ -621,6 +627,20 @@ func hasGenAIJaegerTags(tags []jaegerKeyValue) bool {
 	return false
 }
 
+// hasNonContentGenAIJaegerTags reports whether raw provider tags carried a
+// non-content gen_ai.* attribute. Before the whitelist filter, unknown keys were
+// kept in normalized attributes and marked the span as generative AI, while the
+// Opt-In content keys were already dropped. Tracking that fact separately keeps the
+// analyzer classification stable after unrecognized values are omitted.
+func hasNonContentGenAIJaegerTags(tags []jaegerKeyValue) bool {
+	for _, tag := range tags {
+		if isGenAIAttributeKey(tag.Key) && !isGenAIContentAttributeKey(tag.Key) {
+			return true
+		}
+	}
+	return false
+}
+
 func normalizeJaegerTrace(input jaegerTrace) *Trace {
 	result := &Trace{TraceID: input.TraceID, SourceEngine: "jaeger", SpanCount: len(input.Spans), Spans: []Span{}}
 	serviceSet := map[string]struct{}{}
@@ -700,9 +720,9 @@ func normalizeJaegerTrace(input jaegerTrace) *Trace {
 func normalizeJaegerSpan(input jaegerSpan, process jaegerProcess) Span {
 	attributes, attributesTruncated := normalizeKeyValues(input.Tags, maxSpanAttributes)
 	for _, processTag := range process.Tags {
-		if isGenAIContentAttributeKey(processTag.Key) {
+		if isDroppedGenAIAttributeKey(processTag.Key) {
 			// A resource tag can repeat a span attribute name. Apply the same
-			// content policy before the "process." prefix hides the original key.
+			// whitelist policy before the "process." prefix hides the original key.
 			continue
 		}
 		key := "process." + processTag.Key
@@ -732,6 +752,7 @@ func normalizeJaegerSpan(input jaegerSpan, process jaegerProcess) Span {
 		Status:         "UNSET",
 		Attributes:     attributes,
 		Truncated:      attributesTruncated,
+		genAIMarked:    hasNonContentGenAIJaegerTags(input.Tags),
 	}
 	span.Error, span.Status = spanStatus(input.Tags)
 	for i, logEntry := range input.Logs {
@@ -748,10 +769,12 @@ func normalizeJaegerSpan(input jaegerSpan, process jaegerProcess) Span {
 
 // normalizeKeyValues converts the provider tags into an attribute map.
 //
-// The Opt-In GenAI content attributes are dropped before the budget is applied:
-// their values may embed prompts, completions or tool payloads, which must never
-// reach a tool result. Dropping them also frees the budget for the attributes the
-// diagnosis actually reads.
+// Non-gen_ai attributes keep their existing behavior. GenAI attributes are handled as
+// a whitelist: only recognized non-content keys are retained (and prioritized); Opt-In
+// content, legacy prompt/completion keys and unknown gen_ai.* keys are dropped before
+// the budget is applied. Their values may embed prompts, completions, tool definitions
+// or other PII, which must never reach a tool result, and dropping them frees the
+// budget for the attributes the diagnosis actually reads.
 //
 // The diagnostic attributes are added first, so they survive the limit even when
 // the provider reported many more tags. Dropping one of them would silently
@@ -776,7 +799,7 @@ func normalizeKeyValues(values []jaegerKeyValue, limit int) (map[string]string, 
 		result[item.Key] = value
 	}
 	for _, item := range values {
-		if isGenAIContentAttributeKey(item.Key) {
+		if isDroppedGenAIAttributeKey(item.Key) {
 			continue
 		}
 		if isDiagnosticAttribute(item.Key) {
@@ -784,7 +807,7 @@ func normalizeKeyValues(values []jaegerKeyValue, limit int) (map[string]string, 
 		}
 	}
 	for _, item := range values {
-		if isGenAIContentAttributeKey(item.Key) {
+		if isDroppedGenAIAttributeKey(item.Key) {
 			continue
 		}
 		if !isDiagnosticAttribute(item.Key) {
@@ -795,9 +818,9 @@ func normalizeKeyValues(values []jaegerKeyValue, limit int) (map[string]string, 
 }
 
 // isDiagnosticAttribute reports whether an attribute carries a fact the diagnosis
-// is derived from: the failure status, the error classification or a generative
-// AI convention. The Opt-In content attributes are not diagnostic; normalization
-// drops them before this check is reached.
+// is derived from: the failure status, the error classification or a recognized,
+// non-content generative AI convention attribute. Unknown and legacy gen_ai.* keys
+// are not diagnostic; normalization drops them before this check is reached.
 func isDiagnosticAttribute(key string) bool {
 	normalized := strings.ToLower(strings.TrimSpace(key))
 	switch normalized {
@@ -807,7 +830,7 @@ func isDiagnosticAttribute(key string) bool {
 		spanEventNameAttribute:
 		return true
 	}
-	return isGenAIAttributeKey(normalized) && !isGenAIContentAttributeKey(normalized)
+	return isRetainedGenAIAttributeKey(normalized)
 }
 
 func spanStatus(tags []jaegerKeyValue) (bool, string) {

@@ -298,8 +298,9 @@ func computeSelfTimes(nodes []*analysisSpan, analysis *TraceAnalysis) {
 // each of them. Children that overlap run in parallel and only the slowest one
 // counts, because the parent waited for the last of them.
 //
-// The traversal is iterative on purpose: a trace can contain a cyclic reference
-// and a recursive walk would not terminate on it.
+// The traversal is recursive with a memoized active/done state, so a cyclic
+// reference terminates instead of recursing forever: a back edge contributes only
+// the node's own self time. Recursion depth is bounded by the retained span count.
 func computeSerialDurations(nodes []*analysisSpan) {
 	const (
 		active = 1

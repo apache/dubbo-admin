@@ -68,6 +68,11 @@ const genAIUsageTotalTokens = "gen_ai.usage.total_tokens"
 // genAIContentAttributes hold prompts, completions and tool payloads. They are Opt-In
 // in the semantic conventions and may embed PII, so their values are never read and
 // normalization drops the keys from every span and event it returns.
+//
+// The content list is not the complete filter: normalization uses a whitelist built
+// from genAIRecognizedAttributes minus these keys, so legacy or unknown gen_ai.*
+// attributes (for example gen_ai.system_instructions, gen_ai.tool.definitions and
+// gen_ai.prompt.* / gen_ai.completion.*) are dropped as well.
 var genAIContentAttributes = map[string]struct{}{
 	genAIInputMessages:     {},
 	genAIOutputMessages:    {},
@@ -76,8 +81,9 @@ var genAIContentAttributes = map[string]struct{}{
 }
 
 // genAIRecognizedAttributes is the pinned set of attributes the analyzer is allowed to
-// read. An unknown gen_ai.* attribute still marks a span as generative AI, but its
-// value is never interpreted.
+// read. An unknown gen_ai.* attribute still marks a span as generative AI for
+// detection, but its value is never interpreted and normalization drops it from every
+// span and event it returns.
 var genAIRecognizedAttributes = map[string]struct{}{
 	genAIOperationName:         {},
 	genAIProviderName:          {},
@@ -168,16 +174,25 @@ type genAIOrderedSpan struct {
 // HasGenAISpans reports whether any span carries generative AI attributes.
 func HasGenAISpans(spans []Span) bool {
 	for i := range spans {
-		if HasGenAIAttributes(spans[i].Attributes) {
+		if spanHasGenAIAttributes(&spans[i]) {
 			return true
 		}
 	}
 	return false
 }
 
+// spanHasGenAIAttributes reports whether a normalized span belongs to a generative
+// AI trace. The marker preserves the classification when normalization dropped an
+// unrecognized gen_ai.* attribute that originally marked the span.
+func spanHasGenAIAttributes(span *Span) bool {
+	return span.genAIMarked || HasGenAIAttributes(span.Attributes)
+}
+
 // HasGenAIAttributes reports whether an attribute map contains generative AI attributes.
 // The search path needs this check on raw provider tags, so it must not require a
-// normalized span.
+// normalized span. The prefix check stays intentionally open: traceKind and span
+// classification still recognize unknown gen_ai.* attributes even though
+// normalization drops their values from the tool output.
 func HasGenAIAttributes(tags map[string]string) bool {
 	for key := range tags {
 		if isGenAIAttributeKey(key) {
@@ -197,7 +212,7 @@ func BuildGenAISummary(spans []Span) *GenAISummary {
 	models := map[string]struct{}{}
 	for i := range spans {
 		span := &spans[i]
-		if !HasGenAIAttributes(span.Attributes) {
+		if !spanHasGenAIAttributes(span) {
 			continue
 		}
 		summary.Present = true
@@ -352,6 +367,29 @@ func isGenAIContentAttributeKey(key string) bool {
 	normalized := strings.ToLower(strings.TrimSpace(key))
 	_, content := genAIContentAttributes[normalized]
 	return content
+}
+
+// isRetainedGenAIAttributeKey reports whether a gen_ai.* attribute is on the
+// analyzer whitelist: recognized by the pinned semantic conventions and not an
+// Opt-In content attribute. Non-gen_ai keys are not retained by this predicate.
+func isRetainedGenAIAttributeKey(key string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(key))
+	if _, content := genAIContentAttributes[normalized]; content {
+		return false
+	}
+	_, recognized := genAIRecognizedAttributes[normalized]
+	return recognized
+}
+
+// isDroppedGenAIAttributeKey reports whether normalization must drop an attribute.
+// Every gen_ai.* key outside the whitelist is dropped, including Opt-In content,
+// legacy prompt/completion keys and unknown attributes. Non-gen_ai keys are never
+// dropped by this filter.
+func isDroppedGenAIAttributeKey(key string) bool {
+	if !isGenAIAttributeKey(key) {
+		return false
+	}
+	return !isRetainedGenAIAttributeKey(key)
 }
 
 // genAIAttribute reads a recognized, non-content generative AI attribute.

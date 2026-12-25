@@ -74,7 +74,7 @@ func SearchProperties() map[string]common.PropertyDef {
 		"tags":          {Type: "string", Description: "Optional tag filter formatted as key=value pairs separated by commas"},
 		"startTime":     {Type: "string", Description: "Optional RFC3339 lower bound of the search window"},
 		"endTime":       {Type: "string", Description: "Optional RFC3339 upper bound of the search window"},
-		"minDurationMs": {Type: "integer", Description: "Optional minimum trace duration in milliseconds"},
+		"minDurationMs": {Type: "integer", Description: "Optional minimum span duration in milliseconds; a single span must satisfy it together with the service, operation and tags filters, matching the Jaeger v1 query API"},
 		"limit":         {Type: "integer", Description: "Maximum number of traces to request; every trace is returned with its full spans, so a larger limit can exceed the provider response size limit", Default: defaultSearchLimit},
 		"provider":      {Type: "string", Description: "Optional trace provider name; defaults to defaultProvider"},
 	}

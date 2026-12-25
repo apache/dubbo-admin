@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	observabilitycfg "github.com/apache/dubbo-admin/pkg/config/observability"
 )
@@ -418,6 +419,211 @@ func TestJaegerTraceDetailDropsGenAIContentAttributes(t *testing.T) {
 	}
 }
 
+// TestNormalizeKeyValuesDropsNonWhitelistedGenAIAttributes protects the GenAI
+// whitelist: only recognized non-content attributes may survive normalization.
+// Legacy prompt/completion keys, system instructions, tool definitions and unknown
+// gen_ai.* attributes are dropped before the budget is applied, so they neither
+// leak their values nor take space from the diagnostic attributes.
+func TestNormalizeKeyValuesDropsNonWhitelistedGenAIAttributes(t *testing.T) {
+	nonWhitelisted := []jaegerKeyValue{
+		{Key: "gen_ai.system_instructions", Type: "string", Value: "secret system instructions"},
+		{Key: "gen_ai.tool.definitions", Type: "string", Value: "secret tool definitions"},
+		{Key: "gen_ai.prompt.0.content", Type: "string", Value: "secret legacy prompt"},
+		{Key: "gen_ai.completion.0.content", Type: "string", Value: "secret legacy completion"},
+		{Key: "gen_ai.unknown.future", Type: "string", Value: "secret unknown"},
+		{Key: " GEN_AI.Tool.Definitions ", Type: "string", Value: "secret padded tool definitions"},
+	}
+	tags := make([]jaegerKeyValue, 0, maxSpanAttributes+len(nonWhitelisted)+4)
+	tags = append(tags, nonWhitelisted...)
+	for i := 0; i < maxSpanAttributes+4; i++ {
+		tags = append(tags, jaegerKeyValue{Key: fmt.Sprintf("noise.%d", i), Type: "string", Value: "x"})
+	}
+	tags = append(tags,
+		jaegerKeyValue{Key: "gen_ai.operation.name", Type: "string", Value: "chat"},
+		jaegerKeyValue{Key: "gen_ai.usage.input_tokens", Type: "int64", Value: 42},
+		jaegerKeyValue{Key: "error.type", Type: "string", Value: "timeout"},
+	)
+	attributes, truncated := normalizeKeyValues(tags, maxSpanAttributes)
+	if !truncated {
+		t.Fatal("expected the truncation to be reported")
+	}
+	if attributes["gen_ai.operation.name"] != "chat" || attributes["gen_ai.usage.input_tokens"] != "42" || attributes["error.type"] != "timeout" {
+		t.Fatalf("expected the whitelisted metadata and diagnostic attributes to survive the limit: %#v", attributes)
+	}
+	for key := range attributes {
+		if isGenAIAttributeKey(key) && !isRetainedGenAIAttributeKey(key) {
+			t.Fatalf("expected non-whitelisted gen_ai attribute %q to be dropped: %#v", key, attributes)
+		}
+	}
+	encoded, err := json.Marshal(attributes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{
+		"secret system instructions", "secret tool definitions",
+		"secret legacy prompt", "secret legacy completion", "secret unknown",
+		"secret padded tool definitions",
+	} {
+		if strings.Contains(string(encoded), secret) {
+			t.Fatalf("expected the secret value to be dropped, got %s", encoded)
+		}
+	}
+
+	// Non-gen_ai attributes keep their existing behavior and are not touched by
+	// the whitelist.
+	preserved, _ := normalizeKeyValues([]jaegerKeyValue{
+		{Key: "rpc.system", Type: "string", Value: "apache_dubbo"},
+		{Key: "gen_ai.system_instructions", Type: "string", Value: "secret"},
+		{Key: "gen_ai.operation.name", Type: "string", Value: "chat"},
+	}, maxSpanAttributes)
+	if preserved["rpc.system"] != "apache_dubbo" || preserved["gen_ai.operation.name"] != "chat" {
+		t.Fatalf("expected non-gen_ai and whitelisted attributes to be preserved: %#v", preserved)
+	}
+	if _, ok := preserved["gen_ai.system_instructions"]; ok {
+		t.Fatalf("expected the non-whitelisted attribute to be dropped: %#v", preserved)
+	}
+}
+
+// TestJaegerTraceDetailDropsNonWhitelistedGenAIOnSpansAndEvents protects the
+// complete get_trace_by_id filter: the same whitelist has to apply to span tags
+// and to span event (log) fields. None of the dropped keys or values may appear
+// in the encoded trace.
+func TestJaegerTraceDetailDropsNonWhitelistedGenAIOnSpansAndEvents(t *testing.T) {
+	forbiddenKeys := []string{
+		"gen_ai.system_instructions",
+		"gen_ai.tool.definitions",
+		"gen_ai.prompt.0.content",
+		"gen_ai.completion.0.content",
+		"gen_ai.unknown.future",
+	}
+	secrets := []string{
+		"secret system instructions",
+		"secret tool definitions",
+		"secret legacy prompt",
+		"secret legacy completion",
+		"secret unknown",
+	}
+	spanTags := make([]jaegerKeyValue, 0, len(forbiddenKeys)+3)
+	for i, key := range forbiddenKeys {
+		spanTags = append(spanTags, jaegerKeyValue{Key: key, Type: "string", Value: secrets[i]})
+	}
+	spanTags = append(spanTags,
+		jaegerKeyValue{Key: "gen_ai.operation.name", Type: "string", Value: "chat"},
+		jaegerKeyValue{Key: "gen_ai.usage.input_tokens", Type: "int64", Value: 42},
+		jaegerKeyValue{Key: "rpc.system", Type: "string", Value: "apache_dubbo"},
+	)
+	eventFields := make([]jaegerKeyValue, 0, len(forbiddenKeys)+2)
+	for i, key := range forbiddenKeys {
+		eventFields = append(eventFields, jaegerKeyValue{Key: key, Type: "string", Value: "event " + secrets[i]})
+	}
+	eventFields = append(eventFields,
+		jaegerKeyValue{Key: "gen_ai.tool.name", Type: "string", Value: "search_logs"},
+		jaegerKeyValue{Key: "exception.type", Type: "string", Value: "java.lang.IllegalStateException"},
+	)
+	processTags := []jaegerKeyValue{
+		{Key: "gen_ai.system_instructions", Type: "string", Value: "secret process system instructions"},
+		{Key: "gen_ai.operation.name", Type: "string", Value: "invoke_agent"},
+		{Key: "host.name", Type: "string", Value: "agent-1"},
+	}
+	encodedSpanTags, err := json.Marshal(spanTags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encodedEventFields, err := json.Marshal(eventFields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encodedProcessTags, err := json.Marshal(processTags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"traceID":"` + testTraceID + `","spans":[{"traceID":"` + testTraceID + `","spanID":"01","operationName":"chat","references":[],"startTime":1000000,"duration":5000,"tags":` + string(encodedSpanTags) + `,"logs":[{"timestamp":1000000,"fields":` + string(encodedEventFields) + `}],"processID":"p1"}],"processes":{"p1":{"serviceName":"dubbo-admin-sre-agent","tags":` + string(encodedProcessTags) + `}}}]}`))
+	}))
+	defer server.Close()
+	provider, err := newJaegerProvider(observabilitycfg.TraceProviderConfig{Name: "jaeger-main", Type: observabilitycfg.TraceProviderJaeger, Endpoint: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trace, err := provider.GetTraceByID(context.Background(), testTraceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(trace.Spans) != 1 || len(trace.Spans[0].Events) != 1 {
+		t.Fatalf("unexpected trace shape: %#v", trace.Spans)
+	}
+	spanAttributes := trace.Spans[0].Attributes
+	if spanAttributes["gen_ai.operation.name"] != "chat" || spanAttributes["gen_ai.usage.input_tokens"] != "42" || spanAttributes["rpc.system"] != "apache_dubbo" {
+		t.Fatalf("expected whitelisted and non-gen_ai span attributes to be preserved: %#v", spanAttributes)
+	}
+	if spanAttributes["process.gen_ai.operation.name"] != "invoke_agent" || spanAttributes["process.host.name"] != "agent-1" {
+		t.Fatalf("expected whitelisted and non-gen_ai process attributes to be preserved: %#v", spanAttributes)
+	}
+	eventAttributes := trace.Spans[0].Events[0].Attributes
+	if eventAttributes["gen_ai.tool.name"] != "search_logs" || eventAttributes["exception.type"] != "java.lang.IllegalStateException" {
+		t.Fatalf("expected whitelisted and non-gen_ai event attributes to be preserved: %#v", eventAttributes)
+	}
+	for _, key := range forbiddenKeys {
+		if _, ok := spanAttributes[key]; ok {
+			t.Fatalf("expected span attribute %q to be dropped: %#v", key, spanAttributes)
+		}
+		if _, ok := eventAttributes[key]; ok {
+			t.Fatalf("expected event attribute %q to be dropped: %#v", key, eventAttributes)
+		}
+	}
+	encoded, err := json.Marshal(trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := string(encoded)
+	for _, forbidden := range append(append([]string{}, forbiddenKeys...), secrets...) {
+		if strings.Contains(payload, forbidden) {
+			t.Fatalf("expected %q to be absent from the trace detail, got %s", forbidden, payload)
+		}
+	}
+	if strings.Contains(payload, "event secret ") || strings.Contains(payload, "secret process system instructions") {
+		t.Fatalf("expected dropped event/process values to be absent from the trace detail, got %s", payload)
+	}
+}
+
+// TestDroppedUnknownGenAIAttributePreservesClassification protects the detection
+// behavior while the whitelist drops the attribute value: a raw span with only an
+// unrecognized gen_ai.* key still produces a genai trace summary and a GenAI
+// analysis marker, without returning the key or its value.
+func TestDroppedUnknownGenAIAttributePreservesClassification(t *testing.T) {
+	raw := jaegerTrace{
+		TraceID: testSearchTraceID,
+		Spans: []jaegerSpan{{
+			TraceID:       testSearchTraceID,
+			SpanID:        "01",
+			OperationName: "invoke_agent",
+			StartTime:     2000000,
+			Duration:      40000,
+			Tags: []jaegerKeyValue{
+				{Key: "gen_ai.system_instructions", Type: "string", Value: "secret instructions"},
+				{Key: "gen_ai.unknown.future", Type: "string", Value: "secret unknown"},
+			},
+			ProcessID: "p1",
+		}},
+		Processes: map[string]jaegerProcess{"p1": {ServiceName: "dubbo-admin-sre-agent"}},
+	}
+	summary, _ := summarizeJaegerTrace(raw)
+	if summary.TraceKind != "genai" {
+		t.Fatalf("expected the raw gen_ai tags to keep the genai trace kind, got %#v", summary)
+	}
+	normalized := normalizeJaegerTrace(raw)
+	if _, ok := normalized.Spans[0].Attributes["gen_ai.unknown.future"]; ok {
+		t.Fatalf("expected the unknown gen_ai attribute to be dropped: %#v", normalized.Spans[0].Attributes)
+	}
+	analysis := BuildTraceAnalysis(normalized)
+	if analysis.GenAI == nil || !analysis.GenAI.Present {
+		t.Fatalf("expected the dropped unknown attribute to preserve GenAI classification: %#v", analysis.GenAI)
+	}
+	if !HasGenAIAttributes(map[string]string{"gen_ai.unknown.future": "secret"}) {
+		t.Fatal("expected prefix based GenAI detection to keep recognizing unknown gen_ai attributes")
+	}
+}
+
 // TestClippedSpanListDoesNotNameARootCause protects the verdict against
 // incomplete data: when the span list was clipped, the deepest failure that
 // survived the clip is not necessarily the origin of the error.
@@ -676,7 +882,7 @@ func TestTraceSearchFilterRequiresSameSpanToSatisfyAllConditions(t *testing.T) {
 				}
 			}
 			data := []jaegerTrace{}
-			if traceMatchesSearchQuery(fixture, query.Get("service"), query.Get("operation"), tags) {
+			if traceMatchesSearchQuery(fixture, query.Get("service"), query.Get("operation"), tags, 0) {
 				data = append(data, fixture)
 			}
 			body, err := json.Marshal(jaegerResponse{Data: data})
@@ -751,10 +957,257 @@ func TestTraceSearchFilterRequiresSameSpanToSatisfyAllConditions(t *testing.T) {
 	}
 }
 
-// traceMatchesSearchQuery emulates the Jaeger query API: service, operation and
-// tags have to be satisfied by the same span.
-func traceMatchesSearchQuery(trace jaegerTrace, service, operation string, tags map[string]string) bool {
+// TestTraceSearchMinDurationUsesSpanDurationOnBothPaths protects the duration
+// semantics: Jaeger v1 filters minDuration on span duration, not on the trace
+// wall-clock envelope, and the local trace-id path has to apply the same rule.
+// Every fixture below has a trace envelope that differs from its longest span,
+// and the fixture named mixed also has the long span on a different service and
+// operation than the requested filters.
+func TestTraceSearchMinDurationUsesSpanDurationOnBothPaths(t *testing.T) {
+	const (
+		divergingTraceID = "aabbccddeeff00112233445566778801"
+		slowTraceID      = "aabbccddeeff00112233445566778802"
+		mixedTraceID     = "aabbccddeeff00112233445566778803"
+	)
+	// Both spans last 40ms, but the late child stretches the trace envelope to
+	// 140ms. A trace-duration filter would wrongly include it for a 100ms bound.
+	diverging := jaegerTrace{
+		TraceID: divergingTraceID,
+		Spans: []jaegerSpan{
+			{
+				TraceID:       divergingTraceID,
+				SpanID:        "01",
+				OperationName: "pay",
+				StartTime:     2000000,
+				Duration:      40000,
+				ProcessID:     "p1",
+			},
+			{
+				TraceID:       divergingTraceID,
+				SpanID:        "02",
+				OperationName: "reserve",
+				References:    []jaegerReference{{RefType: "CHILD_OF", TraceID: divergingTraceID, SpanID: "01"}},
+				StartTime:     2100000,
+				Duration:      40000,
+				Tags:          []jaegerKeyValue{{Key: "error", Type: "bool", Value: true}},
+				ProcessID:     "p2",
+			},
+		},
+		Processes: map[string]jaegerProcess{
+			"p1": {ServiceName: "checkout"},
+			"p2": {ServiceName: "inventory"},
+		},
+	}
+	// A single span reaches the 100ms threshold.
+	slow := jaegerTrace{
+		TraceID: slowTraceID,
+		Spans: []jaegerSpan{{
+			TraceID:       slowTraceID,
+			SpanID:        "01",
+			OperationName: "pay",
+			StartTime:     2000000,
+			Duration:      150000,
+			ProcessID:     "p1",
+		}},
+		Processes: map[string]jaegerProcess{"p1": {ServiceName: "checkout"}},
+	}
+	// The long span belongs to inventory/reserve, while checkout/pay is short.
+	// Matching duration on checkout/pay would accept a span that does not satisfy
+	// the service and operation filters.
+	mixed := jaegerTrace{
+		TraceID: mixedTraceID,
+		Spans: []jaegerSpan{
+			{
+				TraceID:       mixedTraceID,
+				SpanID:        "01",
+				OperationName: "pay",
+				StartTime:     2000000,
+				Duration:      40000,
+				ProcessID:     "p1",
+			},
+			{
+				TraceID:       mixedTraceID,
+				SpanID:        "02",
+				OperationName: "reserve",
+				References:    []jaegerReference{{RefType: "CHILD_OF", TraceID: mixedTraceID, SpanID: "01"}},
+				StartTime:     2010000,
+				Duration:      150000,
+				ProcessID:     "p2",
+			},
+		},
+		Processes: map[string]jaegerProcess{
+			"p1": {ServiceName: "checkout"},
+			"p2": {ServiceName: "inventory"},
+		},
+	}
+	candidates := []jaegerTrace{diverging, slow, mixed}
+	byID := make(map[string]jaegerTrace, len(candidates))
+	for _, candidate := range candidates {
+		byID[candidate.TraceID] = candidate
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/traces/") {
+			candidate, ok := byID[strings.TrimPrefix(r.URL.Path, "/api/traces/")]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			body, err := json.Marshal(jaegerResponse{Data: []jaegerTrace{candidate}})
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write(body)
+			return
+		}
+		if r.URL.Path != "/api/traces" {
+			http.NotFound(w, r)
+			return
+		}
+		query := r.URL.Query()
+		minDuration := time.Duration(0)
+		if raw := query.Get("minDuration"); raw != "" {
+			parsed, err := time.ParseDuration(raw)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			minDuration = parsed
+		}
+		var tags map[string]string
+		if raw := query.Get("tags"); raw != "" {
+			if err := json.Unmarshal([]byte(raw), &tags); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+		data := make([]jaegerTrace, 0, len(candidates))
+		for _, candidate := range candidates {
+			if traceMatchesSearchQuery(candidate, query.Get("service"), query.Get("operation"), tags, minDuration) {
+				data = append(data, candidate)
+			}
+		}
+		body, err := json.Marshal(jaegerResponse{Data: data})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(body)
+	}))
+	defer server.Close()
+	provider := newSearchProvider(t, server.URL)
+
+	traceIDCases := []struct {
+		name  string
+		trace jaegerTrace
+		query TraceSearchQuery
+		want  bool
+	}{
+		{
+			name:  "trace envelope over threshold is excluded when every span is shorter",
+			trace: diverging,
+			query: TraceSearchQuery{TraceID: divergingTraceID, Service: "checkout", Operation: "pay", MinDuration: 100 * time.Millisecond},
+			want:  false,
+		},
+		{
+			name:  "duration only with trace id uses span duration",
+			trace: diverging,
+			query: TraceSearchQuery{TraceID: divergingTraceID, MinDuration: 100 * time.Millisecond},
+			want:  false,
+		},
+		{
+			name:  "span over threshold matches",
+			trace: slow,
+			query: TraceSearchQuery{TraceID: slowTraceID, Service: "checkout", Operation: "pay", MinDuration: 100 * time.Millisecond},
+			want:  true,
+		},
+		{
+			name:  "duration has to be on the same span as service and operation",
+			trace: mixed,
+			query: TraceSearchQuery{TraceID: mixedTraceID, Service: "checkout", Operation: "pay", MinDuration: 100 * time.Millisecond},
+			want:  false,
+		},
+		{
+			name:  "child span satisfies all predicates",
+			trace: mixed,
+			query: TraceSearchQuery{TraceID: mixedTraceID, Service: "inventory", Operation: "reserve", MinDuration: 100 * time.Millisecond},
+			want:  true,
+		},
+	}
+	for _, test := range traceIDCases {
+		t.Run(test.name, func(t *testing.T) {
+			summary, startMicros := summarizeJaegerTrace(test.trace)
+			if got := matchesTraceSearch(summary, startMicros, test.trace, test.query); got != test.want {
+				t.Fatalf("local match = %v, want %v", got, test.want)
+			}
+			result, err := provider.SearchTraces(context.Background(), test.query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := result.Returned == 1; got != test.want {
+				t.Fatalf("trace id search returned %d traces, want match=%v", result.Returned, test.want)
+			}
+		})
+	}
+
+	backendCases := []struct {
+		name        string
+		service     string
+		operation   string
+		minDuration time.Duration
+		wantIDs     []string
+	}{
+		{
+			name:        "backend span duration filter accepts only the trace with a long matching span",
+			service:     "checkout",
+			operation:   "pay",
+			minDuration: 100 * time.Millisecond,
+			wantIDs:     []string{slowTraceID},
+		},
+		{
+			name:        "backend duration filter matches the long child with its own service and operation",
+			service:     "inventory",
+			operation:   "reserve",
+			minDuration: 100 * time.Millisecond,
+			wantIDs:     []string{mixedTraceID},
+		},
+	}
+	for _, test := range backendCases {
+		t.Run(test.name, func(t *testing.T) {
+			query := TraceSearchQuery{Service: test.service, Operation: test.operation, MinDuration: test.minDuration}
+			result, err := provider.SearchTraces(context.Background(), query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(result.Traces) != len(test.wantIDs) {
+				t.Fatalf("unexpected backend result: %#v", result.Traces)
+			}
+			want := make(map[string]bool, len(test.wantIDs))
+			for i, id := range test.wantIDs {
+				want[id] = true
+				if result.Traces[i].TraceID != id {
+					t.Fatalf("unexpected backend trace order: %#v", result.Traces)
+				}
+			}
+			for _, candidate := range candidates {
+				summary, startMicros := summarizeJaegerTrace(candidate)
+				local := matchesTraceSearch(summary, startMicros, candidate, query)
+				if local != want[candidate.TraceID] {
+					t.Fatalf("local match for %s = %v, want %v", candidate.TraceID, local, want[candidate.TraceID])
+				}
+			}
+		})
+	}
+}
+
+// traceMatchesSearchQuery emulates the Jaeger query API: service, operation,
+// tags and minDuration have to be satisfied by the same span. Jaeger applies
+// minDuration to the span duration, not to the trace wall-clock envelope.
+func traceMatchesSearchQuery(trace jaegerTrace, service, operation string, tags map[string]string, minDuration time.Duration) bool {
 	for _, span := range trace.Spans {
+		if minDuration > 0 && time.Duration(span.Duration)*time.Microsecond < minDuration {
+			continue
+		}
 		process := trace.Processes[span.ProcessID]
 		if span.Process != nil {
 			process = *span.Process

@@ -58,6 +58,11 @@ type Span struct {
 	Attributes     map[string]string `json:"attributes,omitempty"`
 	Events         []Event           `json:"events,omitempty"`
 	Truncated      bool              `json:"truncated"`
+	// genAIMarked records that the raw span carried a non-content gen_ai.*
+	// attribute. Normalization uses it to preserve GenAI span classification even
+	// when an unrecognized gen_ai.* key is dropped from Attributes, without ever
+	// returning the dropped key or value.
+	genAIMarked bool
 }
 
 // Event represents a bounded Jaeger span log entry.
@@ -68,13 +73,16 @@ type Event struct {
 
 // TraceSearchQuery bounds a provider-side trace lookup.
 type TraceSearchQuery struct {
-	Service     string
-	Operation   string
-	TraceID     string
-	Tags        map[string]string
-	StartTime   time.Time
-	EndTime     time.Time
-	Limit       int
+	Service   string
+	Operation string
+	TraceID   string
+	Tags      map[string]string
+	StartTime time.Time
+	EndTime   time.Time
+	Limit     int
+	// MinDuration filters on span duration, matching the Jaeger v1 query API,
+	// not on the trace wall-clock envelope. It has to be satisfied by the same
+	// span as Service, Operation and Tags.
 	MinDuration time.Duration
 }
 
