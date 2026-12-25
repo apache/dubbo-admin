@@ -13,7 +13,7 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
- */
+*/
 
 package ragtest
 
@@ -85,9 +85,9 @@ func createTestDocuments(t *testing.T, dir string) []string {
 	}
 
 	content := map[string]string{
-		"introduction.md": "# Introduction\n\nDubbo is a high-performance, lightweight Java RPC framework. It provides three core capabilities: remote interface invocation, graceful fault tolerance, and service discovery.\n\n## Key Features\n\n- High performance\n- Lightweight\n- Easy to use\n",
+		"introduction.md":    "# Introduction\n\nDubbo is a high-performance, lightweight Java RPC framework. It provides three core capabilities: remote interface invocation, graceful fault tolerance, and service discovery.\n\n## Key Features\n\n- High performance\n- Lightweight\n- Easy to use\n",
 		"getting_started.md": "# Getting Started\n\n## Installation\n\nAdd Dubbo dependency to your project:\n\nUse Maven or Gradle to add the dependency.\n\n## Quick Start\n\n1. Define service interface\n2. Implement service provider\n3. Configure service reference\n",
-		"configuration.md": "# Configuration\n\n## Provider Configuration\n\nConfigure the protocol, port, and registry address.\n\n## Consumer Configuration\n\nConfigure reference to the provider service.\n\n## Registry\n\nDubbo supports multiple registry types: Zookeeper, Nacos, etc.\n",
+		"configuration.md":   "# Configuration\n\n## Provider Configuration\n\nConfigure the protocol, port, and registry address.\n\n## Consumer Configuration\n\nConfigure reference to the provider service.\n\n## Registry\n\nDubbo supports multiple registry types: Zookeeper, Nacos, etc.\n",
 	}
 
 	for _, filename := range docs {
@@ -123,7 +123,7 @@ func manualSplit(docs []*schema.Document, chunkSize, overlapSize int) []*schema.
 					"title":       title,
 					"chunk_index": chunkIndex,
 					"chunk_start": start,
-					"chunk_size":   end - start,
+					"chunk_size":  end - start,
 				},
 			}
 			chunks = append(chunks, chunk)
@@ -194,10 +194,10 @@ func TestMockRetrievalWithScore(t *testing.T) {
 	t.Log("\n=== RetrieveResult Format ===")
 	for i, chunk := range mockChunks {
 		result := &compRag.RetrieveResult{
-			Content: chunk.Content,
-			Score:   mockScores[i],
-			Source:  loaders.GetMetadataString(chunk.MetaData, loaders.MetaSource, ""),
-			Title:   loaders.GetMetadataString(chunk.MetaData, loaders.MetaTitle, ""),
+			Content:  chunk.Content,
+			Score:    mockScores[i],
+			Source:   loaders.GetMetadataString(chunk.MetaData, loaders.MetaSource, ""),
+			Title:    loaders.GetMetadataString(chunk.MetaData, loaders.MetaTitle, ""),
 			Metadata: chunk.MetaData,
 		}
 		t.Logf("Result[%d]: Score=%.4f, Source=%q, Title=%q",

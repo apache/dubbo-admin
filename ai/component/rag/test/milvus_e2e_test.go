@@ -20,8 +20,8 @@
 package ragtest
 
 import (
-	"github.com/milvus-io/milvus/client/v2/milvusclient"
 	"context"
+	"github.com/milvus-io/milvus/client/v2/milvusclient"
 	"os"
 	"path/filepath"
 	"testing"
@@ -194,17 +194,17 @@ func TestMilvusRAGE2E_FullWorkflow(t *testing.T) {
 
 	// Step 5: Create Milvus retriever
 	retrieverCfg := &retrievers.MilvusConfig{
-		Address:       host,
-		Token:         token,
-		Collection:    collectionName,
-		Embedder:      "dashscope/text-embedding-v4",
-		SearchType:    "dense",
-		DenseField:    "vector",
-		DenseTopK:     5,
-		MetricType:    "COSINE",
+		Address:        host,
+		Token:          token,
+		Collection:     collectionName,
+		Embedder:       "dashscope/text-embedding-v4",
+		SearchType:     "dense",
+		DenseField:     "vector",
+		DenseTopK:      5,
+		MetricType:     "COSINE",
 		EnableMetadata: true,
-		SourceField:   "source",
-		TitleField:    "title",
+		SourceField:    "source",
+		TitleField:     "title",
 	}
 
 	rtv, err := retrievers.NewMilvusRetriever(g, retrieverCfg)
@@ -222,8 +222,8 @@ func TestMilvusRAGE2E_FullWorkflow(t *testing.T) {
 
 	// Step 7: Test retrieval
 	testQueries := []struct {
-		name   string
-		query  string
+		name  string
+		query string
 	}{
 		{"dubbo_intro", "What is Dubbo?"},
 		{"service_discovery", "service discovery"},
@@ -340,14 +340,14 @@ func TestMilvusRAG_NamespaceIsolation(t *testing.T) {
 	defer idx.Close()
 
 	retrieverCfg := &retrievers.MilvusConfig{
-		Address:       host,
-		Token:         token,
-		Collection:    collectionName,
-		Embedder:      "dashscope/text-embedding-v4",
-		SearchType:    "dense",
-		DenseField:    "vector",
-		DenseTopK:     5,
-		MetricType:    "COSINE",
+		Address:        host,
+		Token:          token,
+		Collection:     collectionName,
+		Embedder:       "dashscope/text-embedding-v4",
+		SearchType:     "dense",
+		DenseField:     "vector",
+		DenseTopK:      5,
+		MetricType:     "COSINE",
 		EnableMetadata: true,
 	}
 
@@ -366,8 +366,8 @@ func TestMilvusRAG_NamespaceIsolation(t *testing.T) {
 	// Index documents in different namespaces
 	ns1Docs := []*schema.Document{
 		{
-			ID:        "ns1_doc1",
-			Content:   "Namespace 1: This content is only in namespace 1",
+			ID:      "ns1_doc1",
+			Content: "Namespace 1: This content is only in namespace 1",
 			MetaData: map[string]any{
 				"namespace": "ns1",
 			},
@@ -376,8 +376,8 @@ func TestMilvusRAG_NamespaceIsolation(t *testing.T) {
 
 	ns2Docs := []*schema.Document{
 		{
-			ID:        "ns2_doc1",
-			Content:   "Namespace 2: This content is only in namespace 2",
+			ID:      "ns2_doc1",
+			Content: "Namespace 2: This content is only in namespace 2",
 			MetaData: map[string]any{
 				"namespace": "ns2",
 			},

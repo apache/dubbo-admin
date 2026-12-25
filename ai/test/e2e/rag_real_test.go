@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cloudwego/eino/schema"
-	appruntime "dubbo-admin-ai/runtime"
 	compRag "dubbo-admin-ai/component/rag"
+	appruntime "dubbo-admin-ai/runtime"
+	"github.com/cloudwego/eino/schema"
 )
 
 func TestRAGRealMethodCalls(t *testing.T) {
@@ -222,4 +222,3 @@ func TestRAGRealMethodCalls(t *testing.T) {
 		t.Log("\n=== RAG Multi-Path Test Complete ===")
 	})
 }
-

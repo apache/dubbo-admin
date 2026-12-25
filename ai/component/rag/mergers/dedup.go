@@ -30,11 +30,11 @@ import (
 type DedupMethod string
 
 const (
-	DedupMethodID       DedupMethod = "id"        // Exact ID match
-	DedupMethodContent  DedupMethod = "content"   // Content hash similarity
-	DedupMethodJaccard  DedupMethod = "jaccard"   // Jaccard similarity on word sets
-	DedupMethodCosine   DedupMethod = "cosine"    // Cosine similarity on TF-IDF vectors
-	DedupMethodHybrid   DedupMethod = "hybrid"    // Combine multiple methods
+	DedupMethodID      DedupMethod = "id"      // Exact ID match
+	DedupMethodContent DedupMethod = "content" // Content hash similarity
+	DedupMethodJaccard DedupMethod = "jaccard" // Jaccard similarity on word sets
+	DedupMethodCosine  DedupMethod = "cosine"  // Cosine similarity on TF-IDF vectors
+	DedupMethodHybrid  DedupMethod = "hybrid"  // Combine multiple methods
 )
 
 // DedupConfig configures deduplication behavior.
