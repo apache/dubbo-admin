@@ -22,8 +22,15 @@ import { http, HttpResponse } from 'msw'
 import { setupServer } from 'msw/node'
 import router from '@/router'
 import request from '@/base/http/request'
+import { useMeshStore } from '@/stores/mesh'
 import { aiService } from '@/api/service/ai'
-import { getAuthState, removeAuthState, updateAuthState } from '@/utils/AuthUtil'
+import {
+  getAuthState,
+  identityPending,
+  logoutState,
+  removeAuthState,
+  updateAuthState
+} from '@/utils/AuthUtil'
 import { accessTokenManager } from './accessToken'
 
 vi.mock('@/router', async () => {
@@ -74,6 +81,54 @@ afterEach(() => {
 })
 
 describe('Admin access token requests', () => {
+  it.each(['verification', 'pending', 'failed'] as const)(
+    'blocks a pending rule deletion during %s',
+    async (phase) => {
+      const adapter = vi.fn()
+      request.defaults.adapter = adapter
+      if (phase === 'verification') identityPending.value = true
+      else logoutState.value = phase
+      try {
+        await expect(request.delete('/tag-rule/order')).rejects.toMatchObject({
+          code: 'ERR_CANCELED'
+        })
+        expect(adapter).not.toHaveBeenCalled()
+      } finally {
+        identityPending.value = false
+        logoutState.value = 'idle'
+      }
+    }
+  )
+
+  it('binds a rule write to the initiating mesh and cancels it when the account changes', async () => {
+    const store = useMeshStore()
+    store.mesh = 'B'
+    let finish!: () => void
+    let capturedMesh: string | undefined
+    request.defaults.adapter = (config) =>
+      new Promise((_, reject) => {
+        capturedMesh = config.params.mesh
+        finish = () =>
+          reject(
+            new AxiosError('old session', 'ERR_BAD_REQUEST', config, undefined, {
+              status: 401,
+              statusText: 'Unauthorized',
+              data: {},
+              headers: {},
+              config
+            })
+          )
+      })
+    const pending = request.put('/tag-rule/order', { key: 'order' })
+    store.mesh = 'A'
+    updateAuthState(true, 'bob')
+    expect(capturedMesh).toBe('B')
+    finish()
+    await expect(pending).rejects.toMatchObject({ code: 'ERR_CANCELED' })
+    expect(getAuthState().userinfo.username).toBe('bob')
+    expect(router.currentRoute.value.path).toBe('/applications')
+  })
+
   it('clears expired login state and redirects to login after an AI Bearer challenge', async () => {
     server.use(
       http.get('*/api/v1/ai/sessions', () =>

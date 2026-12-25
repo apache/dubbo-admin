@@ -17,12 +17,20 @@
 
 import {
   getAuthProviders,
+  logout,
   getUserInfo,
   type AuthConfiguration,
   type Principal
 } from '@/api/service/login'
 import { accessTokenManager } from './accessToken'
-import { updateAuthState } from '@/utils/AuthUtil'
+import { useRoute, useRouter } from 'vue-router'
+import {
+  announceLogout,
+  logoutState,
+  principalSignal,
+  removeAuthState,
+  updateAuthState
+} from '@/utils/AuthUtil'
 
 let configurationPromise: Promise<AuthConfiguration> | undefined
 
@@ -46,7 +54,29 @@ export async function loadAuthConfiguration(force = false): Promise<AuthConfigur
 }
 
 export async function syncAuthenticatedPrincipal(): Promise<Principal> {
+  const signal = principalSignal()
   const { data } = await getUserInfo()
-  updateAuthState(true, data.username)
+  // A response started before logout must never restore the old principal.
+  signal.throwIfAborted()
+  updateAuthState(true, data.username, data.subject || data.username)
   return data
+}
+
+export function useLogout() {
+  const router = useRouter()
+  const route = useRoute()
+  return async () => {
+    if (logoutState.value === 'pending') return
+    const signal = principalSignal()
+    announceLogout('pending')
+    try {
+      await logout()
+    } catch {
+      if (!signal.aborted) announceLogout('failed')
+      return
+    }
+    if (signal.aborted) return
+    removeAuthState()
+    await router.replace({ path: '/login', query: { redirect: route.fullPath } })
+  }
 }

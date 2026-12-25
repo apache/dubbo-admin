@@ -74,7 +74,10 @@ import {
 import { errorKey } from './model'
 import MemoryPanel from './MemoryPanel.vue'
 const props = defineProps<{ modelValue: MatchContext; active: boolean }>()
-const emit = defineEmits<{ (event: 'update:modelValue', value: MatchContext): void }>()
+const emit = defineEmits<{
+  (event: 'update:modelValue', value: MatchContext): void
+  (event: 'invalidated'): void
+}>()
 const { t } = useI18n()
 const options = ref<MemoryOptions>({ projects: [], task_types: [] })
 const panelOpen = ref(false)
@@ -101,6 +104,19 @@ function updateProject(projectRef?: string) {
 function updateTask(taskType?: TaskType) {
   update({ taskType })
 }
+function validateSelection() {
+  if (!props.active || (!available.value && !error.value)) return
+  const { projectRef, taskType } = props.modelValue
+  if (
+    (projectRef && !options.value.projects.some((p) => p.id === projectRef)) ||
+    (taskType && !options.value.task_types.includes(taskType))
+  ) {
+    emit('update:modelValue', {})
+    emit('invalidated')
+  }
+}
+watch(() => props.modelValue, validateSelection)
+
 async function load() {
   const current = ++revision
   available.value = false
@@ -110,16 +126,12 @@ async function load() {
     if (current !== revision) return
     options.value = result
     available.value = true
-    if (
-      props.modelValue.projectRef &&
-      !result.projects.some((p) => p.id === props.modelValue.projectRef)
-    )
-      emit('update:modelValue', {})
+    validateSelection()
   } catch (cause) {
     if (current !== revision) return
     options.value = { projects: [], task_types: [] }
-    emit('update:modelValue', {})
     error.value = t(errorKey(cause))
+    validateSelection()
   }
 }
 </script>

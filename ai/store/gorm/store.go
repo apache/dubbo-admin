@@ -1663,6 +1663,74 @@ func (s *GormStore) ContextWindowForTurn(ctx context.Context, access security.Ac
 	return result, err
 }
 
+func (s *GormStore) ChatHistory(ctx context.Context, access security.AccessContext, sessionID string) ([]conversationstore.ChatTurn, error) {
+	if err := s.checkContext(ctx); err != nil {
+		return nil, err
+	}
+	var history []conversationstore.ChatTurn
+	err := s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
+		session, err := s.findActiveSession(tx, access, sessionID, false)
+		if err != nil {
+			return err
+		}
+		var turns []struct {
+			ID            uint64    `gorm:"column:history_id"`
+			CreatedAt     time.Time `gorm:"column:turn_created_at"`
+			InteractionID string
+			Result        string
+			ResultPayload []byte
+		}
+		// Session access was checked above. A same-tenant admin may have authored the interaction.
+		// The binary result column is absent on older schemas. Scan the joined
+		// row by name and keep the turn identity distinct from interaction fields.
+		if err := tx.Table("ai_turns AS t").
+			Select("t.id AS history_id, t.created_at AS turn_created_at, t.interaction_id, i.*").
+			Joins(`LEFT JOIN ai_interactions AS i ON i.id = t.interaction_id
+				AND i.turn_id = t.id AND i.session_id = t.session_id
+				AND i.tenant_id = ? AND i.status = ?`, session.TenantID, conversationstore.InteractionStatusCompleted).
+			Where("t.session_id = ? AND t.completed_at IS NOT NULL", sessionID).
+			Where("t.interaction_id IS NULL OR t.interaction_id = '' OR i.id IS NOT NULL").
+			Order("t.completed_at ASC, t.id ASC").Scan(&turns).Error; err != nil {
+			return err
+		}
+		if len(turns) == 0 {
+			return nil
+		}
+		// For legacy rows without a role column value, VisibleChatTurn reads the role from the payload.
+		var messages []MessageModel
+		if err := tx.Model(&MessageModel{}).
+			Select("ai_messages.id, ai_messages.turn_id, ai_messages.payload").
+			Joins("JOIN ai_turns AS t ON t.id = ai_messages.turn_id").
+			Where("t.session_id = ? AND t.completed_at IS NOT NULL", sessionID).
+			Where(`ai_messages.role = ? OR ai_messages.role IS NULL OR ai_messages.role = ''
+				OR t.interaction_id IS NULL OR t.interaction_id = ''`, string(ai.RoleUser)).
+			Order("ai_messages.turn_id ASC, ai_messages.sequence ASC").Find(&messages).Error; err != nil {
+			return err
+		}
+		groups := make(map[uint64][]*ai.Message, len(turns))
+		for _, t := range turns {
+			groups[t.ID] = nil
+		}
+		for _, row := range messages {
+			if _, visible := groups[row.TurnID]; !visible {
+				continue
+			}
+			msg, err := decodeMessage(row.ID, row.Payload)
+			if err != nil {
+				return err
+			}
+			groups[row.TurnID] = append(groups[row.TurnID], msg)
+		}
+		for _, t := range turns {
+			if turn, ok := conversationstore.VisibleChatTurn(t.ID, t.CreatedAt, groups[t.ID], t.InteractionID, storedAnswer(t.Result, t.ResultPayload)); ok {
+				history = append(history, turn)
+			}
+		}
+		return nil
+	})
+	return history, err
+}
+
 func (s *GormStore) AllMemory(ctx context.Context, access security.AccessContext, sessionID string) ([]*ai.Message, error) {
 	if err := s.checkContext(ctx); err != nil {
 		return nil, err

@@ -17,7 +17,7 @@
 
 import { aiClient, AIAPIError, authenticatedFetch } from './aiTransport'
 import type { AIChatRequestContext } from './aiMemory'
-import type { ChatResponse, ChatService, Session } from '@/components/ai-chat/types'
+import type { ChatReply, ChatResponse, ChatService, Session } from '@/components/ai-chat/types'
 export type { ChatMessage, ChatResponse, Session } from '@/components/ai-chat/types'
 export { authenticatedFetch } from './aiTransport'
 
@@ -26,26 +26,29 @@ const BASE_URL = '/api/v1'
 // AI 服务接口
 export const aiService: ChatService<AIChatRequestContext> = {
   // 创建新会话
-  async createSession(): Promise<string> {
-    const response = await aiClient.post('/sessions')
+  async createSession(signal?: AbortSignal, creationKey?: string): Promise<string> {
+    const response = await aiClient.post('/sessions', undefined, {
+      signal,
+      ...(creationKey ? { headers: { 'Idempotency-Key': creationKey } } : {})
+    })
     return response.data.data.session_id
   },
 
   // 获取会话列表
-  async getSessions(): Promise<Session[]> {
-    const response = await aiClient.get('/sessions')
+  async getSessions(signal?: AbortSignal): Promise<Session[]> {
+    const response = await aiClient.get('/sessions', { signal })
     return response.data.data.sessions || []
   },
 
   // 获取特定会话信息
-  async getSessionInfo(sessionId: string): Promise<ChatResponse> {
-    const response = await aiClient.get(`/sessions/${sessionId}`)
+  async getSessionInfo(sessionId: string, signal?: AbortSignal): Promise<ChatResponse> {
+    const response = await aiClient.get(`/sessions/${sessionId}`, { signal })
     return response.data
   },
 
   // 删除会话
-  async deleteSession(sessionId: string): Promise<void> {
-    await aiClient.delete(`/sessions/${sessionId}`)
+  async deleteSession(sessionId: string, signal?: AbortSignal): Promise<void> {
+    await aiClient.delete(`/sessions/${sessionId}`, { signal })
   },
 
   // 发送聊天消息（流式响应）
@@ -53,8 +56,9 @@ export const aiService: ChatService<AIChatRequestContext> = {
     message: string,
     sessionId?: string,
     context?: AIChatRequestContext,
-    idempotencyKey?: string
-  ): Promise<ReadableStream<Uint8Array>> {
+    idempotencyKey?: string,
+    signal?: AbortSignal
+  ): Promise<ChatReply> {
     if (!idempotencyKey) {
       throw new Error('An idempotency key is required for chat requests')
     }
@@ -67,14 +71,20 @@ export const aiService: ChatService<AIChatRequestContext> = {
       headers['X-Session-ID'] = sessionId
     }
 
+    // Go limits the entire encoded JSON body, including escapes and metadata.
+    const payload = JSON.stringify({
+      message,
+      sessionID: sessionId,
+      matchContext: context?.matchContext
+    })
+    if (new TextEncoder().encode(payload).byteLength > 8 * 1024 * 1024) {
+      throw new AIAPIError('MESSAGE_TOO_LARGE', 413)
+    }
     const response = await authenticatedFetch(`${BASE_URL}/ai/chat/stream`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({
-        message,
-        sessionID: sessionId,
-        matchContext: context?.matchContext
-      })
+      signal,
+      body: payload
     })
 
     if (!response.ok) {
@@ -85,7 +95,8 @@ export const aiService: ChatService<AIChatRequestContext> = {
       throw new Error('AI service returned an empty response body')
     }
 
-    return response.body
+    const userMessageId = response.headers?.get('X-Chat-Message-ID')
+    return userMessageId ? { stream: response.body, userMessageId } : response.body
   }
 }
 

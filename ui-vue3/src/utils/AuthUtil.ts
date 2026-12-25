@@ -16,15 +16,67 @@
  */
 
 import Cookies from 'js-cookie'
-// Format time
-export function updateAuthState(state: boolean, username: string) {
-  const authState = { state: state, userinfo: { username } }
-  Cookies.set('auth-state', JSON.stringify(authState))
+import { computed, shallowRef } from 'vue'
+
+// Only a server-verified subject owns private state in this tab.
+const principal = shallowRef<{ subject: string; username: string }>()
+export const authenticatedSubject = computed(() => principal.value?.subject ?? '')
+export const authenticatedUsername = computed(() => principal.value?.username ?? '')
+export const AUTH_CHANGE_KEY = 'dubbo-admin:auth-change'
+export const identityPending = shallowRef(false)
+export const logoutState = shallowRef<'idle' | 'pending' | 'failed'>('idle')
+
+export function announceLogout(state: 'pending' | 'failed') {
+  logoutState.value = state
+  notifyTabs(state === 'pending' ? 'logout-pending' : 'logout-failed')
 }
+
+let lifetime = new AbortController()
+
+export function principalSignal() {
+  return lifetime.signal
+}
+
+// A storage event is an invalidation hint, never proof of identity. Do not
+// share a subject, credentials or conversation data between tabs.
+function notifyTabs(event: 'login' | 'logout' | 'check' | 'logout-pending' | 'logout-failed') {
+  try {
+    localStorage.setItem(AUTH_CHANGE_KEY, event)
+    localStorage.removeItem(AUTH_CHANGE_KEY)
+  } catch {
+    // With storage disabled the visibility/pageshow checks still run.
+  }
+}
+
+export function invalidatePrincipal() {
+  lifetime.abort()
+  lifetime = new AbortController()
+  principal.value = undefined
+}
+
+// A verification triggered by another tab must not broadcast a new login.
+export function setVerifiedPrincipal(username: string, subject: string) {
+  if (authenticatedSubject.value && authenticatedSubject.value !== subject) invalidatePrincipal()
+  principal.value = { username, subject }
+}
+
+export function updateAuthState(state: boolean, username: string, subject = username) {
+  if (!state) return removeAuthState()
+  const previous = authenticatedSubject.value
+  const existing = Cookies.get('auth-state')
+  setVerifiedPrincipal(username, subject)
+  Cookies.set('auth-state', JSON.stringify({ state, userinfo: { username } }))
+  if (previous !== subject) notifyTabs(previous || !existing ? 'login' : 'check')
+}
+
 export function getAuthState() {
   return JSON.parse(Cookies.get('auth-state') || '{}')
 }
 
 export function removeAuthState() {
+  logoutState.value = 'idle'
+  const signedIn = authenticatedSubject.value || Cookies.get('auth-state')
+  invalidatePrincipal()
   Cookies.remove('auth-state')
+  if (signedIn) notifyTabs('logout')
 }

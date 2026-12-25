@@ -19,12 +19,14 @@ export interface Session {
   session_id: string
   created_at: string
   updated_at: string
-  message_count: number
+  message_count?: number
   status: string
 }
 
 export interface ChatMessage {
+  // The render key stays stable even when a local turn appears in history.
   id: string
+  serverId?: string
   content: string
   role: 'user' | 'assistant'
   timestamp: number
@@ -38,21 +40,30 @@ export interface ChatResponse {
   }
 }
 
+// Adapters without stable history IDs may still return a bare stream.
+export type ChatReply =
+  | ReadableStream<Uint8Array>
+  | {
+      stream: ReadableStream<Uint8Array>
+      userMessageId: string
+    }
+
 /**
  * Normalized transport contract consumed by the reusable drawer.
  * Backend-specific URLs, headers, and payload formats belong in an adapter.
  */
 export interface ChatService<TContext = unknown> {
-  createSession(): Promise<string>
-  getSessions?(): Promise<Session[]>
-  getSessionInfo?(sessionId: string): Promise<ChatResponse>
-  deleteSession?(sessionId: string): Promise<void>
+  createSession(signal?: AbortSignal, creationKey?: string): Promise<string>
+  getSessions?(signal?: AbortSignal): Promise<Session[]>
+  getSessionInfo?(sessionId: string, signal?: AbortSignal): Promise<ChatResponse>
+  deleteSession?(sessionId: string, signal?: AbortSignal): Promise<void>
   sendChatMessage(
     message: string,
     sessionId?: string,
     context?: TContext,
-    idempotencyKey?: string
-  ): Promise<ReadableStream<Uint8Array>>
+    idempotencyKey?: string,
+    signal?: AbortSignal
+  ): Promise<ChatReply>
 }
 
 export interface ChatSuggestion {
@@ -72,6 +83,9 @@ export interface AIChatLabels {
   newChat: string
   history: string
   clearHistory: string
+  clearHistoryConfirm: string
+  deleteConversation: string
+  cancel: string
   placeholder: string
   thinking: string
   errorTitle: string
@@ -92,6 +106,15 @@ export interface AIChatLabels {
   unknownStreamError: string
   parseStreamError: string
   requestFailed: string
+  stopReply: string
+  replyTimedOut: string
+  replyStopped: string
+  retryTarget: string
+  noRetryContext: string
+  anotherDraft: string
+  toolProgress: string
+  unavailableSession: string
+  retrySelection: string
   networkError: string
   serverError: string
   persistenceDegraded: string
@@ -110,7 +133,11 @@ export const DEFAULT_AI_CHAT_LABELS: AIChatLabels = {
   totalTokens: 'Total tokens',
   newChat: 'New chat',
   history: 'History',
-  clearHistory: 'Clear history',
+  clearHistory: 'Clear current chat',
+  clearHistoryConfirm:
+    'All messages in this conversation will be deleted. This cannot be undone. Other conversations will be kept.',
+  deleteConversation: 'Delete conversation',
+  cancel: 'Cancel',
   placeholder: 'Ask a question. Press Shift + Enter for a new line.',
   thinking: 'Thinking...',
   errorTitle: 'Something went wrong',
@@ -131,12 +158,25 @@ export const DEFAULT_AI_CHAT_LABELS: AIChatLabels = {
   unknownStreamError: 'An unknown error occurred while processing the response',
   parseStreamError: 'Failed to parse the server response',
   requestFailed: 'Failed to send the message. Please try again later.',
+  stopReply: 'Stop receiving',
+  replyTimedOut: 'The reply timed out. Please retry.',
+  replyStopped:
+    'Stopped receiving. The assistant may still be running. Check history for the result.',
+  noRetryContext: 'No project or task selected',
+  anotherDraft:
+    'The chat is unavailable. Your draft is safe. Select New chat to switch to your other draft.',
+  retryTarget: 'Retry original question',
+  toolProgress: 'Using tools…',
+  unavailableSession:
+    'The previous chat is unavailable. Review your draft before sending it in the new chat.',
+  retrySelection:
+    'The previous selection is unavailable. Retry the original request or choose a new context.',
   networkError: 'Network connection failed. Check your connection and retry.',
   serverError: 'The server returned an error. Please try again later.',
   persistenceDegraded:
     'The answer was generated, but a storage error occurred. Check the conversation history before continuing.',
   processingError: 'Sorry, an error occurred while processing the message.',
-  historyCleared: 'History cleared',
+  historyCleared: 'Current conversation cleared',
   newChatCreated: 'New chat created',
   loadSessionFailed: 'Failed to load the session'
 }

@@ -77,6 +77,110 @@ func TestGormStore_Contract(t *testing.T) {
 	}, 3)
 }
 
+func TestGormStore_ChatHistoryWithLegacyMessageRoles(t *testing.T) {
+	s := newSQLiteStore(t, filepath.Join(t.TempDir(), "legacy-roles.db"))
+	ctx := context.Background()
+	access := testutils.TestAccess()
+	session := testutils.TestSession("legacy-roles", time.Now())
+	if err := s.Create(ctx, access, session); err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.PrepareInteraction(ctx, access, session.ID, "request", "hash", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddHistoryToTurn(ctx, access, session.ID, p.TurnID,
+		ai.NewSystemMessage(ai.NewTextPart("private")),
+		ai.NewUserMessage(ai.NewTextPart("check "), nil, ai.NewTextPart("logs")),
+		ai.NewModelTextMessage("intermediate")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteInteraction(ctx, access, session.ID, p.InteractionID, p.TurnID, "answer"); err != nil {
+		t.Fatal(err)
+	}
+	// Older rows carry the role only in the message payload.
+	for name, role := range map[string]any{"NULL": nil, "empty": ""} {
+		t.Run(name, func(t *testing.T) {
+			if err := s.DB().Model(&gormstore.MessageModel{}).Where("turn_id = ?", p.TurnID).UpdateColumn("role", role).Error; err != nil {
+				t.Fatal(err)
+			}
+			turns, err := s.ChatHistory(ctx, access, session.ID)
+			if err != nil || len(turns) != 1 || turns[0].Question != "check logs" || turns[0].Answer != "answer" {
+				t.Fatalf("history = %#v, err = %v", turns, err)
+			}
+		})
+	}
+}
+
+func TestGormStore_ChatHistoryReadsBinaryAnswer(t *testing.T) {
+	s := newSQLiteStore(t, filepath.Join(t.TempDir(), "history.db"))
+	ctx, access := context.Background(), testutils.TestAccess()
+	session := testutils.TestSession("binary-answer", time.Now())
+	if err := s.Create(ctx, access, session); err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.PrepareInteraction(ctx, access, session.ID, "r", "h", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddHistoryToTurn(ctx, access, session.ID, p.TurnID, ai.NewUserTextMessage("question")); err != nil {
+		t.Fatal(err)
+	}
+	const answer = "ok\x00done"
+	if err := s.CompleteInteraction(ctx, access, session.ID, p.InteractionID, p.TurnID, answer); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate the binary representation when the local writer predates it.
+	if !s.DB().Migrator().HasColumn(&gormstore.InteractionModel{}, "result_payload") {
+		if err := s.DB().Exec("ALTER TABLE ai_interactions ADD COLUMN result_payload BLOB").Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DB().Exec("UPDATE ai_interactions SET result = '', result_payload = ? WHERE id = ?", []byte(answer), p.InteractionID).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	history, err := s.ChatHistory(ctx, access, session.ID)
+	if err != nil || len(history) != 1 || history[0].Answer != answer {
+		t.Fatalf("history=%#v err=%v", history, err)
+	}
+}
+
+func TestGormStore_ChatHistoryRequiresCompletedInteraction(t *testing.T) {
+	s := newSQLiteStore(t, filepath.Join(t.TempDir(), "incomplete.db"))
+	ctx := context.Background()
+	access := testutils.TestAccess()
+	session := testutils.TestSession("incomplete", time.Now())
+	if err := s.Create(ctx, access, session); err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.PrepareInteraction(ctx, access, session.ID, "request", "hash", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddHistoryToTurn(ctx, access, session.ID, p.TurnID, ai.NewUserMessage(ai.NewTextPart("question"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteInteraction(ctx, access, session.ID, p.InteractionID, p.TurnID, "private"); err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []string{conversationstore.InteractionStatusFailed, "missing"} {
+		t.Run(status, func(t *testing.T) {
+			q := s.DB().Model(&gormstore.InteractionModel{}).Where("id = ?", p.InteractionID)
+			if status == "missing" {
+				q = q.Delete(&gormstore.InteractionModel{})
+			} else {
+				q = q.UpdateColumn("status", status)
+			}
+			if q.Error != nil {
+				t.Fatal(q.Error)
+			}
+			if turns, err := s.ChatHistory(ctx, access, session.ID); err != nil || len(turns) != 0 {
+				t.Fatalf("history = %#v, err = %v", turns, err)
+			}
+		})
+	}
+}
+
 func TestGormStore_CompilationContract(t *testing.T) {
 	storetest.RunCompilationContractTests(t, func() conversationstore.BackendStore {
 		return newSQLiteStore(t, filepath.Join(t.TempDir(), "compilation.db"), 10)

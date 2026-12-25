@@ -37,6 +37,11 @@ paths:
           description: 存储或自定义项目目录的选项能力不可用
   /ai/chat/stream:
     post:
+      security:
+        - bearerAuth: []
+        - aiCookie: []
+          adminSession: []
+          cookieMarker: []
       summary: 流式聊天
       deprecated: false
       description: >-
@@ -77,72 +82,48 @@ paths:
               sessionID: session_test
       responses:
         "200":
-          description: 流式响应
-          content:
-            text/event-stream:
-              schema:
-                type: string
-                format: binary
-              example: >
-                event: start
-
-                data:
-                {"session_id":"sess_20240118143022_abcd1234","status":"processing"}
-
-
-                event: message_start
-
-                data:
-                {"type":"message_start","message":{"id":"msg_sess_123_1642512185000","role":"assistant","type":"message","session_id":"sess_123"}}
-
-
-                event: content_block_start
-
-                data:
-                {"type":"content_block_start","index":0,"content_block":{"type":"text"}}
-
-
-                event: content_block_delta
-
-                data:
-                {"type":"content_block_delta","index":0,"delta":{"text":"正在分析"}}
-
-
-                event: content_block_delta
-
-                data:
-                {"type":"content_block_delta","index":0,"delta":{"text":"服务调用链路..."}}
-
-
-                event: content_block_stop
-
-                data: {"type":"content_block_stop","index":0}
-
-
-                event: message_delta
-
-                data:
-                {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
-
-
-                event: message_stop
-
-                data: {"type":"message_stop"}
-
-
-                event: done
-
-                data: {"status":"completed"}
+          description: |-
+            tool_progress 是临时的工具调用状态，不属于回答正文。
+            文本通过 content_block_delta 事件中的 delta.text 分段返回，message_stop 表示流结束。
+            message_delta 包含停止原因和用量。仅当回答生成后保存失败时，才会像下例一样返回
+            final.degraded 和 final.degradation_reason。此时应保留已收到的回答并提示用户检查历史记录。
           headers:
-            X-Session-ID:
-              description: 会话ID，用于后续对话
-              schema:
-                type: string
-                example: sess_20240118143022_abcd1234
             X-Interaction-ID:
               description: Stable interaction ID reused by idempotent retries
               schema:
                 type: string
+            X-Chat-Message-ID:
+              description: 与会话历史中本轮用户消息的 id 一致，重放同一轮时保持不变。未启用交互存储时省略。
+              schema: { type: string }
+          content:
+            text/event-stream:
+              schema:
+                type: string
+              example: |+
+                event: tool_progress
+                data: {"type":"tool_progress"}
+
+                event: message_start
+                data: {"type":"message_start","message":{"id":"msg_123","role":"assistant","type":"message","content":[]}}
+
+                event: content_block_start
+                data: {"type":"content_block_start","index":0,"content_block":{"type":"text"}}
+
+                event: content_block_delta
+                data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"我是"}}
+
+                event: content_block_delta
+                data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" Dubbo Admin 助手。"}}
+
+                event: content_block_stop
+                data: {"type":"content_block_stop","index":0}
+
+                event: message_delta
+                data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"inputTokens":12,"outputTokens":8,"totalTokens":20},"final":{"degraded":true,"degradation_reason":"PERSISTENCE_UNAVAILABLE"}}
+
+                event: message_stop
+                data: {"type":"message_stop"}
+
         "409":
           description: Idempotency conflict or active Session interaction
         "429":
@@ -171,16 +152,28 @@ paths:
                 request_id: req_20240118143022_abcd12
                 timestamp: 1642512185
           headers: {}
-      security: []
   /ai/sessions:
     post:
+      security:
+        - bearerAuth: []
+        - aiCookie: []
+          adminSession: []
+          cookieMarker: []
       summary: 创建会话
       deprecated: false
       description: 创建新的聊天会话
       operationId: createSession
       tags:
         - 会话管理
-      parameters: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: 同一租户和用户重试创建请求时复用此键，返回原有的活动会话。新会话使用新键。
+          schema:
+            type: string
+            maxLength: 128
+            pattern: '^[!-~]+$'
       responses:
         "200":
           description: 会话创建成功
@@ -195,11 +188,14 @@ paths:
                   session_id: sess_20240118143022_abcd1234
                   created_at: "2024-01-18T14:30:22Z"
                   updated_at: "2024-01-18T14:30:22Z"
-                  message_count: 0
                   status: active
                 request_id: req_20240118143022_efgh56
                 timestamp: 1642512185
           headers: {}
+        "400":
+          description: 创建请求的 Idempotency-Key 格式不正确
+        "429":
+          description: 会话存储配额已耗尽
         "500":
           description: 服务器内部错误
           content:
@@ -212,7 +208,6 @@ paths:
                 request_id: req_20240118143022_abcd12
                 timestamp: 1642512185
           headers: {}
-      security: []
     get:
       summary: 列出会话
       deprecated: false
@@ -230,12 +225,11 @@ paths:
                 type: object
                 properties: {}
           headers: {}
-      security: []
   /ai/sessions/{sessionId}:
     get:
       summary: 获取会话信息
       deprecated: false
-      description: 获取特定会话的详细信息
+      description: 返回会话详情、消息数和已完成轮次的用户提问与最终回答。空会话的 messages 是空数组。
       operationId: getSession
       tags:
         - 会话管理
@@ -255,7 +249,28 @@ paths:
             application/json:
               schema:
                 type: object
-                properties: {}
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      session_id: { type: string }
+                      tenant_id: { type: string }
+                      owner_id: { type: string }
+                      version: { type: integer, minimum: 0 }
+                      created_at: { type: string, format: date-time }
+                      updated_at: { type: string, format: date-time }
+                      expires_at: { type: string, format: date-time, nullable: true }
+                      status: { type: string }
+                      message_count: { type: integer }
+                      messages:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            id: { type: string }
+                            role: { type: string, enum: [user, assistant] }
+                            content: { type: string }
+                            timestamp: { type: integer, format: int64, description: 轮次开始时间（Unix 毫秒） }
           headers: {}
         "404":
           description: 资源未找到
@@ -269,8 +284,12 @@ paths:
                 request_id: req_20240118143022_abcd12
                 timestamp: 1642512185
           headers: {}
-      security: []
     delete:
+      security:
+        - bearerAuth: []
+        - aiCookie: []
+          adminSession: []
+          cookieMarker: []
       summary: 删除会话
       deprecated: false
       description: 删除指定的会话及其所有历史记录
@@ -307,7 +326,6 @@ paths:
                 request_id: req_20240118143022_abcd12
                 timestamp: 1642512185
           headers: {}
-      security: []
   /ai/memories:
     get:
       summary: 当前用户的记忆列表
@@ -317,6 +335,11 @@ paths:
       responses:
         '200': {description: 'data 包含 generation、state_version、enabled、records 和 next_cursor'}
     post:
+      security:
+        - bearerAuth: []
+        - aiCookie: []
+          adminSession: []
+          cookieMarker: []
       summary: 显式确认创建记忆；相同身份和值重复保存幂等
       requestBody:
         required: true
@@ -333,6 +356,11 @@ paths:
     parameters:
       - {name: memoryId, in: path, required: true, schema: {type: string}}
     put:
+      security:
+        - bearerAuth: []
+        - aiCookie: []
+          adminSession: []
+          cookieMarker: []
       summary: 按版本更新记忆；不会隐式创建已删除的记录
       requestBody:
         required: true
@@ -344,6 +372,11 @@ paths:
         '400': {description: 'MEMORY_INVALID；version 必须大于 0'}
         '409': {description: 'MEMORY_VERSION_CONFLICT 或 MEMORY_DISABLED'}
     delete:
+      security:
+        - bearerAuth: []
+        - aiCookie: []
+          adminSession: []
+          cookieMarker: []
       summary: 删除单条记忆
       requestBody:
         required: true
@@ -356,6 +389,11 @@ paths:
         '409': {description: 'MEMORY_VERSION_CONFLICT'}
   /ai/memories/clear:
     post:
+      security:
+        - bearerAuth: []
+        - aiCookie: []
+          adminSession: []
+          cookieMarker: []
       summary: 原子清空当前用户记忆并递增 generation
       requestBody:
         required: true
@@ -371,6 +409,11 @@ paths:
       responses:
         '200': {description: 'data 包含 generation、state_version 和 enabled'}
     put:
+      security:
+        - bearerAuth: []
+        - aiCookie: []
+          adminSession: []
+          cookieMarker: []
       summary: 启用或禁用记忆；禁用保留记录但阻止注入和保存
       requestBody:
         required: true
@@ -412,7 +455,29 @@ components:
         state_version: {type: integer, minimum: 1}
         version: {type: integer, minimum: 1, description: 单条删除时必填}
         enabled: {type: boolean, description: 仅设置接口接受，且必须提供}
-  securitySchemes: {}
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    aiCookie:
+      type: apiKey
+      in: cookie
+      name: dubbo_ai
+      description: 与当前管理台登录会话绑定的 AI 令牌。
+    adminSession:
+      type: apiKey
+      in: cookie
+      name: session
+      description: 签发 AI 令牌时使用的管理台登录会话。
+    cookieMarker:
+      type: apiKey
+      in: header
+      name: X-AI-Cookie
+      description: 使用 Cookie 写入时必须传入值 "1"。如果请求包含 Sec-Fetch-Site，其值必须为 same-origin。
 servers:
   - url: /api/v1
-security: []
+security:
+  - bearerAuth: []
+  - aiCookie: []
+    adminSession: []

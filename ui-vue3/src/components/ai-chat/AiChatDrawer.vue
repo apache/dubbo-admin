@@ -26,17 +26,27 @@
     <div class="flex w-full flex-col h-full">
       <!-- 使用消息列表组件 -->
       <MessageList
+        :key="currentSessionId"
         ref="messageListRef"
         :messages="messages"
         :is-ai-thinking="isAiThinking"
         :is-loading="isLoading"
         :last-user-message="lastUserMessage"
         :md="md"
-        :labels="resolvedLabels"
+        :labels="messageLabels"
         :suggestions="suggestions"
         @retry-last-message="retryLastMessage"
         @suggestion-click="handleSuggestionClick"
       />
+      <button
+        v-if="activeReply"
+        type="button"
+        class="stop-reply"
+        data-testid="stop-reply"
+        @click="activeReply.abort()"
+      >
+        {{ resolvedLabels.stopReply }}
+      </button>
 
       <!-- Usage Information -->
       <div v-if="usageInfo" class="w-full mb-2 p-3 bg-gray-50 rounded-lg border border-gray-200">
@@ -109,18 +119,44 @@
     :labels="resolvedLabels"
     @update:visible="handleHistoryModalVisibleUpdate"
     @load-session="loadSession"
-    @delete-session="deleteSession"
+    @delete-session="requestRemoval"
+  />
+  <ActionConfirm
+    :open="Boolean(removal)"
+    :busy="isLoading"
+    :title="removal?.clearing ? resolvedLabels.clearHistory : resolvedLabels.deleteConversation"
+    :description="resolvedLabels.clearHistoryConfirm"
+    :preview="removal?.preview"
+    :confirm-text="resolvedLabels.deleteConversation"
+    :cancel-text="resolvedLabels.cancel"
+    @cancel="removal = undefined"
+    @confirm="confirmRemoval"
   />
 </template>
 
 <script setup lang="ts">
-import { computed, ref, shallowRef, watch, onMounted, nextTick } from 'vue'
+import {
+  computed,
+  inject,
+  ref,
+  shallowReactive,
+  shallowRef,
+  watch,
+  onMounted,
+  onBeforeUnmount,
+  nextTick,
+  provide
+} from 'vue'
 import { message } from 'ant-design-vue'
+import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
+import { isCompleted, reconcileHistory, type LocalAnswer } from './transcript'
+import { InvalidChatStream, readChatEvents, type TokenUsage } from './stream'
 import MarkdownIt from 'markdown-it'
 import hljs from 'highlight.js'
 import 'highlight.js/styles/github.css' // 使用 GitHub 风格的代码高亮主题
 import MessageList from './MessageList.vue'
 import ChatInput from './ChatInput.vue'
+import ActionConfirm from './ActionConfirm.vue'
 import SessionHistoryModal from './SessionHistoryModal.vue'
 import { generateIdempotencyKey } from '@/utils/IdempotencyUtil'
 import {
@@ -163,6 +199,9 @@ const props = withDefaults(
   defineProps<{
     open?: boolean
     service: ChatService<unknown>
+    isContextInvalid?: () => boolean
+    matchesContext?: (context: unknown) => boolean
+    streamIdleTimeoutMs?: number
     // Must return JSON-serializable data; the drawer snapshots it for retries.
     collectContext?: () => unknown
     formatError?: (error: unknown) => string | undefined
@@ -172,6 +211,8 @@ const props = withDefaults(
   }>(),
   {
     open: false,
+    isContextInvalid: undefined,
+    streamIdleTimeoutMs: 90000,
     collectContext: undefined,
     formatError: undefined,
     labels: () => ({}),
@@ -183,6 +224,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   (event: 'update:open', value: boolean): void
   (event: 'session-changed'): void
+  (event: 'restore-context', context?: unknown): void
   (event: 'request-accepted', context: unknown): void
 }>()
 
@@ -202,29 +244,71 @@ const messages = ref<ChatMessage[]>([])
 const isLoading = ref(false)
 const isAiThinking = ref(false) // AI是否正在思考（用于显示思考中的动画）
 const currentSessionId = ref('')
+const usingTools = ref(false)
+const localAnswers = new Map<string, LocalAnswer[]>()
+const checkingIdentity = inject(PROVIDE_INJECT_KEY.CHECKING_IDENTITY, ref(false))
+const messageLabels = computed(() => {
+  const labels = resolvedLabels.value
+  if (usingTools.value) return { ...labels, thinking: labels.toolProgress }
+  if (!currentSessionId.value || messages.value.length) return labels
+  return { ...labels, welcomeMessage: labels.session + ' #' + currentSessionId.value.slice(-8) }
+})
+let nextMessageId = 0
 const sessions = ref<Session[]>([])
 const historyModalVisible = ref(false)
+let historyLookup: AbortController | undefined
 
-const lastUserMessage = ref<string>('') // 保存最后一次用户消息用于重试
-const lastRequestContext = shallowRef<unknown>()
-const lastIdempotencyKey = ref('')
-const usageInfo = ref<any>(null) // 保存使用情况信息
-
-// Clear retry state whenever the active conversation changes. Otherwise a stale
-// message, context snapshot, or idempotency key could be replayed into a
-// different Session.
-function resetRetryState() {
-  lastUserMessage.value = ''
-  lastRequestContext.value = undefined
-  lastIdempotencyKey.value = ''
+interface PendingTurn {
+  text: string
+  contextJSON?: string
+  key: string
+  accepted: boolean
+  draftRevision: number
+  partial: string
+  completedBefore: number
+  question?: ChatMessage
+  userMessageId?: string
+  detached?: boolean
+  errorText?: string
 }
+
+const pendingTurn = shallowRef<PendingTurn>()
+const lastUserMessage = computed(() => pendingTurn.value?.text ?? '')
+// Cache only the draft and its unresolved turn, never other tabs' completed history.
+interface ConversationDraft {
+  text: string
+  retry?: { turn: PendingTurn; failure: ChatMessage; context?: unknown; ownsDraft: boolean }
+}
+const drafts = new Map<string, ConversationDraft>()
+// A remote deletion can return another draft while a new chat is already parked.
+const newDrafts = shallowReactive<ConversationDraft[]>([])
+const usageInfo = ref<TokenUsage | null>(null)
+const lifetime = new AbortController()
+const activeReply = shallowRef<AbortController>()
+
+onBeforeUnmount(() => {
+  lifetime.abort()
+  activeReply.value?.abort()
+  cancelHistoryLookup()
+})
 
 // 子组件引用
 const messageListRef = ref<InstanceType<typeof MessageList> | null>(null)
 const chatInputRef = ref<InstanceType<typeof ChatInput> | null>(null)
+let draftRevision = 0
+watch(
+  () => chatInputRef.value?.inputMessage,
+  () => {
+    draftRevision++
+  },
+  { flush: 'sync' }
+)
 
 // 节流滚动函数，避免频繁滚动影响性能
-let scrollTimeout: any | null = null
+let scrollTimeout: ReturnType<typeof setTimeout> | null = null
+onBeforeUnmount(() => {
+  if (scrollTimeout) clearTimeout(scrollTimeout)
+})
 const throttledScrollToBottom = () => {
   if (scrollTimeout) return
   scrollTimeout = setTimeout(async () => {
@@ -257,7 +341,7 @@ const scrollToBottom = async () => {
 // 添加错误消息气泡
 const addErrorMessage = (errorText: string) => {
   const errorMessage: ChatMessage = {
-    id: Date.now().toString(),
+    id: 'local-' + ++nextMessageId,
     content: errorText,
     role: 'assistant',
     timestamp: Date.now(),
@@ -270,176 +354,378 @@ const addErrorMessage = (errorText: string) => {
 watch(localDrawerOpen, async (newVal) => {
   if (newVal) {
     await scrollToBottom()
+  } else {
+    handleHistoryModalVisibleUpdate(false)
+    removal.value = undefined
+    if (!hasPendingDraft()) emit('restore-context')
   }
 })
 
 // 创建新会话
-async function createNewSession() {
+async function createNewSession(key: string) {
   try {
-    const sessionId = await props.service.createSession()
+    const sessionId = await props.service.createSession(lifetime.signal, key)
+    if (lifetime.signal.aborted) return ''
     currentSessionId.value = sessionId
     messages.value = []
     return sessionId
-  } catch (error) {
-    message.error(resolvedLabels.value.createSessionFailed)
-    console.error(resolvedLabels.value.createSessionFailed, error)
+  } catch {
+    if (!lifetime.signal.aborted) message.error(resolvedLabels.value.createSessionFailed)
     return ''
   }
 }
 
-// 获取会话列表
-async function fetchSessions() {
-  if (!props.service.getSessions) return
-  try {
-    sessions.value = await props.service.getSessions()
-  } catch (error) {
-    console.error('获取会话列表失败:', error)
-  }
+function hasPendingDraft() {
+  const turn = pendingTurn.value
+  return turn && !turn.accepted && turn.text === chatInputRef.value?.inputMessage
 }
 
-// 获取特定会话信息
-async function fetchSessionInfo(sessionId: string) {
-  if (!props.service.getSessionInfo) return null
-  try {
-    const response = await props.service.getSessionInfo(sessionId)
-    return response.data
-  } catch (error) {
-    console.error('获取会话信息失败:', error)
-    return null
-  }
+function failureText(turn: PendingTurn, reason: string) {
+  const match = turn.contextJSON ? JSON.parse(turn.contextJSON)?.matchContext : undefined
+  const selection = [match?.projectRef, match?.taskType].filter(Boolean).join(' / ')
+  if (turn.question && !turn.detached && !selection) return reason
+  return [
+    reason,
+    resolvedLabels.value.retryTarget,
+    turn.text,
+    selection || resolvedLabels.value.noRetryContext
+  ].join('\n')
 }
 
-// 删除会话
-async function deleteSession(sessionId: string) {
-  if (isLoading.value) return
-  if (!props.service.deleteSession) return
-  try {
-    await props.service.deleteSession(sessionId)
-    if (currentSessionId.value === sessionId) {
-      currentSessionId.value = ''
-      messages.value = []
-      resetRequest()
+function preserveReadingPosition() {
+  const restore = messageListRef.value?.captureReadingPosition?.()
+  if (restore) void nextTick(restore)
+}
+
+function mergeHistory(id: string, history: ChatMessage[], current = true) {
+  const { messages: rows, remaining } = reconcileHistory(
+    history,
+    current ? messages.value : [],
+    localAnswers.get(id) ?? []
+  )
+  if (remaining.length) localAnswers.set(id, remaining)
+  else localAnswers.delete(id)
+  return rows
+}
+
+function captureDraft(syncing: boolean): ConversationDraft {
+  const draft: ConversationDraft = { text: chatInputRef.value?.inputMessage ?? '' }
+  const turn = pendingTurn.value
+  const failure = messages.value[messages.value.length - 1]
+  if (turn && failure?.type === 'error') {
+    draft.retry = { turn, failure, ownsDraft: turn.draftRevision === draftRevision }
+    if (!syncing && hasPendingDraft()) {
+      draft.retry.context =
+        props.isContextInvalid?.() && turn.contextJSON
+          ? JSON.parse(turn.contextJSON)
+          : props.collectContext?.()
     }
-    await fetchSessions()
-    message.success(resolvedLabels.value.sessionDeleted)
-  } catch (error) {
-    message.error(resolvedLabels.value.deleteSessionFailed)
-    console.error(resolvedLabels.value.deleteSessionFailed, error)
+  }
+  return draft
+}
+
+function exchangeDraft(sessionId: string, syncing: boolean) {
+  const current = currentSessionId.value
+  const leaving = captureDraft(syncing)
+  if (current && current === sessionId) return leaving
+
+  const entering = sessionId ? drafts.get(sessionId) : newDrafts.shift()
+  if (sessionId) drafts.delete(sessionId)
+  if (leaving.text || leaving.retry) {
+    if (current) drafts.set(current, leaving)
+    // Visiting history parks the active draft first. Switching between
+    // unsent chats rotates them so neither has to be sent to see the other.
+    else if (sessionId) newDrafts.unshift(leaving)
+    else newDrafts.push(leaving)
+  }
+  return entering
+}
+
+function switchSession(sessionId: string, transcript: ChatMessage[], syncing = false) {
+  const sameSession = sessionId === currentSessionId.value
+  const draft = exchangeDraft(sessionId, syncing)
+  if (!syncing && chatInputRef.value) chatInputRef.value.inputMessage = draft?.text ?? ''
+  const saved = draft?.retry
+  const result = mergeHistory(sessionId, transcript, sameSession)
+  currentSessionId.value = sessionId
+  messages.value = result
+  if (sameSession) preserveReadingPosition()
+  pendingTurn.value = undefined
+  if (saved && !isCompleted(transcript, saved.turn.userMessageId)) {
+    const { turn, failure } = saved
+    if (saved.ownsDraft) turn.draftRevision = draftRevision
+    // A lost response before headers has no reliable ID. The error names
+    // its own question until replay tells us which pair was committed.
+    turn.detached = !turn.userMessageId && transcript.length > turn.completedBefore
+    if (!turn.detached && turn.question) messages.value.push(turn.question)
+    messages.value.push({
+      ...failure,
+      content: failureText(turn, turn.errorText ?? failure.content)
+    })
+    pendingTurn.value = turn
+  }
+  if (syncing) return
+  usageInfo.value = null
+  emit('restore-context', saved?.context)
+  emit('session-changed')
+}
+
+function forgetSession(recovered = '') {
+  pendingTurn.value = undefined
+  if (chatInputRef.value) chatInputRef.value.inputMessage = ''
+  if (recovered) newDrafts.unshift({ text: recovered })
+  switchSession('', [])
+}
+
+function inaccessibleStatus(error: unknown) {
+  const err = error as
+    | { code?: string; status?: number; response?: { status?: number; data?: { code?: string } } }
+    | undefined
+  if ((err?.response?.data?.code ?? err?.code) !== 'RESOURCE_NOT_ACCESSIBLE') return
+  const status = err?.response?.status ?? err?.status
+  if (status === 400 || status === 404) return status
+}
+
+function retireSession(id: string, external: boolean, fallback = '') {
+  sessions.value = sessions.value.filter((row) => row.session_id !== id)
+  drafts.delete(id)
+  localAnswers.delete(id)
+  if (currentSessionId.value !== id) return
+  const draft = chatInputRef.value?.inputMessage || fallback
+  forgetSession(external ? draft : '')
+  if (external) {
+    message.warning(
+      newDrafts.length ? resolvedLabels.value.anotherDraft : resolvedLabels.value.unavailableSession
+    )
   }
 }
 
-// 重试上一条消息
-async function retryLastMessage() {
-  if (!lastUserMessage.value) {
+async function deleteSession(sessionId: string, clearing = false) {
+  if (isLoading.value || lifetime.signal.aborted || !props.service.deleteSession) return
+  isLoading.value = true
+  try {
+    await props.service.deleteSession(sessionId, lifetime.signal)
+    if (lifetime.signal.aborted) return
+    retireSession(sessionId, false)
+    announceChange()
+    message.success(
+      clearing ? resolvedLabels.value.historyCleared : resolvedLabels.value.sessionDeleted
+    )
+  } catch (error) {
+    if (lifetime.signal.aborted) return
+    // An acknowledged delete may have lost its response. Keep the draft
+    // unless the service confirms that this session is no longer available.
+    let gone = inaccessibleStatus(error)
+    if (!gone && props.service.getSessionInfo) {
+      try {
+        await props.service.getSessionInfo(sessionId, lifetime.signal)
+      } catch (check) {
+        gone = inaccessibleStatus(check)
+      }
+    }
+    if (lifetime.signal.aborted) return
+    if (gone) {
+      retireSession(sessionId, false)
+      announceChange()
+      message.success(resolvedLabels.value.sessionDeleted)
+    } else message.error(resolvedLabels.value.deleteSessionFailed)
+  } finally {
+    isLoading.value = false
+  }
+}
+
+function retryLastMessage() {
+  if (!pendingTurn.value) {
     message.warning(resolvedLabels.value.noRetryMessage)
     return
   }
+  // Explicit retries keep the original context even if the composer changed.
+  return sendMessage(pendingTurn.value)
+}
 
-  // 如果正在加载中，不允许重试
-  if (isLoading.value) {
-    message.warning(resolvedLabels.value.waitForResponse)
-    return
+function visiblePairCount() {
+  return messages.value.filter(
+    (row) => row.role === 'assistant' && (!row.type || row.type === 'normal')
+  ).length
+}
+
+function prepareTurn(text: string): PendingTurn {
+  const contextJSON = JSON.stringify(props.collectContext?.())
+  const previous = pendingTurn.value
+  // A missing response does not mean that the server did not execute the
+  // request. The draft retained before headers is another way to retry it.
+  if (
+    previous &&
+    !previous.accepted &&
+    previous.text === text &&
+    previous.contextJSON === contextJSON
+  ) {
+    return previous
   }
+  // An answer retained after a failed write may never reach server history.
+  const localPairs = localAnswers.get(currentSessionId.value)?.length ?? 0
+  return {
+    text,
+    contextJSON,
+    key: generateIdempotencyKey(),
+    accepted: false,
+    draftRevision,
+    partial: '',
+    completedBefore: (visiblePairCount() - localPairs) * 2
+  }
+}
 
-  // Reuse the original user-message node and discard its prior assistant/error
-  // nodes. The retry keeps the same idempotency key but must not duplicate UI.
-  const userIndex = [...messages.value].map((item) => item.role).lastIndexOf('user')
-  if (userIndex >= 0) {
-    messages.value = messages.value.slice(0, userIndex + 1)
-  } else {
-    // Session creation can fail before any user node was rendered. Drop the
-    // trailing error bubbles so the retry does not stack another one.
-    while (messages.value[messages.value.length - 1]?.type === 'error') {
-      messages.value.pop()
+async function refreshAfterReplay(turn: PendingTurn, signal: AbortSignal) {
+  const { getSessionInfo } = props.service
+  const sessionId = currentSessionId.value
+  if (!getSessionInfo || !sessionId || signal.aborted) return
+  try {
+    const { data } = await getSessionInfo(sessionId, signal)
+    if (signal.aborted || currentSessionId.value !== sessionId) return
+    if (
+      data.session_id === sessionId &&
+      Array.isArray(data.messages) &&
+      (turn.userMessageId
+        ? isCompleted(data.messages, turn.userMessageId)
+        : data.messages.length >= turn.completedBefore + 2)
+    ) {
+      messages.value = mergeHistory(sessionId, data.messages)
+      preserveReadingPosition()
+    }
+  } catch {
+    // Replaying succeeded. A separate history read failure must not turn
+    // that success into another retry or discard the answer.
+    if (!signal.aborted) message.warning(resolvedLabels.value.loadSessionFailed)
+  }
+}
+
+// Keep streaming presentation independent from draft ownership and replay.
+async function consumeReply(
+  stream: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  aiMessage: ChatMessage,
+  showPartial: boolean,
+  resetWatchdog: () => void
+): Promise<boolean> {
+  let persisted = true
+  for await (const event of readChatEvents(stream, signal)) {
+    signal.throwIfAborted()
+    resetWatchdog()
+    switch (event.type) {
+      case 'tool_progress':
+        usingTools.value = true
+        break
+      case 'content_block_start':
+        if (aiMessage.content) aiMessage.content += '\n\n'
+        break
+      case 'content_block_delta':
+        if (event.delta?.type !== 'text_delta' || typeof event.delta.text !== 'string') break
+        usingTools.value = false
+        aiMessage.content += event.delta.text
+        if (showPartial) {
+          messages.value[messages.value.length - 1] = { ...aiMessage }
+          throttledScrollToBottom()
+        }
+        break
+      case 'message_delta':
+        usageInfo.value = event.usage ?? event.final?.usage ?? usageInfo.value
+        if (event.final?.degradation_reason === 'PERSISTENCE_UNAVAILABLE') {
+          persisted = false
+          message.warning(resolvedLabels.value.persistenceDegraded)
+        }
+        break
+      case 'error':
+        throw new Error(
+          event.error?.message || event.message || resolvedLabels.value.unknownStreamError
+        )
     }
   }
-
-  // Pass the text explicitly. Writing it into the composer would overwrite a
-  // draft the user is still editing.
-  await sendMessage({ retry: true, message: lastUserMessage.value })
+  signal.throwIfAborted()
+  if (!aiMessage.content.trim()) throw new InvalidChatStream()
+  return persisted
 }
 
-interface SendOptions {
-  retry?: boolean
-  message?: string
+function replyFailure(error: unknown, aborted: boolean, timedOut: boolean): string {
+  const labels = resolvedLabels.value
+  if (aborted) return timedOut ? labels.replyTimedOut : labels.replyStopped
+  if (error instanceof InvalidChatStream) return labels.parseStreamError
+  const formatted = props.formatError?.(error)
+  if (formatted) return formatted
+  const cause = error as {
+    message?: unknown
+    response?: { data?: { message?: unknown; error?: unknown } }
+  } | null
+  const data = cause?.response?.data
+  if (data) {
+    const detail = data.message || data.error
+    return typeof detail === 'string' && detail ? detail : labels.requestFailed
+  }
+  const detail = cause?.message
+  if (typeof detail !== 'string' || !detail) return labels.requestFailed
+  if (detail.includes('Failed to fetch') || detail.includes('NetworkError'))
+    return labels.networkError
+  return detail.includes('HTTP error') ? labels.serverError : detail
 }
 
-// 发送消息并接收流式响应
-async function sendMessage(options: SendOptions = {}) {
-  const isRetry = options.retry === true
-  // 获取输入消息
-  const inputMsg = isRetry ? options.message ?? '' : chatInputRef.value?.inputMessage ?? ''
+async function sendMessage(replay?: PendingTurn) {
+  const inputMsg = replay?.text ?? chatInputRef.value?.inputMessage ?? ''
+  if (!inputMsg.trim() || isLoading.value || lifetime.signal.aborted) return
 
-  if (!inputMsg.trim() || isLoading.value) return
+  // An options request can clear an unavailable selector. This isn't a
+  // deliberate choice to start a second turn with no matching criteria.
+  if (!replay && props.isContextInvalid?.() && hasPendingDraft()) {
+    message.warning(resolvedLabels.value.retrySelection)
+    return
+  }
 
-  // Snapshot the JSON payload once so later page-state mutations cannot change
-  // the request associated with the same idempotency key. JSON also handles
-  // reactive context objects without passing Vue proxies to structuredClone.
+  let turn: PendingTurn
   let context: unknown
   try {
-    const collected = isRetry ? lastRequestContext.value : props.collectContext?.()
-    context = isRetry || collected === undefined ? collected : JSON.parse(JSON.stringify(collected))
+    turn = replay ?? prepareTurn(inputMsg)
+    context = turn.contextJSON === undefined ? undefined : JSON.parse(turn.contextJSON)
   } catch {
-    // The request never produced a reusable identity. Do not let the error
-    // bubble retry the previous conversation's key or message.
-    resetRetryState()
-    addErrorMessage(resolvedLabels.value.requestFailed)
-    return
-  }
-  const idempotencyKey = isRetry ? lastIdempotencyKey.value : generateIdempotencyKey()
-
-  if (!idempotencyKey) {
-    resetRetryState()
+    pendingTurn.value = undefined
     addErrorMessage(resolvedLabels.value.requestFailed)
     return
   }
 
-  // 保存最后一条用户消息
-  lastUserMessage.value = inputMsg
-  lastRequestContext.value = context
-  lastIdempotencyKey.value = idempotencyKey
+  // Each pending turn has at most one trailing error. Reuse its user node.
+  const retry = turn === pendingTurn.value
+  if (retry) messages.value.pop()
+  pendingTurn.value = turn
   isLoading.value = true
-
-  // 如果没有当前会话ID，先创建一个新会话
   if (!currentSessionId.value) {
-    const sessionId = await createNewSession()
+    const sessionId = await createNewSession(turn.key)
+    if (lifetime.signal.aborted) return
     if (!sessionId) {
-      addErrorMessage(resolvedLabels.value.createSessionUnavailable)
+      turn.errorText = resolvedLabels.value.createSessionUnavailable
+      addErrorMessage(failureText(turn, turn.errorText))
       isLoading.value = false
       return
     }
   }
 
-  let userMessage: ChatMessage
-  if (isRetry) {
-    const existing = [...messages.value].reverse().find((item) => item.role === 'user')
-    userMessage = existing || {
-      id: Date.now().toString(),
+  if (!turn.question) {
+    turn.question = {
+      id: 'local-' + ++nextMessageId,
       content: inputMsg,
       role: 'user',
       timestamp: Date.now()
     }
-    userMessage.content = inputMsg
-    if (!existing) messages.value.push(userMessage)
-  } else {
-    userMessage = {
-      id: Date.now().toString(),
-      content: inputMsg,
-      role: 'user',
-      timestamp: Date.now()
-    }
-    messages.value.push(userMessage)
+    messages.value.push(turn.question)
   }
 
   const aiMessage: ChatMessage = {
-    id: (Date.now() + 1).toString(),
+    id: 'local-' + ++nextMessageId,
     content: '',
     role: 'assistant',
     timestamp: Date.now() + 1
   }
 
-  messages.value.push(aiMessage)
-  isLoading.value = true
+  // Keep the last incomplete answer visible until its replay completes.
+  messages.value.push(
+    turn.partial ? { ...aiMessage, type: 'error', content: turn.partial } : aiMessage
+  )
   isAiThinking.value = true // 立即设置AI思考状态
 
   // 清空之前的使用情况信息
@@ -448,281 +734,308 @@ async function sendMessage(options: SendOptions = {}) {
   // 发送消息后滚动到底部
   await scrollToBottom()
 
+  if (lifetime.signal.aborted) return
+  // Only silence times out. A long reply can keep streaming indefinitely.
+  const reply = new AbortController()
+  activeReply.value = reply
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+  let timedOut = false
+  let persisted: boolean
+  function resetWatchdog() {
+    clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => {
+      timedOut = true
+      reply.abort()
+    }, props.streamIdleTimeoutMs)
+  }
+  resetWatchdog()
   try {
     // 发送消息并获取流式响应
-    const stream = await props.service.sendChatMessage(
-      userMessage.content,
+    const response = await props.service.sendChatMessage(
+      inputMsg,
       currentSessionId.value,
       context,
-      idempotencyKey
+      turn.key,
+      reply.signal
     )
-    emit('request-accepted', context)
-    // Clear only after the request is accepted; rejected sends keep the draft.
-    if (!isRetry && chatInputRef.value) {
+    const stream = 'stream' in response ? response.stream : response
+    if (reply.signal.aborted) {
+      void stream.cancel().catch(() => {})
+      reply.signal.throwIfAborted()
+    }
+    resetWatchdog()
+    if ('userMessageId' in response) turn.userMessageId = response.userMessageId
+    const alreadySaved = retry && isCompleted(messages.value, turn.userMessageId)
+    if (alreadySaved && messages.value[messages.value.length - 2]?.id === turn.question.id) {
+      // A replay can identify an optimistic question even if the follow-up GET fails.
+      messages.value.splice(-2, 1)
+      turn.detached = true
+    }
+    if (turn.userMessageId && !alreadySaved) turn.question.serverId = turn.userMessageId
+    if (turn.detached && !alreadySaved) {
+      // Another tab may have written a different question while ours was
+      // offline. Keep this pair together even if the next history read fails.
+      messages.value.splice(-1, 0, turn.question)
+      turn.detached = false
+    }
+    // A replay must not consume a newly typed draft, even when the text
+    // matches. A rejected request still owns its untouched draft.
+    const ownsDraft =
+      !turn.accepted &&
+      (!replay || turn.draftRevision === draftRevision) &&
+      chatInputRef.value?.inputMessage === inputMsg &&
+      (!replay || !props.matchesContext || props.matchesContext(context))
+    turn.accepted = true
+    if (ownsDraft && chatInputRef.value) {
       chatInputRef.value.inputMessage = ''
+      emit('request-accepted', context)
     }
 
-    // 处理SSE流
-    const reader = stream.getReader()
-    if (!reader) throw new Error('无法读取响应流')
-
-    const decoder = new TextDecoder()
-    let partialChunk = ''
-    let hasError = false
-
-    // eslint-disable-next-line no-constant-condition
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-
-      // 解码并处理数据
-      const chunk = decoder.decode(value, { stream: true })
-      partialChunk += chunk
-
-      // 处理可能的多行数据
-      let lines = partialChunk.split('\n')
-
-      // 如果最后一行不完整，保存到partialChunk中
-      if (!chunk.endsWith('\n')) {
-        partialChunk = lines.pop() || ''
-      } else {
-        partialChunk = ''
-      }
-
-      // 处理每一对事件和数据
-      for (let i = 0; i < lines.length - 1; i++) {
-        const line = lines[i]
-        const nextLine = lines[i + 1]
-
-        if (line.trim() === '') continue
-        console.log('[ line ] >', line)
-
-        // 解析事件类型和数据
-        if (line.startsWith('event: ')) {
-          const eventType = line.substring(7).trim()
-          console.log('[ eventType ] >', eventType)
-
-          // 确保下一行是数据行
-          if (!nextLine || !nextLine.startsWith('data: ')) continue
-
-          // 跳过已处理的数据行
-          i++
-
-          const dataStr = nextLine.substring(6)
-
-          // 跳过空数据行
-          if (!dataStr.trim()) continue
-
-          try {
-            const data = JSON.parse(dataStr)
-
-            // 根据事件类型处理数据
-            switch (eventType) {
-              case 'message_start':
-                console.log('开始新的消息')
-                aiMessage.content = ''
-                // isAiThinking.value = true // 已在函数开始时设置
-                break
-
-              case 'content_block_start':
-                console.log('开始新的内容块', data.index)
-                // 如果是新的内容块且已有内容，添加适当的间距
-                if (aiMessage.content && data.index > 0) {
-                  aiMessage.content += '\n\n'
-                }
-                break
-
-              case 'content_block_delta':
-                if (data.delta?.type === 'text_delta' && data.delta?.text) {
-                  const textContent = data.delta.text
-                  console.log('内容块 delta', data.index, textContent)
-                  // 过滤掉可能包含的元数据或token信息
-                  const isMetadata =
-                    textContent.includes('"inputCharacters"') ||
-                    textContent.includes('"outputTokens"') ||
-                    textContent.includes('"usage"') ||
-                    textContent.includes('"totalTokens"') ||
-                    textContent.includes('"evidence"') ||
-                    textContent.includes('"final_answer"') ||
-                    textContent.includes('"summary"') ||
-                    textContent.includes('"heartbeat"') ||
-                    textContent.includes('"stop_reason"') ||
-                    textContent.includes('"inputTokens"') ||
-                    textContent.includes('"outputCharacters"')
-
-                  if (!isMetadata) {
-                    // 将新文本添加到消息内容中
-                    aiMessage.content += textContent
-                    // 直接更新最后一条消息，避免创建新数组
-                    const lastIndex = messages.value.length - 1
-                    if (lastIndex >= 0) {
-                      messages.value[lastIndex] = { ...aiMessage }
-                    }
-                    // 实时滚动到底部（节流）
-                    throttledScrollToBottom()
-                  }
-                }
-                break
-
-              case 'content_block_stop': {
-                console.log('内容块结束')
-                // 在内容块结束时添加水平分隔线
-                if (aiMessage.content.trim()) {
-                  aiMessage.content += '\n\n---\n\n'
-                }
-                // 创建新的消息数组以触发响应式更新
-                const updatedBlockMessages = [...messages.value]
-                // 更新最后一条消息
-                updatedBlockMessages[updatedBlockMessages.length - 1] = { ...aiMessage }
-                // 更新消息列表
-                messages.value = updatedBlockMessages
-                break
-              }
-
-              case 'message_delta':
-                // 处理消息更新，比如处理建议的动作等
-                if (data.delta?.suggested_actions) {
-                  console.log('收到建议动作:', data.delta.suggested_actions)
-                }
-                console.log('lg', data)
-
-                // 如果包含final字段，说明是最终的元数据，不需要显示
-                if (data.final) {
-                  console.log('收到最终元数据:', data.final)
-                  // 保存使用情况信息
-                  if (data.final.usage) {
-                    usageInfo.value = data.final.usage
-                  }
-                  if (data.final.degradation_reason === 'PERSISTENCE_UNAVAILABLE') {
-                    message.warning(resolvedLabels.value.persistenceDegraded)
-                  }
-                  // 不处理final数据，避免显示在聊天界面
-                }
-                break
-
-              case 'message_stop':
-                console.log('消息结束')
-                // 标记AI不再思考
-                isAiThinking.value = false
-                break
-
-              case 'error':
-                hasError = true
-                isAiThinking.value = false
-                console.error('SSE 流错误:', data)
-
-                // 如果已经有内容，保留内容并添加单独的错误消息
-                if (aiMessage.content.trim()) {
-                  // 更新最后一条AI消息，保持原有内容
-                  const lastIndex = messages.value.length - 1
-                  if (lastIndex >= 0) {
-                    messages.value[lastIndex] = { ...aiMessage }
-                  }
-
-                  // 添加单独的错误消息气泡
-                  const errorMsg =
-                    data.error?.message || data.message || resolvedLabels.value.unknownStreamError
-                  addErrorMessage(errorMsg)
-                } else {
-                  // 如果没有内容，移除AI消息并添加纯错误消息
-                  messages.value.pop()
-                  const errorMsg =
-                    data.error?.message || data.message || resolvedLabels.value.unknownStreamError
-                  addErrorMessage(errorMsg)
-                }
-                break
-
-              default:
-                console.log(`收到事件: ${eventType}`, data)
-            }
-          } catch (e) {
-            console.error(`解析 ${eventType} 事件数据失败:`, e, dataStr)
-            // 如果解析失败，检查是否是错误事件
-            if (eventType === 'error') {
-              hasError = true
-              isAiThinking.value = false
-              messages.value.pop()
-              addErrorMessage(resolvedLabels.value.parseStreamError)
-            }
-          }
-        }
-      }
-    }
-
-    // 如果处理过程中出现错误，添加错误提示
-    if (hasError && !aiMessage.content) {
-      aiMessage.content = resolvedLabels.value.processingError
-    }
-  } catch (error: any) {
-    console.error('发送消息失败:', error)
-
-    // 处理错误响应
-    const formattedError = props.formatError?.(error)
-    let errorMessage = formattedError || resolvedLabels.value.requestFailed
-    if (!formattedError && error.response?.data) {
-      // JSON 格式的错误响应，直接使用 message 字段
-      errorMessage = error.response.data.message || error.response.data.error || errorMessage
-    } else if (!formattedError && error.message) {
-      // 普通的 Error 对象
-      if (error.message.includes('Failed to fetch') || error.message.includes('NetworkError')) {
-        errorMessage = resolvedLabels.value.networkError
-      } else if (error.message.includes('HTTP error')) {
-        errorMessage = resolvedLabels.value.serverError
-      } else {
-        errorMessage = error.message
-      }
-    }
-
-    // 检查是否有部分内容需要保留
-    if (aiMessage.content.trim()) {
-      // 如果有内容，保留AI消息并添加单独的错误消息
-      const lastIndex = messages.value.length - 1
-      if (lastIndex >= 0) {
-        messages.value[lastIndex] = { ...aiMessage }
-      }
-      // 添加单独的错误消息气泡
-      addErrorMessage(errorMessage)
-    } else {
-      // 如果没有内容，移除AI消息并添加纯错误消息
+    persisted = await consumeReply(
+      stream,
+      reply.signal,
+      aiMessage,
+      !turn.partial && !alreadySaved,
+      resetWatchdog
+    )
+    if (alreadySaved) {
+      // The committed pair is already in the right place. Drop only our placeholder.
       messages.value.pop()
-      addErrorMessage(errorMessage)
+      preserveReadingPosition()
+    } else if (turn.partial) {
+      messages.value[messages.value.length - 1] = aiMessage
+      throttledScrollToBottom()
     }
+    if (!persisted && !alreadySaved) {
+      const id = currentSessionId.value
+      const retained = localAnswers.get(id) ?? []
+      retained.push({
+        question: turn.question,
+        answer: aiMessage,
+        // History omits failed attempts. Count only completed pairs before this one.
+        position: (visiblePairCount() - 1) * 2
+      })
+      localAnswers.set(id, retained)
+    }
+    pendingTurn.value = undefined
+    announceChange()
+  } catch (error) {
+    if (lifetime.signal.aborted) return
+    // Chat validates the selected project (404) before the session (400).
+    const status = reply.signal.aborted ? undefined : inaccessibleStatus(error)
+    if (status === 400) {
+      retireSession(currentSessionId.value, true, inputMsg)
+      return
+    }
+    const errorMessage =
+      status === 404
+        ? resolvedLabels.value.retrySelection
+        : replyFailure(error, reply.signal.aborted, timedOut)
+
+    // A replay can omit tool progress and start with the actual answer.
+    // Prefer that version, but never shorten a matching prefix or splice two
+    // different versions together. Keep the row ID so scroll position survives.
+    if (aiMessage.content.trim() && !turn.partial.startsWith(aiMessage.content)) {
+      turn.partial = aiMessage.content
+    }
+    turn.errorText = turn.partial ? errorMessage + '\n\n' + turn.partial : errorMessage
+    messages.value[messages.value.length - 1] = {
+      ...aiMessage,
+      type: 'error',
+      content: failureText(turn, turn.errorText)
+    }
+    return
   } finally {
+    usingTools.value = false
+    clearTimeout(idleTimer)
+    activeReply.value = undefined
     isLoading.value = false
     isAiThinking.value = false
   }
-}
 
-// 清空历史消息
-function clearHistory() {
-  messages.value = []
-  usageInfo.value = null
-  resetRetryState()
-  message.success(resolvedLabels.value.historyCleared)
-}
-
-// 处理新对话按钮点击
-async function handleNewChat() {
-  if (isLoading.value) return
-  isLoading.value = true
-  try {
-    // 创建新对话
-    const session = await createNewSession()
-    if (!session) return
-    resetRequest()
-    // 清空使用情况信息
-    usageInfo.value = null
-    message.success(resolvedLabels.value.newChatCreated)
-  } finally {
-    isLoading.value = false
+  // Release the send first. Closing the drawer can then cancel just the read.
+  if (retry && persisted && localDrawerOpen.value) {
+    await readHistory((signal) => refreshAfterReplay(turn, signal))
   }
 }
 
-// 处理对话历史按钮点击
-async function handleViewHistory() {
-  if (!supportsHistory.value) return
-  await fetchSessions()
-  historyModalVisible.value = true
+// An existing session can have zero completed messages. Its draft is
+// distinct from the unsent draft in a brand new chat.
+provide(
+  'aiChatNewChatDisabled',
+  computed(
+    () =>
+      isLoading.value || (!currentSessionId.value && !messages.value.length && !newDrafts.length)
+  )
+)
+
+provide(
+  'aiChatDeleteDialog',
+  computed(() =>
+    Boolean(props.service.deleteSession && (currentSessionId.value || historyModalVisible.value))
+  )
+)
+
+const removal = ref<{ id: string; clearing: boolean; preview: string }>()
+
+// Until the confirmation has taken focus, Escape would otherwise close
+// the underlying history dialog and leave its destructive action active.
+watch(
+  removal,
+  (target, _, onCleanup) => {
+    if (!target) return
+    const dismiss = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing) return
+      event.preventDefault()
+      event.stopPropagation()
+      if (!isLoading.value) removal.value = undefined
+    }
+    document.addEventListener('keydown', dismiss, true)
+    onCleanup(() => document.removeEventListener('keydown', dismiss, true))
+  },
+  { flush: 'sync' }
+)
+
+function requestRemoval(id: string, clearing = false) {
+  if (!id || isLoading.value || removal.value) return
+  const question =
+    id === currentSessionId.value && messages.value.find((item) => item.role === 'user')?.content
+  removal.value = {
+    id,
+    clearing,
+    preview: question || resolvedLabels.value.session + ' #' + id.slice(-8)
+  }
+}
+
+function clearHistory() {
+  if (isLoading.value || !messages.value.length) return
+  if (!currentSessionId.value || !props.service.deleteSession) {
+    forgetSession()
+    return
+  }
+  requestRemoval(currentSessionId.value, true)
+}
+
+async function confirmRemoval() {
+  const target = removal.value
+  if (!target || isLoading.value) return
+  await deleteSession(target.id, target.clearing)
+  removal.value = undefined
+}
+
+// Allocate a server session only on the first send.
+function handleNewChat() {
+  if (isLoading.value) return
+  switchSession('', [])
+  chatInputRef.value?.focus()
+}
+
+function cancelHistoryLookup() {
+  if (!historyLookup) return
+  historyLookup.abort()
+  historyLookup = undefined
+  isLoading.value = false
+}
+
+// Closing a dialog cancels only a read. A send or deletion may already have
+// reached the server and owns its own loading state until it finishes.
+async function readHistory(read: (signal: AbortSignal) => Promise<void>) {
+  if (isLoading.value || lifetime.signal.aborted) return
+  const lookup = new AbortController()
+  historyLookup = lookup
+  isLoading.value = true
+  try {
+    await read(lookup.signal)
+  } catch {
+    if (!lookup.signal.aborted) message.error(resolvedLabels.value.loadSessionFailed)
+  } finally {
+    if (historyLookup === lookup) {
+      historyLookup = undefined
+      isLoading.value = false
+    }
+  }
+}
+
+// Signal only that history may have changed. Session identifiers, messages
+// and draft context never pass between tabs. Verify the server's view.
+const historyHint = 'dubbo-admin:chat-change'
+const refreshTarget = shallowRef<{ id: string }>()
+function scheduleRefresh() {
+  const id = currentSessionId.value
+  if (id && props.service.getSessionInfo) refreshTarget.value = { id }
+}
+function announceChange() {
+  if (!props.service.getSessionInfo) return
+  try {
+    localStorage.setItem(historyHint, 'refresh')
+    localStorage.removeItem(historyHint)
+  } catch {
+    // Returning to the tab also triggers reconciliation after verification.
+  }
+}
+function changedElsewhere(event: StorageEvent) {
+  if (event.key === historyHint && event.newValue === 'refresh') scheduleRefresh()
+}
+onMounted(() => window.addEventListener('storage', changedElsewhere))
+onBeforeUnmount(() => window.removeEventListener('storage', changedElsewhere))
+
+watch(checkingIdentity, (checking) => {
+  if (!checking && !refreshTarget.value) scheduleRefresh()
+})
+
+// Never disable the composer for a background read. Invalidate its result
+// when a foreground action starts, then refresh the same session once idle.
+watch(
+  [
+    refreshTarget,
+    currentSessionId,
+    checkingIdentity,
+    isLoading,
+    localDrawerOpen,
+    historyModalVisible,
+    removal
+  ],
+  async ([target, id, checking, busy, open, historyOpen, deleting], _, onCleanup) => {
+    if (!target) return
+    if (target.id !== id) {
+      refreshTarget.value = undefined
+      return
+    }
+    const get = props.service.getSessionInfo
+    if (!get || checking || busy || !open || historyOpen || deleting) return
+    const lookup = new AbortController()
+    const { signal } = lookup
+    onCleanup(() => lookup.abort())
+    try {
+      const { data } = await get(id, signal)
+      if (!signal.aborted && data.session_id === id && Array.isArray(data.messages)) {
+        switchSession(id, data.messages, true)
+      }
+    } catch (error) {
+      if (signal.aborted) return
+      if (inaccessibleStatus(error)) retireSession(id, true)
+      else message.error(resolvedLabels.value.loadSessionFailed)
+    } finally {
+      if (!signal.aborted) refreshTarget.value = undefined
+    }
+  },
+  { flush: 'sync' }
+)
+
+function handleViewHistory() {
+  const { getSessions } = props.service
+  if (!supportsHistory.value || !getSessions) return
+  return readHistory(async (signal) => {
+    const list = await getSessions(signal)
+    if (signal.aborted) return
+    sessions.value = list
+      .filter((session) => session?.session_id)
+      .sort(
+        (a, b) =>
+          Date.parse(b.updated_at || b.created_at) - Date.parse(a.updated_at || a.created_at)
+      )
+    historyModalVisible.value = true
+  })
 }
 
 // 处理键盘事件
@@ -743,6 +1056,7 @@ function handleSuggestionClick(suggestion: string) {
 
 // 处理会话历史模态框可见性更新
 function handleHistoryModalVisibleUpdate(value: boolean) {
+  if (!value) cancelHistoryLookup()
   historyModalVisible.value = value
 }
 
@@ -751,31 +1065,20 @@ onMounted(() => {
   scrollToBottom()
 })
 
-// 加载选定的会话
-async function loadSession(sessionId: string) {
-  if (isLoading.value) return
-  try {
-    isLoading.value = true
-    const sessionInfo = await fetchSessionInfo(sessionId)
-    if (sessionInfo) {
-      currentSessionId.value = sessionId
-      resetRequest()
-      messages.value = sessionInfo.messages || []
-      historyModalVisible.value = false
-      // 加载会话后滚动到底部
-      await scrollToBottom()
+function loadSession(sessionId: string) {
+  const { getSessionInfo } = props.service
+  if (!getSessionInfo) return
+  return readHistory(async (signal) => {
+    const { data } = await getSessionInfo(sessionId, signal)
+    if (signal.aborted) return
+    if (data?.session_id !== sessionId || !Array.isArray(data.messages)) {
+      message.error(resolvedLabels.value.loadSessionFailed)
+      return
     }
-  } catch (error) {
-    console.error('加载会话失败:', error)
-    message.error(resolvedLabels.value.loadSessionFailed)
-  } finally {
-    isLoading.value = false
-  }
-}
-
-function resetRequest() {
-  resetRetryState()
-  emit('session-changed')
+    switchSession(sessionId, data.messages)
+    historyModalVisible.value = false
+    await scrollToBottom()
+  })
 }
 </script>
 
@@ -1056,5 +1359,17 @@ function resetRequest() {
 .markdown-body p {
   margin-top: 0;
   margin-bottom: 16px;
+}
+</style>
+
+<style scoped>
+.stop-reply {
+  align-self: center;
+  flex-shrink: 0;
+  padding: 4px 12px;
+  border-radius: 8px;
+  color: #246759;
+  background: #e5f6ef;
+  cursor: pointer;
 }
 </style>

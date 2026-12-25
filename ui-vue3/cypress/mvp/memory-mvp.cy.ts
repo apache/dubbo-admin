@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-// No API/Provider responses are intercepted. Assertions inspect requests received
+// The memory tests inspect requests received
 // by the actual Provider fixture after HTTP -> ReAct -> Compiler -> SDK conversion.
 const api = '/api/v1/ai'
 const testID = (id: string) => `[data-testid="${id}"]`
@@ -143,8 +143,9 @@ describe('MVP real HTTP and Provider user flows', () => {
     })
     panel()
     cy.get(testID('memory-edit')).first().click()
-    cy.get(testID('memory-value')).clear()
-    cy.get(testID('memory-value')).type('remembered-v2')
+    cy.get(testID('memory-value')).should('have.value', 'remembered-v1').click()
+    cy.get(testID('memory-value')).type('{selectall}remembered-v2')
+    cy.get(testID('memory-value')).should('have.value', 'remembered-v2')
     cy.get(testID('memory-save')).click()
     cy.get(testID('memory-record')).should('contain.text', 'remembered-v2')
     closePanel()
@@ -153,7 +154,7 @@ describe('MVP real HTTP and Provider user flows', () => {
       expect(text).to.contain('remembered-v2')
       expect(text).not.to.contain('remembered-v1')
     })
-    cy.contains('button', '新对话').click()
+    cy.get(testID('new-chat')).click()
     send('new conversation')
     lastInput((text) => expect(text).to.contain('remembered-v2'))
     panel()
@@ -167,9 +168,11 @@ describe('MVP real HTTP and Provider user flows', () => {
       expect(text).not.to.contain('remembered-v1')
     })
     // Restore the actual original Session through the UI after deletion.
-    cy.contains('button', '对话历史').click()
+    cy.get(testID('chat-history')).click()
     cy.then(() => cy.get(`[data-session-id="${originalSession}"]`).click())
     cy.get('.ant-modal:visible').should('not.exist')
+    cy.contains('.ant-drawer', 'hello').should('be.visible')
+    cy.contains('.ant-drawer', 'remembered-v1').should('be.visible')
     send('restore original conversation').then((session) =>
       expect(session).to.equal(originalSession)
     )
@@ -194,7 +197,7 @@ describe('MVP real HTTP and Provider user flows', () => {
     cy.get(testID('memory-save')).click()
     // Same identity already exists: the backend conflict must be shown, no overwrite.
     cy.contains('Memory changed elsewhere or this fact already exists').should('be.visible')
-    cy.get('.ant-modal:visible').last().find('.ant-modal-close').click()
+    cy.get(testID('memory-discard-draft')).click()
     closePanel()
     select('chat-project', 'project-a')
     select('chat-task', 'Diagnosis')
@@ -204,8 +207,15 @@ describe('MVP real HTTP and Provider user flows', () => {
       expect(text).not.to.contain('project-B-background')
       expect(text).not.to.contain('inspection-only-background')
     })
-    cy.get(testID('chat-project')).should('contain.text', 'No project selected')
-    cy.contains('button', '新对话').click()
+    cy.get(testID('chat-project'))
+      .should('be.visible')
+      .find('.ant-select-selection-placeholder')
+      .should('exist')
+    cy.get(testID('chat-task'))
+      .should('be.visible')
+      .find('.ant-select-selection-placeholder')
+      .should('exist')
+    cy.get(testID('new-chat')).click()
     send('no project selected')
     lastInput((text) => {
       expect(text).not.to.contain('project-A-background')
@@ -214,7 +224,7 @@ describe('MVP real HTTP and Provider user flows', () => {
     select('chat-project', 'project-b')
     send('project B')
     lastInput((text) => expect(text).to.contain('project-B-background'))
-    cy.contains('button', '新对话').click()
+    cy.get(testID('new-chat')).click()
     select('chat-project', 'project-a')
     select('chat-task', 'Inspection')
     send('inspect project A')
@@ -345,5 +355,173 @@ describe('MVP real HTTP and Provider user flows', () => {
     cy.request(`${api}/__test/state`).then(({ body }) =>
       expect(body.requests.length).to.equal(count)
     )
+  })
+
+  it('keeps the draft and session when the selected project is no longer available', () => {
+    send('earlier question').then((id) => {
+      select('chat-project', 'project-a')
+      // The selection is stale. Let the real handler reject the missing project.
+      cy.intercept({ method: 'POST', url: api + '/chat/stream', times: 1 }, (request) => {
+        request.body.matchContext.projectRef = 'missing'
+        request.continue()
+      }).as('missingProject')
+      cy.get('.ant-drawer textarea').type('follow-up{enter}')
+      cy.wait('@missingProject').its('response.statusCode').should('equal', 404)
+      cy.contains('.ant-drawer', 'earlier question').should('be.visible')
+      select('chat-project', 'project-b')
+      cy.get('.ant-drawer textarea').should('have.value', 'follow-up').type('{enter}')
+      cy.wait('@chat').then(({ request, response }) => {
+        expect(request.body.sessionID).to.equal(id)
+        expect(request.body.matchContext.projectRef).to.equal('project-b')
+        expect(response?.statusCode).to.equal(200)
+      })
+    })
+  })
+
+  it('uses the original session after a lost creation response and a trip through history', () => {
+    const field = '.ant-drawer textarea'
+    send('existing conversation').then((id) => {
+      cy.get(testID('new-chat')).click()
+      let created = ''
+      cy.intercept({ method: 'POST', url: api + '/sessions', times: 1 }, (request) => {
+        request.continue((response) => {
+          expect(response.statusCode).to.equal(200)
+          created = response.body.data.session_id
+          response.send({ statusCode: 502, body: { code: 'REQUEST_FAILED' } })
+        })
+      }).as('lostCreation')
+      select('chat-project', 'project-a')
+      select('chat-task', 'Diagnosis')
+      cy.get(field).type('first attempt{enter}')
+      cy.wait('@lostCreation').then(({ request }) => {
+        const key = request.headers['idempotency-key']
+        expect(key).to.be.a('string').and.not.be.empty
+        cy.contains('.ant-drawer', 'first attempt').should('contain.text', 'project-a')
+        cy.get(testID('chat-history')).click()
+        cy.get('[data-session-id="' + id + '"]').click()
+        cy.get(field).should('have.value', '')
+        cy.get(testID('new-chat')).click()
+        cy.get(testID('chat-project')).should('contain.text', 'project-a')
+        cy.get(testID('chat-task')).should('contain.text', 'Diagnosis')
+        cy.intercept('POST', api + '/sessions').as('createAgain')
+        cy.get(field).should('have.value', 'first attempt').type('{enter}')
+        cy.wait('@createAgain').then(({ request, response }) => {
+          expect(request.headers['idempotency-key']).to.equal(key)
+          expect(response?.body.data.session_id).to.equal(created)
+        })
+        cy.wait('@chat').then(({ request }) => {
+          expect(request.body.sessionID).to.equal(created)
+          expect(request.body.matchContext).to.deep.equal({
+            projectRef: 'project-a',
+            taskType: 'diagnosis'
+          })
+          expect(request.headers['idempotency-key']).to.equal(key)
+        })
+        cy.get(field).should('be.enabled').and('have.value', '')
+        cy.request(api + '/sessions/' + created)
+          .its('body.data.messages')
+          .should('have.length', 2)
+      })
+    })
+  })
+
+  it('keeps keyboard focus while another tab triggers a history refresh', () => {
+    const field = '.ant-drawer textarea'
+    send('earlier question').then((id) => {
+      let started!: () => void
+      let release!: () => void
+      const requested = new Promise<void>((done) => {
+        started = done
+      })
+      const delay = new Promise<void>((done) => {
+        release = done
+      })
+      cy.intercept('GET', api + '/sessions/' + id, () => {
+        started()
+        return delay
+      }).as('background')
+      cy.get(field).type('typing')
+      cy.window().then((win) => {
+        win.dispatchEvent(
+          new win.StorageEvent('storage', {
+            key: 'dubbo-admin:chat-change',
+            newValue: 'refresh'
+          })
+        )
+        return requested
+      })
+      cy.get(field)
+        .should('have.focus')
+        .and('be.enabled')
+        .type(' during')
+        .then(() => release())
+      cy.wait('@background')
+      cy.get(field).should('have.focus').type(' after').should('have.value', 'typing during after')
+    })
+  })
+
+  it('replays the same turn on Enter when the response is lost after the server completes it', () => {
+    // Let the real handler finish before simulating a gateway failure.
+    cy.intercept({ method: 'POST', url: `${api}/chat/stream`, times: 1 }, (request) => {
+      request.continue((response) => {
+        expect(response.statusCode).to.equal(200)
+        expect(response.body).to.contain('message_stop')
+        response.send({ statusCode: 502, body: { code: 'REQUEST_FAILED' } })
+      })
+    }).as('lostResponse')
+    const field = '.ant-drawer textarea'
+    select('chat-project', 'project-a')
+    select('chat-task', 'Diagnosis')
+    cy.get(field).type('check instance status{enter}')
+    cy.wait('@lostResponse', { timeout: 20000 }).then(({ request }) => {
+      const id = request.body.sessionID
+      const key = request.headers['idempotency-key']
+      expect(key).to.be.a('string').and.not.be.empty
+      const history = () => cy.request(`${api}/sessions/${id}`).its('body.data.messages')
+      history().should('have.length', 2)
+      // A second tab appends a turn before this tab reopens the conversation.
+      cy.request({
+        method: 'POST',
+        url: api + '/chat/stream',
+        headers: { 'X-AI-Cookie': '1', 'Idempotency-Key': 'another-tab' },
+        body: { sessionID: id, message: 'question from another tab' }
+      })
+        .its('status')
+        .should('eq', 200)
+      cy.get(testID('new-chat')).click()
+      cy.get(testID('chat-history')).click()
+      cy.get('[data-session-id="' + id + '"]').click()
+      cy.contains('.ant-drawer', 'question from another tab').should('exist')
+      cy.get(testID('chat-project')).should('contain.text', 'project-a')
+      cy.get(testID('chat-task')).should('contain.text', 'Diagnosis')
+      cy.get(field).should('have.value', 'check instance status').and('be.enabled').type('{enter}')
+      cy.wait('@chat').then(({ request: replay, response }) => {
+        expect(response?.statusCode).to.equal(200)
+        expect(replay.body.sessionID).to.equal(id)
+        expect(replay.headers['idempotency-key']).to.equal(key)
+        expect(replay.body.matchContext).to.deep.equal(request.body.matchContext)
+        history().then((messages) => {
+          expect(messages).to.have.length(4)
+          expect(response?.headers['x-chat-message-id']).to.equal(messages[0].id)
+        })
+      })
+      cy.get(field).should('have.value', '').and('be.enabled')
+      cy.contains('.ant-drawer', 'question from another tab').should('exist')
+    })
+  })
+
+  it('clears only the confirmed conversation and sends the next question in a fresh session', () => {
+    send('question to remove').then((oldID) => {
+      cy.intercept('DELETE', api + '/sessions/' + oldID).as('deleteSession')
+      cy.contains('button', 'Clear current chat').click()
+      cy.contains('.ai-action-confirm', 'question to remove').should('be.visible')
+      cy.get(testID('cancel-action')).click()
+      cy.contains('.ant-drawer', 'question to remove').should('exist')
+      cy.get(testID('clear-chat')).click()
+      cy.get(testID('confirm-action')).click()
+      cy.wait('@deleteSession').its('response.statusCode').should('be.oneOf', [200, 204])
+      cy.get('.ant-drawer').should('not.contain.text', 'question to remove')
+      send('unrelated question').should('not.equal', oldID)
+    })
   })
 })

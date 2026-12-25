@@ -32,9 +32,11 @@ export class AccessTokenManager {
   }
   refresh(): Promise<void> {
     if (!this.pending) {
-      this.pending = this.issue().finally(() => {
-        this.pending = undefined
+      const pending = this.issue().finally(() => {
+        // A different login may already have started its own refresh after clear().
+        if (this.pending === pending) this.pending = undefined
       })
+      this.pending = pending
     }
     return this.pending
   }

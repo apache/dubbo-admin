@@ -17,6 +17,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { aiService } from '../ai'
+import { aiClient } from '../aiTransport'
 import type { AIChatRequestContext } from '../aiMemory'
 
 const context: AIChatRequestContext = {
@@ -30,10 +31,18 @@ describe('aiService.sendChatMessage', () => {
 
   it('sends explicit matching at the top level accepted by strict chat decoding', async () => {
     const stream = new ReadableStream()
-    const fetchMock = vi.fn().mockResolvedValue({ ok: true, body: stream })
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      body: stream,
+      headers: new Headers({ 'X-Chat-Message-ID': '12-user' })
+    })
     vi.stubGlobal('fetch', fetchMock)
 
-    await aiService.sendChatMessage('hello', 'session-1', context, 'request-1')
+    const { signal } = new AbortController()
+    expect(
+      await aiService.sendChatMessage('hello', 'session-1', context, 'request-1', signal)
+    ).toEqual({ stream, userMessageId: '12-user' })
+    expect(fetchMock.mock.calls[0][1].signal).toBe(signal)
 
     const request = fetchMock.mock.calls[0][1] as RequestInit
     // authenticatedFetch normalizes RequestInit.headers into a Headers instance.
@@ -43,6 +52,27 @@ describe('aiService.sendChatMessage', () => {
       sessionID: 'session-1',
       matchContext: context.matchContext
     })
+  })
+
+  it('measures the exact UTF-8 body sent on the wire including matching and escaped text', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, body: new ReadableStream() })
+    vi.stubGlobal('fetch', fetchMock)
+    const prefix = '日志\\path\n"'
+    const body = JSON.stringify({
+      message: prefix,
+      sessionID: 'test',
+      matchContext: context.matchContext
+    })
+    const atLimit = prefix + 'a'.repeat(8 * 1024 * 1024 - new TextEncoder().encode(body).length)
+    await aiService.sendChatMessage(atLimit, 'test', context, 'exact')
+    expect(new TextEncoder().encode(fetchMock.mock.calls[0][1].body).length).toBe(8 * 1024 * 1024)
+    await expect(
+      aiService.sendChatMessage(atLimit + 'a', 'test', context, 'large')
+    ).rejects.toMatchObject({
+      status: 413,
+      code: 'MESSAGE_TOO_LARGE'
+    })
+    expect(fetchMock).toHaveBeenCalledOnce()
   })
 
   it('omits matching when nothing is selected', async () => {
@@ -71,4 +101,20 @@ describe('aiService.sendChatMessage', () => {
       'An idempotency key is required'
     )
   })
+})
+
+it('passes the logical key and abort signal on session creation', async () => {
+  const post = vi
+    .spyOn(aiClient, 'post')
+    .mockResolvedValue({ data: { data: { session_id: 'created' } } })
+  const { signal } = new AbortController()
+  try {
+    await expect(aiService.createSession(signal, 'first-attempt')).resolves.toBe('created')
+    expect(post).toHaveBeenCalledWith('/sessions', undefined, {
+      signal,
+      headers: { 'Idempotency-Key': 'first-attempt' }
+    })
+  } finally {
+    post.mockRestore()
+  }
 })

@@ -31,10 +31,15 @@
         <layout-menu></layout-menu>
       </a-layout-sider>
       <a-layout>
-        <layout_header :collapsed="collapsed"></layout_header>
+        <layout_header :collapsed="collapsed" @mesh-ready="meshReady = $event"></layout_header>
         <layout_bread></layout_bread>
-        <a-layout-content class="layout-content">
-          <router-view :key="routeKey" v-slot="{ Component }">
+        <a-layout-content v-show="!checkingIdentity" class="layout-content">
+          <!-- A different principal must never inherit a mounted editor or its tab state. -->
+          <router-view
+            v-if="meshReady && authenticatedSubject"
+            :key="routeKey"
+            v-slot="{ Component }"
+          >
             <transition name="slide-fade">
               <component :is="Component"> </component>
             </transition>
@@ -48,7 +53,8 @@
   </div>
 </template>
 <script lang="ts" setup>
-import { provide, ref } from 'vue'
+import { inject, provide, ref } from 'vue'
+import { authenticatedSubject } from '@/utils/AuthUtil'
 import layoutMenu from './menu/layout_menu.vue'
 import logo from '@/assets/logo.png'
 import Layout_header from '@/layout/header/layout_header.vue'
@@ -57,7 +63,9 @@ import Layout_bread from '@/layout/breadcrumb/layout_bread.vue'
 import { PRIMARY_COLOR } from '@/base/constants'
 import { useRoute } from 'vue-router'
 
-let __null = PRIMARY_COLOR
+defineOptions({ name: 'ConsoleLayout' })
+const checkingIdentity = inject(PROVIDE_INJECT_KEY.CHECKING_IDENTITY, ref(false))
+const meshReady = ref(false)
 const collapsed = ref<boolean>(false)
 provide(PROVIDE_INJECT_KEY.COLLAPSED, collapsed)
 const route = useRoute()

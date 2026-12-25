@@ -140,6 +140,9 @@ func (h *AgentHandler) StreamChat(c *gin.Context) {
 			return
 		}
 		c.Header("X-Interaction-ID", prepared.InteractionID)
+		// The drawer can reconcile a replay with a concurrent history read
+		// without disclosing request keys or comparing question text.
+		c.Header("X-Chat-Message-ID", chatMessageID(prepared.TurnID, "user"))
 		handlerOwnsInteraction = !prepared.Replayed
 		defer func() {
 			if !handlerOwnsInteraction {
@@ -229,24 +232,7 @@ func (h *AgentHandler) StreamChat(c *gin.Context) {
 				channels.UserRespChan = nil
 				continue
 			}
-			rt.GetLogger().Info("Handler received feedback",
-				"session_id", sessionID,
-				"done", feedback.IsDone(),
-				"final", feedback.IsFinal(),
-				"final_nil", feedback.Final() == nil)
-			if feedback.IsFinal() {
-				rt.GetLogger().Info("MessageDelta called with output type", "type", fmt.Sprintf("%T", feedback.Final()))
-				h.MessageDelta(sseHandler, feedback.Final())
-			} else if feedback.IsDone() {
-				if err := sseHandler.HandleContentBlockStop(feedback.Index()); err != nil {
-					rt.GetLogger().Error("Failed to handle content block stop", "error_type", fmt.Sprintf("%T", err))
-				}
-			} else {
-				if err := sseHandler.HandleText(feedback.Text(), feedback.Index()); err != nil {
-					rt.GetLogger().Error("Failed to handle text", "error_type", fmt.Sprintf("%T", err))
-				}
-			}
-
+			h.writeFeedback(sseHandler, feedback)
 		case <-requestCtx.Done():
 			rt.GetLogger().Info("Client disconnected from stream")
 			go discardAgentOutput(channels)
@@ -363,7 +349,11 @@ func (h *AgentHandler) writeFeedback(sseHandler *sse.SSEHandler, feedback *schem
 	if feedback == nil {
 		return
 	}
-	if feedback.IsFinal() {
+	if feedback.IsProgress() {
+		if err := sseHandler.ToolProgress(); err != nil {
+			rt.GetLogger().Error("Failed to write tool progress", "error_type", fmt.Sprintf("%T", err))
+		}
+	} else if feedback.IsFinal() {
 		h.MessageDelta(sseHandler, feedback.Final())
 	} else if feedback.IsDone() {
 		if err := sseHandler.HandleContentBlockStop(feedback.Index()); err != nil {
@@ -374,10 +364,8 @@ func (h *AgentHandler) writeFeedback(sseHandler *sse.SSEHandler, feedback *schem
 	}
 }
 
-// MessageDelta finishes the stream and reports token usage. The observation's
-// Summary/FinalAnswer text was already streamed live by the observe stage
-// (react emitObservation), so this only emits the stop reason + usage — it must
-// NOT re-stream the text, or the client would receive the answer twice.
+// MessageDelta reports the stop reason, usage and any persistence warning.
+// The observation's text was already streamed live by emitObservation.
 func (h *AgentHandler) MessageDelta(sseHandler *sse.SSEHandler, output schema.Schema) {
 	stopReason := "end_turn"
 
@@ -397,7 +385,12 @@ func (h *AgentHandler) CreateSession(c *gin.Context) {
 	if provider, ok := h.agent.(interface{ TemplateReference() string }); ok && provider.TemplateReference() != "" {
 		templateRefs = append(templateRefs, provider.TemplateReference())
 	}
-	sessionObj, err := h.sessionMgr.CreateSession(c.Request.Context(), access, templateRefs...)
+	key := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
+	if key != "" && !validIdempotencyKey(key) {
+		c.JSON(http.StatusBadRequest, NewAPIErrorResponse("INVALID_REQUEST", "Invalid Idempotency-Key"))
+		return
+	}
+	sessionObj, err := h.sessionMgr.CreateSessionOnce(c.Request.Context(), access, key, templateRefs...)
 	if err != nil {
 		if errors.Is(err, conversationstore.ErrResourceExhausted) {
 			c.JSON(http.StatusTooManyRequests, NewAPIErrorResponse("RESOURCE_EXHAUSTED", "Conversation storage quota exhausted"))
@@ -426,7 +419,43 @@ func (h *AgentHandler) GetSession(c *gin.Context) {
 		h.writeSessionError(c, "Session not found", err, http.StatusNotFound)
 		return
 	}
-	c.JSON(http.StatusOK, NewSuccessResponse(toSessionInfo(sessionObj)))
+	info := toSessionInfo(sessionObj)
+	if h.interactionStore != nil {
+		turns, err := h.interactionStore.ChatHistory(c.Request.Context(), access, sessionID)
+		if err != nil {
+			h.writeSessionError(c, "Session not found", err, http.StatusNotFound)
+			return
+		}
+		messages := make([]chatMessage, 0, len(turns)*2)
+		for _, turn := range turns {
+			appendMessage := func(role, content string) {
+				if content == "" {
+					return
+				}
+				messages = append(messages, chatMessage{
+					ID:   chatMessageID(turn.ID, role),
+					Role: role, Content: content, Timestamp: turn.CreatedAt.UnixMilli(),
+				})
+			}
+			appendMessage("user", turn.Question)
+			appendMessage("assistant", turn.Answer)
+		}
+		info["messages"] = messages
+		info["message_count"] = len(messages)
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, NewSuccessResponse(info))
+}
+
+func chatMessageID(turnID uint64, role string) string {
+	return fmt.Sprintf("%d-%s", turnID, role)
+}
+
+type chatMessage struct {
+	ID        string `json:"id"`
+	Role      string `json:"role"`
+	Content   string `json:"content"`
+	Timestamp int64  `json:"timestamp"`
 }
 
 func (h *AgentHandler) ListSessions(c *gin.Context) {

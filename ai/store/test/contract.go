@@ -254,6 +254,136 @@ func RunStoreContractTests(t *testing.T, newStore func() conversationstore.Backe
 		return turnID
 	}
 
+	t.Run("chat history only exposes completed exchanges to their owner", func(t *testing.T) {
+		ctx := context.Background()
+		s := withAccess(newStore())
+		now := time.Now()
+		session := &conversationstore.Session{ID: "chat-session", CreatedAt: now, UpdatedAt: now, Status: "active"}
+		if err := s.Create(ctx, session); err != nil {
+			t.Fatal(err)
+		}
+		legacy := begin(t, s, ctx, session.ID)
+		if err := s.AddHistoryToTurn(ctx, session.ID, legacy, ai.NewSystemMessage(ai.NewTextPart("private context")), ai.NewUserMessage(ai.NewTextPart("first")), ai.NewModelTextMessage("intermediate"), ai.NewModelTextMessage("answer")); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.NextTurnForTurn(ctx, session.ID, legacy); err != nil {
+			t.Fatal(err)
+		}
+		p, err := s.PrepareInteraction(ctx, contractAccess, session.ID, "request-2", "hash", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.AddHistoryToTurn(ctx, session.ID, p.TurnID, ai.NewUserMessage(ai.NewTextPart("second")), ai.NewModelTextMessage("internal tool data")); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.CompleteInteraction(ctx, contractAccess, session.ID, p.InteractionID, p.TurnID, "final"); err != nil {
+			t.Fatal(err)
+		}
+		active := begin(t, s, ctx, session.ID)
+		if err := s.AddHistoryToTurn(ctx, session.ID, active, ai.NewUserMessage(ai.NewTextPart("in progress"))); err != nil {
+			t.Fatal(err)
+		}
+		turns, err := s.ChatHistory(ctx, contractAccess, session.ID)
+		if err != nil || len(turns) != 2 || turns[0].ID != legacy || turns[0].Question != "first" || turns[0].Answer != "answer" || turns[1].Question != "second" || turns[1].Answer != "final" || turns[1].CreatedAt.IsZero() {
+			t.Fatalf("history = %#v, err = %v", turns, err)
+		}
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		if turns, err := s.ChatHistory(canceled, contractAccess, session.ID); !errors.Is(err, context.Canceled) || len(turns) != 0 {
+			t.Fatalf("canceled history = %#v, err = %v", turns, err)
+		}
+		other := security.MustAccessContext(security.Subject{TenantID: contractAccess.Subject.TenantID, UserID: "other", AuthMethod: security.AuthMethodStatic})
+		if turns, err := s.ChatHistory(ctx, other, session.ID); err == nil || len(turns) != 0 {
+			t.Fatal("another user could read history")
+		}
+		if err := s.Delete(ctx, session.ID); err != nil {
+			t.Fatal(err)
+		}
+		if turns, err := s.ChatHistory(ctx, contractAccess, session.ID); err == nil || len(turns) != 0 {
+			t.Fatal("deleted history still accessible")
+		}
+	})
+
+	t.Run("chat history excludes incomplete exchanges", func(t *testing.T) {
+		ctx := context.Background()
+		s := withAccess(newStore())
+		now := time.Now()
+		session := &conversationstore.Session{ID: "incomplete-chat", CreatedAt: now, UpdatedAt: now, Status: "active"}
+		if err := s.Create(ctx, session); err != nil {
+			t.Fatal(err)
+		}
+		question := ai.NewUserMessage(ai.NewTextPart("question"))
+		legacy := begin(t, s, ctx, session.ID)
+		if err := s.AddHistoryToTurn(ctx, session.ID, legacy, question); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.NextTurnForTurn(ctx, session.ID, legacy); err != nil {
+			t.Fatal(err)
+		}
+		failed, err := s.PrepareInteraction(ctx, contractAccess, session.ID, "failed", "hash", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.AddHistoryToTurn(ctx, session.ID, failed.TurnID, question); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.FailInteraction(ctx, contractAccess, session.ID, failed.InteractionID, failed.TurnID); err != nil {
+			t.Fatal(err)
+		}
+		running, err := s.PrepareInteraction(ctx, contractAccess, session.ID, "running", "hash", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.AddHistoryToTurn(ctx, session.ID, running.TurnID, question, ai.NewModelTextMessage("intermediate")); err != nil {
+			t.Fatal(err)
+		}
+		// A finalized turn can predate the final result of its interaction.
+		if err := s.NextTurnForTurn(ctx, session.ID, running.TurnID); err != nil {
+			t.Fatal(err)
+		}
+		if turns, err := s.ChatHistory(ctx, contractAccess, session.ID); err != nil || len(turns) != 0 {
+			t.Fatalf("history = %#v, err = %v", turns, err)
+		}
+	})
+
+	t.Run("chat history includes turns by same-tenant session admins", func(t *testing.T) {
+		ctx := context.Background()
+		s := withAccess(newStore())
+		now := time.Now()
+		session := &conversationstore.Session{ID: "admin-chat", CreatedAt: now, UpdatedAt: now, Status: "active"}
+		if err := s.Create(ctx, session); err != nil {
+			t.Fatal(err)
+		}
+		admin := security.MustAccessContext(security.Subject{
+			TenantID: session.TenantID, UserID: "admin", AuthMethod: security.AuthMethodStatic,
+			Scopes: []string{security.ScopeSessionAdmin},
+		})
+		p, err := s.PrepareInteraction(ctx, admin, session.ID, "admin-request", "hash", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.BackendStore.AddHistoryToTurn(ctx, admin, session.ID, p.TurnID,
+			ai.NewUserMessage(ai.NewTextPart("question")), ai.NewModelTextMessage("internal")); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.CompleteInteraction(ctx, admin, session.ID, p.InteractionID, p.TurnID, "answer"); err != nil {
+			t.Fatal(err)
+		}
+		for _, reader := range []security.AccessContext{contractAccess, admin} {
+			turns, err := s.ChatHistory(ctx, reader, session.ID)
+			if err != nil || len(turns) != 1 || turns[0].Question != "question" || turns[0].Answer != "answer" {
+				t.Errorf("history for %s = %#v, err = %v", reader.Subject.UserID, turns, err)
+			}
+		}
+		foreignAdmin := security.MustAccessContext(security.Subject{
+			TenantID: "tenant-b", UserID: "admin", AuthMethod: security.AuthMethodStatic,
+			Scopes: []string{security.ScopeSessionAdmin},
+		})
+		if turns, err := s.ChatHistory(ctx, foreignAdmin, session.ID); !errors.Is(err, conversationstore.ErrSessionNotFound) || len(turns) != 0 {
+			t.Fatalf("cross-tenant history = %#v, err = %v", turns, err)
+		}
+	})
+
 	t.Run("ownership isolation", func(t *testing.T) {
 		ctx := context.Background()
 		s := newStore()
