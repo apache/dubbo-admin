@@ -66,9 +66,38 @@ jobs:
           draft: false
           prerelease: true
 
+  build_frontend:
+    name: Build Frontend
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'yarn'
+          cache-dependency-path: ui-vue3/yarn.lock
+
+      - name: Build frontend (Vue3)
+        working-directory: ui-vue3
+        run: |
+          yarn install --frozen-lockfile
+          yarn build
+
+      - name: Upload frontend dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-vue3-dist
+          path: ui-vue3/dist
+          if-no-files-found: error
+          retention-days: 1
+
   build_and_upload:
     name: Build and Upload Binaries
-    needs: create_release
+    needs: [create_release, build_frontend]
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -83,6 +112,12 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+
+      - name: Download frontend dist
+        uses: actions/download-artifact@v4
+        with:
+          name: ui-vue3-dist
+          path: app/dubbo-ui/dist
 
       - name: Set up Go
         uses: actions/setup-go@v5

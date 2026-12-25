@@ -28,12 +28,17 @@ MAKEFLAGS += --no-print-directory
 GOOS ?= linux
 GOARCH ?= amd64
 GIT_VERSION ?= dev
+# Version keeps the user-facing "0.7.0" form (release tags are "v0.7.0"), while
+# gitTag preserves the exact tag. Local builds default to GIT_VERSION=dev, so
+# both version and gitTag are "dev".
+VERSION ?= $(patsubst v%,%,$(GIT_VERSION))
 BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 GIT_COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "-")
 
 # Inject build metadata into github.com/apache/dubbo-admin/pkg/version, matching
 # the BuildInfo fields exposed there.
 BUILD_LDFLAGS := \
+	-X github.com/apache/dubbo-admin/pkg/version.version=$(VERSION) \
 	-X github.com/apache/dubbo-admin/pkg/version.gitTag=$(GIT_VERSION) \
 	-X github.com/apache/dubbo-admin/pkg/version.gitCommit=$(GIT_COMMIT) \
 	-X github.com/apache/dubbo-admin/pkg/version.buildDate=$(BUILD_DATE)
