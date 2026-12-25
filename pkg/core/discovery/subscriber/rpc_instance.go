@@ -68,6 +68,7 @@ func (s *RPCInstanceEventSubscriber) AsyncEnabled() bool {
 }
 
 func (s RPCInstanceEventSubscriber) ProcessEvent(event events.Event) error {
+	s.instanceStore = store.GuardWrites(s.instanceStore, events.WriteGuardFor(event))
 	s.eventEmitter = events.DerivedEmitter(event, s.eventEmitter)
 	newObj, ok := event.NewObj().(*meshresource.RPCInstanceResource)
 	if !ok && event.NewObj() != nil {

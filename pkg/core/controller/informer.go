@@ -71,6 +71,10 @@ type Options struct {
 	// RequireInitialSync waits for successful writes and subscriber delivery
 	// before allowing the initial discovery list to finish.
 	RequireInitialSync bool
+	// ActiveCheck fences writes from a leadership term that has expired.
+	ActiveCheck func() bool
+	// WriteGuard fences the source store and all derived subscriber writes.
+	WriteGuard store.WriteGuard
 }
 
 func ResourceKeyFunc(obj interface{}) (string, error) {
@@ -97,6 +101,7 @@ type informer struct {
 	indexer cache.Indexer
 	// controller is the underlying cache.Controller that pop cache.Delta from the fifo queue
 	controller cache.Controller
+	inventory  *checkedQueue
 	// listerWatcher is where we got our initial list of objects and where we perform a watch from.
 	listerWatcher cache.ListerWatcher
 	// emitter is used to emit events to events.EventBus
@@ -108,6 +113,8 @@ type informer struct {
 	// ShouldResync to check if any of our listeners need a resync.
 	resyncCheckPeriod  time.Duration
 	requireInitialSync bool
+	activeCheck        func() bool
+	writeGuard         store.WriteGuard
 
 	started, stopped bool
 	synced           bool
@@ -138,6 +145,8 @@ func NewInformerWithOptions(
 		keyFunc:            keyFunc,
 		resyncCheckPeriod:  options.ResyncPeriod,
 		requireInitialSync: options.RequireInitialSync,
+		activeCheck:        options.ActiveCheck,
+		writeGuard:         options.WriteGuard,
 		pending:            make(map[string]bool),
 	}
 }
@@ -187,32 +196,57 @@ type checkedKeyLister interface {
 type checkedQueue struct {
 	*cache.DeltaFIFO
 	checkedKeyLister
-	mu   sync.Mutex
-	keys []string
+	mu          sync.Mutex
+	known       map[string]struct{}
+	initialized bool
 }
 
-func (q *checkedQueue) ListKeys() []string { return q.keys }
-
-func (q *checkedQueue) Replace(items []any, version string) error {
-	return q.withKeys(func() error { return q.DeltaFIFO.Replace(items, version) })
-}
-
-func (q *checkedQueue) Resync() error {
-	return q.withKeys(q.DeltaFIFO.Resync)
-}
-
-// Replace and Resync are the only consumers of KnownObjects.ListKeys.
-// Each must see its own snapshot, including a successfully read empty one.
-func (q *checkedQueue) withKeys(apply func() error) error {
+// DeltaFIFO calls ListKeys and the Pop callback under the same FIFO lock.
+// Once the initial inventory succeeds, track applied writes there instead
+// of taking a new snapshot while a popped key may still be in flight.
+func (q *checkedQueue) ListKeys() []string {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	keys, err := q.ListKeysWithError()
-	if err != nil {
-		return fmt.Errorf("list known informer keys: %w", err)
+	keys := make([]string, 0, len(q.known))
+	for key := range q.known {
+		keys = append(keys, key)
 	}
-	q.keys = keys
-	defer func() { q.keys = nil }()
-	return apply()
+	return keys
+}
+
+func (q *checkedQueue) inventory() error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !q.initialized {
+		keys, err := q.ListKeysWithError()
+		if err != nil {
+			return fmt.Errorf("list known informer keys: %w", err)
+		}
+		q.initialized = true
+		for _, key := range keys {
+			q.known[key] = struct{}{}
+		}
+	}
+	return nil
+}
+
+func (q *checkedQueue) Replace(items []any, version string) error {
+	if err := q.inventory(); err != nil {
+		return err
+	}
+	return q.DeltaFIFO.Replace(items, version)
+}
+
+// record runs inside the FIFO's Pop callback. Track each successful delta
+// even if a subsequent delta in the same batch fails.
+func (q *checkedQueue) record(key string, kind cache.DeltaType) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if kind == cache.Deleted {
+		delete(q.known, key)
+	} else {
+		q.known[key] = struct{}{}
+	}
 }
 
 func (s *informer) Run(stopCh <-chan struct{}) {
@@ -241,9 +275,10 @@ func (s *informer) Run(stopCh <-chan struct{}) {
 		}
 		var fifo cache.Queue
 		if lister, ok := s.indexer.(checkedKeyLister); ok && s.requireInitialSync {
-			queue := &checkedQueue{checkedKeyLister: lister}
+			queue := &checkedQueue{checkedKeyLister: lister, known: make(map[string]struct{})}
 			options.KnownObjects = queue
 			queue.DeltaFIFO = cache.NewDeltaFIFOWithOptions(options)
+			s.inventory = queue
 			fifo = queue
 		} else {
 			fifo = cache.NewDeltaFIFOWithOptions(options)
@@ -327,16 +362,21 @@ func (s *informer) HandleDeltas(obj interface{}, isInInitialList bool) error {
 		}
 		initial := s.requireInitialSync && (isInInitialList || s.isPending(key))
 		err := s.processDelta(ctx, delta, initial)
-		if initial && errors.Is(err, events.ErrInvalidData) {
+		invalid := initial && errors.Is(err, events.ErrInvalidData)
+		if err != nil && !invalid {
+			return err
+		}
+		// Invalid subscriber data still has a persisted source row.
+		if s.inventory != nil && !(invalid && delta.Type == cache.Deleted) {
+			s.inventory.record(key, delta.Type)
+		}
+		if invalid {
 			// Release Pop's queue lock. Only a new value or deletion for
 			// this key can repair the initial list, possibly in this batch.
 			s.startedLock.Lock()
 			s.pending[key] = true
 			s.startedLock.Unlock()
 			continue
-		}
-		if err != nil {
-			return err
 		}
 		if initial {
 			s.startedLock.Lock()
@@ -365,9 +405,13 @@ func (s *informer) processDelta(ctx context.Context, delta cache.Delta, initial 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if s.activeCheck != nil && !s.activeCheck() {
+			return context.Canceled
+		}
 		var err error
 		if event == nil {
 			event, err = s.applyDelta(delta, deferDelete)
+			event = events.WithWriteGuard(event, s.writeGuard)
 		}
 		if event != nil && !delivered {
 			if !initial || !acknowledged {

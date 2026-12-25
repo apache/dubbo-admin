@@ -23,6 +23,7 @@ import (
 	"reflect"
 	"strings"
 
+	"gorm.io/gorm"
 	. "k8s.io/client-go/tools/cache"
 
 	"github.com/apache/dubbo-admin/pkg/core/resource/model"
@@ -41,6 +42,29 @@ type ResourceStore interface {
 	ListByIndexes(indexes []index.IndexCondition) ([]model.Resource, error)
 	// PageListByIndexes list resources by index conditions pageable
 	PageListByIndexes(indexes []index.IndexCondition, pq model.PageReq) (*model.PageData[model.Resource], error)
+}
+
+// WriteGuard validates that a resource write still belongs to the active
+// discovery term. Implementations may validate the transaction while it is
+// open and return an error to roll the write back.
+type WriteGuard func(*gorm.DB) error
+
+// guardedStore is implemented by database-backed stores that can scope writes
+// to a discovery term. Memory stores intentionally remain unchanged.
+type guardedStore interface {
+	WithWriteGuard(WriteGuard) ResourceStore
+}
+
+// GuardWrites returns a store view that validates writes with guard when the
+// underlying store supports transactional fencing.
+func GuardWrites(st ResourceStore, guard WriteGuard) ResourceStore {
+	if guard == nil {
+		return st
+	}
+	if scoped, ok := st.(guardedStore); ok {
+		return scoped.WithWriteGuard(guard)
+	}
+	return st
 }
 
 // ManagedResourceStore includes both functional interfaces and lifecycle interfaces

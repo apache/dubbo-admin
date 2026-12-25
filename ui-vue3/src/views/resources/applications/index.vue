@@ -18,30 +18,27 @@
 <template>
   <div class="__container_resources_application_index">
     <search-table :search-domain="searchDomain">
-      <template #bodyCell="{ text, record, index, column }">
+      <template #bodyCell="{ text, record, column }">
         <template v-if="column.dataIndex === 'registryClusters'">
-          <a-tag v-for="t in text">
-            {{ t }}
-          </a-tag>
+          <a-space :size="4" wrap>
+            <span v-for="t in text" :key="t" class="da-meta-tag">{{ t }}</span>
+          </a-space>
         </template>
         <template v-else-if="column.dataIndex === 'deployClusters'">
-          <a-tag v-for="t in text">
-            {{ t }}
-          </a-tag>
+          <a-space :size="4" wrap>
+            <span v-for="t in text" :key="t" class="da-meta-tag">{{ t }}</span>
+          </a-space>
+        </template>
+        <template v-else-if="column.dataIndex === 'instanceCount'">
+          <span class="da-tabular">{{ text }}</span>
         </template>
         <template v-else-if="column.dataIndex === 'appName'">
           <a-tooltip :title="text">
             <span
-              class="app-link"
+              class="da-entity-link da-mono"
               @click="router.push(`/resources/applications/detail/${record[column.key]}`)"
             >
-              <b>
-                <Icon
-                  style="margin-bottom: -2px"
-                  icon="material-symbols:attach-file-rounded"
-                ></Icon>
-                {{ text }}
-              </b>
+              {{ text }}
             </span>
           </a-tooltip>
         </template>
@@ -56,7 +53,6 @@ import { searchApplications } from '@/api/service/app'
 import SearchTable from '@/components/SearchTable.vue'
 import { SearchDomain, sortString } from '@/utils/SearchUtil'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
-import { Icon } from '@iconify/vue'
 import router from '@/router'
 import { PRIMARY_COLOR } from '@/base/constants'
 import { useRoute } from 'vue-router'

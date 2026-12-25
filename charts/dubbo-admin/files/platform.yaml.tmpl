@@ -208,7 +208,7 @@ spec:
             - {{.Images.PullSecret | quote}}
 {{ end }}
             - -agent-image
-            - {{.Images.Controller | quote}}
+            - {{.Images.Agent | quote}}
 {{ if ne .ReportBackend "disabled" }}
             - -metadata-center
             - {{.ReportBackend | quote}}

@@ -65,6 +65,7 @@ func (z *ZKConfigEventSubscriber) AsyncEnabled() bool {
 }
 
 func (z ZKConfigEventSubscriber) ProcessEvent(event events.Event) error {
+	z.storeRouter = store.GuardRouter(z.storeRouter, events.WriteGuardFor(event))
 	z.emitter = events.DerivedEmitter(event, z.emitter)
 	newObj, ok := event.NewObj().(*meshresource.ZKConfigResource)
 	if !ok && event.NewObj() != nil {

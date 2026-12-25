@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	buildVersion = "0.7.0"
+	buildVersion = "0.8.0"
 )
 
 var Build BuildInfo
@@ -42,10 +42,10 @@ func init() {
 var (
 	Product      = "Dubbo Admin"
 	basedOnDubbo = "Dubbo3.x"
-	version      = "0.7.0"
-	gitTag       = "0.7.0"
+	version      = "0.8.0"
+	gitTag       = "0.8.0"
 	gitCommit    = "-"
-	buildDate    = "2026-01"
+	buildDate    = "-"
 )
 
 type BuildInfo struct {

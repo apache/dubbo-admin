@@ -43,6 +43,29 @@ type Router interface {
 	ResourceKindRoute(k coremodel.ResourceKind) (ResourceStore, error)
 }
 
+// GuardRouter scopes dynamically routed writes to the same guard as the source event.
+func GuardRouter(router Router, guard WriteGuard) Router {
+	if guard == nil {
+		return router
+	}
+	return guardedRouter{router, guard}
+}
+
+type guardedRouter struct {
+	Router
+	guard WriteGuard
+}
+
+func (r guardedRouter) ResourceRoute(resource coremodel.Resource) (ResourceStore, error) {
+	st, err := r.Router.ResourceRoute(resource)
+	return GuardWrites(st, r.guard), err
+}
+
+func (r guardedRouter) ResourceKindRoute(kind coremodel.ResourceKind) (ResourceStore, error) {
+	st, err := r.Router.ResourceKindRoute(kind)
+	return GuardWrites(st, r.guard), err
+}
+
 // poolProvider is an internal interface for stores that provide DB access
 // This avoids circular imports by not referencing dbcommon directly
 type poolProvider interface {

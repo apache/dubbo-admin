@@ -60,6 +60,7 @@ func (s *InstanceEventSubscriber) AsyncEnabled() bool {
 }
 
 func (s InstanceEventSubscriber) ProcessEvent(event events.Event) error {
+	s.appStore = store.GuardWrites(s.appStore, events.WriteGuardFor(event))
 	s.emitter = events.DerivedEmitter(event, s.emitter)
 	newObj, ok := event.NewObj().(*meshresource.InstanceResource)
 	if !ok && event.NewObj() != nil {

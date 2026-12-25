@@ -131,8 +131,8 @@ func (lw *ConfigListerWatcher[T]) fetchAllConfigs() ([]coremodel.Resource, error
 		for _, item := range configPage.PageItems {
 			r := lw.toResourceFunc(lw.mesh(), item.DataId, item.Content)
 			if r == nil {
-				logger.Warnf("config %s convert to %s failed in %s, raw content: %s", item.DataId, lw.rk, lw.nacosAddress(), item.Content)
-				continue
+				// An omitted config would be treated as deleted by Replace.
+				return nil, fmt.Errorf("cannot convert Nacos config %q to %s in mesh %s", item.DataId, lw.rk, lw.mesh())
 			}
 			configList = append(configList, r)
 		}
@@ -184,10 +184,14 @@ func (lw *ConfigListerWatcher[T]) subscribeConfig(configKey string, group string
 		DataId: configKey,
 		Group:  group,
 		OnChange: func(namespace string, group string, dataId string, content string) {
+			resource := lw.toResourceFunc(lw.mesh(), dataId, content)
+			if resource == nil {
+				return
+			}
 			select {
 			case lw.resultChan <- watch.Event{
 				Type:   watch.Modified,
-				Object: lw.toResourceFunc(lw.mesh(), dataId, content),
+				Object: resource,
 			}:
 			case <-lw.stopChan:
 			}
@@ -249,7 +253,11 @@ func (lw *ConfigListerWatcher[T]) processConfig(item nacosmodel.ConfigItem) {
 	res := lw.toResourceFunc(lw.mesh(), item.DataId, item.Content)
 	// if resource is nil, skip the event emitting and other operations
 	if res == nil {
-		logger.Warnf("config %s to resource failed, raw content: %s", item.DataId, item.Content)
+		// Keep the last valid value and subscription while the key exists.
+		if _, exists := lw.watchingCfg[item.DataId]; exists {
+			lw.watchingCfg[item.DataId] = true
+		}
+		logger.Warnf("cannot convert Nacos config %q to %s", item.DataId, lw.rk)
 		return
 	}
 	// emit event

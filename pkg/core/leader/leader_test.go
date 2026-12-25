@@ -91,10 +91,27 @@ func TestSyncPublicationFencedByLeaseVersion(t *testing.T) {
 	// A late completion from the same holder cannot mark a new version.
 	require.NoError(t, db.Model(&LeaderLease{}).Where("component = ?", "discovery").
 		Update("version", gorm.Expr("version + 1")).Error)
+	require.Error(t, db.Transaction(le.CheckWrite))
 	synced = true
 	le.publishSync(ctx)
 	check(false)
 	require.False(t, le.Renew(ctx))
+}
+
+func TestWriteDuringRenewalAcknowledgement(t *testing.T) {
+	db := setupTestDB(t)
+	le := NewLeaderElection(db, "discovery", "local")
+	require.NoError(t, le.EnsureTable())
+	require.True(t, le.TryAcquire(t.Context()))
+	deadline := le.Deadline()
+	var checked bool
+	require.NoError(t, db.Callback().Update().After("gorm:commit_or_rollback_transaction").Register("test:renew_ack", func(*gorm.DB) {
+		checked = true
+		assert.Equal(t, deadline, le.Deadline())
+		assert.NoError(t, db.Transaction(le.CheckWrite))
+	}))
+	require.True(t, le.Renew(t.Context()))
+	require.True(t, checked)
 }
 
 func TestLeaderElection_TryAcquire_AlreadyHeld(t *testing.T) {
@@ -132,12 +149,12 @@ func TestLeaderElection_Renew(t *testing.T) {
 	acquired := le.TryAcquire(ctx)
 	assert.True(t, acquired)
 
-	oldVersion := le.currentVersion
+	oldVersion := le.confirmed.Load().version
 
 	// Renew should succeed
 	renewed := le.Renew(ctx)
 	assert.True(t, renewed)
-	assert.Greater(t, le.currentVersion, oldVersion)
+	assert.Greater(t, le.confirmed.Load().version, oldVersion)
 
 	// Verify the lease was updated
 	var lease LeaderLease

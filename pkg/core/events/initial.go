@@ -29,6 +29,7 @@ import (
 
 	"github.com/apache/dubbo-admin/pkg/core/logger"
 	"github.com/apache/dubbo-admin/pkg/core/resource/model"
+	"github.com/apache/dubbo-admin/pkg/core/store"
 )
 
 // ErrInvalidData requires a replacement or deletion from the registry.
@@ -49,6 +50,31 @@ type initialEvent struct {
 	afterChildren []func() error
 }
 
+// WithWriteGuard attaches the active discovery term to an event. Subscribers
+// can use it to fence both direct and derived resource writes.
+func WithWriteGuard(event Event, guard store.WriteGuard) Event {
+	if guard == nil || event == nil {
+		return event
+	}
+	return &guardedEvent{Event: event, guard: guard}
+}
+
+type guardedEvent struct {
+	Event
+	guard store.WriteGuard
+}
+
+func WriteGuardFor(event Event) store.WriteGuard {
+	switch e := event.(type) {
+	case *initialEvent:
+		return WriteGuardFor(e.Event)
+	case *guardedEvent:
+		return e.guard
+	default:
+		return nil
+	}
+}
+
 // IsInitial reports whether the event participates in acknowledged discovery sync.
 func IsInitial(event Event) bool {
 	_, ok := event.(*initialEvent)
@@ -61,11 +87,21 @@ func DerivedEmitter(parent Event, fallback Emitter) Emitter {
 	if initial, ok := parent.(*initialEvent); ok {
 		return initial
 	}
+	if guard := WriteGuardFor(parent); guard != nil {
+		return guardedEmitter{fallback: fallback, guard: guard}
+	}
 	return fallback
 }
 
+type guardedEmitter struct {
+	fallback Emitter
+	guard    store.WriteGuard
+}
+
+func (e guardedEmitter) Send(event Event) { e.fallback.Send(WithWriteGuard(event, e.guard)) }
+
 func (e *initialEvent) Send(child Event) {
-	e.children = append(e.children, child)
+	e.children = append(e.children, WithWriteGuard(child, WriteGuardFor(e.Event)))
 }
 
 // DeleteInitial treats a lost commit acknowledgement as success only when

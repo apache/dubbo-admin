@@ -149,7 +149,7 @@ func startCatalogInformer(t *testing.T, mesh string) (store.ResourceStore, catal
 	registry = newDiscoveryFactoryRegistry()
 	t.Cleanup(func() { registry = oldRegistry })
 	RegisterListWatcherFactory(&catalogTestFactory{lw: lw})
-	informers, err := (&discoveryComponent{}).initInformers(&discoverycfg.Config{ID: mesh, Type: "catalog-test"}, router, bus)
+	informers, err := (&discoveryComponent{}).initInformers(&discoverycfg.Config{ID: mesh, Type: "catalog-test"}, router, bus, nil)
 	require.NoError(t, err)
 
 	var releaseOnce sync.Once
@@ -302,7 +302,7 @@ func TestDiscoveryInformerKeepsLateZKMetadata(t *testing.T) {
 	registry = newDiscoveryFactoryRegistry()
 	t.Cleanup(func() { registry = oldRegistry })
 	RegisterListWatcherFactory(&catalogTestFactory{lw: lw})
-	informers, err := (&discoveryComponent{}).initInformers(&discoverycfg.Config{ID: "nacos-local", Type: "catalog-test"}, router, bus)
+	informers, err := (&discoveryComponent{}).initInformers(&discoverycfg.Config{ID: "nacos-local", Type: "catalog-test"}, router, bus, nil)
 	require.NoError(t, err)
 	stop := make(chan struct{})
 	done := make(chan struct{})
@@ -390,7 +390,7 @@ func TestDiscoveryInformerRelistDeletesStaleSameMesh(t *testing.T) {
 	t.Cleanup(func() { registry = oldRegistry })
 	RegisterListWatcherFactory(&catalogTestFactory{lw: lw})
 	bus := &catalogTestBus{ch: make(chan events.Event, 20)}
-	informers, err := (&discoveryComponent{}).initInformers(&discoverycfg.Config{ID: "mesh", Type: "catalog-test"}, catalogTestRouter{meshresource.ServiceProviderMetadataKind: providerStore}, bus)
+	informers, err := (&discoveryComponent{}).initInformers(&discoverycfg.Config{ID: "mesh", Type: "catalog-test"}, catalogTestRouter{meshresource.ServiceProviderMetadataKind: providerStore}, bus, nil)
 	require.NoError(t, err)
 	stop := make(chan struct{})
 	done := make(chan struct{})

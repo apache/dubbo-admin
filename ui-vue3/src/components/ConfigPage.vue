@@ -52,7 +52,7 @@
         </a-button>
       </header>
 
-      <a-spin :spinning="waitResponse || Boolean(loading)">
+      <a-spin wrapper-class-name="config-spin" :spinning="waitResponse || Boolean(loading)">
         <div class="config-body">
           <a-alert
             v-if="loadError"
@@ -225,7 +225,8 @@ function reset() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 14px 16px 12px;
+  height: 46px;
+  padding: 0 16px;
   border-bottom: 1px solid #eef0f4;
 }
 
@@ -316,6 +317,13 @@ function reset() {
   min-width: 0;
   display: flex;
   flex-direction: column;
+
+  :deep(.ant-spin-nested-loading),
+  :deep(.ant-spin-container) {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+  }
 }
 
 .config-header {
@@ -323,7 +331,8 @@ function reset() {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 13px 20px;
+  height: 46px;
+  padding: 0 20px;
   background: #fafbfc;
   border-bottom: 1px solid #eef0f4;
 }
@@ -336,6 +345,7 @@ function reset() {
 }
 
 .config-body {
+  flex: 1;
   padding: 24px 24px 12px;
   min-height: 220px;
 }

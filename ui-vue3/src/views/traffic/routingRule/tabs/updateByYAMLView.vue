@@ -20,7 +20,11 @@
     <a-flex style="width: 100%">
       <a-col :span="isDrawerOpened ? 24 - sliderSpan : 24" class="left">
         <a-flex vertical align="end">
-          <a-button type="text" style="color: #0a90d5" @click="isDrawerOpened = !isDrawerOpened">
+          <a-button
+            type="text"
+            style="color: var(--da-primary)"
+            @click="isDrawerOpened = !isDrawerOpened"
+          >
             字段说明
             <DoubleLeftOutlined v-if="!isDrawerOpened" />
             <DoubleRightOutlined v-else />
@@ -161,33 +165,33 @@ const updateRoutingRule = async () => {
 
 <style scoped lang="less">
 .editorBox {
-  border-radius: 0.3rem;
+  border: 1px solid var(--da-border-default);
+  border-radius: var(--da-radius-md);
   overflow: hidden;
   width: 100%;
 }
 
 .bottom-action-footer {
   width: 100%;
-  background-color: white;
-  height: 50px;
+  background: var(--da-bg-subtle);
+  border: 1px solid var(--da-border-subtle);
+  border-radius: var(--da-radius-md);
+  margin-top: 12px;
+  padding: 12px 20px;
   display: flex;
   align-items: center;
-  padding-left: 20px;
-  box-shadow: 0 -2px 4px rgba(0, 0, 0, 0.1);
-  /* 添加顶部阴影 */
 }
 
 .sliderBox {
-  margin-left: 5px;
-  max-height: 530px;
+  margin-left: 12px;
+  max-height: 540px;
   overflow: auto;
+  border: 1px solid var(--da-border-subtle);
+  border-radius: var(--da-radius-lg);
 }
 
-&:deep(.left.ant-col) {
-  transition: all 0.5s ease;
-}
-
+&:deep(.left.ant-col),
 &:deep(.right.ant-col) {
-  transition: all 0.5s ease;
+  transition: all var(--da-duration-fast) ease;
 }
 </style>

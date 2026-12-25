@@ -67,6 +67,8 @@ func (s *ServiceProviderMetadataEventSubscriber) AsyncEnabled() bool {
 }
 
 func (s ServiceProviderMetadataEventSubscriber) ProcessEvent(event events.Event) error {
+	s.serviceStore = store.GuardWrites(s.serviceStore, events.WriteGuardFor(event))
+	s.appStore = store.GuardWrites(s.appStore, events.WriteGuardFor(event))
 	s.emitter = events.DerivedEmitter(event, s.emitter)
 	newObj, ok := event.NewObj().(*meshresource.ServiceProviderMetadataResource)
 	if !ok && event.NewObj() != nil {

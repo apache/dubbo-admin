@@ -17,175 +17,180 @@
 
 <template>
   <div class="__container_routingRule_detail">
-    <a-flex style="width: 100%">
-      <a-col :span="24" class="left">
-        <a-row>
-          <a-flex justify="space-between" style="width: 100%">
-            <a-typography-title :level="3"> 基础信息</a-typography-title>
-            <a-space :size="8">
-              <a-tag v-if="latestRecordedVersionNo !== undefined">
-                {{
-                  $t('ruleVersionDomain.latestRecordedVersionBadge', {
-                    versionNo: latestRecordedVersionNo
-                  })
-                }}
-              </a-tag>
-              <a-button type="text" style="color: #0a90d5" @click="isHistoryOpen = true">
-                {{ $t('flowControlDomain.versionRecords') }}
-              </a-button>
-            </a-space>
-          </a-flex>
-          <a-card class="_detail">
-            <a-descriptions :column="2" layout="vertical" title="">
-              <!-- ruleName -->
-              <a-descriptions-item
-                :label="$t('flowControlDomain.ruleName')"
-                :labelStyle="{ fontWeight: 'bold' }"
-              >
-                <p
-                  class="description-item-content with-card"
-                  @click="copyIt(conditionRuleDetail.key)"
-                >
-                  {{ conditionRuleDetail.key }}
-                  <CopyOutlined />
-                </p>
-              </a-descriptions-item>
+    <section class="da-panel detail-section">
+      <header class="da-panel-header">
+        <h3 class="da-panel-title">{{ $t('detailDomain.basicInfo') }}</h3>
+        <a-space :size="8">
+          <span v-if="latestRecordedVersionNo !== undefined" class="da-meta-tag da-mono">
+            {{
+              $t('ruleVersionDomain.latestRecordedVersionBadge', {
+                versionNo: latestRecordedVersionNo
+              })
+            }}
+          </span>
+          <a-button size="small" @click="isHistoryOpen = true">
+            {{ $t('flowControlDomain.versionRecords') }}
+          </a-button>
+        </a-space>
+      </header>
 
-              <!-- ruleGranularity -->
-              <a-descriptions-item
-                :label="$t('flowControlDomain.ruleGranularity')"
-                :labelStyle="{ fontWeight: 'bold' }"
-              >
-                <a-typography-paragraph>
-                  {{ conditionRuleDetail.scope }}
-                </a-typography-paragraph>
-              </a-descriptions-item>
-              <a-descriptions-item
-                label="版本"
-                :labelStyle="{ fontWeight: 'bold' }"
-                v-if="conditionRuleDetail.scope == 'service'"
-              >
-                <p
-                  class="description-item-content with-card"
-                  @click="copyIt(conditionRuleDetail.version)"
-                >
-                  {{ conditionRuleDetail.version }}
-                  <CopyOutlined v-if="conditionRuleDetail.version.length" />
-                </p>
-              </a-descriptions-item>
+      <div class="da-kv-grid">
+        <div class="da-kv-item">
+          <span class="da-kv-key">{{ $t('flowControlDomain.ruleName') }}</span>
+          <div class="da-kv-val">
+            <span class="da-mono">{{ conditionRuleDetail.key || '—' }}</span>
+            <button
+              v-if="conditionRuleDetail.key"
+              type="button"
+              class="da-icon-btn"
+              :title="$t('copy')"
+              @click="copyIt(conditionRuleDetail.key)"
+            >
+              <CopyOutlined />
+            </button>
+          </div>
+        </div>
 
-              <a-descriptions-item
-                label="分组"
-                :labelStyle="{ fontWeight: 'bold' }"
-                v-if="conditionRuleDetail.scope == 'service'"
-              >
-                <p
-                  class="description-item-content with-card"
-                  @click="copyIt(conditionRuleDetail.group)"
-                >
-                  {{ conditionRuleDetail.group }}
-                  <CopyOutlined v-if="conditionRuleDetail.group.length" />
-                </p>
-              </a-descriptions-item>
+        <div class="da-kv-item">
+          <span class="da-kv-key">{{ $t('flowControlDomain.ruleGranularity') }}</span>
+          <div class="da-kv-val">
+            <span v-if="conditionRuleDetail.scope" class="da-meta-tag">{{
+              conditionRuleDetail.scope
+            }}</span>
+            <span v-else class="cell-empty">—</span>
+          </div>
+        </div>
 
-              <!-- actionObject -->
-              <a-descriptions-item
-                :label="$t('flowControlDomain.actionObject')"
-                :labelStyle="{ fontWeight: 'bold' }"
-              >
-                <p class="description-item-content with-card" @click="copyIt(actionObj)">
-                  {{ actionObj }}
-                  <CopyOutlined />
-                </p>
-              </a-descriptions-item>
+        <div v-if="conditionRuleDetail.scope === 'service'" class="da-kv-item">
+          <span class="da-kv-key">{{ $t('version') }}</span>
+          <div class="da-kv-val">
+            <span class="da-mono">{{ conditionRuleDetail.version || '—' }}</span>
+            <button
+              v-if="conditionRuleDetail.version"
+              type="button"
+              class="da-icon-btn"
+              :title="$t('copy')"
+              @click="copyIt(conditionRuleDetail.version)"
+            >
+              <CopyOutlined />
+            </button>
+          </div>
+        </div>
 
-              <!-- effectTime -->
-              <!--          <a-descriptions-item-->
-              <!--            :label="$t('flowControlDomain.effectTime')"-->
-              <!--            :labelStyle="{ fontWeight: 'bold' }"-->
-              <!--          >-->
-              <!--            <a-typography-paragraph> 20230/12/19 22:09:34</a-typography-paragraph>-->
-              <!--          </a-descriptions-item>-->
+        <div v-if="conditionRuleDetail.scope === 'service'" class="da-kv-item">
+          <span class="da-kv-key">{{ $t('subset') }}</span>
+          <div class="da-kv-val">
+            <span class="da-mono">{{ conditionRuleDetail.group || '—' }}</span>
+            <button
+              v-if="conditionRuleDetail.group"
+              type="button"
+              class="da-icon-btn"
+              :title="$t('copy')"
+              @click="copyIt(conditionRuleDetail.group)"
+            >
+              <CopyOutlined />
+            </button>
+          </div>
+        </div>
 
-              <!-- faultTolerantProtection -->
-              <a-descriptions-item
-                :label="$t('flowControlDomain.faultTolerantProtection')"
-                :labelStyle="{ fontWeight: 'bold' }"
-              >
-                <a-typography-paragraph>
-                  {{
-                    conditionRuleDetail.force
-                      ? $t('flowControlDomain.opened')
-                      : $t('flowControlDomain.closed')
-                  }}
-                </a-typography-paragraph>
-              </a-descriptions-item>
+        <div class="da-kv-item">
+          <span class="da-kv-key">{{ $t('flowControlDomain.actionObject') }}</span>
+          <div class="da-kv-val">
+            <span class="da-mono">{{ actionObj || '—' }}</span>
+            <button
+              v-if="actionObj"
+              type="button"
+              class="da-icon-btn"
+              :title="$t('copy')"
+              @click="copyIt(actionObj)"
+            >
+              <CopyOutlined />
+            </button>
+          </div>
+        </div>
 
-              <!-- enabledState -->
-              <a-descriptions-item
-                :label="$t('flowControlDomain.enabledState')"
-                :labelStyle="{ fontWeight: 'bold' }"
-              >
-                <a-typography-paragraph>
-                  {{
-                    conditionRuleDetail.enabled
-                      ? $t('flowControlDomain.enabled')
-                      : $t('flowControlDomain.disabled')
-                  }}
-                </a-typography-paragraph>
-              </a-descriptions-item>
+        <div class="da-kv-item">
+          <span class="da-kv-key">{{ $t('flowControlDomain.enabledState') }}</span>
+          <div class="da-kv-val">
+            <span
+              class="da-status-badge"
+              :class="conditionRuleDetail.enabled ? 'is-active' : 'is-inactive'"
+            >
+              {{
+                conditionRuleDetail.enabled
+                  ? $t('flowControlDomain.enabled')
+                  : $t('flowControlDomain.disabled')
+              }}
+            </span>
+          </div>
+        </div>
 
-              <!-- runTimeEffective -->
-              <a-descriptions-item
-                :label="$t('flowControlDomain.runTimeEffective')"
-                :labelStyle="{ fontWeight: 'bold' }"
-              >
-                <a-typography-paragraph>
-                  {{
-                    conditionRuleDetail.runtime
-                      ? $t('flowControlDomain.opened')
-                      : $t('flowControlDomain.closed')
-                  }}
-                </a-typography-paragraph>
-              </a-descriptions-item>
+        <div class="da-kv-item">
+          <span class="da-kv-key">{{ $t('flowControlDomain.faultTolerantProtection') }}</span>
+          <div class="da-kv-val">
+            <span
+              class="da-status-badge"
+              :class="conditionRuleDetail.force ? 'is-active' : 'is-inactive'"
+            >
+              {{
+                conditionRuleDetail.force
+                  ? $t('flowControlDomain.opened')
+                  : $t('flowControlDomain.closed')
+              }}
+            </span>
+          </div>
+        </div>
 
-              <!-- priority -->
-              <!--          <a-descriptions-item-->
-              <!--            :label="$t('flowControlDomain.priority')"-->
-              <!--            :labelStyle="{ fontWeight: 'bold' }"-->
-              <!--          >-->
-              <!--            <a-typography-paragraph>-->
-              <!--              {{ $t('flowControlDomain.notSet') }}-->
-              <!--            </a-typography-paragraph>-->
-              <!--          </a-descriptions-item>-->
-            </a-descriptions>
-          </a-card>
-        </a-row>
+        <div class="da-kv-item">
+          <span class="da-kv-key">{{ $t('flowControlDomain.runTimeEffective') }}</span>
+          <div class="da-kv-val">
+            <span
+              class="da-status-badge"
+              :class="conditionRuleDetail.runtime ? 'is-active' : 'is-inactive'"
+            >
+              {{
+                conditionRuleDetail.runtime
+                  ? $t('flowControlDomain.opened')
+                  : $t('flowControlDomain.closed')
+              }}
+            </span>
+          </div>
+        </div>
+      </div>
+    </section>
 
-        <a-card style="margin-top: 10px" class="_detail">
-          <a-space align="start" style="width: 100%">
-            <a-typography-title :level="5"
-              >{{ $t('flowControlDomain.requestParameterMatching') }}:
-            </a-typography-title>
-
-            <a-space align="center" direction="horizontal" size="middle" wrap>
-              <a-tag v-for="(item, index) in requestParameterMatch" :key="index" color="#2db7f5">
-                {{ item }}
-              </a-tag>
-            </a-space>
-          </a-space>
-
-          <a-space align="start" style="width: 100%" wrap>
-            <a-typography-title :level="5"
-              >{{ $t('flowControlDomain.addressSubsetMatching') }}:
-            </a-typography-title>
-            <a-tag v-for="(item, index) in addressSubsetMatch" :key="index" color="#87d068">
+    <section class="da-panel detail-section">
+      <header class="da-panel-header">
+        <h3 class="da-panel-title">{{ $t('flowControlDomain.requestParameterMatching') }}</h3>
+      </header>
+      <div class="da-panel-body match-body">
+        <div class="match-group">
+          <span class="match-label">{{ $t('flowControlDomain.requestParameterMatching') }}</span>
+          <div v-if="requestParameterMatch.length" class="chip-wrap">
+            <span v-for="(item, index) in requestParameterMatch" :key="index" class="da-rule-chip">
               {{ item }}
-            </a-tag>
-          </a-space>
-        </a-card>
-      </a-col>
-    </a-flex>
+            </span>
+          </div>
+          <span v-else class="cell-empty">—</span>
+        </div>
+
+        <div class="match-divider" />
+
+        <div class="match-group">
+          <span class="match-label">{{ $t('flowControlDomain.addressSubsetMatching') }}</span>
+          <div v-if="addressSubsetMatch.length" class="chip-wrap">
+            <span
+              v-for="(item, index) in addressSubsetMatch"
+              :key="index"
+              class="da-meta-tag da-mono"
+            >
+              {{ item }}
+            </span>
+          </div>
+          <span v-else class="cell-empty">—</span>
+        </div>
+      </div>
+    </section>
 
     <RuleHistoryPanel
       v-model:open="isHistoryOpen"
@@ -207,11 +212,11 @@ import {
   ref
 } from 'vue'
 import { CopyOutlined } from '@ant-design/icons-vue'
-import useClipboard from 'vue-clipboard3'
 import { message } from 'ant-design-vue'
 import { getConditionRuleDetailAPI } from '@/api/service/traffic'
 import { useRoute } from 'vue-router'
 import { HTTP_STATUS } from '@/base/http/constants'
+import { copyText } from '@/utils/clipboard'
 import RuleHistoryPanel from '../../_shared/RuleHistoryPanel.vue'
 
 interface ConditionRuleDetail {
@@ -236,14 +241,15 @@ const ruleName = computed(() => String(route.params?.ruleName || ''))
 const isHistoryOpen = ref(false)
 const latestRecordedVersionNo = ref<number | undefined>(undefined)
 
-const toClipboard = useClipboard().toClipboard
-
-function copyIt(v: string) {
-  message.success(globalProperties.$t('messageDomain.success.copy'))
-  toClipboard(v)
+async function copyIt(v: string) {
+  try {
+    await copyText(v)
+    message.success(globalProperties.$t('messageDomain.success.copy'))
+  } catch {
+    message.error(globalProperties.$t('overviewDomain.copyFailed'))
+  }
 }
 
-// Condition routing details
 const conditionRuleDetail = reactive<ConditionRuleDetail>({
   key: '',
   scope: '',
@@ -258,13 +264,9 @@ const actionObj = computed(() => {
   return arr[0] || ''
 })
 
-// Request parameter matching
 const requestParameterMatch = ref<string[]>([])
-
-// Address subset matching
 const addressSubsetMatch = ref<string[]>([])
 
-// Get condition routing details
 async function getRoutingRuleDetail() {
   let res = await getConditionRuleDetailAPI(ruleName.value)
   if (res?.code === HTTP_STATUS.SUCCESS) {
@@ -272,10 +274,16 @@ async function getRoutingRuleDetail() {
 
     requestParameterMatch.value = []
     addressSubsetMatch.value = []
-    conditionRuleDetail.conditions.forEach((item: any) => {
-      const arr = item.split(' => ')
-      const addressArr = arr[1]?.split(' & ')
-      const requestMatchArr = arr[0]?.split(' & ')
+    ;(conditionRuleDetail.conditions || []).forEach((item: any) => {
+      const arr = String(item).split(' => ')
+      const requestMatchArr = (arr[0] || '')
+        .split(' & ')
+        .map((s) => s.trim())
+        .filter(Boolean)
+      const addressArr = (arr[1] || '')
+        .split(' & ')
+        .map((s) => s.trim())
+        .filter(Boolean)
       requestParameterMatch.value = requestParameterMatch.value.concat(requestMatchArr)
       addressSubsetMatch.value = addressSubsetMatch.value.concat(addressArr)
     })
@@ -299,18 +307,37 @@ onMounted(async () => {
 
 <style lang="less" scoped>
 .__container_routingRule_detail {
-  .sliderBox {
-    margin-left: 5px;
-    max-height: 530px;
-    overflow: auto;
-  }
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
 
-  &:deep(.left.ant-col) {
-    transition: all 0.5s ease;
-  }
+.match-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
 
-  &:deep(.right.ant-col) {
-    transition: all 0.5s ease;
-  }
+.match-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.match-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--da-text-muted);
+}
+
+.match-divider {
+  height: 1px;
+  background: var(--da-border-subtle);
+}
+
+.chip-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 </style>

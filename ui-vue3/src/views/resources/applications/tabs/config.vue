@@ -43,7 +43,7 @@
             </template>
             <template #extra>
               <a-button danger type="text" size="small" @click="deleteFlowWeight(i)">
-                <Icon icon="fluent:delete-12-filled" />
+                <DeleteOutlined />
                 {{ $t('applicationDomain.deleteItem') }}
               </a-button>
             </template>
@@ -124,7 +124,7 @@
             </template>
             <template #extra>
               <a-button danger type="text" size="small" @click="deleteGrayIsolation(i)">
-                <Icon icon="fluent:delete-12-filled" />
+                <DeleteOutlined />
                 {{ $t('applicationDomain.deleteItem') }}
               </a-button>
             </template>
@@ -194,7 +194,7 @@
 import { computed, nextTick, onMounted, reactive } from 'vue'
 import { useI18n } from 'vue-i18n'
 import ConfigPage from '@/components/ConfigPage.vue'
-import { Icon } from '@iconify/vue'
+import { DeleteOutlined } from '@ant-design/icons-vue'
 import {
   getAppGrayIsolation,
   getAppLogSwitch,

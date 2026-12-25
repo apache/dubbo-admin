@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nacos-group/nacos-sdk-go/v2/clients/config_client"
 	"github.com/nacos-group/nacos-sdk-go/v2/clients/naming_client"
 	nacosmodel "github.com/nacos-group/nacos-sdk-go/v2/model"
 	"github.com/nacos-group/nacos-sdk-go/v2/vo"
@@ -179,6 +180,115 @@ func TestIncompleteNacosListDoesNotReplaceStore(t *testing.T) {
 	client.recovered.Store(true)
 	require.Eventually(t, informer.HasSynced, 8*time.Second, time.Millisecond)
 	require.ElementsMatch(t, []string{"mesh/orders", "mesh/payments"}, rs.ListKeys())
+}
+
+type slowAddStore struct {
+	store.ResourceStore
+	entered, release chan struct{}
+}
+
+func (s *slowAddStore) Add(obj any) error {
+	close(s.entered)
+	<-s.release
+	return s.ResourceStore.Add(obj)
+}
+
+func TestRelistWaitsForInFlightAdd(t *testing.T) {
+	bus := syncBus(t)
+	st := &slowAddStore{syncStore(t, mesh.RPCInstanceKind), make(chan struct{}), make(chan struct{})}
+	rpc := mesh.ToRPCInstance("mesh", "orders", "10.0.0.1", 20880, nil)
+	relisted := make(chan struct{})
+	var lists atomic.Int32
+	lw := &cache.ListWatch{
+		ListFunc: func(metav1.ListOptions) (k8sruntime.Object, error) {
+			switch lists.Add(1) {
+			case 1:
+				return mesh.NewRPCInstanceResourceListWithItems(rpc), nil
+			case 2:
+				close(relisted)
+			}
+			return mesh.NewRPCInstanceResourceListWithItems(), nil
+		},
+		WatchFunc: func(metav1.ListOptions) (watch.Interface, error) {
+			if lists.Load() == 1 {
+				<-st.entered
+				return nil, errors.New("first watch failed")
+			}
+			return watch.NewRaceFreeFake(), nil
+		},
+	}
+	scoped := &meshScopedStore{ResourceStore: st, mesh: "mesh"}
+	informer := controller.NewInformerWithOptions(lw, bus, scoped, keyFunc, controller.Options{RequireInitialSync: true})
+	stop := make(chan struct{})
+	go informer.Run(stop)
+	resume := sync.OnceFunc(func() { close(st.release) })
+	t.Cleanup(func() {
+		resume()
+		close(stop)
+		require.Eventually(t, informer.IsStopped, 5*time.Second, time.Millisecond)
+	})
+	awaitCatalogSignal(t, relisted, "empty relist during Add")
+	require.Never(t, informer.HasSynced, 100*time.Millisecond, time.Millisecond)
+	resume()
+	require.Eventually(t, func() bool {
+		return informer.HasSynced() && len(st.ListKeys()) == 0
+	}, 5*time.Second, time.Millisecond)
+}
+
+const validProvider = `{"canonicalName":"orders","parameters":{"application":"one"}}`
+
+type providerConfigClient struct {
+	config_client.IConfigClient
+	invalid  chan struct{}
+	repaired atomic.Bool
+}
+
+func (c *providerConfigClient) SearchConfig(vo.SearchConfigParam) (*nacosmodel.ConfigPage, error) {
+	item := nacosmodel.ConfigItem{DataId: "provider", Content: validProvider}
+	if !c.repaired.Load() {
+		item.Content = "{"
+		select {
+		case c.invalid <- struct{}{}:
+		default:
+		}
+	}
+	return &nacosmodel.ConfigPage{TotalCount: 1, PageItems: []nacosmodel.ConfigItem{item}}, nil
+}
+
+func TestInvalidNacosProviderPreservesCatalogUntilRepair(t *testing.T) {
+	bus := syncBus(t)
+	providers := syncStore(t, mesh.ServiceProviderMetadataKind)
+	services := syncStore(t, mesh.ServiceKind)
+	apps := syncStore(t, mesh.ApplicationKind)
+	require.NoError(t, bus.Subscribe(subscriber.NewServiceProviderMetadataEventSubscriber(apps, services, providers, bus)))
+	provider := mesh.ToServiceProviderMetadataResource("mesh", "provider", validProvider)
+	service := mesh.NewServiceResourceWithAttributes(mesh.BuildServiceIdentityKey("orders", "", ""), "mesh")
+	require.NoError(t, providers.Add(provider))
+	require.NoError(t, services.Add(service))
+	client := &providerConfigClient{invalid: make(chan struct{}, 1)}
+	nacos, err := listerwatcher.NewConfigListerWatcher(mesh.ServiceProviderMetadataKind, &discoverycfg.Config{ID: "mesh"},
+		client, mesh.ToServiceProviderMetadataResource, false, "provider", "group")
+	require.NoError(t, err)
+	lw := &cache.ListWatch{
+		ListFunc:  nacos.List,
+		WatchFunc: func(metav1.ListOptions) (watch.Interface, error) { return watch.NewRaceFreeFake(), nil },
+	}
+	informer := controller.NewInformerWithOptions(lw, bus, providers, keyFunc, controller.Options{RequireInitialSync: true})
+	stop := make(chan struct{})
+	go informer.Run(stop)
+	t.Cleanup(func() {
+		close(stop)
+		require.Eventually(t, informer.IsStopped, 5*time.Second, time.Millisecond)
+	})
+	awaitCatalogSignal(t, client.invalid, "malformed provider config")
+	require.Never(t, informer.HasSynced, 250*time.Millisecond, time.Millisecond)
+	require.Equal(t, []string{provider.ResourceKey()}, providers.ListKeys())
+	require.Equal(t, []string{service.ResourceKey()}, services.ListKeys())
+	client.repaired.Store(true)
+	require.Eventually(t, informer.HasSynced, 8*time.Second, time.Millisecond)
+	require.Equal(t, []string{provider.ResourceKey()}, providers.ListKeys())
+	require.Equal(t, []string{service.ResourceKey()}, services.ListKeys())
+	require.Equal(t, []string{"mesh/one"}, apps.ListKeys())
 }
 
 type failedLookup struct {

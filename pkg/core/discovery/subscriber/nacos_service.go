@@ -61,6 +61,7 @@ func (n *NacosServiceEventSubscriber) AsyncEnabled() bool {
 }
 
 func (n NacosServiceEventSubscriber) ProcessEvent(event events.Event) error {
+	n.storeRouter = store.GuardRouter(n.storeRouter, events.WriteGuardFor(event))
 	n.emitter = events.DerivedEmitter(event, n.emitter)
 	newObj, ok := event.NewObj().(*meshresource.NacosServiceResource)
 	if !ok && event.NewObj() != nil {

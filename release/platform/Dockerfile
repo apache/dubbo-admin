@@ -23,6 +23,10 @@ FROM runtime AS controller
 COPY dubbo-controller /dubbo-controller
 ENTRYPOINT ["/dubbo-controller"]
 
+FROM runtime AS agent
+COPY dubbo-agent /dubbo-agent
+ENTRYPOINT ["/dubbo-agent"]
+
 FROM runtime AS admin
 COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY dubbo-admin /dubbo-admin

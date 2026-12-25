@@ -60,7 +60,8 @@ func (k *LifecycleEventSubscriber) AsyncEnabled() bool {
 	return true
 }
 
-func (k *LifecycleEventSubscriber) ProcessEvent(event events.Event) error {
+func (k LifecycleEventSubscriber) ProcessEvent(event events.Event) error {
+	k.storeRouter = store.GuardRouter(k.storeRouter, events.WriteGuardFor(event))
 	switch event.Type() {
 	case cache.Deleted:
 		return k.processDelete(event)

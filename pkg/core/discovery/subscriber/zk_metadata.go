@@ -58,6 +58,7 @@ func (z *ZKMetadataEventSubscriber) AsyncEnabled() bool {
 }
 
 func (z ZKMetadataEventSubscriber) ProcessEvent(event events.Event) error {
+	z.storeRouter = store.GuardRouter(z.storeRouter, events.WriteGuardFor(event))
 	z.emitter = events.DerivedEmitter(event, z.emitter)
 	newObj, ok := event.NewObj().(*meshresource.ZKMetadataResource)
 	if !ok && event.NewObj() != nil {

@@ -30,7 +30,7 @@
           <span class="kpi-value">{{ loading || card.value === null ? '—' : card.value }}</span>
         </div>
         <div class="kpi-icon-wrap" aria-hidden="true">
-          <Icon :icon="card.icon" class="kpi-icon" />
+          <NavIcon :icon="card.icon" class="kpi-icon" />
         </div>
       </button>
     </section>
@@ -116,7 +116,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'v
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { copyText } from '@/utils/clipboard'
-import { Icon } from '@iconify/vue'
+import NavIcon from '@/components/NavIcon.vue'
 import { CopyOutlined, ExportOutlined } from '@ant-design/icons-vue'
 import { Empty, message } from 'ant-design-vue'
 import { Chart } from '@antv/g2'
@@ -170,21 +170,21 @@ const kpiCards = computed(() => [
     key: 'application',
     labelKey: 'application',
     value: counts.appCount,
-    icon: 'cil:applications-settings',
+    icon: 'CodeSandboxOutlined',
     path: '/resources/applications/list'
   },
   {
     key: 'services',
     labelKey: 'services',
     value: counts.serviceCount,
-    icon: 'carbon:microservices-1',
+    icon: 'ApiOutlined',
     path: '/resources/services/list'
   },
   {
     key: 'instances',
     labelKey: 'instances',
     value: counts.insCount,
-    icon: 'ri:instance-line',
+    icon: 'CloudServerOutlined',
     path: '/resources/instances/list'
   }
 ])
@@ -370,8 +370,6 @@ onBeforeUnmount(() => {
 
 <style lang="less" scoped>
 .cluster-overview {
-  height: 100%;
-  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 16px;
