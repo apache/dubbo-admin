@@ -21,6 +21,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"dubbo-admin-ai/runtime"
 )
 
 func TestFlattenInlineTextCollapsesWhitespaceAndControls(t *testing.T) {
@@ -49,5 +51,46 @@ func TestFlattenInlineTextKeepsShortTextIntact(t *testing.T) {
 	input := "Use when the provider times out."
 	if got := flattenInlineText(input, maxInlineDescriptionRunes); got != input {
 		t.Fatalf("flattenInlineText() = %q, want %q", got, input)
+	}
+}
+
+func TestFlattenInlineTextBreaksTemplateDelimiters(t *testing.T) {
+	input := "Use when {{#if x}} and {{ foo }} and {{{y}}} appear."
+	got := flattenInlineText(input, maxInlineDescriptionRunes)
+	want := "Use when { {#if x} } and { { foo } } and { { {y} } } appear."
+	if got != want {
+		t.Fatalf("flattenInlineText() = %q, want %q", got, want)
+	}
+	if strings.Contains(got, "{{") || strings.Contains(got, "}}") {
+		t.Fatalf("flattenInlineText() left template delimiters in %q", got)
+	}
+}
+
+func TestCatalogListingBreaksTemplateDelimitersInSkillMetadata(t *testing.T) {
+	t.Setenv(SkillsDirsEnv, "")
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
+	writeSkillDir(t, root, "template-skill",
+		"'Use when {{#if x}} and {{ foo }} appear.'", "body")
+
+	spec := Spec{
+		CustomerPaths: []string{root},
+		CatalogMode:   CatalogModeInline,
+	}
+	builtin := false
+	spec.Builtin = &builtin
+	spec.ApplyDefaults()
+	component := NewComponent(spec)
+	if err := component.Init(runtime.NewRuntime()); err != nil {
+		t.Fatalf("Init() error: %v", err)
+	}
+
+	listing := component.catalogListing()
+	if strings.Contains(listing, "{{") || strings.Contains(listing, "}}") {
+		t.Fatalf("catalogListing() left template delimiters in %q", listing)
+	}
+	want := "- template-skill: Use when { {#if x} } and { { foo } } appear."
+	if !strings.Contains(listing, want) {
+		t.Fatalf("catalogListing() = %q, want it to contain %q", listing, want)
 	}
 }

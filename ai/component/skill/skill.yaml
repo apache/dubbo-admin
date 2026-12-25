@@ -34,9 +34,11 @@ spec:
   customer_paths:
     - /etc/dubbo-admin/ai/skills
   # User-level skills. DUBBO_ADMIN_SKILLS_DIRS takes precedence over this list
-  # when it is set; it holds os.PathListSeparator separated paths. When neither
-  # is set, ~/.dubbo-admin/skills is scanned. A directory that does not exist is
-  # an empty source, not an error.
+  # when it is set; it holds os.PathListSeparator separated paths. Blank entries
+  # are ignored, and every path in the variable and in user_paths must be
+  # absolute: validation rejects a relative path. When neither is set,
+  # ~/.dubbo-admin/skills is scanned. A directory that does not exist is an
+  # empty source, not an error.
   # user_paths:
   #   - /home/ops/.dubbo-admin/skills
   # Private IPv4 ranges the skills may mention, for example the service CIDR
@@ -53,8 +55,9 @@ spec:
   #   - legacy-architecture-manual
   # A skill whose content fails validation is fatal for the built-in,
   # enterprise and customer sources; a user-level skill that fails validation
-  # is logged at ERROR and skipped. A skill named in validation_allowlist is
-  # loaded with warnings instead.
+  # is logged at ERROR and skipped, so a lower-priority source with the same
+  # name (for example the built-in skill) can take over. A skill named in
+  # validation_allowlist is loaded with warnings instead.
   #
   # The skill tools are internal tools: the tools component must have
   # enable_internal_tools: true for search_skills, load_skill and

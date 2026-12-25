@@ -116,6 +116,58 @@ func TestAgentComponentOmitsSkillRulesWhenInternalToolsAreDisabled(t *testing.T)
 	}
 }
 
+// TestBuildPromptsNeutralizesTemplateSyntaxInInlineSkillCatalog exercises the
+// legacy genkit prompt path (dotprompt renders ai.WithSystem) with inline skill
+// metadata containing Go template / dotprompt delimiters. The inline catalog
+// must render without error and contain no template action.
+func TestBuildPromptsNeutralizesTemplateSyntaxInInlineSkillCatalog(t *testing.T) {
+	t.Setenv(compSkill.SkillsDirsEnv, "")
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
+	writeAgentTestSkill(t, root, "template-skill", "'Use when {{#if x}} and {{ foo }} appear.'")
+
+	builtin := false
+	skillSpec := compSkill.Spec{
+		Builtin:       &builtin,
+		CustomerPaths: []string{root},
+		CatalogMode:   compSkill.CatalogModeInline,
+	}
+	skillSpec.ApplyDefaults()
+	skillComponent := compSkill.NewComponent(skillSpec)
+	if err := skillComponent.Init(runtime.NewRuntime()); err != nil {
+		t.Fatalf("initialize skill component: %v", err)
+	}
+	rules := skillComponent.GetSkillRules()
+
+	promptDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(promptDir, "policy.txt"), []byte("# Shared Policy"), 0o600); err != nil {
+		t.Fatalf("write shared policy: %v", err)
+	}
+	g := genkit.Init(context.Background())
+	spec := &AgentSpec{
+		PromptBasePath: promptDir,
+		PromptFile:     "policy.txt",
+		Temperature:    0,
+		MaxTokens:      512,
+	}
+	act, _, err := (&ReActAgent{skillRules: rules}).buildPrompts(g, spec, "test/model", nil)
+	if err != nil {
+		t.Fatalf("buildPrompts() error: %v", err)
+	}
+	actOpts, err := act.Render(context.Background(), map[string]any{})
+	if err != nil {
+		t.Fatalf("rendering the act prompt with template-like skill metadata failed: %v", err)
+	}
+	system := onlySystemMessage(t, actOpts.Messages)
+	if strings.Contains(system, "{{") || strings.Contains(system, "}}") {
+		t.Fatalf("rendered act prompt still contains template delimiters: %s", system)
+	}
+	want := "- template-skill: Use when { {#if x} } and { { foo } } appear."
+	if !strings.Contains(system, want) {
+		t.Fatalf("rendered act prompt does not contain the neutralized catalog entry %q: %s", want, system)
+	}
+}
+
 func writeAgentTestSkill(t *testing.T, root, name, description string) {
 	t.Helper()
 	dir := filepath.Join(root, name)
@@ -164,7 +216,7 @@ func TestCompiledAgentOutgoingRequestCarriesSkillPromptByMode(t *testing.T) {
 			genkit.RegisterAction(g, plugin.DefineModel("fixture", "fixture", ai.ModelOptions{Supports: &compat_oai.BasicText}))
 
 			root := t.TempDir()
-			writeAgentTestSkill(t, root, "dns-failure", "Use when CoreDNS resolution fails.")
+			writeAgentTestSkill(t, root, "dns-failure", "'Use when CoreDNS resolution fails with {{#if x}} and {{ foo }}.'")
 			enabled := tt.enabled
 			builtin := false
 			skillSpec := compSkill.Spec{
@@ -229,9 +281,12 @@ func TestCompiledAgentOutgoingRequestCarriesSkillPromptByMode(t *testing.T) {
 			}
 			hasCatalog := strings.Contains(system, "# Available Skills") &&
 				strings.Contains(system, "<skill-catalog>") &&
-				strings.Contains(system, "- dns-failure: Use when CoreDNS resolution fails.")
+				strings.Contains(system, "- dns-failure: Use when CoreDNS resolution fails with { {#if x} } and { { foo } }.")
 			if hasCatalog != tt.wantCatalog {
 				t.Fatalf("system carries inline catalog = %v, want %v: %s", hasCatalog, tt.wantCatalog, system)
+			}
+			if strings.Contains(system, "{{") || strings.Contains(system, "}}") {
+				t.Fatalf("compiled system prompt carries template delimiters: %s", system)
 			}
 			toolNames := requestToolNames(requests[0])
 			for _, name := range compSkill.ToolNames() {

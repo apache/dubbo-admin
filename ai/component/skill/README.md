@@ -18,10 +18,17 @@ the same name in a higher-priority source overrides the lower-priority one.
 3. **User** — the user-level skill directories, resolved in this order:
    1. the `DUBBO_ADMIN_SKILLS_DIRS` environment variable, holding paths
       separated by `os.PathListSeparator` (the same convention as `PATH`);
+      blank entries are ignored;
    2. the `user_paths` configuration list, in decreasing priority;
    3. `~/.dubbo-admin/skills` (below the home directory reported by
       `os.UserHomeDir`).
 4. **Built-in** — the skills embedded in the binary (`builtin`, on by default).
+
+Every configured path in `enterprise_paths`, `customer_paths`, `user_paths` and
+`DUBBO_ADMIN_SKILLS_DIRS` must be absolute. Configuration validation rejects a
+relative path; when the bad path came from `DUBBO_ADMIN_SKILLS_DIRS` the error
+names the variable. A relative directory is therefore never resolved against
+the process working directory.
 
 A directory that does not exist is an empty source, not an error: the same
 configuration is expected to work across environments. The startup log prints
@@ -67,7 +74,9 @@ The failure policy depends on the source:
   startup;
 - a user-level skill that fails validation is logged at ERROR with the skill
   name and the reason, and is skipped, so a false positive in a personal skill
-  cannot keep the whole AI component from starting.
+  cannot keep the whole AI component from starting. Because the skipped skill
+  never enters the catalog, a lower-priority source offering the same name —
+  typically the built-in skill — remains active and takes over.
 
 Curated prose can still trip a heuristic, for example a skill that documents
 the shape of a `token: value` configuration line. `validation_allowlist` names
@@ -92,6 +101,16 @@ name and description is flattened to a single line, control characters and
 whitespace runs are collapsed, and the description is capped, inside an explicit
 `<skill-catalog>` data block. The act rules state that these entries have the
 same trust level as tool output.
+
+Adjacent braces in that metadata are separated by a space, so the rendered
+catalog can never contain `{{` or `}}`. The legacy prompt builder (dotprompt)
+and the compiled act policy (Go `text/template`) both parse their template
+source; without neutralization a description such as `{{#if x}}` or `{{ foo }}`
+could fail rendering or be interpreted as a template action. The escaping is
+intentional and only affects how the inline catalog displays such text
+(`{{ foo }}` appears as `{ { foo } }`): no template action is ever parsed or
+executed from skill metadata, while the skill body returned by `load_skill` is
+unchanged.
 
 ## Configuration
 

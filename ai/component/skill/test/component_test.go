@@ -192,6 +192,27 @@ func TestSkillComponentInitSkipsAnInvalidUserSkill(t *testing.T) {
 	}
 }
 
+func TestSkillComponentSkippedInvalidUserSkillLetsBuiltinTakeOver(t *testing.T) {
+	t.Setenv(compSkill.SkillsDirsEnv, "")
+	root := t.TempDir()
+	writeSkillWithBody(t, root, "dubbo-cluster-bootstrap",
+		"Use when the user skill is broken.", "Set password: hunter2 before retrying.")
+
+	spec := compSkill.Spec{UserPaths: []string{root}}
+	spec.ApplyDefaults()
+	component := compSkill.NewComponent(spec)
+	if err := component.Init(runtime.NewRuntime()); err != nil {
+		t.Fatalf("Init() error = %v, want the invalid user skill skipped", err)
+	}
+	got, ok := component.GetCatalog().Get("dubbo-cluster-bootstrap")
+	if !ok {
+		t.Fatal("the built-in skill is missing after the user skill was skipped")
+	}
+	if got.Source != compSkill.SourceBuiltin {
+		t.Fatalf("the winning skill came from %q, want %q", got.Source, compSkill.SourceBuiltin)
+	}
+}
+
 func TestSkillComponentAllowsConfiguredPrivateNetworks(t *testing.T) {
 	root := t.TempDir()
 	writeSkillWithBody(t, root, "kube-dns", "Use when CoreDNS resolution fails.", "kube-dns listens on 10.96.0.10.")

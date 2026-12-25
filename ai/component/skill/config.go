@@ -130,11 +130,15 @@ func (s *Spec) Validate() error {
 	paths := append(append([]string{}, s.EnterprisePaths...), s.CustomerPaths...)
 	paths = append(paths, s.UserPaths...)
 	for _, path := range paths {
-		if strings.TrimSpace(path) == "" {
-			return fmt.Errorf("skill paths must not be blank")
+		if err := validateSkillPath(path); err != nil {
+			return err
 		}
-		if !filepath.IsAbs(path) {
-			return fmt.Errorf("skill path %q must be absolute", path)
+	}
+	// DUBBO_ADMIN_SKILLS_DIRS replaces user_paths, so it obeys the same rules:
+	// every non-blank entry must be an absolute path.
+	for _, path := range envUserPaths() {
+		if err := validateSkillPath(path); err != nil {
+			return fmt.Errorf("%s: %w", SkillsDirsEnv, err)
 		}
 	}
 	for _, raw := range s.AllowedPrivateCIDRs {
@@ -151,6 +155,29 @@ func (s *Spec) Validate() error {
 		}
 	}
 	return nil
+}
+
+// validateSkillPath applies the shared rules for configured and environment
+// skill directories: a path must not be blank and must be absolute, so a
+// relative path is never resolved against the process working directory.
+func validateSkillPath(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return fmt.Errorf("skill paths must not be blank")
+	}
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("skill path %q must be absolute", path)
+	}
+	return nil
+}
+
+// envUserPaths returns the non-blank paths from DUBBO_ADMIN_SKILLS_DIRS, or nil
+// when the variable is unset or contains no paths.
+func envUserPaths() []string {
+	raw, ok := os.LookupEnv(SkillsDirsEnv)
+	if !ok {
+		return nil
+	}
+	return splitPathList(raw)
 }
 
 // contentPolicy builds the sensitive-content policy from the configuration.
@@ -171,12 +198,12 @@ func (s *Spec) contentPolicy() ContentPolicy {
 
 // userPaths resolves the user-level skill directories. An explicit environment
 // variable wins over the configuration, which wins over the home-directory
-// default. A home directory that cannot be determined yields no source.
+// default. Entries from the environment follow the same validation as
+// user_paths, so a relative path is rejected by Validate. A home directory that
+// cannot be determined yields no source.
 func (s *Spec) userPaths() []string {
-	if raw, ok := os.LookupEnv(SkillsDirsEnv); ok {
-		if paths := splitPathList(raw); len(paths) > 0 {
-			return paths
-		}
+	if paths := envUserPaths(); len(paths) > 0 {
+		return paths
 	}
 	if len(s.UserPaths) > 0 {
 		return s.UserPaths

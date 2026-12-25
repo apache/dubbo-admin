@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/fstest"
 )
 
 // mustCatalog builds a catalog over the sources and scans them once. A scan
@@ -141,6 +142,22 @@ func TestCatalogServesTheBuiltInSkills(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("the cluster bootstrap skill is missing: %+v", skills)
+	}
+}
+
+func TestEmbeddedSourceValidatesTheSkillName(t *testing.T) {
+	source := &EmbeddedSource{
+		fsys: fstest.MapFS{
+			"builtin/wrong-dir/SKILL.md": &fstest.MapFile{
+				Data: []byte("---\nname: other-name\ndescription: Use when the name does not match.\n---\n\nbody\n"),
+			},
+		},
+		root:     "builtin",
+		priority: 100,
+	}
+	_, err := source.Discover()
+	if err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("Discover() error = %v, want a name mismatch", err)
 	}
 }
 

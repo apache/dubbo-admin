@@ -89,6 +89,9 @@ func (c *Component) Init(rt *runtime.Runtime) error {
 	if rt == nil {
 		return fmt.Errorf("runtime is required")
 	}
+	if err := c.spec.Validate(); err != nil {
+		return fmt.Errorf("invalid skill configuration: %w", err)
+	}
 	if !c.spec.IsEnabled() {
 		rt.GetLogger().Info("Skill component is disabled")
 		return nil
@@ -192,7 +195,8 @@ func (c *Component) inlineCatalog() bool {
 
 // catalogListing renders the catalog for the prompt. The listing is framed as
 // an explicit untrusted-data block, and every name and description is
-// flattened to one capped line, so metadata cannot inject prompt structure.
+// flattened to one capped line with template delimiters neutralized, so
+// metadata cannot inject prompt structure or a template action.
 func (c *Component) catalogListing() string {
 	skills := c.catalog.List()
 	if len(skills) == 0 {
@@ -218,19 +222,35 @@ func (c *Component) catalogListing() string {
 // capped at maxRunes runes with an ellipsis. A non-positive maxRunes leaves the
 // text uncapped. The cap counts runes, so a multi-byte character is never cut
 // in half.
+//
+// Adjacent braces are separated by a space, so the result can never contain
+// "{{" or "}}" and is therefore inert text both for the legacy dotprompt
+// system prompt and for the compiled Go text/template policy. This is a
+// deliberate tradeoff: a description that mentions template syntax is shown
+// with an inserted space in the inline catalog (for example "{{ foo }}"
+// becomes "{ { foo } }"), while load_skill still returns the body unchanged
+// and no template action can ever be parsed or executed from metadata.
 func flattenInlineText(text string, maxRunes int) string {
 	var b strings.Builder
 	pendingSpace := false
+	var lastWritten rune
+	write := func(r rune) {
+		if (r == '{' || r == '}') && lastWritten == r {
+			b.WriteByte(' ')
+		}
+		b.WriteRune(r)
+		lastWritten = r
+	}
 	for _, r := range text {
 		if unicode.IsSpace(r) || unicode.IsControl(r) {
 			pendingSpace = true
 			continue
 		}
 		if pendingSpace && b.Len() > 0 {
-			b.WriteRune(' ')
+			write(' ')
 		}
 		pendingSpace = false
-		b.WriteRune(r)
+		write(r)
 	}
 	cleaned := b.String()
 	if maxRunes <= 0 || utf8.RuneCountInString(cleaned) <= maxRunes {

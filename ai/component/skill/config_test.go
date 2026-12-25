@@ -25,6 +25,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	airuntime "dubbo-admin-ai/runtime"
 )
 
 func TestUserPathsFromEnvironmentOverrideConfig(t *testing.T) {
@@ -94,10 +96,49 @@ func TestSpecSourcesPutUserSkillsBetweenCustomerAndBuiltin(t *testing.T) {
 }
 
 func TestSpecValidateRejectsARelativeUserPath(t *testing.T) {
+	t.Setenv(SkillsDirsEnv, "")
 	spec := Spec{UserPaths: []string{"relative/path"}}
 	err := spec.Validate()
 	if err == nil {
 		t.Fatal("Validate() accepted a relative user path")
+	}
+}
+
+func TestSpecValidateRejectsARelativeEnvUserPath(t *testing.T) {
+	t.Setenv(SkillsDirsEnv, "relative/path")
+	spec := Spec{}
+	err := spec.Validate()
+	if err == nil || !strings.Contains(err.Error(), SkillsDirsEnv) || !strings.Contains(err.Error(), "must be absolute") {
+		t.Fatalf("Validate() error = %v, want a relative path rejected for %s", err, SkillsDirsEnv)
+	}
+}
+
+func TestSpecValidateRejectsARelativeEnvPathAmongAbsoluteOnes(t *testing.T) {
+	t.Setenv(SkillsDirsEnv, t.TempDir()+string(os.PathListSeparator)+"relative/path")
+	spec := Spec{}
+	err := spec.Validate()
+	if err == nil || !strings.Contains(err.Error(), SkillsDirsEnv) || !strings.Contains(err.Error(), "must be absolute") {
+		t.Fatalf("Validate() error = %v, want the relative entry rejected for %s", err, SkillsDirsEnv)
+	}
+}
+
+func TestSpecValidateAcceptsAbsoluteEnvUserPathsAndIgnoresBlankEntries(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(SkillsDirsEnv, string(os.PathListSeparator)+dir+string(os.PathListSeparator))
+	spec := Spec{}
+	if err := spec.Validate(); err != nil {
+		t.Fatalf("Validate() error = %v, want absolute environment paths accepted", err)
+	}
+}
+
+func TestComponentInitRejectsARelativeEnvUserPath(t *testing.T) {
+	t.Setenv(SkillsDirsEnv, "relative/path")
+	spec := Spec{}
+	spec.ApplyDefaults()
+	component := NewComponent(spec)
+	err := component.Init(airuntime.NewRuntime())
+	if err == nil || !strings.Contains(err.Error(), "must be absolute") {
+		t.Fatalf("Init() error = %v, want a relative environment path rejected", err)
 	}
 }
 
