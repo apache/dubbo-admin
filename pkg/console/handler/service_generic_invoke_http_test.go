@@ -110,6 +110,17 @@ func TestServiceGenericInvokeHTTPValidation(t *testing.T) {
 			ParameterTypes: []string{"int", "int"},
 			ReturnType:     "int",
 		},
+		{
+			Name:           "save",
+			ParameterTypes: []string{"User"},
+			Parameters:     []*meshproto.Parameter{{Name: "user", Type: "User"}},
+			ReturnType:     "void",
+		},
+	}
+	metadata.Spec.Types = []*meshproto.Type{
+		{Type: "User", Properties: map[string]string{"profile": "Profile"}},
+		{Type: "Profile", Properties: map[string]string{"id": "long", "role": "Role"}},
+		{Type: "Role", Enums: []string{"ADMIN", "USER"}},
 	}
 
 	if err := stores[meshresource.ServiceProviderMetadataKind].Add(metadata); err != nil {
@@ -130,6 +141,8 @@ func TestServiceGenericInvokeHTTPValidation(t *testing.T) {
 		ServiceGenericInvoke(ctx),
 	)
 
+	const saveRequest = `{"mesh":"test-mesh","serviceName":"example.Calculator","instanceName":"provider-1",
+		"methodName":"save","signature":"User->void","timeoutMs":3000,"args":[%s]}`
 	tests := []struct {
 		name           string
 		body           string
@@ -140,6 +153,36 @@ func TestServiceGenericInvokeHTTPValidation(t *testing.T) {
 		wantExpected   string
 		wantActual     string
 	}{
+		{
+			name:           "invalid_top_level_argument",
+			body:           fmt.Sprintf(saveRequest, "42"),
+			wantHTTPStatus: http.StatusOK,
+			wantCode:       "InvalidArgument",
+			wantMessage:    "invalid argument type: user: expected User, got number (object required)",
+			wantField:      "args[0]",
+			wantExpected:   "User",
+			wantActual:     "number",
+		},
+		{
+			name:           "missing_nested_field",
+			body:           fmt.Sprintf(saveRequest, `{"profile":{}}`),
+			wantHTTPStatus: http.StatusOK,
+			wantCode:       "InvalidArgument",
+			wantMessage:    "invalid argument type: user.profile.id: expected long, got missing (required field)",
+			wantField:      "user.profile.id",
+			wantExpected:   "long",
+			wantActual:     "missing",
+		},
+		{
+			name:           "invalid_nested_enum",
+			body:           fmt.Sprintf(saveRequest, `{"profile":{"id":1,"role":"ROOT"}}`),
+			wantHTTPStatus: http.StatusOK,
+			wantCode:       "InvalidArgument",
+			wantMessage:    "invalid argument type: user.profile.role: expected Role, got string (allowed values: ADMIN, USER)",
+			wantField:      "user.profile.role",
+			wantExpected:   "Role",
+			wantActual:     "string",
+		},
 		{
 			name: "count_mismatch",
 			body: `{

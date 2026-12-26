@@ -141,6 +141,7 @@ func TestGenericInvokeRejectsUnsafeValues(t *testing.T) {
 		{"[2]int32", "[]", "got 0 elements"},
 		{"double", `"0x1p-2"`, "decimal"},
 		{"java.lang.Object", "1e309", "numeric type metadata required"},
+		{"any", "1e-65", "numeric type metadata required"},
 		{"java.util.Map", `{"x":[9223372036854775808]}`, `arg0["x"][0]`},
 		{"map[int32]string", `{"1":"a","01":"b"}`, "duplicate converted map key"},
 	} {
@@ -196,6 +197,7 @@ func TestProviderMethodWithoutApp(t *testing.T) {
 func TestGenericInvokeProviderOverloads(t *testing.T) {
 	user := &meshproto.Method{Name: "echo", ParameterTypes: []string{"User"}, Parameters: []*meshproto.Parameter{{Name: "user", Type: "User"}}, ReturnType: "void"}
 	number := &meshproto.Method{Name: "echo", ParameterTypes: []string{"long"}, ReturnType: "void"}
+	dynamic := &meshproto.Method{Name: "echo", ParameterTypes: []string{"java.util.Map"}, ReturnType: "void"}
 	stores := map[coremodel.ResourceKind]store.ResourceStore{}
 	for _, kind := range []coremodel.ResourceKind{meshresource.ServiceProviderMetadataKind, meshresource.InstanceKind, meshresource.RPCInstanceKind} {
 		s := memoryst.NewMemoryResourceStore(kind)
@@ -212,7 +214,7 @@ func TestGenericInvokeProviderOverloads(t *testing.T) {
 	require.NoError(t, stores[rpc.ResourceKind()].Add(rpc))
 	meta := meshresource.NewServiceProviderMetadataResourceWithAttributes("app", "mesh")
 	meta.Spec.ServiceName, meta.Spec.ProviderAppName = "Service", "app"
-	meta.Spec.Methods = []*meshproto.Method{user, number}
+	meta.Spec.Methods = []*meshproto.Method{user, number, dynamic}
 	meta.Spec.Types = []*meshproto.Type{
 		{Type: "User", Properties: map[string]string{"profile": "Profile", "roles": "java.util.Map<java.lang.String,Role[]>"}},
 		{Type: "Profile", Properties: map[string]string{"id": "long"}},
@@ -239,6 +241,15 @@ func TestGenericInvokeProviderOverloads(t *testing.T) {
 		_, err := InvokeServiceGeneric(ctx, req)
 		return err
 	}
+	for _, id := range []string{"9223372036854775809", "9.223372036854775809e18", "9223372036854775809.0"} {
+		err := invoke("java.util.Map->void", `[{"id":`+id+`}]`)
+		require.Empty(t, calls, "unexpected RPC for id %s", id)
+		var fieldErr *GenericInvokeArgumentError
+		require.ErrorAs(t, err, &fieldErr)
+		require.Equal(t, `arg0["id"]`, fieldErr.Field)
+		require.Equal(t, "any", fieldErr.Expected)
+		require.Equal(t, "number", fieldErr.Actual)
+	}
 	require.NoError(t, invoke("long->void", `["9223372036854775807"]`))
 	require.Equal(t, []string{"long"}, calls[0].ParameterTypes)
 	require.Equal(t, int64(math.MaxInt64), calls[0].Args[0])
@@ -258,6 +269,9 @@ func TestGenericInvokeProviderOverloads(t *testing.T) {
 	require.Len(t, calls, 2)
 	require.NoError(t, invoke("User->void", `[{"class":"User"}]`))
 	require.Equal(t, map[string]any{"class": "User"}, calls[2].Args[0])
+	require.NoError(t, invoke("java.util.Map->void", `[{"price":0.1}]`))
+	require.Len(t, calls, 4)
+	require.Equal(t, map[string]any{"price": 0.1}, calls[3].Args[0])
 }
 
 func decodeGenericInvokeArgs(types []string, args []json.RawMessage) ([]any, error) {
@@ -385,9 +399,13 @@ func TestDecodeGenericInvokeCharArray(t *testing.T) {
 					if !errors.As(err, &fieldErr) {
 						t.Fatalf("expected structured array error, got %#v, %v", got, err)
 					}
-					if got != nil || fieldErr.Field != "args[0]" || fieldErr.Expected != javaType || fieldErr.Actual != "array" || fieldErr.Kind != ArgumentErrorType || fieldErr.Cause == nil || !strings.Contains(err.Error(), "invalid array element at index 1") {
-						t.Fatalf("unexpected result %#v or array error: %+v", got, fieldErr)
-					}
+					require.Nil(t, got)
+					require.Equal(t, "arg0[1]", fieldErr.Field)
+					require.Equal(t, strings.TrimSuffix(javaType, "[]"), fieldErr.Expected)
+					require.Contains(t, []string{"null", "string", "number", "boolean"}, fieldErr.Actual)
+					require.Equal(t, ArgumentErrorType, fieldErr.Kind)
+					require.ErrorContains(t, fieldErr.Cause, "arg0[1]")
+					require.ErrorContains(t, err, "invalid array element at index 1")
 				})
 			}
 		})

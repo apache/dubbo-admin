@@ -20,6 +20,7 @@ package service
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -68,18 +69,29 @@ func decodeProviderArgs(detail *model.ServiceMethodDetailResp, args []json.RawMe
 		}
 		if err != nil {
 			expected := strings.TrimSpace(detail.ParameterTypes[i])
-			fieldErr := &GenericInvokeArgumentError{
-				Field: fmt.Sprintf("args[%d]", i), Expected: expected, Actual: actual,
-				Cause: err, Kind: ArgumentErrorType,
+			var fieldErr *GenericInvokeArgumentError
+			if !errors.As(err, &fieldErr) {
+				fieldErr = &GenericInvokeArgumentError{Kind: ArgumentErrorType, Field: path, Actual: actual, Cause: err}
+				err = fieldErr
 			}
-			return nil, fmt.Errorf("invalid argument at index %d for type %s: %w", i, expected, fieldErr)
+			if fieldErr.Field == path {
+				fieldErr.Field, fieldErr.Expected = fmt.Sprintf("args[%d]", i), expected
+			}
+			return nil, fmt.Errorf("invalid argument at index %d for type %s: %w", i, expected, err)
 		}
 	}
 	return result, nil
 }
 
 func argumentError(path, typ string, value any, reason string) error {
-	return fmt.Errorf("%s: expected %s, got %s (%s)", path, typ, genericJSONType(value), reason)
+	return argumentTypeError(path, typ, genericJSONType(value), reason)
+}
+
+func argumentTypeError(path, typ, actual, reason string) error {
+	return &GenericInvokeArgumentError{
+		Kind: ArgumentErrorType, Field: path, Expected: typ, Actual: actual,
+		Cause: fmt.Errorf("%s: expected %s, got %s (%s)", path, typ, actual, reason),
+	}
 }
 
 func genericJSONType(value any) string {
@@ -124,6 +136,7 @@ func (d argumentDecoder) scalarType(typ string) reflect.Type {
 }
 
 var genericInvokeDecimalPattern = regexp.MustCompile(`^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$`)
+var errFractionalValue = errors.New("not an integer")
 
 func parseIntegerText(text string) (*big.Int, error) {
 	text = strings.TrimSpace(text)
@@ -161,7 +174,7 @@ func parseIntegerText(text string) (*big.Int, error) {
 		return nil, fmt.Errorf("invalid integer value %q", text)
 	}
 	if !value.IsInt() {
-		return nil, fmt.Errorf("value %q is not an integer", text)
+		return nil, fmt.Errorf("value %q is %w", text, errFractionalValue)
 	}
 	return value.Num(), nil
 }
@@ -316,11 +329,12 @@ func (d argumentDecoder) decode(path, typ string, value any) (any, error) {
 		case []any:
 			elem = "any"
 		case json.Number:
-			// Preserve exact integers, including those written in scientific notation.
-			if n, err := parseInt64Text(v.String()); err == nil {
+			// Only a proven fraction may fall back to float64, never an overflowing integer.
+			n, err := parseInt64Text(v.String())
+			if err == nil {
 				return n, nil
 			}
-			if strings.ContainsAny(v.String(), ".eE") {
+			if errors.Is(err, errFractionalValue) {
 				if n, err := v.Float64(); err == nil {
 					return n, nil
 				}
@@ -358,7 +372,7 @@ func (d argumentDecoder) decode(path, typ string, value any) (any, error) {
 		}
 		switch fieldType {
 		case "boolean", "byte", "char", "short", "int", "long", "float", "double":
-			return nil, fmt.Errorf("%s.%s: expected %s, got missing (required field)", path, name, fieldType)
+			return nil, argumentTypeError(path+"."+name, fieldType, "missing", "required field")
 		}
 	}
 	for name, v := range fields {
@@ -389,9 +403,10 @@ func (d argumentDecoder) decodeArray(path, typ, elem string, value any) (any, er
 		}
 	}
 	for i, v := range values {
-		item, err := d.decode(fmt.Sprintf("%s[%d]", path, i), elem, v)
+		itemPath := fmt.Sprintf("%s[%d]", path, i)
+		item, err := d.decode(itemPath, elem, v)
 		if isJavaChar(elem) && item == nil && err == nil {
-			err = fmt.Errorf("null character")
+			err = argumentError(itemPath, elem, v, "null character")
 		}
 		if err != nil {
 			return nil, fmt.Errorf("invalid array element at index %d: %w", i, err)
