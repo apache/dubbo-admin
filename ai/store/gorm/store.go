@@ -20,7 +20,6 @@ package gormstore
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -38,6 +37,10 @@ import (
 )
 
 const expirationCleanupBatchSize = 100
+
+// Legacy NULL tenants map to the empty tenant in CleanupCursor and usage
+// accounting. Sort and seek on that same value, including timestamp ties.
+const sessionCleanupOrder = "updated_at ASC, COALESCE(tenant_id, '') ASC, id ASC"
 
 // usageBackfillMigration identifies the current one-time rebuild of absolute
 // usage counters. Each version must run exactly once per database: re-running
@@ -122,13 +125,7 @@ func (s *GormStore) currentUsageAuditPolicy() conversationstore.UsageAuditPolicy
 	return s.usagePolicy
 }
 
-// Migrate creates or updates the Store tables. Gorm's model associations are
-// not declared, so this migration does not create foreign-key constraints.
-func (s *GormStore) Migrate(ctx context.Context) error {
-	if err := s.checkContext(ctx); err != nil {
-		return err
-	}
-	db := s.db.WithContext(normalizeContext(ctx))
+func (s *GormStore) migrate(db *gorm.DB) error {
 	if err := db.AutoMigrate(
 		&MemoryLedgerModel{},
 		&HistoryEntryModel{}, &SummaryModel{},
@@ -144,6 +141,9 @@ func (s *GormStore) Migrate(ctx context.Context) error {
 	if err := db.Transaction(func(tx *gorm.DB) error {
 		return s.migrateLegacyRows(tx)
 	}); err != nil {
+		return err
+	}
+	if err := s.recoverStandaloneTurns(db, time.Now()); err != nil {
 		return err
 	}
 	for _, entry := range []struct {
@@ -233,20 +233,6 @@ func (s *GormStore) migrateLegacyRows(tx *gorm.DB) error {
 		if err := tx.Model(&DerivedArtifactModel{}).Where("id = ?", artifacts[i].ID).UpdateColumn("source_session_id", sessionID).Error; err != nil {
 			return err
 		}
-	}
-	// Pre-PR3 active Turns have no durable Interaction or lease and cannot be
-	// resumed safely after deployment.
-	var orphaned []TurnModel
-	if err := tx.Where("completed_at IS NULL AND (interaction_id IS NULL OR interaction_id = ?)", "").Find(&orphaned).Error; err != nil {
-		return err
-	}
-	for i := range orphaned {
-		if err := tx.Where("turn_id = ?", orphaned[i].ID).Delete(&MessageModel{}).Error; err != nil {
-			return err
-		}
-	}
-	if err := tx.Where("completed_at IS NULL AND (interaction_id IS NULL OR interaction_id = ?)", "").Delete(&TurnModel{}).Error; err != nil {
-		return err
 	}
 	// Restrict the repair to rows that are not already completed. Without this
 	// predicate every restart rewrites the whole table and takes write locks on
@@ -352,6 +338,16 @@ func (s *GormStore) backfillUsage(tx *gorm.DB) error {
 	if err := sessionQuery.Find(&sessions).Error; err != nil {
 		return err
 	}
+	// Legacy standalone turns can survive the upgrade with both counters
+	// newly defaulted to zero. Charge their messages once so idle cleanup
+	// can release them without overwriting other reservations.
+	if err := tx.Model(&TurnModel{}).Where(standaloneTurnFilter).Where("event_count = 0").
+		UpdateColumns(map[string]any{
+			"event_count":  gorm.Expr("(SELECT COUNT(*) FROM ai_messages WHERE turn_id = ai_turns.id)"),
+			"stored_bytes": gorm.Expr("stored_bytes + (SELECT COALESCE(SUM(" + byteLengthSQL(tx, "payload") + "), 0) FROM ai_messages WHERE turn_id = ai_turns.id)"),
+		}).Error; err != nil {
+		return err
+	}
 	// Read the byte totals in grouped queries instead of per-Session queries.
 	// This keeps the one-time lock window short on large databases.
 	messageBytes, err := groupedByteTotals(tx, "ai_messages", "ai_turns.session_id", "ai_messages.payload", "JOIN ai_turns ON ai_turns.id = ai_messages.turn_id")
@@ -361,6 +357,13 @@ func (s *GormStore) backfillUsage(tx *gorm.DB) error {
 	resultBytes, err := groupedByteTotals(tx, "ai_interactions", "session_id", "result", "")
 	if err != nil {
 		return err
+	}
+	payloadBytes, err := groupedByteTotals(tx, "ai_interactions", "session_id", "result_payload", "")
+	if err != nil {
+		return err
+	}
+	for id, size := range payloadBytes {
+		resultBytes[id] += size
 	}
 	toolBytes, err := groupedByteTotals(tx, "ai_tool_batches", "session_id", "payload", "")
 	if err != nil {
@@ -412,15 +415,23 @@ func (s *GormStore) backfillUsage(tx *gorm.DB) error {
 		byTenant[sessions[i].TenantID] = current
 	}
 	var memories []MemoryLedgerModel
-	if err := tx.Select("id, tenant_id, payload").Where("tenant_id IN ?", tenantIDs).Find(&memories).Error; err != nil {
+	if err := tx.Where("tenant_id IN ?", tenantIDs).Find(&memories).Error; err != nil {
 		return err
 	}
 	for _, row := range memories {
-		var ledger conversationstore.MemoryLedger
-		if err := json.Unmarshal(row.Payload, &ledger); err != nil {
-			return err
+		ledger, err := decodeMemoryLedger(row.Payload, row.TenantID, row.OwnerID)
+		var contentBytes int64
+		if err != nil {
+			// Keep the last reservation until repair. For old rows without a
+			// reservation, charge the payload bytes instead of dropping usage.
+			contentBytes = row.StoredBytes
+			if contentBytes <= 0 {
+				contentBytes = int64(len(row.Payload))
+			}
+			tx.Logger.Warn(tx.Statement.Context, "preserving quota for unreadable memory ledger during migration")
+		} else {
+			contentBytes = conversationstore.MemoryContentBytes(ledger)
 		}
-		contentBytes := conversationstore.MemoryContentBytes(ledger)
 		if err := tx.Model(&MemoryLedgerModel{}).Where("id = ?", row.ID).UpdateColumn("stored_bytes", contentBytes).Error; err != nil {
 			return err
 		}
@@ -632,74 +643,21 @@ func (s *GormStore) Delete(ctx context.Context, access security.AccessContext, s
 		return err
 	}
 	return s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
-		if _, err := s.findActiveSession(tx, access, sessionID, true); err != nil {
+		session, err := s.findActiveSession(tx, access, sessionID, true)
+		if err != nil {
 			return err
 		}
-		return s.markSessionForDeletion(tx, sessionID, access.Subject.TenantID, time.Now())
+		return s.markSessionForDeletion(tx, session, time.Now())
 	})
 }
 
 func (s *GormStore) DeleteExpired(ctx context.Context, access security.AccessContext, now time.Time, batchSizes ...int) (int, error) {
-	if err := s.checkContext(ctx); err != nil {
-		return 0, err
+	limit := expirationCleanupBatchSize
+	if len(batchSizes) > 0 {
+		limit = batchSizes[0]
 	}
-	if err := access.Validate(); err != nil {
-		return 0, err
-	}
-	if !access.IsSystem() {
-		return 0, security.ErrResourceNotAccessible
-	}
-	cutoff := now.Add(-s.lifecycle.Retention)
-	batchLimit := expirationCleanupBatchSize
-	if len(batchSizes) > 0 && batchSizes[0] > 0 {
-		batchLimit = batchSizes[0]
-	}
-	deleted := 0
-	for {
-		batchDeleted := 0
-		err := s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
-			query := tx.Where("((status = ?) AND ((expires_at IS NOT NULL AND expires_at <= ?) OR (expires_at IS NULL AND updated_at < ?))) OR status IN ?", conversationstore.SessionStatusActive, now, cutoff, []string{conversationstore.SessionStatusDeletionPending, conversationstore.SessionStatusDerivedCleanup}).Order("updated_at ASC, tenant_id ASC, id ASC").Limit(batchLimit)
-			if supportsRowLock(tx) {
-				query = query.Clauses(clause.Locking{Strength: "UPDATE"})
-			}
-			var sessions []SessionModel
-			if err := query.Find(&sessions).Error; err != nil {
-				return err
-			}
-			for i := range sessions {
-				// Re-read the row after acquiring the transaction lock. This prevents
-				// cleanup from deleting a session refreshed by another instance.
-				current, err := s.findSession(tx, access, sessions[i].ID, true)
-				if err != nil {
-					if errors.Is(err, conversationstore.ErrSessionNotFound) {
-						continue
-					}
-					return err
-				}
-				if current.Status == conversationstore.SessionStatusActive && !s.isExpired(current, now) {
-					continue
-				}
-				if current.Status == conversationstore.SessionStatusActive {
-					if err := s.markSessionForDeletion(tx, current.ID, current.TenantID, now); err != nil {
-						return err
-					}
-				}
-				finalized, err := cleanupSessionData(tx, current.ID, current.TenantID, now)
-				if err != nil {
-					return err
-				}
-				if finalized {
-					batchDeleted++
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			return deleted, err
-		}
-		deleted += batchDeleted
-		return deleted, nil
-	}
+	deleted, _, err := s.DeleteExpiredPage(ctx, access, now, conversationstore.CleanupCursor{}, limit)
+	return deleted, err
 }
 
 func (s *GormStore) DeleteExpiredPage(ctx context.Context, access security.AccessContext, now time.Time, cursor conversationstore.CleanupCursor, limit int) (int, conversationstore.CleanupCursor, error) {
@@ -715,14 +673,20 @@ func (s *GormStore) DeleteExpiredPage(ctx context.Context, access security.Acces
 	if limit <= 0 {
 		limit = expirationCleanupBatchSize
 	}
+	ctx = normalizeContext(ctx)
 	cutoff := now.Add(-s.lifecycle.Retention)
 	var sessions []SessionModel
-	err := s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
-		query := tx.Where("((status = ?) AND ((expires_at IS NOT NULL AND expires_at <= ?) OR (expires_at IS NULL AND updated_at < ?))) OR status IN ?", conversationstore.SessionStatusActive, now, cutoff, []string{conversationstore.SessionStatusDeletionPending, conversationstore.SessionStatusDerivedCleanup})
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		query := tx.Where(`(status = ? AND (cleanup_retry_at IS NULL OR cleanup_retry_at <= ?)
+			AND ((expires_at IS NOT NULL AND expires_at <= ?) OR (expires_at IS NULL AND updated_at < ?)))
+			OR status IN ?`, conversationstore.SessionStatusActive, now.Truncate(time.Microsecond), now, cutoff,
+			[]string{conversationstore.SessionStatusDeletionPending, conversationstore.SessionStatusDerivedCleanup})
 		if cursor.Valid {
-			query = query.Where("(updated_at > ?) OR (updated_at = ? AND tenant_id > ?) OR (updated_at = ? AND tenant_id = ? AND id > ?)", cursor.SortTime, cursor.SortTime, cursor.TenantID, cursor.SortTime, cursor.TenantID, cursor.ID)
+			query = query.Where(
+				"(updated_at > ?) OR (updated_at = ? AND COALESCE(tenant_id, '') > ?) OR (updated_at = ? AND COALESCE(tenant_id, '') = ? AND id > ?)",
+				cursor.SortTime, cursor.SortTime, cursor.TenantID, cursor.SortTime, cursor.TenantID, cursor.ID)
 		}
-		query = query.Order("updated_at ASC, tenant_id ASC, id ASC").Limit(limit)
+		query = query.Order(sessionCleanupOrder).Limit(limit)
 		if supportsRowLock(tx) {
 			query = query.Clauses(clause.Locking{Strength: "UPDATE"})
 		}
@@ -745,7 +709,8 @@ func (s *GormStore) DeleteExpiredPage(ctx context.Context, access security.Acces
 		if err := ctx.Err(); err != nil {
 			return deleted, next, err
 		}
-		if err := s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
+		var finalized bool
+		if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			current, err := s.findSession(tx, access, sessions[i].ID, true)
 			if err != nil {
 				// Another replica already removed or rejected this candidate.
@@ -754,40 +719,48 @@ func (s *GormStore) DeleteExpiredPage(ctx context.Context, access security.Acces
 				}
 				return err
 			}
-			if current.Status == conversationstore.SessionStatusActive && !s.isExpired(current, now) {
-				return nil
-			}
 			if current.Status == conversationstore.SessionStatusActive {
-				if err := s.markSessionForDeletion(tx, current.ID, current.TenantID, now); err != nil {
-					return err
+				// Recheck after locking: another replica may have refreshed or deferred it.
+				if !s.isExpired(current, now) || (current.CleanupRetryAt != nil && current.CleanupRetryAt.After(now)) {
+					return nil
+				}
+				if err := s.markSessionForDeletion(tx, current, now); err != nil {
+					if !errors.Is(err, errUnreadableLedger) {
+						return err
+					}
+					// The ledger is validated before any deletion. Retain the session
+					// and its original activity timestamp until the ledger is repaired.
+					attempt := current.CleanupAttempts + 1
+					retryAt := conversationstore.CleanupRetryAt(now, attempt)
+					tx.Logger.Warn(ctx, "session cleanup deferred due to unreadable memory ledger (attempt %d, retry at %s)", attempt, retryAt)
+					return tx.Model(&SessionModel{}).Where("id = ?", current.ID).UpdateColumns(map[string]any{
+						"cleanup_attempts": attempt, "cleanup_retry_at": retryAt,
+					}).Error
 				}
 			}
-			finalized, err := cleanupSessionData(tx, current.ID, current.TenantID, now)
-			if err != nil {
-				return err
-			}
-			if finalized {
-				deleted++
-			}
-			return nil
+			finalized, err = cleanupSessionData(tx, current.ID, current.TenantID, now)
+			return err
 		}); err != nil {
 			return deleted, next, err
+		}
+		if finalized {
+			deleted++
 		}
 	}
 	return deleted, next, nil
 }
 
-func (s *GormStore) markSessionForDeletion(tx *gorm.DB, sessionID, tenantID string, now time.Time) error {
-	var source SessionModel
-	if err := tx.Where("id = ? AND tenant_id = ?", sessionID, tenantID).First(&source).Error; err != nil {
-		return err
-	}
+// Use the session already locked and validated by the caller. A legacy NULL
+// tenant scans as "" and cannot be matched by a second tenant_id = ? lookup.
+func (s *GormStore) markSessionForDeletion(tx *gorm.DB, source *SessionModel, now time.Time) error {
 	if err := s.deleteSessionMemories(tx, source); err != nil {
 		return err
 	}
+	sessionID, tenantID := source.ID, source.TenantID
 	result := tx.Model(&SessionModel{}).Where("id = ? AND status = ?", sessionID, conversationstore.SessionStatusActive).Updates(map[string]any{
 		"status": conversationstore.SessionStatusDeletionPending, "version": gorm.Expr("version + 1"),
 		"updated_at": now, "active_interaction_id": nil,
+		"cleanup_attempts": 0, "cleanup_retry_at": nil,
 	})
 	if result.Error != nil {
 		return result.Error
@@ -926,6 +899,18 @@ func (s *GormStore) RegisterDerivedArtifact(ctx context.Context, access security
 	})
 }
 
+// MySQL rounds a higher-precision query parameter to the nearest microsecond.
+// Floor the clock so a scan just before the stored deadline cannot claim a retry.
+func (s *GormStore) artifactCleanupQuery(ctx context.Context, now time.Time) *gorm.DB {
+	return s.db.WithContext(normalizeContext(ctx)).Table("ai_derived_artifacts AS artifact").
+		Select("artifact.*").
+		Joins("LEFT JOIN ai_sessions AS session ON artifact.source_session_id = session.id").
+		Where("artifact.status <> ? AND (artifact.next_retry_at IS NULL OR artifact.next_retry_at <= ?)", "deleted", now.Truncate(time.Microsecond)).
+		Where("session.id IS NULL OR session.tenant_id <> artifact.tenant_id OR session.status IN ?",
+			[]string{conversationstore.SessionStatusDeletionPending, conversationstore.SessionStatusDerivedCleanup, conversationstore.SessionStatusDeleted}).
+		Order("COALESCE(artifact.next_retry_at, artifact.created_at) ASC, artifact.tenant_id ASC, artifact.id ASC")
+}
+
 func (s *GormStore) ListDerivedArtifactsForCleanup(ctx context.Context, access security.AccessContext, now time.Time, limit int) ([]conversationstore.DerivedArtifact, error) {
 	if err := s.checkContext(ctx); err != nil {
 		return nil, err
@@ -936,11 +921,7 @@ func (s *GormStore) ListDerivedArtifactsForCleanup(ctx context.Context, access s
 	if !access.IsSystem() {
 		return nil, security.ErrResourceNotAccessible
 	}
-	query := s.db.WithContext(normalizeContext(ctx)).Table("ai_derived_artifacts AS artifact").
-		Select("artifact.*").
-		Joins("LEFT JOIN ai_sessions AS session ON artifact.source_session_id = session.id").
-		Where("artifact.status <> ? AND (artifact.next_retry_at IS NULL OR artifact.next_retry_at <= ?) AND (session.id IS NULL OR session.tenant_id <> artifact.tenant_id OR session.status IN ?)", "deleted", now, []string{conversationstore.SessionStatusDeletionPending, conversationstore.SessionStatusDerivedCleanup, conversationstore.SessionStatusDeleted}).
-		Order("COALESCE(artifact.next_retry_at, artifact.created_at) ASC, artifact.tenant_id ASC, artifact.id ASC")
+	query := s.artifactCleanupQuery(ctx, now)
 	if limit > 0 {
 		query = query.Limit(limit)
 	}
@@ -973,11 +954,11 @@ func (s *GormStore) ListDerivedArtifactsForCleanupPage(ctx context.Context, acce
 	if limit <= 0 {
 		limit = expirationCleanupBatchSize
 	}
-	query := s.db.WithContext(normalizeContext(ctx)).Table("ai_derived_artifacts AS artifact").Select("artifact.*").Joins("LEFT JOIN ai_sessions AS session ON artifact.source_session_id = session.id").Where("artifact.status <> ? AND (artifact.next_retry_at IS NULL OR artifact.next_retry_at <= ?) AND (session.id IS NULL OR session.tenant_id <> artifact.tenant_id OR session.status IN ?)", "deleted", now, []string{conversationstore.SessionStatusDeletionPending, conversationstore.SessionStatusDerivedCleanup, conversationstore.SessionStatusDeleted})
+	query := s.artifactCleanupQuery(ctx, now)
 	if cursor.Valid {
 		query = query.Where("(COALESCE(artifact.next_retry_at, artifact.created_at) > ?) OR (COALESCE(artifact.next_retry_at, artifact.created_at) = ? AND artifact.tenant_id > ?) OR (COALESCE(artifact.next_retry_at, artifact.created_at) = ? AND artifact.tenant_id = ? AND artifact.id > ?)", cursor.SortTime, cursor.SortTime, cursor.TenantID, cursor.SortTime, cursor.TenantID, cursor.ID)
 	}
-	query = query.Order("COALESCE(artifact.next_retry_at, artifact.created_at) ASC, artifact.tenant_id ASC, artifact.id ASC").Limit(limit)
+	query = query.Limit(limit)
 	var models []DerivedArtifactModel
 	if err := query.Scan(&models).Error; err != nil {
 		return nil, cursor, err
@@ -1237,7 +1218,7 @@ func (s *GormStore) PrepareInteraction(ctx context.Context, access security.Acce
 				return conversationstore.ErrIdempotencyConflict
 			}
 			if existing.Status == conversationstore.InteractionStatusCompleted {
-				prepared = conversationstore.PreparedInteraction{InteractionID: existing.ID, TurnID: existing.TurnID, Replayed: true, Result: existing.Result}
+				prepared = conversationstore.PreparedInteraction{InteractionID: existing.ID, TurnID: existing.TurnID, Replayed: true, Result: existing.replayResult()}
 				return nil
 			}
 			if existing.Status == conversationstore.InteractionStatusRunning && existing.LeaseExpiresAt.After(now) {
@@ -1265,7 +1246,7 @@ func (s *GormStore) PrepareInteraction(ctx context.Context, access security.Acce
 			if err := tx.Create(&turn).Error; err != nil {
 				return err
 			}
-			updates := map[string]any{"turn_id": turn.ID, "status": conversationstore.InteractionStatusRunning, "attempt": gorm.Expr("attempt + 1"), "result": "", "lease_expires_at": now.Add(leaseDuration), "updated_at": now, "completed_at": nil}
+			updates := map[string]any{"turn_id": turn.ID, "status": conversationstore.InteractionStatusRunning, "attempt": gorm.Expr("attempt + 1"), "result": "", "result_payload": nil, "lease_expires_at": now.Add(leaseDuration), "updated_at": now, "completed_at": nil}
 			if err := tx.Model(&InteractionModel{}).Where("id = ?", existing.ID).Updates(updates).Error; err != nil {
 				return err
 			}
@@ -1302,7 +1283,7 @@ func (s *GormStore) PrepareInteraction(ctx context.Context, access security.Acce
 		}
 		interaction := InteractionModel{
 			ID: interactionID, TenantID: access.Subject.TenantID, OwnerID: access.Subject.UserID,
-			SessionID: sessionID, IdempotencyKey: idempotencyKey, RequestHash: requestHash,
+			SessionID: sessionID, IdempotencyKey: storedIdempotencyKey(idempotencyKey), RequestHash: requestHash,
 			TurnID: turn.ID, Status: conversationstore.InteractionStatusRunning, Attempt: 1,
 			LeaseExpiresAt: now.Add(leaseDuration), CreatedAt: now, UpdatedAt: now,
 		}
@@ -1338,7 +1319,7 @@ func (s *GormStore) PrepareInteraction(ctx context.Context, access security.Acce
 				return conversationstore.ErrIdempotencyConflict
 			}
 			if existing.Status == conversationstore.InteractionStatusCompleted {
-				prepared = conversationstore.PreparedInteraction{InteractionID: existing.ID, TurnID: existing.TurnID, Replayed: true, Result: existing.Result}
+				prepared = conversationstore.PreparedInteraction{InteractionID: existing.ID, TurnID: existing.TurnID, Replayed: true, Result: existing.replayResult()}
 				return nil
 			}
 			if existing.Status == conversationstore.InteractionStatusRunning && existing.LeaseExpiresAt.After(time.Now()) {
@@ -1358,9 +1339,42 @@ func (s *GormStore) PrepareInteraction(ctx context.Context, access security.Acce
 	return &prepared, nil
 }
 
+const standaloneTurnFilter = "completed_at IS NULL AND (interaction_id IS NULL OR interaction_id = '')"
+
+// BeginTurn and the pre-Store AddHistory API do not create Interactions.
+// Under the Session lock, use creation or the latest message as activity for
+// their idle lease. This also protects writers running the previous schema.
+func (s *GormStore) releaseIdleTurns(tx *gorm.DB, session *SessionModel, now time.Time) error {
+	var open []TurnModel
+	if err := tx.Select("id", "created_at").
+		Where("session_id = ?", session.ID).Where(standaloneTurnFilter).Find(&open).Error; err != nil {
+		return err
+	}
+	cutoff := now.Add(-s.lifecycle.InteractionLease)
+	for _, turn := range open {
+		if turn.CreatedAt.After(cutoff) {
+			return conversationstore.ErrSessionBusy
+		}
+		var recent int64
+		if err := tx.Model(&MessageModel{}).Where("turn_id = ? AND created_at > ?", turn.ID, cutoff).Count(&recent).Error; err != nil {
+			return err
+		}
+		if recent > 0 {
+			return conversationstore.ErrSessionBusy
+		}
+		if err := s.deleteTurnAndReleaseUsage(tx, session.TenantID, session.ID, turn.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // releaseExpiredInteraction runs under the Session lock in PrepareInteraction.
 // A live holder blocks a retry before any Turn or attempt is changed.
 func (s *GormStore) releaseExpiredInteraction(tx *gorm.DB, session *SessionModel, retryID string, now time.Time) error {
+	if err := s.releaseIdleTurns(tx, session, now); err != nil {
+		return err
+	}
 	if session.ActiveInteractionID == nil || *session.ActiveInteractionID == "" {
 		return nil
 	}
@@ -1429,7 +1443,14 @@ func (s *GormStore) CompleteInteraction(ctx context.Context, access security.Acc
 			}
 		}
 		now := time.Now()
-		updated := tx.Model(&InteractionModel{}).Where("id = ? AND session_id = ? AND turn_id = ? AND status = ?", interactionID, sessionID, turnID, conversationstore.InteractionStatusRunning).Updates(map[string]any{"status": conversationstore.InteractionStatusCompleted, "result": result, "updated_at": now, "completed_at": now})
+		var payload []byte
+		if strings.IndexByte(result, 0) >= 0 {
+			payload, result = []byte(result), ""
+		}
+		updated := tx.Model(&InteractionModel{}).Where("id = ? AND session_id = ? AND turn_id = ? AND status = ?", interactionID, sessionID, turnID, conversationstore.InteractionStatusRunning).Updates(map[string]any{
+			"status": conversationstore.InteractionStatusCompleted, "result": result, "result_payload": payload,
+			"updated_at": now, "completed_at": now,
+		})
 		if updated.Error != nil {
 			return updated.Error
 		}
@@ -1489,27 +1510,25 @@ func (s *GormStore) BeginTurn(ctx context.Context, access security.AccessContext
 		if err != nil {
 			return err
 		}
-		if err := checkSummaryHistoryCapacity(tx, sessionID); err != nil {
-			return err
-		}
 		if session.ActiveInteractionID != nil && *session.ActiveInteractionID != "" {
 			return conversationstore.ErrSessionBusy
 		}
-		var activeCount int64
-		if err := tx.Model(&TurnModel{}).Where("session_id = ? AND completed_at IS NULL", sessionID).Count(&activeCount).Error; err != nil {
+		if err := s.releaseIdleTurns(tx, session, time.Now()); err != nil {
 			return err
 		}
-		if activeCount > 0 {
-			return conversationstore.ErrSessionBusy
+		if err := checkSummaryHistoryCapacity(tx, sessionID); err != nil {
+			return err
 		}
 
-		var turnCount int64
-		if err := tx.Model(&TurnModel{}).
-			Where("session_id = ?", sessionID).
-			Count(&turnCount).Error; err != nil {
+		var turns struct{ Total, Unfinished int64 }
+		if err := tx.Model(&TurnModel{}).Where("session_id = ?", sessionID).
+			Select("COUNT(*) AS total, COUNT(*) - COUNT(completed_at) AS unfinished").Scan(&turns).Error; err != nil {
 			return err
 		}
-		if turnCount >= int64(s.limit) {
+		if turns.Unfinished > 0 {
+			return conversationstore.ErrSessionBusy
+		}
+		if turns.Total >= int64(s.limit) {
 			return fmt.Errorf("%w: current session's context is full, please create a new session", conversationstore.ErrTurnLimitReached)
 		}
 		turn := TurnModel{SessionID: sessionID, Status: conversationstore.InteractionStatusRunning, CreatedAt: time.Now()}
@@ -1970,29 +1989,6 @@ func scopeSessions(query *gorm.DB, access security.AccessContext) *gorm.DB {
 	}
 	query = query.Where("tenant_id = ?", access.Subject.TenantID)
 	return query
-}
-
-func deleteSessionData(tx *gorm.DB, sessionID string) error {
-	if err := tx.Where("session_id = ?", sessionID).Delete(&ToolBatchModel{}).Error; err != nil {
-		return err
-	}
-	var turns []TurnModel
-	if err := tx.Where("session_id = ?", sessionID).Find(&turns).Error; err != nil {
-		return err
-	}
-	if len(turns) > 0 {
-		ids := make([]uint64, 0, len(turns))
-		for i := range turns {
-			ids = append(ids, turns[i].ID)
-		}
-		if err := tx.Where("turn_id IN ?", ids).Delete(&MessageModel{}).Error; err != nil {
-			return err
-		}
-	}
-	if err := tx.Where("session_id = ?", sessionID).Delete(&TurnModel{}).Error; err != nil {
-		return err
-	}
-	return tx.Where("id = ?", sessionID).Delete(&SessionModel{}).Error
 }
 
 func sessionModelFromDomain(session *conversationstore.Session) SessionModel {

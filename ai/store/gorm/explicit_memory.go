@@ -46,6 +46,10 @@ func (MemoryLedgerModel) TableName() string { return "ai_memory_ledgers" }
 
 var _ store.ExplicitMemoryStore = (*GormStore)(nil)
 
+// Only persisted data errors can be deferred by the retention sweeper.
+// Storage and transaction errors must still abort the sweep.
+var errUnreadableLedger = errors.New("unreadable memory ledger")
+
 func (s *GormStore) memoryLedger(tx *gorm.DB, a security.AccessContext, lock, create bool) (store.MemoryLedger, *MemoryLedgerModel, error) {
 	l := store.NewMemoryLedger()
 	l.TenantID = a.Subject.TenantID
@@ -74,22 +78,45 @@ func (s *GormStore) memoryLedger(tx *gorm.DB, a security.AccessContext, lock, cr
 		}
 		return l, nil, err
 	}
-	if len(row.Payload) > (2<<20)+8192 {
-		return l, nil, store.ErrResourceExhausted
-	}
-	if err := json.Unmarshal(row.Payload, &l); err != nil {
+	decoded, err := decodeMemoryLedger(row.Payload, a.Subject.TenantID, a.Subject.UserID)
+	if err != nil {
 		return l, nil, err
 	}
-	if l.TenantID != a.Subject.TenantID || l.OwnerID != a.Subject.UserID {
-		return l, nil, security.ErrResourceNotAccessible
+	return decoded, &row, nil
+}
+
+func decodeMemoryLedger(payload []byte, tenantID, ownerID string) (store.MemoryLedger, error) {
+	// Decode without preset ownership. A null or incomplete payload must
+	// never inherit the requesting user's identity.
+	l := store.NewMemoryLedger()
+	if len(payload) > (2<<20)+8192 {
+		return l, errors.Join(errUnreadableLedger, store.ErrResourceExhausted)
 	}
-	return l, &row, nil
+	if err := json.Unmarshal(payload, &l); err != nil {
+		return l, errors.Join(errUnreadableLedger, err)
+	}
+	if l.TenantID != tenantID || l.OwnerID != ownerID {
+		return l, errors.Join(errUnreadableLedger, security.ErrResourceNotAccessible)
+	}
+	return l, nil
+}
+
+func memoryOwnerAccess(tenantID, ownerID string) (security.AccessContext, error) {
+	return security.NewAccessContext(security.Subject{TenantID: tenantID, UserID: ownerID, AuthMethod: "internal-owner"})
 }
 
 // Source tombstones and dependent commits serialize on the same user row.
 // Removing associated records makes locking reads safe under REPEATABLE READ.
-func (s *GormStore) deleteSessionMemories(tx *gorm.DB, session SessionModel) error {
-	a := security.MustAccessContext(security.Subject{TenantID: session.TenantID, UserID: session.OwnerID, AuthMethod: "internal-owner"})
+func (s *GormStore) deleteSessionMemories(tx *gorm.DB, session *SessionModel) error {
+	a, err := memoryOwnerAccess(session.TenantID, session.OwnerID)
+	if errors.Is(err, security.ErrAuthenticationRequired) {
+		// Unadopted or partially owned legacy sessions have no valid user
+		// ledger. Retention still applies to the session and its artifacts.
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	l, row, err := s.memoryLedger(tx, a, true, false)
 	if err != nil || row == nil {
 		return err
@@ -315,7 +342,10 @@ func (s *GormStore) validateMemoryDependencyGroups(tx *gorm.DB, a security.Acces
 	if err != nil {
 		return nil, err
 	}
-	owner := security.MustAccessContext(security.Subject{TenantID: session.TenantID, UserID: session.OwnerID, AuthMethod: "internal-owner"})
+	owner, err := memoryOwnerAccess(session.TenantID, session.OwnerID)
+	if err != nil {
+		return nil, err
+	}
 	l, _, err := s.memoryLedger(tx, owner, lock, false)
 	if err != nil {
 		return nil, err
@@ -437,7 +467,10 @@ func (s *GormStore) DeleteSourceMemory(ctx context.Context, a security.AccessCon
 		return store.ErrMemoryInvalid
 	}
 	ownerID, id := artifact.Locator[:split], artifact.Locator[split+1:]
-	owner := security.MustAccessContext(security.Subject{TenantID: artifact.TenantID, UserID: ownerID, AuthMethod: "internal-owner"})
+	owner, err := memoryOwnerAccess(artifact.TenantID, ownerID)
+	if err != nil {
+		return store.ErrMemoryInvalid
+	}
 	return s.db.WithContext(normalizeContext(ctx)).Transaction(func(tx *gorm.DB) error {
 		var session SessionModel
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND tenant_id = ?", source, artifact.TenantID).First(&session).Error

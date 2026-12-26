@@ -588,3 +588,39 @@ func TestSummarySnapshotRequiresBoundRunningInteraction(t *testing.T) {
 		})
 	}
 }
+
+func TestMemoryStore_StandaloneTurnLease(t *testing.T) {
+	s := NewMemoryStore()
+	ctx := context.Background()
+	access := security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "owner", AuthMethod: security.AuthMethodStatic})
+	now := time.Now()
+	sess := &conversationstore.Session{ID: "unclaimed", TenantID: "tenant", OwnerID: "owner", Version: 1, CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}
+	if err := s.Create(ctx, access, sess); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := s.BeginTurn(ctx, access, sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BeginTurn(ctx, access, sess.ID); !errors.Is(err, conversationstore.ErrSessionBusy) {
+		t.Fatalf("fresh turn must remain busy: %v", err)
+	}
+	created := now.Add(-s.lifecycle.InteractionLease - time.Hour)
+	s.history[sess.ID].active[turn].createdAt = created
+	if err := s.AddHistoryToTurn(ctx, access, sess.ID, turn, ai.NewUserTextMessage("still active")); err != nil {
+		t.Fatal(err)
+	}
+	if !s.history[sess.ID].active[turn].createdAt.Equal(created) {
+		t.Fatal("appending a message changed the turn creation time")
+	}
+	if _, err := s.PrepareInteraction(ctx, access, sess.ID, "new", "new", time.Minute); !errors.Is(err, conversationstore.ErrSessionBusy) {
+		t.Fatalf("recent message must renew the lease: %v", err)
+	}
+	s.history[sess.ID].active[turn].lastMessageAt = now.Add(-s.lifecycle.InteractionLease)
+	if _, err := s.PrepareInteraction(ctx, access, sess.ID, "new", "new", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddHistoryToTurn(ctx, access, sess.ID, turn, ai.NewUserTextMessage("late")); !errors.Is(err, conversationstore.ErrTurnNotFound) {
+		t.Fatalf("idle turn was not reclaimed: %v", err)
+	}
+}
