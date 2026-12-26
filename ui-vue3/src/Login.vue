@@ -16,13 +16,14 @@
 -->
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { login, type AuthProvider } from '@/api/service/login'
 import { useRoute, useRouter } from 'vue-router'
-import { message } from 'ant-design-vue'
+import { notification } from 'ant-design-vue'
 import {
   EyeInvisibleOutlined,
   EyeOutlined,
+  GlobalOutlined,
   LockOutlined,
   UserOutlined
 } from '@ant-design/icons-vue'
@@ -34,11 +35,40 @@ import logo from '@/assets/logo.png'
 
 defineOptions({ name: 'AdminLogin' })
 
+type LoginProvider = AuthProvider & { configured: boolean }
+
+const builtinProviders: AuthProvider[] = [
+  {
+    id: 'github',
+    displayName: 'GitHub',
+    iconUrl: '/admin/auth-providers/github.svg'
+  },
+  {
+    id: 'google',
+    displayName: 'Google',
+    iconUrl: '/admin/auth-providers/google.svg'
+  }
+]
+
 const userinfo = reactive({ username: '', password: '' })
 const methods = ref<string[]>([])
-const providers = ref<AuthProvider[]>([])
+const configuredProviders = ref<AuthProvider[]>([])
+const providers = computed<LoginProvider[]>(() => {
+  // Only match built-ins case-insensitively. Provider routes use the original ID.
+  const remaining = [...configuredProviders.value]
+  const builtins = builtinProviders.map((builtin) => {
+    const index = remaining.findIndex((p) => p.id.toLowerCase() === builtin.id)
+    if (index === -1) return { ...builtin, configured: false }
+    const [provider] = remaining.splice(index, 1)
+    return { ...provider, iconUrl: provider.iconUrl || builtin.iconUrl, configured: true }
+  })
+  return [...builtins, ...remaining.map((provider) => ({ ...provider, configured: true }))]
+})
 const loadingConfiguration = ref(true)
+const configurationFailed = ref(false)
+const setupNoticeKey = 'login-provider-setup'
 const submitting = ref(false)
+const loginFailed = ref(false)
 const showPassword = ref(false)
 const locale = ref(localeConfig.locale)
 const passwordEnabled = computed(() => methods.value.includes('password'))
@@ -54,26 +84,33 @@ function setLocale(val: string) {
   changeLanguage(val)
 }
 
-onMounted(async () => {
+async function loadOptions() {
+  loadingConfiguration.value = true
+  configurationFailed.value = false
   try {
     const configuration = await loadAuthConfiguration()
     methods.value = configuration.methods ?? []
-    providers.value = configuration.providers ?? []
-    try {
-      await syncAuthenticatedPrincipal()
-      await router.replace(redirect)
-    } catch {
-      // No active Admin session: remain on the login page.
-    }
+    configuredProviders.value = configuration.providers ?? []
   } catch {
-    message.error(i18n.global.t('loginDomain.authFail'))
+    configurationFailed.value = true
+    return
   } finally {
     loadingConfiguration.value = false
   }
-})
+  try {
+    await syncAuthenticatedPrincipal()
+    await router.replace(redirect)
+  } catch {
+    // No active Admin session: remain on the login page.
+  }
+}
+
+onMounted(loadOptions)
+onUnmounted(() => notification.close(setupNoticeKey))
 
 async function loginHandle() {
   if (submitting.value) return
+  loginFailed.value = false
   submitting.value = true
   const formData = new FormData()
   formData.append('user', userinfo.username)
@@ -88,14 +125,30 @@ async function loginHandle() {
     }
     await router.replace(redirect)
   } catch {
-    message.error(i18n.global.t('loginDomain.authFail'))
+    loginFailed.value = true
   } finally {
     submitting.value = false
   }
 }
 
-function providerLogin(providerID: string) {
-  window.location.assign(providerLoginURL(providerID))
+function providerLogin(provider: LoginProvider) {
+  if (!provider.configured) {
+    notification.info({
+      key: setupNoticeKey,
+      message: () =>
+        i18n.global.t('loginDomain.providerNotConfiguredTitle', {
+          provider: provider.displayName
+        }),
+      description: () =>
+        i18n.global.t('loginDomain.providerNotConfiguredDescription', {
+          provider: provider.displayName
+        }),
+      placement: 'topRight',
+      duration: 8
+    })
+    return
+  }
+  window.location.assign(providerLoginURL(provider.id))
 }
 </script>
 
@@ -118,15 +171,21 @@ function providerLogin(providerID: string) {
     </div>
 
     <div class="login-stage">
-      <a-card class="login-card" :bordered="false" :loading="loadingConfiguration">
+      <a-card class="login-card" :bordered="false" :aria-busy="loadingConfiguration">
         <div class="brand-header">
           <div class="brand-mark">
-            <img :src="logo" alt="Dubbo Admin" />
+            <img :src="logo" alt="" />
           </div>
-          <h1 class="brand-title">{{ $t('loginDomain.title') }}</h1>
-          <p class="brand-subtitle">{{ $t('loginDomain.subtitle') }}</p>
+          <div>
+            <h1 class="brand-title">{{ $t('loginDomain.title') }}</h1>
+            <p class="brand-subtitle">{{ $t('loginDomain.subtitle') }}</p>
+          </div>
         </div>
 
+        <div v-if="configurationFailed" class="login-error" role="alert">
+          {{ $t('loginDomain.configurationFailed') }}
+          <a-button type="link" @click="loadOptions">{{ $t('loginDomain.retry') }}</a-button>
+        </div>
         <a-row v-if="passwordEnabled" class="password-method">
           <a-form
             class="password-form"
@@ -183,6 +242,9 @@ function providerLogin(providerID: string) {
                 </template>
               </a-input>
             </a-form-item>
+            <p v-if="loginFailed" role="alert" class="login-error">
+              {{ $t('loginDomain.authFail') }}
+            </p>
             <a-form-item class="item submit-item">
               <a-button
                 html-type="submit"
@@ -197,17 +259,20 @@ function providerLogin(providerID: string) {
           </a-form>
         </a-row>
 
-        <div v-if="passwordEnabled && providers.length" class="auth-divider">
+        <div v-if="passwordEnabled" class="auth-divider">
           <span>{{ $t('loginDomain.orContinueWith') }}</span>
         </div>
 
-        <a-row v-if="providers.length" class="provider-list">
+        <div class="provider-list">
           <a-button
-            v-for="provider in providers"
+            v-for="(provider, index) in providers"
             :key="provider.id"
             size="large"
             class="provider-btn"
-            @click="providerLogin(provider.id)"
+            :class="{ 'custom-provider': index >= builtinProviders.length }"
+            :disabled="loadingConfiguration || configurationFailed"
+            html-type="button"
+            @click="providerLogin(provider)"
           >
             <img
               v-if="provider.iconUrl"
@@ -216,9 +281,18 @@ function providerLogin(providerID: string) {
               alt=""
               aria-hidden="true"
             />
-            <span class="provider-label">{{ provider.displayName }}</span>
+            <GlobalOutlined v-else class="provider-icon" aria-hidden="true" />
+            <span class="provider-content">
+              <span class="provider-label">{{ provider.displayName }}</span>
+              <span
+                v-if="!loadingConfiguration && !configurationFailed && !provider.configured"
+                class="provider-status"
+              >
+                {{ $t('loginDomain.providerSetupRequired') }}
+              </span>
+            </span>
           </a-button>
-        </a-row>
+        </div>
       </a-card>
 
       <footer class="login-footer">© 2026 The Apache Software Foundation.</footer>
@@ -239,7 +313,7 @@ function providerLogin(providerID: string) {
       color-mix(in srgb, var(--da-primary) 13%, transparent),
       transparent 72%
     ),
-    radial-gradient(rgba(148, 163, 184, 0.28) 1px, transparent 1px);
+    radial-gradient(color-mix(in srgb, var(--da-text-faint) 26%, transparent) 1px, transparent 1px);
   background-size:
     100% 100%,
     24px 24px;
@@ -281,7 +355,7 @@ function providerLogin(providerID: string) {
 
   &.active {
     background: var(--da-primary-soft);
-    color: var(--da-primary);
+    color: var(--da-text-primary);
     font-weight: 600;
   }
 }
@@ -297,7 +371,7 @@ function providerLogin(providerID: string) {
 
 .login-card {
   width: 100%;
-  max-width: 400px;
+  max-width: 424px;
   background: var(--da-bg-surface);
   border: 1px solid var(--da-border-subtle);
   border-radius: 12px;
@@ -310,9 +384,8 @@ function providerLogin(providerID: string) {
 
 .brand-header {
   display: flex;
-  flex-direction: column;
   align-items: center;
-  text-align: center;
+  gap: 14px;
   margin-bottom: 24px;
 }
 
@@ -324,7 +397,7 @@ function providerLogin(providerID: string) {
   display: flex;
   align-items: center;
   justify-content: center;
-  margin-bottom: 14px;
+  flex-shrink: 0;
 
   img {
     width: 28px;
@@ -353,6 +426,10 @@ function providerLogin(providerID: string) {
 }
 
 .password-form {
+  :deep(.ant-input::placeholder) {
+    color: var(--da-text-muted);
+  }
+
   :deep(.ant-form-item) {
     margin-bottom: 16px;
   }
@@ -377,7 +454,9 @@ function providerLogin(providerID: string) {
   border: none;
   background: transparent;
   color: var(--da-text-faint);
-  padding: 0 2px;
+  width: 28px;
+  height: 28px;
+  justify-content: center;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -391,6 +470,23 @@ function providerLogin(providerID: string) {
 .provider-btn {
   width: 100%;
   font-weight: 500;
+  border-radius: var(--da-radius-sm);
+  transition:
+    background-color var(--da-duration-fast) var(--da-ease),
+    border-color var(--da-duration-fast) var(--da-ease);
+}
+
+.login-btn {
+  color: var(--da-primary-contrast);
+  color: contrast-color(var(--da-primary));
+  box-shadow: none;
+}
+
+.login-error {
+  text-align: center;
+  margin-bottom: 14px;
+  color: var(--da-danger);
+  font-size: 13px;
 }
 
 .auth-divider {
@@ -398,7 +494,7 @@ function providerLogin(providerID: string) {
   align-items: center;
   gap: 12px;
   margin: 20px 0 16px;
-  color: var(--da-text-faint);
+  color: var(--da-text-muted);
   font-size: 12px;
 
   &::before,
@@ -412,33 +508,97 @@ function providerLogin(providerID: string) {
 
 .provider-list {
   display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
 }
 
 .provider-btn {
-  position: relative;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 10px;
+  min-height: 54px;
+  height: auto;
+  padding: 6px 10px;
+  font-size: 14px;
   border-color: var(--da-border-default);
   color: var(--da-text-default);
 
-  &:hover {
+  &.custom-provider {
+    grid-column: 1 / -1;
+    min-height: 44px;
+  }
+
+  &:not(:disabled):hover {
     border-color: var(--da-primary-border);
-    color: var(--da-primary);
+    color: var(--da-text-primary);
     background: var(--da-primary-soft);
   }
 }
 
 .provider-icon {
-  position: absolute;
-  top: 50%;
-  left: 16px;
-  width: 18px;
-  height: 18px;
-  transform: translateY(-50%);
+  width: 20px;
+  height: 20px;
+  font-size: 20px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
+.provider-content {
+  display: flex;
+  flex-direction: column;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+
+.provider-status {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--da-text-secondary);
 }
 
 .login-footer {
   margin-top: 24px;
   font-size: 12px;
-  color: var(--da-text-faint);
+  color: var(--da-text-secondary);
+  text-align: center;
+}
+
+@media (max-width: 480px) {
+  .login-topbar {
+    padding: 12px 16px;
+  }
+
+  .login-stage {
+    padding: 10px 14px 24px;
+  }
+
+  .login-card :deep(.ant-card-body) {
+    padding: 24px 18px;
+  }
+
+  .brand-title {
+    font-size: 18px;
+  }
+
+  .provider-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .provider-btn {
+    justify-content: flex-start;
+    padding: 10px 14px;
+    min-height: 44px;
+  }
+
+  .provider-content {
+    flex: 1;
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+  }
 }
 </style>

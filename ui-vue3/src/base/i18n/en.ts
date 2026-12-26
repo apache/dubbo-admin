@@ -165,7 +165,13 @@ const words: I18nType = {
     username: 'Username',
     password: 'Password',
     login: 'Sign in',
-    authFail: 'Auth Fail',
+    authFail: 'Sign-in failed. Check your username and password and try again.',
+    configurationFailed: 'Could not load sign-in options.',
+    retry: 'Try again',
+    providerSetupRequired: 'Setup required',
+    providerNotConfiguredTitle: '{provider} sign-in is not configured',
+    providerNotConfiguredDescription:
+      'Ask your administrator to add {provider} to console.auth.providers in dubbo-admin.yaml.',
     orContinueWith: 'Or continue with',
     showPassword: 'Show password',
     hidePassword: 'Hide password'
