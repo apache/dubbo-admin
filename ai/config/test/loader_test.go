@@ -168,6 +168,47 @@ func TestLoader_ConversationSummary(t *testing.T) {
 	}
 }
 
+func TestLoader_AgentReasoningEffort(t *testing.T) {
+	tests := []struct {
+		name           string
+		reasoningValue string
+		want           string
+		wantErr        bool
+	}{
+		{name: "declared level", reasoningValue: " high", want: "high"},
+		{name: "max level", reasoningValue: " max", want: "max"},
+		{name: "empty disables reasoning", reasoningValue: ` ""`, want: ""},
+		{name: "unknown level rejected", reasoningValue: " extreme", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("SCHEMA_DIR", repoSchemaDir(t))
+			writeFile(t, filepath.Join(dir, "agent.yaml"),
+				"type: agent\nspec:\n  model: fixture\n  prompt_base_path: ./prompts\n  reasoning_effort:"+tc.reasoningValue+"\n")
+			loader := config.NewLoader(filepath.Join(dir, "config.yaml"))
+			cfg, err := loader.LoadComponent("agent.yaml")
+			if tc.wantErr {
+				mustContain(t, err, "structural error")
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadComponent() error: %v", err)
+			}
+			var spec react.AgentSpec
+			if err := cfg.Spec.Decode(&spec); err != nil {
+				t.Fatalf("decode agent spec: %v", err)
+			}
+			if spec.ReasoningEffort != tc.want {
+				t.Fatalf("reasoning_effort = %q, want %q", spec.ReasoningEffort, tc.want)
+			}
+			if err := spec.Validate(); err != nil {
+				t.Fatalf("loaded agent spec does not validate: %v", err)
+			}
+		})
+	}
+}
+
 func TestLoader_MainConfig_Structural(t *testing.T) {
 	tests := []struct {
 		name       string

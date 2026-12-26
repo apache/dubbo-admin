@@ -21,6 +21,46 @@ spec:
     dashscope:
       api_key: "${DASHSCOPE_API_KEY}"
       base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+      # Endpoint quirks. Applied to every model below unless a model overrides
+      # an individual field. See component/models/compat.go for the semantics of
+      # each key and the evidence behind its default.
+      #
+      # Only the keys that reach the request belong here. The capabilities that
+      # are not wired up yet — the developer role, the strict tool definitions,
+      # the forced tool choice, the leading whitespace — are refused at
+      # startup rather than accepted and ignored; docs/ai-provider-compat.md
+      # records what they would do and what was measured about this endpoint.
+      compat:
+        # Qwen spells the thinking switch as a top-level enable_thinking.
+        thinking_format: "qwen"
+        # Boolean-switch formats send the switch on every request when
+        # enable_thinking is unset. "always" makes the shipped behavior
+        # explicit: a request without reasoning_effort sends
+        # enable_thinking: false rather than leaving the endpoint's own default
+        # (reasoning on) in place. Set when_requested or never to leave the
+        # endpoint's default alone.
+        enable_thinking: "always"
+        # "max_tokens" is understood by a much wider set of endpoints than
+        # "max_completion_tokens".
+        max_tokens_field: "max_tokens"
+        # This endpoint reasons by default, and the answer shares the same
+        # max_tokens pool as the reasoning. An uncapped reasoning-heavy turn
+        # can therefore emit neither an answer nor a tool call, which just
+        # spins the next iteration of the agent loop. The measurement behind
+        # this is in docs/ai-provider-compat.md#what-was-measured.
+        #
+        # To bound it, set both keys — the field name says which key carries
+        # the cap, the value says how many tokens it may take:
+        #
+        #   thinking_budget_field: "thinking_budget"   # Qwen/DashScope/SGLang
+        #   thinking_budget: 1024
+        #
+        # Leave it unset to let the endpoint decide. A model-level
+        # thinking_budget: 0 cancels a cap set here. The cap has to be a real
+        # number to be worth sending: this endpoint reads -1 as its own
+        # default, which bounds nothing.
+        # thinking_budget_field: "thinking_budget"
+        # thinking_budget: 1024
       models:
         - name: "qwen-max"
           key: "qwen-max"
@@ -65,6 +105,9 @@ spec:
     siliconflow:
       api_key: "${SILICONFLOW_API_KEY}"
       base_url: "https://api.siliconflow.cn/v1"
+      # Left unconfigured on purpose: the conservative defaults (max_tokens,
+      # system role, no strict, no store) suit an OpenAI-compatible gateway, and
+      # guessing from the base URL would be wrong behind a proxy.
       models:
         - name: "gpt-3.5-turbo"
           key: "gpt-3.5-turbo"
@@ -77,3 +120,26 @@ spec:
           key: "text-embedding-ada-002"
           type: "text"
           dimensions: 1536
+
+    # MiniMax Token Plan example (commented out; see docs/ai-provider-compat.md).
+    # Set MINIMAX_API_KEY to enable. MiniMax-M3.1-Flash uses the openai format
+    # (reasoning_effort) and rejects thinking:{type:disabled}; DeepSeek-Flash
+    # overrides the provider format to use the deepseek thinking switch.
+    # minimax:
+    #   api_key: "${MINIMAX_API_KEY}"
+    #   base_url: "https://api.minimax.cn/v1"
+    #   compat:
+    #     thinking_format: "openai"
+    #     max_tokens_field: "max_tokens"
+    #     keep_sampling_params_with_reasoning: true
+    #   models:
+    #     - name: "MiniMax-M3.1-Flash"
+    #       key: "MiniMax-M3.1-Flash"
+    #       type: "chat"
+    #     - name: "DeepSeek-Flash"
+    #       key: "DeepSeek-Flash"
+    #       type: "chat"
+    #       compat:
+    #         thinking_format: "deepseek"
+    #         enable_thinking: "always"
+    #         max_tokens_field: "max_completion_tokens"

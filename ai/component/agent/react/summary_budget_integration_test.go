@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"dubbo-admin-ai/component/models"
 	"dubbo-admin-ai/testutils"
 	"github.com/firebase/genkit/go/ai"
 )
@@ -47,7 +48,7 @@ func TestLargeSummaryFallsBackToRecentHistoryAtProvider(t *testing.T) {
 	spec.ConversationSummary.Enabled = true
 	spec.ConversationSummary.ContextTokens = 32768
 	spec.ConversationSummary.TriggerHeadroomTurns = 1
-	ra, err := NewReActAgentWithStore(g, backend, spec, newToolTimeoutResolver(5, nil), nil, nil)
+	ra, err := NewReActAgentWithStore(g, backend, spec, newToolTimeoutResolver(5, nil), nil, nil, models.ResolvedCompat{})
 	if err != nil {
 		t.Fatal(err)
 	}

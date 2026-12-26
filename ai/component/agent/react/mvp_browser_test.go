@@ -36,6 +36,7 @@ import (
 	"testing"
 	"time"
 
+	"dubbo-admin-ai/component/models"
 	"dubbo-admin-ai/component/server/engine"
 	"dubbo-admin-ai/security"
 	memorystore "dubbo-admin-ai/store/memory"
@@ -62,7 +63,7 @@ func TestMVPBrowserServer(t *testing.T) {
 	spec.ConversationSummary.TriggerHeadroomTurns = 1
 	spec.ConversationSummary.MaxCalls = 2
 	spec.ConversationSummary.RecoveryMaxCalls = 8
-	agent, err := NewReActAgentWithStore(g, backend, spec, newToolTimeoutResolver(5, nil), nil, nil)
+	agent, err := NewReActAgentWithStore(g, backend, spec, newToolTimeoutResolver(5, nil), nil, nil, models.ResolvedCompat{})
 	if err != nil {
 		t.Fatal(err)
 	}

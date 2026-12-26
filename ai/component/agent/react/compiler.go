@@ -29,12 +29,12 @@ import (
 	"time"
 
 	comp "dubbo-admin-ai/component/context"
+	"dubbo-admin-ai/component/models"
 	toolengine "dubbo-admin-ai/component/tools/engine"
 	"dubbo-admin-ai/security"
 	"dubbo-admin-ai/store"
 	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/genkit"
-	"github.com/openai/openai-go"
 )
 
 // TemplateReference lets the Session API pin policy in its atomic Create.
@@ -237,18 +237,22 @@ func summaryAccessFailure(err error) bool {
 
 // compiledPrompt has no hidden prompt bindings. It adapts exactly one compiled
 // request, and verifies the tool definitions again before SDK dispatch.
+//
+// compat and reasoningEffort travel with the prompt because the compiled
+// request belongs to the production path: it must spell the endpoint's
+// compatibility quirks (length field, thinking switch, thinking cap) the same
+// way every other request does.
 type compiledPrompt struct {
-	registry *genkit.Genkit
-	request  *comp.CompiledRequest
+	registry        *genkit.Genkit
+	request         *comp.CompiledRequest
+	compat          models.ResolvedCompat
+	reasoningEffort string
 }
 
 func (p compiledPrompt) Name() string { return "compiled_react" }
 func (p compiledPrompt) Render(ctx context.Context, input any) (*ai.GenerateActionOptions, error) {
 	r := p.request
-	opts := &ai.GenerateActionOptions{Model: r.Model, ReturnToolRequests: true, Config: &openai.ChatCompletionNewParams{Temperature: openai.Float(r.Temperature), MaxTokens: openai.Int(int64(r.OutputTokens))}}
-	if r.TopP > 0 {
-		opts.Config.(*openai.ChatCompletionNewParams).TopP = openai.Float(r.TopP)
-	}
+	opts := &ai.GenerateActionOptions{Model: r.Model, ReturnToolRequests: true, Config: newChatRequestParams(p.compat, r.Temperature, r.TopP, r.OutputTokens, p.reasoningEffort)}
 	for _, t := range r.Tools {
 		actual := genkit.LookupTool(p.registry, t.Name)
 		if actual == nil {
