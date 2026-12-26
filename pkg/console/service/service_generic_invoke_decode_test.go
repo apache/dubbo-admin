@@ -17,14 +17,266 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
 	hessian "github.com/apache/dubbo-go-hessian2"
+	javabig "github.com/dubbogo/gost/math/big"
+	"github.com/stretchr/testify/require"
+
+	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
+	"github.com/apache/dubbo-admin/pkg/console/model"
+	"github.com/apache/dubbo-admin/pkg/core/manager"
+	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
+	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
+	"github.com/apache/dubbo-admin/pkg/core/store"
+	memoryst "github.com/apache/dubbo-admin/pkg/store/memory"
 )
+
+func TestGenericInvokeScalars(t *testing.T) {
+	for _, tc := range []struct {
+		types []string
+		raw   string
+		want  any
+	}{
+		{[]string{"byte", "java.lang.Byte", "int8"}, "-128", int8(-128)},
+		{[]string{"short", "java.lang.Short", "int16"}, "-32768", int16(-32768)},
+		{[]string{"int", "java.lang.Integer", "int32", "rune"}, "2147483647", int32(math.MaxInt32)},
+		{[]string{"long", "java.lang.Long", "int64"}, `"9223372036854775807"`, int64(math.MaxInt64)},
+		{[]string{"long"}, "9.223372036854775807e18", int64(math.MaxInt64)},
+		{[]string{"uint8"}, "255", uint8(255)},
+		{[]string{"uint16"}, "65535", uint16(65535)},
+		{[]string{"uint32"}, "4294967295", uint32(math.MaxUint32)},
+		{[]string{"uint64"}, "42", uint64(42)},
+		{[]string{"uint64"}, "18446744073709551615", uint64(math.MaxUint64)},
+		{[]string{"uint64"}, `"18446744073709551615"`, uint64(math.MaxUint64)},
+		{[]string{"uint64"}, "1.8446744073709551615e19", uint64(math.MaxUint64)},
+		{[]string{"uint"}, "42", uint(42)},
+		{[]string{"float", "java.lang.Float", "float32"}, "1.5", float32(1.5)},
+		{[]string{"double", "java.lang.Double", "float64"}, "1.5", float64(1.5)},
+		{[]string{"double"}, "1e23", 1e23},
+		{[]string{"double"}, "1e300", 1e300},
+		{[]string{"double"}, "1.7976931348623157e308", math.MaxFloat64},
+		{[]string{"float"}, "3.4028235e38", float32(math.MaxFloat32)},
+		{[]string{"java.math.BigDecimal"}, "12345678901234567890.1200", "12345678901234567890.1200"},
+		{[]string{"java.util.Date"}, "1700000000000", int64(1700000000000)},
+		{[]string{"java.time.LocalDate"}, `"2026-01-01"`, "2026-01-01"},
+		{[]string{"java.util.Set", "java.util.HashSet", "java.util.ArrayList"}, `[1]`, []any{int64(1)}},
+		{[]string{"java.util.LinkedHashMap", "java.util.TreeMap"}, `{"id":1}`, map[string]any{"id": int64(1)}},
+		{[]string{"boolean", "java.lang.Boolean", "bool"}, "false", false},
+		{[]string{"char", "java.lang.Character"}, `"文"`, "文"},
+		{[]string{"string", "java.lang.String"}, `"3"`, "3"},
+		{[]string{"long[]", "[]int64", "[1]int64"}, `["9223372036854775807"]`, []int64{math.MaxInt64}},
+		{[]string{"java.lang.Long[]"}, `[null, 2]`, []any{nil, int64(2)}},
+		{[]string{"java.util.Map"}, `{"count":9.223372036854775807e18,"fraction":0.5}`, map[string]any{"count": int64(math.MaxInt64), "fraction": 0.5}},
+		{[]string{"java.util.Map", "java.lang.Object"}, `{"price":0.1}`, map[string]any{"price": 0.1}},
+		{[]string{"", "Unknown", "java.lang.Number"}, "42", int64(42)},
+		{[]string{"map[int32][]int64"}, `{"1":[2]}`, map[any]any{int32(1): []int64{2}}},
+	} {
+		for _, typ := range tc.types {
+			t.Run(typ, func(t *testing.T) {
+				args, err := decodeProviderArgs(&model.ServiceMethodDetailResp{ParameterTypes: []string{typ}}, []json.RawMessage{json.RawMessage(tc.raw)}, false)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, args[0])
+			})
+		}
+	}
+	detail := &model.ServiceMethodDetailResp{ParameterTypes: []string{"int", "byte", "java.math.BigInteger"}}
+	args, err := decodeProviderArgs(detail, []json.RawMessage{json.RawMessage("42"), json.RawMessage("255"), json.RawMessage(`"123456789012345678901234567890"`)}, true)
+	require.NoError(t, err)
+	require.Equal(t, int(42), args[0])
+	require.Equal(t, byte(255), args[1])
+	encoder := hessian.NewEncoder()
+	require.NoError(t, encoder.Encode(args[2]))
+	decoded, err := hessian.NewDecoder(encoder.Buffer()).Decode()
+	require.NoError(t, err)
+	require.Equal(t, "123456789012345678901234567890", decoded.(*javabig.Integer).String())
+}
+
+func TestIsGoProvider(t *testing.T) {
+	require.True(t, isGoProvider(map[string]string{"language": "Go"}))
+	require.True(t, isGoProvider(map[string]string{"language": "golang"}))
+	require.True(t, isGoProvider(map[string]string{"release": "dubbo-go-3.0"}))
+	require.True(t, isGoProvider(map[string]string{"release": "Dubbo-Golang-3.0"}))
+	require.False(t, isGoProvider(map[string]string{"language": "java", "release": "dubbo-go-3.0"}))
+	require.False(t, isGoProvider(nil))
+}
+
+func TestGenericInvokeGoUintBounds(t *testing.T) {
+	detail := &model.ServiceMethodDetailResp{ParameterTypes: []string{"uint"}}
+	maxValue := strconv.FormatUint(uint64(math.MaxUint), 10)
+	args, err := decodeProviderArgs(detail, []json.RawMessage{json.RawMessage(maxValue)}, true)
+	require.NoError(t, err)
+	require.Equal(t, uint(math.MaxUint), args[0])
+
+	overflow := "18446744073709551616"
+	if strconv.IntSize == 32 {
+		overflow = "4294967296"
+	}
+	_, err = decodeProviderArgs(detail, []json.RawMessage{json.RawMessage(overflow)}, true)
+	require.ErrorContains(t, err, "outside uint wire range")
+}
+
+func TestGenericInvokeRejectsUnsafeValues(t *testing.T) {
+	for _, tc := range []struct{ typ, raw, message string }{
+		{"long", "9223372036854775808", "out of range"},
+		{"int64", "9223372036854775806.9", "not an integer"},
+		{"uint64", `"18446744073709551616"`, "wire range"},
+		{"uint64", "-1", "wire range"},
+		{"uint64", "1.5", "wire range"},
+		{"uint64", "1e65", "wire range"},
+		{"float32", "1e39", "out of range"},
+		{"float32", "16777217", "loses precision"},
+		{"double", "9223372036854775807", "loses precision"},
+		{"bool", `"true"`, "got string"},
+		{"int", "null", "got null"},
+		{"java.lang.String", "42", "got number"},
+		{"[]int16", "[32768]", "arg0[0]: expected int16"},
+		{"[2]int32", "[]", "got 0 elements"},
+		{"double", `"0x1p-2"`, "decimal"},
+		{"java.lang.Object", "1e309", "numeric type metadata required"},
+		{"any", "1e-65", "numeric type metadata required"},
+		{"java.util.Map", `{"x":[9223372036854775808]}`, `arg0["x"][0]`},
+		{"map[int32]string", `{"1":"a","01":"b"}`, "duplicate converted map key"},
+	} {
+		t.Run(tc.typ, func(t *testing.T) {
+			_, err := decodeProviderArgs(&model.ServiceMethodDetailResp{ParameterTypes: []string{tc.typ}}, []json.RawMessage{json.RawMessage(tc.raw)}, false)
+			require.ErrorContains(t, err, tc.message)
+		})
+	}
+}
+
+func TestGenericInvokePartialMetadata(t *testing.T) {
+	detail := &model.ServiceMethodDetailResp{
+		ParameterTypes: []string{"User", "java.util.LinkedList", "java.util.concurrent.ConcurrentHashMap"},
+		Types:          []model.ServiceMethodTypeResp{{Type: "User", Properties: map[string]string{"id": "long"}}},
+	}
+	args, err := decodeProviderArgs(detail, []json.RawMessage{
+		json.RawMessage(`{"class":"Admin","id":"42","inherited":9223372036854775807}`),
+		json.RawMessage(`[3.14]`),
+		json.RawMessage(`{"price":19.99}`),
+	}, false)
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"class": "Admin", "id": int64(42), "inherited": int64(math.MaxInt64)}, args[0])
+	require.Equal(t, []any{3.14}, args[1])
+	require.Equal(t, map[string]any{"price": 19.99}, args[2])
+}
+
+func TestMissingRequiredFieldOrder(t *testing.T) {
+	d := argumentDecoder{types: map[string]model.ServiceMethodTypeResp{
+		"User": {Properties: map[string]string{"z": "long", "a": "int"}},
+	}}
+	_, err := d.decode("user", "User", map[string]any{})
+	require.EqualError(t, err, "user.a: expected int, got missing (required field)")
+}
+
+func TestProviderMethodWithoutApp(t *testing.T) {
+	makeProvider := func(app, idType string) *meshresource.ServiceProviderMetadataResource {
+		meta := meshresource.NewServiceProviderMetadataResourceWithAttributes(app, "mesh")
+		meta.Spec.ProviderAppName = app
+		meta.Spec.Methods = []*meshproto.Method{{Name: "echo", ParameterTypes: []string{"User"}, ReturnType: "void"}}
+		meta.Spec.Types = []*meshproto.Type{{Type: "User", Properties: map[string]string{"id": idType}}}
+		return meta
+	}
+	a, b := makeProvider("a", "long"), makeProvider("b", "string")
+	for _, list := range [][]*meshresource.ServiceProviderMetadataResource{{a, b}, {b, a}} {
+		method, provider := findProviderMethod(list, "", "echo", "User->void")
+		require.Same(t, a.Spec.Methods[0], method)
+		require.Same(t, a.Spec, provider)
+		_, provider = findProviderMethod(list, "b", "echo", "User->void")
+		require.Same(t, b.Spec, provider)
+	}
+}
+
+func TestGenericInvokeProviderOverloads(t *testing.T) {
+	user := &meshproto.Method{Name: "echo", ParameterTypes: []string{"User"}, Parameters: []*meshproto.Parameter{{Name: "user", Type: "User"}}, ReturnType: "void"}
+	number := &meshproto.Method{Name: "echo", ParameterTypes: []string{"long"}, ReturnType: "void"}
+	dynamic := &meshproto.Method{Name: "echo", ParameterTypes: []string{"java.util.Map"}, ReturnType: "void"}
+	stores := map[coremodel.ResourceKind]store.ResourceStore{}
+	for _, kind := range []coremodel.ResourceKind{meshresource.ServiceProviderMetadataKind, meshresource.InstanceKind, meshresource.RPCInstanceKind} {
+		s := memoryst.NewMemoryResourceStore(kind)
+		require.NoError(t, s.Init(nil))
+		stores[kind] = s
+	}
+	ctx := &testContext{rm: manager.NewResourceManager(&testRouter{stores: stores}, nil)}
+	instance := meshresource.NewInstanceResourceWithAttributes("instance", "mesh")
+	instance.Spec.AppName, instance.Spec.Ip, instance.Spec.RpcPort = "app", "127.0.0.1", 20880
+	require.NoError(t, stores[instance.ResourceKind()].Add(instance))
+	rpc := meshresource.NewRPCInstanceResourceWithAttributes(meshresource.BuildInstanceResName("app", "127.0.0.1", 20880), "mesh")
+	rpc.Spec.Ip = "127.0.0.1"
+	rpc.Spec.Endpoints = []*meshproto.Endpoint{{Protocol: "dubbo", Port: 20880}}
+	require.NoError(t, stores[rpc.ResourceKind()].Add(rpc))
+	meta := meshresource.NewServiceProviderMetadataResourceWithAttributes("app", "mesh")
+	meta.Spec.ServiceName, meta.Spec.ProviderAppName = "Service", "app"
+	meta.Spec.Methods = []*meshproto.Method{user, number, dynamic}
+	meta.Spec.Types = []*meshproto.Type{
+		{Type: "User", Properties: map[string]string{"profile": "Profile", "roles": "java.util.Map<java.lang.String,Role[]>"}},
+		{Type: "Profile", Properties: map[string]string{"id": "long"}},
+		{Type: "java.util.Map<java.lang.String,Role[]>", Items: []string{"java.lang.String", "Role[]"}},
+		{Type: "Role", Enums: []string{"ADMIN", "USER"}},
+	}
+	require.NoError(t, stores[meta.ResourceKind()].Add(meta))
+	other := meshresource.NewServiceProviderMetadataResourceWithAttributes("other", "mesh")
+	other.Spec.ServiceName, other.Spec.ProviderAppName = "Service", "another-app"
+	other.Spec.Methods = []*meshproto.Method{{Name: "echo", ParameterTypes: []string{"bool"}, ReturnType: "void"}}
+	require.NoError(t, stores[other.ResourceKind()].Add(other))
+
+	var calls []genericInvocation
+	original := invokeGenericServiceRPC
+	t.Cleanup(func() { invokeGenericServiceRPC = original })
+	invokeGenericServiceRPC = func(_ context.Context, inv genericInvocation) (any, error) {
+		calls = append(calls, inv)
+		return nil, nil
+	}
+	req := model.ServiceGenericInvokeReq{BaseServiceReq: model.BaseServiceReq{Mesh: "mesh", ServiceName: "Service"}, InstanceName: "instance", MethodName: "echo", TimeoutMs: 3000}
+	invoke := func(signature, raw string) error {
+		req.Signature = signature
+		require.NoError(t, json.Unmarshal([]byte(raw), &req.Args))
+		_, err := InvokeServiceGeneric(ctx, req)
+		return err
+	}
+	for _, id := range []string{"9223372036854775809", "9.223372036854775809e18", "9223372036854775809.0"} {
+		err := invoke("java.util.Map->void", `[{"id":`+id+`}]`)
+		require.Empty(t, calls, "unexpected RPC for id %s", id)
+		var fieldErr *GenericInvokeArgumentError
+		require.ErrorAs(t, err, &fieldErr)
+		require.Equal(t, `arg0["id"]`, fieldErr.Field)
+		require.Equal(t, "any", fieldErr.Expected)
+		require.Equal(t, "number", fieldErr.Actual)
+	}
+	require.NoError(t, invoke("long->void", `["9223372036854775807"]`))
+	require.Equal(t, []string{"long"}, calls[0].ParameterTypes)
+	require.Equal(t, int64(math.MaxInt64), calls[0].Args[0])
+	require.NoError(t, invoke("User->void", `[{"profile":{"id":9223372036854775807},"roles":{"a":["ADMIN"]}}]`))
+	require.Equal(t, map[string]any{"profile": map[string]any{"id": int64(math.MaxInt64)}, "roles": map[string]any{"a": []any{"ADMIN"}}}, calls[1].Args[0])
+	for _, tc := range []struct{ sig, raw, message string }{
+		{"long->void", `["9223372036854775808"]`, "out of range"},
+		{"User->void", `[{"profile":{},"roles":{}}]`, "user.profile.id: expected long, got missing"},
+		{"User->void", `[{"profile":{"id":1},"roles":{"a":["ROOT"]}}]`, `user.roles["a"][0]: expected Role, got string (allowed values: ADMIN, USER)`},
+		{"User->void", "[42]", "expected User, got number"},
+		{"long->void", "[{}]", "expected long, got object"},
+		{"long->void", "[]", "parameter count does not match"},
+		{"bool->void", "[true]", "not found"},
+	} {
+		require.ErrorContains(t, invoke(tc.sig, tc.raw), tc.message)
+	}
+	require.Len(t, calls, 2)
+	require.NoError(t, invoke("User->void", `[{"class":"User"}]`))
+	require.Equal(t, map[string]any{"class": "User"}, calls[2].Args[0])
+	require.NoError(t, invoke("java.util.Map->void", `[{"price":0.1}]`))
+	require.Len(t, calls, 4)
+	require.Equal(t, map[string]any{"price": 0.1}, calls[3].Args[0])
+}
+
+func decodeGenericInvokeArgs(types []string, args []json.RawMessage) ([]any, error) {
+	return decodeProviderArgs(&model.ServiceMethodDetailResp{ParameterTypes: types}, args, false)
+}
 
 func TestDecodeGenericInvokeChar(t *testing.T) {
 	for _, javaType := range []string{"char", "java.lang.Character"} {
@@ -147,9 +399,13 @@ func TestDecodeGenericInvokeCharArray(t *testing.T) {
 					if !errors.As(err, &fieldErr) {
 						t.Fatalf("expected structured array error, got %#v, %v", got, err)
 					}
-					if got != nil || fieldErr.Field != "args[0]" || fieldErr.Expected != javaType || fieldErr.Actual != "array" || fieldErr.Kind != ArgumentErrorType || fieldErr.Cause == nil || !strings.Contains(err.Error(), "invalid array element at index 1") {
-						t.Fatalf("unexpected result %#v or array error: %+v", got, fieldErr)
-					}
+					require.Nil(t, got)
+					require.Equal(t, "arg0[1]", fieldErr.Field)
+					require.Equal(t, strings.TrimSuffix(javaType, "[]"), fieldErr.Expected)
+					require.Contains(t, []string{"null", "string", "number", "boolean"}, fieldErr.Actual)
+					require.Equal(t, ArgumentErrorType, fieldErr.Kind)
+					require.ErrorContains(t, fieldErr.Cause, "arg0[1]")
+					require.ErrorContains(t, err, "invalid array element at index 1")
 				})
 			}
 		})
@@ -354,6 +610,7 @@ func TestDecodeGenericInvokeArgsAcceptsValidBoundaries(t *testing.T) {
 	}{
 		{"string", "java.lang.String", `"hello"`, "hello"},
 		{"boolean", "boolean", `true`, true},
+		{"empty type with null", "", `null`, nil},
 		{"nullable wrapper", "java.lang.Integer", `null`, nil},
 		{"max int64", "long", `9223372036854775807`, int64(9223372036854775807)},
 		{"min int64", "long", `-9223372036854775808`, int64(-9223372036854775808)},

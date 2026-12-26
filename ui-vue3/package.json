@@ -36,6 +36,7 @@
     "gsap": "^3.12.7",
     "js-cookie": "^3.0.5",
     "js-yaml": "^4.1.0",
+    "jsonc-parser": "^3.2.0",
     "less": "^4.2.0",
     "lodash": "^4.17.21",
     "monaco-editor": "^0.52.2",
