@@ -120,3 +120,26 @@ spec:
           key: "text-embedding-ada-002"
           type: "text"
           dimensions: 1536
+
+    # MiniMax Token Plan example (commented out; see docs/ai-provider-compat.md).
+    # Set MINIMAX_API_KEY to enable. MiniMax-M3.1-Flash uses the openai format
+    # (reasoning_effort) and rejects thinking:{type:disabled}; DeepSeek-Flash
+    # overrides the provider format to use the deepseek thinking switch.
+    # minimax:
+    #   api_key: "${MINIMAX_API_KEY}"
+    #   base_url: "https://api.minimax.cn/v1"
+    #   compat:
+    #     thinking_format: "openai"
+    #     max_tokens_field: "max_tokens"
+    #     keep_sampling_params_with_reasoning: true
+    #   models:
+    #     - name: "MiniMax-M3.1-Flash"
+    #       key: "MiniMax-M3.1-Flash"
+    #       type: "chat"
+    #     - name: "DeepSeek-Flash"
+    #       key: "DeepSeek-Flash"
+    #       type: "chat"
+    #       compat:
+    #         thinking_format: "deepseek"
+    #         enable_thinking: "always"
+    #         max_tokens_field: "max_completion_tokens"

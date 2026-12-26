@@ -23,6 +23,7 @@ wire. It reads these fields:
 | `max_tokens_field` | `max_tokens` or `max_completion_tokens`. |
 | `enable_thinking` | When the boolean thinking switch travels. Defaults to `always`, so boolean-switch formats send the switch on every request — including `false` when no reasoning was requested. The shipped `dashscope` config sets it explicitly. |
 | `preserve_thinking` | Whether the endpoint keeps the thinking content of an earlier turn in the conversation. Travels inside `chat_template_kwargs`, next to the thinking flag. Defaults to `true`. |
+| `keep_sampling_params_with_reasoning` | Overrides whether `temperature` and `top_p` accompany a reasoning request. Unset follows the format default: `openai` and `openrouter` drop them, the others keep them. Read by the request builder before `ApplyRequest`, which is why it decides whether those fields are cleared. |
 
 ## When the thinking switch travels
 
@@ -49,6 +50,13 @@ their thinking switch is not a boolean. `deepseek` is gated like the other
 boolean formats: `thinking:{type:"enabled"}` counts as on and
 `thinking:{type:"disabled"}` as off.
 
+`disabled` is not accepted by every deepseek-compatible endpoint: MiniMax's
+`MiniMax-M3.1-Flash` requires adaptive thinking and rejects
+`thinking:{type:"disabled"}` with HTTP 400. Use `thinking_format: openai` with
+`reasoning_effort` for that endpoint, or set `enable_thinking` to
+`when_requested` / `never` so the off switch is not sent. See the MiniMax
+measurement below.
+
 The default is `always`: an unset `enable_thinking` sends the boolean switch
 on every request. That matches what the compat layer did before this setting
 existed, but it is an intentional change from the request path before the
@@ -63,16 +71,38 @@ applied. See [Reserved fields](#reserved-fields).
 ## The effort level is not always carried
 
 `reasoning_effort` is an abstract level — `minimal`, `low`, `medium`, `high`,
-`xhigh`. Only the formats that carry a level keep it: `openai` sends
+`xhigh`, `max`. Only the formats that carry a level keep it: `openai` sends
 `reasoning_effort`, `openrouter` sends `reasoning.effort`. The formats whose
 switch is a plain boolean — `qwen`, `qwen-chat-template`, `chat-template`,
 `deepseek` — receive "thinking on" and nothing more, so the level is dropped
 on the way out.
 
+Which levels an endpoint accepts is endpoint-specific: MiniMax-M3.1-Flash
+accepts `max` (and `minimal`), for example, while an endpoint that does not
+know a level rejects it itself.
+
 That is a property of the endpoint, not a mistake in the config, but it is
 worth knowing before reading a request log: `reasoning_effort: high` on a
 Qwen endpoint produces `enable_thinking: true`, and the endpoint picks its own
 budget.
+
+## Sampling parameters alongside reasoning
+
+The OpenAI and OpenRouter formats drop `temperature` and `top_p` when a
+reasoning effort is requested, because those endpoints reject the sampling
+parameters next to a reasoning effort; the Qwen, chat-template and deepseek
+formats keep them. Some OpenAI-compatible endpoints accept both even though
+they spell reasoning the OpenAI way — MiniMax-M3.1-Flash is one — so the
+default can be overridden per provider or model:
+
+| Value | Behaviour |
+| --- | --- |
+| unset | Follow the format default: `openai` and `openrouter` drop, the others keep. |
+| `true` | Keep `temperature` and `top_p` even for the dropping formats. |
+| `false` | Drop them even for the keeping formats. |
+
+The startup warning fires only when the resolved setting actually drops the
+parameters, so it is silent for an endpoint configured with `true`.
 
 ## Field naming by capability
 
@@ -93,7 +123,7 @@ configuration, so the names stay and the list below is the reference:
 | `qwen` | `enable_thinking` — a boolean, the level is dropped. |
 | `qwen-chat-template` | `chat_template_kwargs:{enable_thinking,preserve_thinking}` — a boolean. |
 | `chat-template` | `chat_template_kwargs:{<key>}` — a boolean, the key is configurable. |
-| `deepseek` | `thinking:{type}` — a boolean in a different shape. |
+| `deepseek` | `thinking:{type}` — a boolean in a different shape. `disabled` is not universal (see the MiniMax measurement below). |
 
 Two capabilities that are often confused are therefore two fields:
 `supports_forced_tool_choice` says whether a forced choice is accepted at all,
@@ -221,6 +251,8 @@ on another. The hosted `qwen3.5-plus` measurement below returned HTTP 200 with
 
 ## What was measured
 
+### DashScope compatible-mode
+
 Measured against DashScope compatible-mode with `qwen3.5-plus`, 2026-10-04.
 
 **Thinking is on by default.** A request that never mentions thinking still
@@ -252,6 +284,69 @@ cannot be combined.
 **The empty thinking block ahead of a tool call** was observed with Ollama and
 Qwen3, not with this endpoint. It is what `ignore_leading_whitespace` exists
 for, and it is unverified here.
+
+### MiniMax Token Plan (`https://api.minimax.cn/v1`), measured 2026-12-26
+
+Models: `MiniMax-M3.1-Flash`, `DeepSeek-Flash`.
+
+**`reasoning_effort` is recognized and validated.** `low`, `medium`, `high`,
+`xhigh` and `max` are accepted; `minimal` also returned HTTP 200 in testing.
+`reasoning_effort: high` produced `reasoning_content` on both models.
+
+**`thinking` is a typed object.** `{"type":"enabled"}` and
+`{"type":"adaptive"}` are accepted on both models. `MiniMax-M3.1-Flash`
+requires adaptive thinking and rejects `{"type":"disabled"}` with HTTP 400
+(`requires adaptive thinking; thinking.type="disabled" ... is not allowed`);
+`DeepSeek-Flash` accepts `disabled` and suppresses reasoning. So the
+`deepseek` format suits `DeepSeek-Flash` but not `MiniMax-M3.1-Flash`.
+
+**The other thinking spellings do not control MiniMax.** `enable_thinking`
+and `chat_template_kwargs` / `preserve_thinking` are treated as unknown fields
+and ignored (HTTP 200, no effect), so the `qwen`, `qwen-chat-template` and
+`chat-template` formats are ineffective there. `thinking` as a string is
+rejected with HTTP 400, so `string-thinking` is unusable. On `DeepSeek-Flash`,
+`enable_thinking: false` does not stop reasoning either; only
+`thinking.type=disabled` does.
+
+**`thinking_budget`, `thinking_token_budget` and `thinking_budget_tokens` are
+ignored.** The endpoint accepts them as unknown fields (even with a wrong
+type) and applies no cap. Do not rely on a thinking-token cap here; use
+`reasoning_effort` to choose the depth.
+
+**Sampling parameters are accepted alongside reasoning.** `reasoning_effort:
+high` with `temperature: 0.7` and `top_p: 0.9` returned HTTP 200 on both
+models, so an OpenAI-format MiniMax profile should set
+`keep_sampling_params_with_reasoning: true`.
+
+**Both `max_tokens` and `max_completion_tokens` are accepted and enforced.**
+
+**Native tool calls and multi-turn tool results work on both models.** In
+these tests the endpoint did not require replaying `reasoning_content` in the
+tool-result turn.
+
+Recommended configuration:
+
+```yaml
+providers:
+  minimax:
+    api_key: "${MINIMAX_API_KEY}"
+    base_url: "https://api.minimax.cn/v1"
+    compat:
+      thinking_format: "openai"          # MiniMax-M3.1-Flash
+      max_tokens_field: "max_tokens"
+      keep_sampling_params_with_reasoning: true
+    models:
+      - name: "MiniMax-M3.1-Flash"
+        key: "MiniMax-M3.1-Flash"
+        type: "chat"
+      - name: "DeepSeek-Flash"
+        key: "DeepSeek-Flash"
+        type: "chat"
+        compat:
+          thinking_format: "deepseek"    # model-level override
+          enable_thinking: "always"
+          max_tokens_field: "max_completion_tokens"
+```
 
 ## What is not implemented
 

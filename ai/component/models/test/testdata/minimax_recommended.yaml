@@ -1,0 +1,28 @@
+# Valid on purpose: the recommended MiniMax Token Plan configuration from
+# docs/ai-provider-compat.md. The provider-level compat suits
+# MiniMax-M3.1-Flash (openai format + reasoning_effort, native sampling
+# parameters kept); DeepSeek-Flash overrides thinking_format to deepseek so
+# the thinking switch maps to thinking:{type}.
+type: models
+spec:
+  default_model: "minimax/MiniMax-M3.1-Flash"
+  default_embedding: "minimax/embedding"
+  providers:
+    minimax:
+      api_key: "test-key"
+      base_url: "https://api.minimax.cn/v1"
+      compat:
+        thinking_format: "openai"
+        max_tokens_field: "max_tokens"
+        keep_sampling_params_with_reasoning: true
+      models:
+        - name: "MiniMax-M3.1-Flash"
+          key: "MiniMax-M3.1-Flash"
+          type: "chat"
+        - name: "DeepSeek-Flash"
+          key: "DeepSeek-Flash"
+          type: "chat"
+          compat:
+            thinking_format: "deepseek"
+            enable_thinking: "always"
+            max_tokens_field: "max_completion_tokens"

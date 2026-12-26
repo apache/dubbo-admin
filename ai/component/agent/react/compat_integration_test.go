@@ -414,3 +414,65 @@ func TestShippedDashScopeCompatWithoutReasoningEffort(t *testing.T) {
 		assertBody(t, singleProviderRequest(t, provider), 768)
 	})
 }
+
+// keep_sampling_params_with_reasoning overrides the format default on the
+// compiled production path: an OpenAI-format endpoint that accepts sampling
+// parameters alongside a reasoning effort keeps them, and a format that
+// normally keeps them can drop them explicitly.
+func TestCompiledRequestsSamplingOverride(t *testing.T) {
+	tests := []struct {
+		name        string
+		format      models.ThinkingFormat
+		keep        *bool
+		wantDropped bool
+	}{
+		{
+			name:        "openai keeps sampling when the override is true",
+			format:      models.ThinkingFormatOpenAI,
+			keep:        boolTestPtr(true),
+			wantDropped: false,
+		},
+		{
+			name:        "qwen drops sampling when the override is false",
+			format:      models.ThinkingFormatQwen,
+			keep:        boolTestPtr(false),
+			wantDropped: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := &providerFixture{}
+			compat := models.ResolveCompat(&models.Compat{
+				ThinkingFormat:                  tc.format,
+				MaxTokensField:                  "max_completion_tokens",
+				KeepSamplingParamsWithReasoning: tc.keep,
+			}, nil)
+			ra, backend, _, _, _ := compilerAgentFixtureWith(t, provider, compat, func(spec *AgentSpec) {
+				spec.Temperature = 0.7
+				spec.TopP = 0.9
+				spec.ReasoningEffort = "high"
+			})
+			runCompiledInteraction(t, ra, backend, "compat-sampling")
+			body := singleProviderRequest(t, provider)
+
+			if tc.wantDropped {
+				requireRequestAbsent(t, body, "temperature")
+				requireRequestAbsent(t, body, "top_p")
+			} else {
+				requireRequestNumber(t, body, "temperature", 0.7)
+				requireRequestNumber(t, body, "top_p", 0.9)
+			}
+			if tc.format == models.ThinkingFormatOpenAI {
+				if body["reasoning_effort"] != "high" {
+					t.Fatalf("reasoning_effort = %v, want high; body: %s", body["reasoning_effort"], mustJSON(body))
+				}
+				requireRequestAbsent(t, body, "enable_thinking")
+			} else {
+				if body["enable_thinking"] != true {
+					t.Fatalf("enable_thinking = %v, want true; body: %s", body["enable_thinking"], mustJSON(body))
+				}
+				requireRequestAbsent(t, body, "reasoning_effort")
+			}
+		})
+	}
+}

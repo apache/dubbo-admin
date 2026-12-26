@@ -176,6 +176,7 @@ func TestLoader_AgentReasoningEffort(t *testing.T) {
 		wantErr        bool
 	}{
 		{name: "declared level", reasoningValue: " high", want: "high"},
+		{name: "max level", reasoningValue: " max", want: "max"},
 		{name: "empty disables reasoning", reasoningValue: ` ""`, want: ""},
 		{name: "unknown level rejected", reasoningValue: " extreme", wantErr: true},
 	}

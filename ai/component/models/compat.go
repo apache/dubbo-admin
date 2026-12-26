@@ -40,6 +40,11 @@ const (
 	// chat_template_kwargs:{enable_thinking,preserve_thinking}.
 	ThinkingFormatQwenChatTemplate ThinkingFormat = "qwen-chat-template"
 	// ThinkingFormatDeepSeek sends thinking:{type:"enabled"|"disabled"}.
+	// Not every deepseek-compatible endpoint accepts "disabled": MiniMax's
+	// MiniMax-M3.1-Flash requires adaptive thinking and rejects disabled with
+	// HTTP 400. Use ThinkingFormatOpenAI with reasoning_effort for such an
+	// endpoint, or set EnableThinking to WhenRequested/Never to avoid sending
+	// the off switch. See docs/ai-provider-compat.md.
 	ThinkingFormatDeepSeek ThinkingFormat = "deepseek"
 	// ThinkingFormatChatTemplate sends chat_template_kwargs. Used by vLLM,
 	// which keys the flag per model family (enable_thinking vs thinking).
@@ -202,6 +207,18 @@ type Compat struct {
 	// thinking switch is not a boolean. Applied.
 	EnableThinking EnableThinkingMode `yaml:"enable_thinking,omitempty"`
 
+	// KeepSamplingParamsWithReasoning overrides whether temperature and top_p
+	// accompany a reasoning request. Unset keeps the format default: the
+	// OpenAI and OpenRouter formats drop them, because those endpoints reject
+	// sampling parameters alongside a reasoning effort, while the other
+	// formats keep them.
+	//
+	// Set true for an endpoint whose wire format is one of the dropping
+	// formats but which accepts both — MiniMax-M3.1-Flash is one, and its
+	// recommended configuration uses thinking_format: openai — or false to
+	// force dropping them. Applied.
+	KeepSamplingParamsWithReasoning *bool `yaml:"keep_sampling_params_with_reasoning,omitempty"`
+
 	// --- reserved fields ---
 	//
 	// The fields below are parsed and validated, but nothing applies them to
@@ -308,7 +325,7 @@ type Compat struct {
 // endpoint, and nothing here checks it: a level the endpoint does not know is
 // rejected by the endpoint, in the same way an unsupported value of any other
 // kind is. See docs/ai-provider-compat.md#the-effort-level-is-not-always-carried.
-var ReasoningEffortLevels = []string{"minimal", "low", "medium", "high", "xhigh"}
+var ReasoningEffortLevels = []string{"minimal", "low", "medium", "high", "xhigh", "max"}
 
 // ValidThinkingFormats lists the accepted thinking_format values, used to
 // produce a usable error message instead of a silent no-op.
@@ -516,6 +533,7 @@ func (c *Compat) Resolved() ResolvedCompat {
 		ChatTemplateKey:                      c.effectiveChatTemplateKey(),
 		PreserveThinking:                     boolValueOr(c.PreserveThinking, true),
 		EnableThinking:                       c.effectiveEnableThinking(),
+		KeepSamplingParamsWithReasoning:      c.effectiveKeepSamplingParamsWithReasoning(),
 		ThinkingField:                        c.ThinkingField,
 		SendBackThinking:                     c.effectiveSendBackThinking(),
 		ThinkingTags:                         c.effectiveThinkingTags(),
@@ -545,6 +563,7 @@ type ResolvedCompat struct {
 	ChatTemplateKey                      string
 	PreserveThinking                     bool
 	EnableThinking                       EnableThinkingMode
+	KeepSamplingParamsWithReasoning      bool
 	ThinkingField                        string
 	SendBackThinking                     SendBackThinkingMode
 	ThinkingTags                         [2]string
@@ -593,21 +612,24 @@ func (r ResolvedCompat) sendsThinkingSwitch(requested bool) bool {
 	}
 }
 
-// DropsSamplingParamsWithReasoning reports whether the endpoint refuses the
-// sampling parameters alongside a reasoning request.
+// DropsSamplingParamsWithReasoning reports whether the sampling parameters
+// should be removed alongside a reasoning request.
 //
-// The OpenAI family rejects a temperature together with a reasoning effort,
-// and OpenRouter normalizes reasoning in the same way, so the two are
-// dropped for those formats. The Qwen and chat-template families accept both
-// — Qwen3 even recommends values for them — so dropping them there would
-// silently discard a setting the operator chose.
+// By default the OpenAI family rejects a temperature together with a reasoning
+// effort, and OpenRouter normalizes reasoning in the same way, so the two are
+// dropped for those formats; the Qwen and chat-template families accept both —
+// Qwen3 even recommends values for them — so dropping them there would
+// silently discard a setting the operator chose. keep_sampling_params_with_reasoning
+// overrides that default, for endpoints whose wire format normally drops them
+// but which accept both, such as MiniMax-M3.1-Flash under thinking_format:
+// openai.
 func (r ResolvedCompat) DropsSamplingParamsWithReasoning() bool {
-	switch r.ThinkingFormat {
-	case ThinkingFormatOpenAI, ThinkingFormatOpenRouter:
-		return true
-	default:
+	// A zero-value ResolvedCompat carries no format; keep the historical
+	// conservative behaviour of keeping the sampling parameters.
+	if r.ThinkingFormat == "" {
 		return false
 	}
+	return !r.KeepSamplingParamsWithReasoning
 }
 
 // Validate checks the rules that can only be decided on the merged view of a
@@ -705,6 +727,9 @@ func mergeCompat(base, override *Compat) {
 	if override.EnableThinking != "" {
 		base.EnableThinking = override.EnableThinking
 	}
+	if override.KeepSamplingParamsWithReasoning != nil {
+		base.KeepSamplingParamsWithReasoning = override.KeepSamplingParamsWithReasoning
+	}
 	if override.SupportsDeveloperRole != nil {
 		base.SupportsDeveloperRole = override.SupportsDeveloperRole
 	}
@@ -770,6 +795,22 @@ func (c *Compat) effectiveEnableThinking() EnableThinkingMode {
 		return EnableThinkingAlways
 	}
 	return c.EnableThinking
+}
+
+// effectiveKeepSamplingParamsWithReasoning resolves the sampling-parameter
+// override. Unset keeps the format default: OpenAI and OpenRouter reject a
+// temperature alongside a reasoning effort, while the other formats accept
+// both.
+func (c *Compat) effectiveKeepSamplingParamsWithReasoning() bool {
+	if c.KeepSamplingParamsWithReasoning != nil {
+		return *c.KeepSamplingParamsWithReasoning
+	}
+	switch c.effectiveThinkingFormat() {
+	case ThinkingFormatOpenAI, ThinkingFormatOpenRouter:
+		return false
+	default:
+		return true
+	}
 }
 
 // effectiveChatTemplateKey picks the inner key of chat_template_kwargs that

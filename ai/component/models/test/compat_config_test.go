@@ -265,3 +265,71 @@ func TestAgentSchemaDeclaresReasoningEffortLevels(t *testing.T) {
 		}
 	}
 }
+
+// The recommended MiniMax Token Plan configuration has to load through the
+// real schema/loader and resolve as documented: provider-level openai format
+// keeps sampling parameters, while the DeepSeek-Flash model-level override
+// uses the deepseek switch.
+func TestMiniMaxRecommendedConfigLoads(t *testing.T) {
+	schemaDir, err := filepath.Abs(filepath.Join("..", "..", "..", "schema", "json"))
+	if err != nil {
+		t.Fatalf("resolve schema dir: %v", err)
+	}
+	t.Setenv("SCHEMA_DIR", schemaDir)
+
+	loaded, err := config.NewLoader("config.yaml").LoadComponent("testdata/minimax_recommended.yaml")
+	if err != nil {
+		t.Fatalf("loader rejected the MiniMax recommended config: %v", err)
+	}
+	var spec models.ModelsSpec
+	if err := loaded.Spec.Decode(&spec); err != nil {
+		t.Fatalf("decode models spec: %v", err)
+	}
+	comp, err := models.NewModelsComponent(spec.DefaultModel, spec.DefaultEmbedding, spec.Providers)
+	if err != nil {
+		t.Fatalf("NewModelsComponent: %v", err)
+	}
+	if err := comp.Validate(); err != nil {
+		t.Fatalf("MiniMax recommended config does not validate: %v", err)
+	}
+
+	provider, ok := spec.Providers["minimax"]
+	if !ok || provider.Compat == nil {
+		t.Fatal("minimax provider with compat block is missing")
+	}
+	var deepSeek *models.ModelInfo
+	for i := range provider.Models {
+		if provider.Models[i].Name == "DeepSeek-Flash" {
+			deepSeek = &provider.Models[i]
+			break
+		}
+	}
+	if deepSeek == nil || deepSeek.Compat == nil {
+		t.Fatal("DeepSeek-Flash model-level compat override is missing")
+	}
+
+	miniMaxResolved := models.ResolveCompat(provider.Compat, nil)
+	if miniMaxResolved.ThinkingFormat != models.ThinkingFormatOpenAI {
+		t.Errorf("MiniMax-M3.1-Flash thinking_format = %q, want openai", miniMaxResolved.ThinkingFormat)
+	}
+	if miniMaxResolved.DropsSamplingParamsWithReasoning() {
+		t.Error("MiniMax-M3.1-Flash should keep sampling parameters with reasoning")
+	}
+	if miniMaxResolved.MaxTokensField != "max_tokens" {
+		t.Errorf("MiniMax-M3.1-Flash max_tokens_field = %q, want max_tokens", miniMaxResolved.MaxTokensField)
+	}
+
+	deepSeekResolved := models.ResolveCompat(provider.Compat, deepSeek.Compat)
+	if deepSeekResolved.ThinkingFormat != models.ThinkingFormatDeepSeek {
+		t.Errorf("DeepSeek-Flash thinking_format = %q, want deepseek", deepSeekResolved.ThinkingFormat)
+	}
+	if deepSeekResolved.EnableThinking != models.EnableThinkingAlways {
+		t.Errorf("DeepSeek-Flash enable_thinking = %q, want always", deepSeekResolved.EnableThinking)
+	}
+	if deepSeekResolved.MaxTokensField != "max_completion_tokens" {
+		t.Errorf("DeepSeek-Flash max_tokens_field = %q, want max_completion_tokens", deepSeekResolved.MaxTokensField)
+	}
+	if deepSeekResolved.DropsSamplingParamsWithReasoning() {
+		t.Error("DeepSeek-Flash should inherit keep_sampling_params_with_reasoning and keep sampling parameters")
+	}
+}

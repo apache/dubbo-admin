@@ -162,7 +162,7 @@
       "properties": {
         "thinking_format": {
           "type": "string",
-          "description": "How the thinking switch is spelled on the wire. Applied.",
+          "description": "How the thinking switch is spelled on the wire. Applied. The deepseek format sends thinking:{type:enabled|disabled}; not every deepseek-compatible endpoint accepts disabled (MiniMax-M3.1-Flash requires adaptive thinking and rejects it).",
           "enum": [
             "openai",
             "qwen",
@@ -214,6 +214,10 @@
             "never"
           ],
           "default": "always"
+        },
+        "keep_sampling_params_with_reasoning": {
+          "type": "boolean",
+          "description": "Whether temperature and top_p travel alongside a reasoning request. Applied. Unset keeps the format default: the openai and openrouter formats drop them, the others keep them. Set true for an endpoint whose wire format normally drops them but which accepts both (for example MiniMax-M3.1-Flash under thinking_format: openai), or false to force dropping them."
         },
         "thinking_field": {
           "type": "string",

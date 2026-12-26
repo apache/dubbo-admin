@@ -12,6 +12,7 @@ spec:
         thinking_format: "qwen-chat-template"
         preserve_thinking: false
         enable_thinking: "when_requested"
+        keep_sampling_params_with_reasoning: true
       models:
         - name: "model"
           key: "model"

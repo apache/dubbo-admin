@@ -1189,3 +1189,73 @@ func TestCarriesReasoningEffort(t *testing.T) {
 		})
 	}
 }
+
+// keep_sampling_params_with_reasoning overrides the format default for
+// whether temperature/top_p are dropped alongside a reasoning request. Unset
+// keeps the format default (OpenAI and OpenRouter drop, the rest keep).
+func TestDropsSamplingParamsWithReasoning(t *testing.T) {
+	tests := []struct {
+		name      string
+		format    ThinkingFormat
+		keep      *bool
+		wantDrops bool
+	}{
+		{name: "openai default drops", format: ThinkingFormatOpenAI, wantDrops: true},
+		{name: "openrouter default drops", format: ThinkingFormatOpenRouter, wantDrops: true},
+		{name: "qwen default keeps", format: ThinkingFormatQwen, wantDrops: false},
+		{name: "chat template default keeps", format: ThinkingFormatChatTemplate, wantDrops: false},
+		{name: "deepseek default keeps", format: ThinkingFormatDeepSeek, wantDrops: false},
+		{name: "string thinking default keeps", format: ThinkingFormatString, wantDrops: false},
+		{name: "openai override true keeps", format: ThinkingFormatOpenAI, keep: bp(true), wantDrops: false},
+		{name: "openrouter override true keeps", format: ThinkingFormatOpenRouter, keep: bp(true), wantDrops: false},
+		{name: "qwen override false drops", format: ThinkingFormatQwen, keep: bp(false), wantDrops: true},
+		{name: "deepseek override false drops", format: ThinkingFormatDeepSeek, keep: bp(false), wantDrops: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resolved := ResolveCompat(&Compat{ThinkingFormat: tc.format, KeepSamplingParamsWithReasoning: tc.keep}, nil)
+			if got := resolved.DropsSamplingParamsWithReasoning(); got != tc.wantDrops {
+				t.Errorf("DropsSamplingParamsWithReasoning() = %v, want %v", got, tc.wantDrops)
+			}
+			if resolved.KeepSamplingParamsWithReasoning == tc.wantDrops {
+				t.Errorf("resolved KeepSamplingParamsWithReasoning = %v, want %v",
+					resolved.KeepSamplingParamsWithReasoning, !tc.wantDrops)
+			}
+		})
+	}
+}
+
+// A model-level override reaches the sampling decision through the same
+// two-level merge production uses, and an unset model field inherits.
+func TestResolveCompat_KeepSamplingParamsMerge(t *testing.T) {
+	t.Run("model true overrides an openai provider default", func(t *testing.T) {
+		provider := &Compat{ThinkingFormat: ThinkingFormatOpenAI}
+		model := &Compat{KeepSamplingParamsWithReasoning: bp(true)}
+		if ResolveCompat(provider, model).DropsSamplingParamsWithReasoning() {
+			t.Error("model keep_sampling_params_with_reasoning=true should keep the sampling parameters")
+		}
+	})
+
+	t.Run("model false forces dropping on a keeping format", func(t *testing.T) {
+		provider := &Compat{ThinkingFormat: ThinkingFormatDeepSeek}
+		model := &Compat{KeepSamplingParamsWithReasoning: bp(false)}
+		if !ResolveCompat(provider, model).DropsSamplingParamsWithReasoning() {
+			t.Error("model keep_sampling_params_with_reasoning=false should drop the sampling parameters")
+		}
+	})
+
+	t.Run("model unset keeps the provider override", func(t *testing.T) {
+		provider := &Compat{ThinkingFormat: ThinkingFormatOpenAI, KeepSamplingParamsWithReasoning: bp(true)}
+		if ResolveCompat(provider, &Compat{}).DropsSamplingParamsWithReasoning() {
+			t.Error("model unset must not reset the provider keep_sampling_params_with_reasoning")
+		}
+	})
+
+	t.Run("zero-value ResolvedCompat keeps sampling parameters", func(t *testing.T) {
+		var resolved ResolvedCompat
+		if resolved.DropsSamplingParamsWithReasoning() {
+			t.Error("zero-value ResolvedCompat should not drop the sampling parameters")
+		}
+	})
+}

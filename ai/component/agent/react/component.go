@@ -130,11 +130,11 @@ func (a *AgentComponent) Init(rt *runtime.Runtime) error {
 			"model", a.spec.Model, "thinking_format", string(compat.ThinkingFormat))
 	}
 	if a.spec.ReasoningEffort != "" && compat.DropsSamplingParamsWithReasoning() {
-		// The endpoint refuses the sampling parameters next to a reasoning
-		// effort, so the configured values never reach it. Saying so at
-		// startup is better than letting the operator believe they took
-		// effect.
-		rt.GetLogger().Warn("Temperature and top_p are dropped for this endpoint because it rejects them alongside a reasoning effort",
+		// The resolved compat drops temperature/top_p next to a reasoning
+		// effort: either the format's default, or an explicit
+		// keep_sampling_params_with_reasoning=false. Say so at startup rather
+		// than letting the operator believe the configured values took effect.
+		rt.GetLogger().Warn("Temperature and top_p are dropped alongside a reasoning effort for this model; set compat.keep_sampling_params_with_reasoning=true if the endpoint accepts both",
 			"model", a.spec.Model, "thinking_format", string(compat.ThinkingFormat))
 	}
 

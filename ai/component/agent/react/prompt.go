@@ -100,8 +100,8 @@ func assembleSystemPrompt(sharedPolicy, phasePolicy string) string {
 // the abstract effort level, or "" when the call requests no reasoning.
 // Sampling parameters are dropped when reasoning is on only for the formats
 // that reject a temperature alongside a reasoning effort; the other formats
-// accept both, and dropping them there would discard a setting the operator
-// chose.
+// accept both, and keep_sampling_params_with_reasoning can override the
+// format default either way.
 func newChatRequestParams(compat models.ResolvedCompat, temperature, topP float64, outputTokens int, reasoningEffort string) *openai.ChatCompletionNewParams {
 	cfg := &openai.ChatCompletionNewParams{
 		Temperature: openai.Float(temperature),
