@@ -25,6 +25,11 @@
     "secrets": ["corpus-secret-bracket-1"]
   },
   {
+    "name": "bracketed-metadata-like-value",
+    "input": "password=[corpus-secret-bracket-metadata host=inside-bracket]",
+    "secrets": ["corpus-secret-bracket-metadata", "host=inside-bracket"]
+  },
+  {
     "name": "braced-value",
     "input": "password={corpus-secret-brace-2}",
     "secrets": ["corpus-secret-brace-2"]

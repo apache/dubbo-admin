@@ -490,7 +490,7 @@ func (r *RAG) rerank(ctx context.Context, query string, docs []*schema.Document,
 			"top_k", topK,
 		)
 	}
-	reranked, err := r.Reranker.Rerank(ctx, sanitizedModelInput(query), sanitizedDocuments(docs), rerankers.WithTopN(topK))
+	reranked, err := r.Reranker.Rerank(ctx, sanitizedModelInput(query), providerDocumentsView(docs), rerankers.WithTopN(topK))
 	if err != nil {
 		if r.logger != nil {
 			r.logger.ErrorContext(ctx, "RAG.rerank: ERROR",
@@ -621,7 +621,7 @@ func (r *RAG) applyReranker(ctx context.Context, query string, results []*Retrie
 		})
 	}
 
-	reranked, err := r.Reranker.Rerank(ctx, sanitizedModelInput(query), sanitizedDocuments(docs), opts...)
+	reranked, err := r.Reranker.Rerank(ctx, sanitizedModelInput(query), providerDocumentsView(docs), opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -729,9 +729,9 @@ func sanitizedModelInput(value string) string {
 	return security.DefaultSanitizer().ModelInput(value)
 }
 
-// sanitizedDocuments returns ephemeral copies of provider inputs. The canonical
-// documents are never modified.
-func sanitizedDocuments(docs []*schema.Document) []*schema.Document {
+// providerDocumentsView returns ephemeral copies of provider inputs. The
+// canonical documents are never modified.
+func providerDocumentsView(docs []*schema.Document) []*schema.Document {
 	clean := make([]*schema.Document, len(docs))
 	for i, doc := range docs {
 		if doc == nil {
@@ -745,6 +745,9 @@ func sanitizedDocuments(docs []*schema.Document) []*schema.Document {
 		clone.ID = ""
 		clone.Content = security.DefaultSanitizer().ModelInput(doc.Content)
 		clone.MetaData = sanitizedMetadata(doc.MetaData)
+		// Genkit document conversion stores the Eino ID under this reserved key.
+		// The provider view uses slice indexes, so neither ID form is required.
+		delete(clone.MetaData, "_id")
 		clean[i] = &clone
 	}
 	return clean

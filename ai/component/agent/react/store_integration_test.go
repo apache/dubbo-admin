@@ -459,7 +459,14 @@ func collectInteraction(t *testing.T, channels *agent.Channels) (string, *schema
 			for {
 				select {
 				case feedback := <-channels.UserRespChan:
+					if feedback.IsFinal() {
+						final, _ = feedback.Final().(*schema.Observation)
+					}
 					text.WriteString(feedback.Text())
+				case err := <-channels.ErrorChan:
+					if err != nil && interactionErr == nil {
+						interactionErr = err
+					}
 				default:
 					return text.String(), final, interactionErr
 				}

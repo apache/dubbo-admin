@@ -33,13 +33,12 @@ import (
 	"dubbo-admin-ai/testutils"
 
 	"github.com/firebase/genkit/go/ai"
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
 
 func newSQLiteStore(t *testing.T, path string, limits ...int) *gormstore.GormStore {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+	db, err := gormstore.Open("sqlite", path, nil)
 	if err != nil {
 		t.Fatalf("gorm.Open() error = %v", err)
 	}
@@ -198,7 +197,7 @@ func TestGormStore_SummaryContract(t *testing.T) {
 func TestGormStore_QuotaContract(t *testing.T) {
 	storetest.RunQuotaContractTests(t, func(quota conversationstore.QuotaPolicy) conversationstore.BackendStore {
 		path := filepath.Join(t.TempDir(), "quota.db")
-		db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+		db, err := gormstore.Open("sqlite", path, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -227,7 +226,7 @@ func TestGormStore_UsageAuditContract(t *testing.T) {
 
 func TestGormStore_MigratesAndAdoptsLegacySessions(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy.db")
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+	db, err := gormstore.Open("sqlite", path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,7 +298,7 @@ func TestGormStore_MigratesAndAdoptsLegacySessions(t *testing.T) {
 
 func TestGormStore_DeleteExpiredPageCleansUnadoptedSessions(t *testing.T) {
 	ctx := context.Background()
-	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "legacy-expiry.db")), &gorm.Config{})
+	db, err := gormstore.Open("sqlite", filepath.Join(t.TempDir(), "legacy-expiry.db"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -375,7 +374,7 @@ func TestGormStore_DeleteExpiredWithIncompleteOwnership(t *testing.T) {
 
 func TestGormStore_AdoptLegacySessionsMigratesTenantUsage(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy-usage.db")
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+	db, err := gormstore.Open("sqlite", path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -530,7 +529,7 @@ func TestGormStore_UsesExactIdentityComparison(t *testing.T) {
 
 func TestGormStore_CustomRetentionBackfillsLegacySession(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "custom-retention.db")
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+	db, err := gormstore.Open("sqlite", path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -702,7 +701,7 @@ func TestGormStore_LocalCleanupDoesNotMarkOutboxPublished(t *testing.T) {
 
 func TestGormStore_MigrateBackfillPreservesActivityAndCountsBytes(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "migrate-backfill.db")
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+	db, err := gormstore.Open("sqlite", path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

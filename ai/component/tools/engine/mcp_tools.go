@@ -79,6 +79,16 @@ type CallToolResult struct {
 	IsError bool          `json:"isError,omitempty"`
 }
 
+// MCPToolBusinessError reports an upstream isError result without retaining
+// upstream content, which may contain sensitive diagnostics.
+type MCPToolBusinessError struct {
+	ToolName string
+}
+
+func (e *MCPToolBusinessError) Error() string {
+	return fmt.Sprintf("MCP tool %q returned an error result", e.ToolName)
+}
+
 // ListTools 列出所有工具
 func (c *HTTPMCPClient) ListTools(ctx context.Context) ([]MCPTool, error) {
 	req := JSONRPCRequest{
@@ -287,6 +297,9 @@ func NewMCPToolManager(rt *runtime.Runtime, host string, port int, apiKey string
 			result, err := client.CallTool(ctx.Context, mcpTool.Name, args)
 			if err != nil {
 				return nil, err
+			}
+			if result.IsError {
+				return nil, &MCPToolBusinessError{ToolName: mcpTool.Name}
 			}
 
 			return map[string]interface{}{

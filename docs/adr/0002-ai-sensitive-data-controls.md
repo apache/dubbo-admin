@@ -24,15 +24,26 @@ not have the same purpose or retention boundary.
 - Keep normal OpenTelemetry spans metadata-only. `capture_content` is fixed to
   `none`; model messages, model output, tool arguments, and tool results require
   a future controlled diagnostic channel with explicit authorization and TTL.
+  Enforce this at the configured exporter as well as the application hook so
+  Genkit SDK input/output attributes, error status descriptions, and exception
+  diagnostics cannot bypass the boundary. Genkit action Debug logs likewise
+  omit input, output, and error payload attributes rather than retaining a
+  reversible encoding, keeping only error type metadata.
+- Keep operational storage and HTTP logs metadata-only. GORM logs may contain
+  timing, row counts, and error types, but not bound values, conversation SQL,
+  or raw driver diagnostics. Gin access logs use the route template, status,
+  method, and timing without URL query values.
 - Build a deep-copied, filtered message view immediately before each model call.
   Never write that view back to canonical conversation storage.
 - Apply the same ephemeral model-input policy to RAG query understanding,
   embedding, and reranking providers. Provider calls must never receive the
   raw user query, even when they are outside the ReAct path.
-- Allow only documented metadata fields into RAG indexes. Reject a complete
-  document or chunk, including its external identifier, when secret detection
-  matches instead of silently changing the indexed evidence. Rejection errors
-  identify only the batch position and rule, never the external identifier.
+- Allow only documented metadata fields into RAG indexes. Validate complete
+  source documents before splitting and validate every derived chunk again at
+  the index boundary. Reject a complete document or chunk, including its
+  external identifier, when secret detection matches instead of silently
+  changing the indexed evidence. Rejection errors identify only the batch
+  position and rule, never the external identifier.
 - Keep baseline redaction and derived-data rejection always enabled. Feature
   flags cannot disable them.
 - Treat secret detection as defense in depth, not as a replacement for identity,
@@ -61,7 +72,8 @@ These boundaries reject or redact a whole value when inspection fails or a
 budget is exhausted:
 
 - values declared as JSON (`SanitizeJSONPart`), including tool-output envelopes
-  and persisted JSON parts;
+  and persisted JSON parts; whole-value fallback is the valid JSON string
+  `"[REDACTED]"`, never bare non-JSON text;
 - structured values and metadata (`SanitizeStructured`);
 - HTTP headers and URLs (`SanitizeHeaders`, `SanitizeURL`);
 - RAG index documents and metadata, which are rejected rather than silently
@@ -109,6 +121,12 @@ to follow-up hardening:
   text-scanned.
 - General-purpose DLP, malware scanning, or identification of arbitrary
   credential formats.
+
+Within structured JSON, benign non-string scalar values of weak keys such as
+`{"pass": true}`, `{"pwd": 3}`, and `{"pass": null}` are preserved. Object and
+array values of those keys are credentials and are redacted as a whole. JSON
+numbers retain their exact representation across structured sanitization and
+model-input copying.
 
 A new credential shape, encoding, or vendor prefix requires a corpus entry and
 a deliberate rule-version change; it is not implied by the existing contract.

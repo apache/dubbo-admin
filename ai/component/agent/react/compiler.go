@@ -267,14 +267,14 @@ func (p compiledPrompt) Render(ctx context.Context, input any) (*ai.GenerateActi
 		}
 		for _, call := range m.Requests {
 			var input any
-			if err := json.Unmarshal(call.Input, &input); err != nil {
+			if err := store.DecodeJSONValue(call.Input, &input); err != nil {
 				return nil, err
 			}
 			parts = append(parts, ai.NewToolRequestPart(&ai.ToolRequest{Name: call.Name, Ref: call.ID, Input: input}))
 		}
 		for _, call := range m.Responses {
 			var output any
-			if err := json.Unmarshal(call.Output, &output); err != nil {
+			if err := store.DecodeJSONValue(call.Output, &output); err != nil {
 				return nil, err
 			}
 			parts = append(parts, ai.NewToolResponsePart(&ai.ToolResponse{Name: call.Name, Ref: call.ID, Output: output}))

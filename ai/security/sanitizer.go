@@ -18,6 +18,7 @@
 package security
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -27,12 +28,11 @@ import (
 	"net/url"
 	"reflect"
 	"regexp"
-	"sort"
 	"strings"
 )
 
 const (
-	SanitizerRuleVersion = "2026-11-30.v1"
+	SanitizerRuleVersion = "2026-12-14.v2"
 	redactedValue        = "[REDACTED]"
 	maxStructuredBytes   = 1 << 20
 	maxStructuredDepth   = 32
@@ -199,18 +199,18 @@ func (s *Sanitizer) ModelInput(value string) string {
 // documents uninspected.
 func (s *Sanitizer) SanitizeJSONPart(value string) SanitizedText {
 	if len(value) > maxStructuredBytes {
-		return redactedSanitizedText()
+		return redactedJSONText()
 	}
 	clean, findings, ok := s.sanitizeStrictJSONText(value, "$", 0, true, newJSONScanBudget())
 	if !ok {
-		return redactedSanitizedText()
+		return redactedJSONText()
 	}
 	return SanitizedText{Value: clean, RuleVersion: SanitizerRuleVersion, Findings: findings}
 }
 
-func redactedSanitizedText() SanitizedText {
+func redactedJSONText() SanitizedText {
 	return SanitizedText{
-		Value:       redactedValue,
+		Value:       encodeJSONString(redactedValue),
 		RuleVersion: SanitizerRuleVersion,
 		Findings:    []Finding{{RuleID: RuleSensitiveField, Path: "$", Count: 1}},
 	}
@@ -312,80 +312,18 @@ func (s *Sanitizer) SanitizeStructured(value any) SanitizedValue {
 			Findings:    []Finding{{RuleID: RuleSensitiveField, Path: "$", Count: 1}},
 		}
 	}
-	var decoded any
-	if err := json.Unmarshal(encoded, &decoded); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(encoded))
+	decoder.UseNumber()
+	node, err := parseJSONNode(decoder)
+	if err != nil {
 		return SanitizedValue{
 			Value:       redactedValue,
 			RuleVersion: SanitizerRuleVersion,
 			Findings:    []Finding{{RuleID: RuleSensitiveField, Path: "$", Count: 1}},
 		}
 	}
-	clean, findings := s.sanitizeValue(decoded, "$", 0, newJSONScanBudget())
-	return SanitizedValue{Value: clean, RuleVersion: SanitizerRuleVersion, Findings: findings}
-}
-
-func (s *Sanitizer) sanitizeValue(value any, path string, depth int, budget *jsonScanBudget) (any, []Finding) {
-	if depth >= maxStructuredDepth {
-		return redactedValue, []Finding{{RuleID: RuleSensitiveField, Path: path, Count: 1}}
-	}
-	switch typed := value.(type) {
-	case map[string]any:
-		clean := make(map[string]any, len(typed))
-		keys := make([]string, 0, len(typed))
-		for key := range typed {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		var findings []Finding
-		for _, key := range keys {
-			childPath := path + ".field"
-			if isSensitiveKeyDecoded(key) {
-				if str, isString := typed[key].(string); isString && isRedactedCredentialValue(str) {
-					// Already redacted; keep the marker without a new finding.
-					clean[key] = str
-					continue
-				}
-				if _, isString := typed[key].(string); !isString && isWeakPassKey(key) {
-					// Test-result style fields such as {"pass": true} are not
-					// credentials. Still recurse in case the value hides one.
-					child, childFindings := s.sanitizeValue(typed[key], childPath, depth+1, budget)
-					clean[key] = child
-					findings = mergeFindings(findings, childFindings)
-					continue
-				}
-				clean[key] = redactedValue
-				findings = appendFinding(findings, RuleSensitiveField, childPath, 1)
-				continue
-			}
-			cleanKey, keyFindings := s.sanitizeTextRules(key, childPath, true)
-			if len(keyFindings) > 0 {
-				// The key itself carries credential material; redact the pair.
-				clean[redactedValue] = redactedValue
-				findings = mergeFindings(findings, keyFindings)
-				findings = appendFinding(findings, RuleSensitiveField, childPath, 1)
-				continue
-			}
-			child, childFindings := s.sanitizeValue(typed[key], childPath, depth+1, budget)
-			clean[cleanKey] = child
-			findings = mergeFindings(findings, childFindings)
-		}
-		return clean, findings
-	case []any:
-		clean := make([]any, len(typed))
-		var findings []Finding
-		for i := range typed {
-			child, childFindings := s.sanitizeValue(typed[i], fmt.Sprintf("%s[%d]", path, i), depth+1, budget)
-			clean[i] = child
-			findings = mergeFindings(findings, childFindings)
-		}
-		return clean, findings
-	case string:
-		// Nested JSON text (for example an MCP result[].text payload) must be
-		// inspected structurally before the text rules see it.
-		return s.sanitizeStringValue(typed, path, depth, true, budget)
-	default:
-		return value, nil
-	}
+	clean, findings := s.sanitizeJSONNode(node, "$", 0, true, newJSONScanBudget())
+	return SanitizedValue{Value: clean.value(), RuleVersion: SanitizerRuleVersion, Findings: findings}
 }
 
 func (s *Sanitizer) sanitizeText(value, path string, inspectEncoded, parseJSON bool) (string, []Finding) {
@@ -744,12 +682,10 @@ func (s *Sanitizer) sanitizeJSONNode(node *jsonNode, path string, depth int, ins
 					clean.obj = append(clean.obj, member)
 					continue
 				}
-				if member.value.kind != jsonStringKind && isWeakPassKey(member.key) {
+				if member.value.kind == jsonScalarKind && isWeakPassKey(member.key) {
 					// Test-result style fields such as {"pass": true} are not
-					// credentials. Still recurse in case the value hides one.
-					child, childFindings := s.sanitizeJSONNode(member.value, childPath, depth+1, inspectEncoded, budget)
-					clean.obj = append(clean.obj, jsonMember{key: member.key, value: child})
-					findings = mergeFindings(findings, childFindings)
+					// credentials. Objects and arrays are credentials as a whole.
+					clean.obj = append(clean.obj, member)
 					continue
 				}
 				clean.obj = append(clean.obj, jsonMember{key: member.key, value: redactedJSONNode()})
@@ -882,6 +818,38 @@ func parseJSONNodeDepth(decoder *json.Decoder, depth int) (*jsonNode, error) {
 		return &jsonNode{kind: jsonScalarKind, raw: "null"}, nil
 	default:
 		return nil, fmt.Errorf("unsupported JSON token %T", token)
+	}
+}
+
+func (n *jsonNode) value() any {
+	switch n.kind {
+	case jsonObjectKind:
+		value := make(map[string]any, len(n.obj))
+		for _, member := range n.obj {
+			value[member.key] = member.value.value()
+		}
+		return value
+	case jsonArrayKind:
+		value := make([]any, len(n.arr))
+		for i, child := range n.arr {
+			value[i] = child.value()
+		}
+		return value
+	case jsonStringKind:
+		return n.str
+	case jsonScalarKind:
+		switch n.raw {
+		case "true":
+			return true
+		case "false":
+			return false
+		case "null":
+			return nil
+		default:
+			return json.Number(n.raw)
+		}
+	default:
+		return nil
 	}
 }
 
@@ -1125,7 +1093,7 @@ func redactCredentialValue(pattern *regexp.Regexp) func(string) string {
 		if isRedactedCredentialValue(value) {
 			return match
 		}
-		return parts[1] + parts[2] + quotedRedactedValue(value)
+		return parts[1] + parts[2] + parseAssignmentValue(value).replacement()
 	}
 }
 
@@ -1168,11 +1136,44 @@ func allRedactedValues(values []string) bool {
 	return true
 }
 
+type assignmentValueKind uint8
+
+const (
+	assignmentScalar assignmentValueKind = iota
+	assignmentQuoted
+	assignmentBracketed
+	assignmentMarker
+)
+
+type assignmentValue struct {
+	raw  string
+	kind assignmentValueKind
+}
+
+func parseAssignmentValue(raw string) assignmentValue {
+	value := assignmentValue{raw: raw, kind: assignmentScalar}
+	switch {
+	case isRedactedCredentialValue(raw):
+		value.kind = assignmentMarker
+	case strings.HasPrefix(raw, `"`), strings.HasPrefix(raw, `'`):
+		value.kind = assignmentQuoted
+	case strings.HasPrefix(raw, "["), strings.HasPrefix(raw, "{"),
+		strings.HasPrefix(raw, "]"), strings.HasPrefix(raw, "}"):
+		value.kind = assignmentBracketed
+	}
+	return value
+}
+
+func (v assignmentValue) replacement() string {
+	if v.kind == assignmentQuoted {
+		return v.raw[:1] + redactedValue + v.raw[:1]
+	}
+	return redactedValue
+}
+
 // redactAssignments redacts key/value assignments while preserving text that
-// follows the credential. For '=' style logfmt records it stops the value at
-// the next "key=" token, so "password=secret host=10.0.0.1" keeps the host
-// field. Later assignments in the same match are scanned again instead of
-// being swallowed by the first redaction.
+// follows the credential. Only an ordinary unquoted scalar uses the logfmt
+// boundary; quoted and bracket-delimited values consume their complete match.
 func (s *Sanitizer) redactAssignments(value, path string, pattern *regexp.Regexp, findings []Finding) (string, []Finding) {
 	var builder strings.Builder
 	builder.Grow(len(value))
@@ -1189,20 +1190,17 @@ func (s *Sanitizer) redactAssignments(value, path string, pattern *regexp.Regexp
 		separator := value[pos+locations[4] : pos+locations[5]]
 		valueStart := pos + locations[5]
 		valueEnd := pos + locations[1]
-		rawValue := value[valueStart:valueEnd]
-		if isRedactedCredentialValue(rawValue) {
-			// Already redacted. Keep scanning after the value so a later
-			// assignment on the same line is not skipped.
+		parsed := parseAssignmentValue(value[valueStart:valueEnd])
+		if parsed.kind == assignmentMarker {
+			// Keep scanning after the marker so a later assignment on the same
+			// line is not skipped.
 			builder.WriteString(value[start:valueEnd])
 			pos = valueEnd
 			continue
 		}
-		consumed := len(rawValue)
-		// Inside a quoted value, whitespace and embedded "key=" pairs belong
-		// to the credential (for example a signed token or a DSN). Only an
-		// unquoted value uses the logfmt boundary.
-		if isEqualsSeparator(separator) && !isQuotedValue(rawValue) {
-			consumed = assignmentValueBoundary(rawValue)
+		consumed := len(parsed.raw)
+		if parsed.kind == assignmentScalar && isEqualsSeparator(separator) {
+			consumed = assignmentValueBoundary(parsed.raw)
 		}
 		if consumed <= 0 {
 			builder.WriteString(value[start:valueEnd])
@@ -1211,7 +1209,7 @@ func (s *Sanitizer) redactAssignments(value, path string, pattern *regexp.Regexp
 		}
 		builder.WriteString(key)
 		builder.WriteString(separator)
-		builder.WriteString(quotedRedactedValue(rawValue[:consumed]))
+		builder.WriteString(assignmentValue{raw: parsed.raw[:consumed], kind: parsed.kind}.replacement())
 		findings = appendFinding(findings, RuleCredentialAssignment, path, 1)
 		pos = valueStart + consumed
 	}
@@ -1220,13 +1218,6 @@ func (s *Sanitizer) redactAssignments(value, path string, pattern *regexp.Regexp
 
 func isEqualsSeparator(separator string) bool {
 	return strings.Contains(separator, "=") || strings.Contains(strings.ToLower(separator), "%3d")
-}
-
-// isQuotedValue reports whether the value branch captured a quoted scalar. The
-// regex only produces this form for a terminated pair or an unterminated quote
-// that runs to the end of the line, so both are replaced as a whole.
-func isQuotedValue(value string) bool {
-	return strings.HasPrefix(value, `"`) || strings.HasPrefix(value, `'`)
 }
 
 // assignmentValueBoundary returns how much of an unquoted '=' value belongs to
@@ -1273,19 +1264,6 @@ func looksLikeAssignmentStart(value string) bool {
 		return true
 	}
 	return value[i] == '%' && i+2 < len(value) && value[i+1] == '3' && (value[i+2] == 'd' || value[i+2] == 'D')
-}
-
-// quotedRedactedValue preserves the quoting of the value itself, not the key,
-// so single-quoted YAML keys do not change the value's scalar style.
-func quotedRedactedValue(value string) string {
-	switch {
-	case strings.HasPrefix(value, `"`):
-		return `"` + redactedValue + `"`
-	case strings.HasPrefix(value, `'`):
-		return `'` + redactedValue + `'`
-	default:
-		return redactedValue
-	}
 }
 
 func redactURLUserInfo(match string) string {
@@ -1363,8 +1341,8 @@ func isSensitiveKeyDecoded(key string) bool {
 }
 
 // isWeakPassKey reports whether a short key such as "pass" or "pwd" is only
-// credential-like because of its name. Structured values of these keys are
-// often test results ({"pass": true}), so non-string values are kept.
+// credential-like because of its name. Scalar values of these keys are often
+// test results ({"pass": true}); containers are redacted as credentials.
 func isWeakPassKey(key string) bool {
 	normalized := normalizeSensitiveKey(key)
 	if normalized == "pass" || normalized == "pwd" {
