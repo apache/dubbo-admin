@@ -18,10 +18,12 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
 	"github.com/apache/dubbo-admin/pkg/console/model"
 	"github.com/apache/dubbo-admin/pkg/console/service"
@@ -124,6 +126,13 @@ func GetServiceMethodDetail(ctx consolectx.Context) gin.HandlerFunc {
 }
 
 func ServiceGenericInvoke(ctx consolectx.Context) gin.HandlerFunc {
+	return serviceGenericInvoke(ctx, service.InvokeServiceGeneric)
+}
+
+func serviceGenericInvoke(
+	ctx consolectx.Context,
+	invoke func(consolectx.Context, model.ServiceGenericInvokeReq) (*model.ServiceGenericInvokeResp, error),
+) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		req := model.ServiceGenericInvokeReq{}
 		if err := c.ShouldBindJSON(&req); err != nil {
@@ -136,9 +145,14 @@ func ServiceGenericInvoke(ctx consolectx.Context) gin.HandlerFunc {
 			return
 		}
 
-		resp, err := service.InvokeServiceGeneric(ctx, req)
+		resp, err := invoke(ctx, req)
 		if err != nil {
-			writeGenericInvokeError(c, err)
+			var bizErr bizerror.Error
+			if resp != nil && resp.Protocol != "" && errors.As(err, &bizErr) {
+				c.JSON(http.StatusOK, model.NewBizErrorResp(bizErr).WithData(resp))
+			} else {
+				writeGenericInvokeError(c, err)
+			}
 			return
 		}
 

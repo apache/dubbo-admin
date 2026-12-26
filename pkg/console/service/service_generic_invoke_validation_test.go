@@ -613,6 +613,18 @@ func TestInvokeServiceGenericInvalidArgsNoRPC(t *testing.T) {
 		)
 	}
 
+	direct := req
+	direct.Generic = "false"
+	direct.Args = []json.RawMessage{json.RawMessage("10"), json.RawMessage("20")}
+	resp, err := InvokeServiceGeneric(ctx, direct)
+	var validationErr *model.ServiceGenericInvokeValidationError
+	if resp != nil || !errors.As(err, &validationErr) || validationErr.Field != "generic" {
+		t.Fatalf("expected a generic mode error before RPC, got %v, %v", resp, err)
+	}
+	if validationErr.Expected != "true, gson, bean or protobuf-json" || validationErr.Actual != "false" {
+		t.Fatalf("unexpected generic mode alternatives: %+v", validationErr)
+	}
+
 	if rpcCallCount != 0 {
 		t.Fatalf(
 			"invalid args triggered %d RPC calls",

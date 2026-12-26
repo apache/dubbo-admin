@@ -19,6 +19,8 @@ package model
 
 import (
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestServiceGenericInvokeReqDefaultTimeout(t *testing.T) {
@@ -43,4 +45,28 @@ func TestServiceGenericInvokeReqDefaultTimeout(t *testing.T) {
 			req.TimeoutMs,
 		)
 	}
+}
+
+func TestServiceGenericInvokeMode(t *testing.T) {
+	for _, mode := range []string{"", "true", "false", "gson", "bean", "protobuf-json", "protobuf", " GSON "} {
+		t.Run(mode, func(t *testing.T) {
+			req := ServiceGenericInvokeReq{BaseServiceReq: BaseServiceReq{Mesh: "mesh", ServiceName: "Echo"}, InstanceName: "instance", MethodName: "echo", Signature: "echo(java.lang.String)", Generic: mode}
+			require.NoError(t, req.Validate())
+			require.Equal(t, DefaultServiceGenericInvokeTimeoutMs, req.TimeoutMs)
+			if mode == "" {
+				require.Equal(t, "true", req.Generic)
+			}
+			if mode == " GSON " {
+				require.Equal(t, "gson", req.Generic)
+			}
+			if mode == "false" {
+				require.Equal(t, "false", req.Generic)
+			}
+		})
+	}
+	req := ServiceGenericInvokeReq{Generic: "unknown"}
+	var modeErr *ServiceGenericInvokeValidationError
+	require.ErrorAs(t, req.Validate(), &modeErr)
+	require.Equal(t, "unknown", modeErr.Actual)
+	require.Equal(t, "generic", modeErr.Field)
 }

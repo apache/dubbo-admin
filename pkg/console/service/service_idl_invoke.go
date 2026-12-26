@@ -154,7 +154,7 @@ func idlInvokeContext(ctx context.Context, req model.ServiceGenericInvokeReq) (c
 	return metadata.AppendToOutgoingContext(ctx, pairs...), nil
 }
 
-func invokeIDLService(ctx context.Context, req model.ServiceGenericInvokeReq, targets []*genericInvokeTarget, providers []*meshresource.ServiceProviderMetadataResource, catalogMethod *meshproto.Method) (any, error) {
+func invokeIDLService(ctx context.Context, req model.ServiceGenericInvokeReq, targets []*genericInvokeTarget, providers []*meshresource.ServiceProviderMetadataResource, catalogMethod *meshproto.Method) (*model.ServiceGenericInvokeResp, error) {
 	if len(req.Args) != 1 {
 		return nil, bizerror.New(bizerror.InvalidArgument, "IDL unary methods require exactly one request message")
 	}
@@ -229,20 +229,23 @@ func invokeIDLService(ctx context.Context, req model.ServiceGenericInvokeReq, ta
 		return nil, bizerror.New(bizerror.InvalidArgument, "invalid protobuf request JSON: "+err.Error())
 	}
 	output := dynamicpb.NewMessage(method.Output())
+	// IDL uses native Triple protobuf regardless of the requested generic mode.
+	resp := &model.ServiceGenericInvokeResp{Generic: req.Generic, Protocol: constant.TriProtocol, Serialization: "protobuf"}
 	if err = cc.Invoke(invokeCtx, "/"+string(svc.FullName())+"/"+string(method.Name()), input, output); err != nil {
-		return nil, idlCallError(ctx, "IDL unary invocation failed", err)
+		return resp, idlCallError(ctx, "IDL unary invocation failed", err)
 	}
 	// The method has already run, so the error says so to discourage a retry.
 	const encodingFailed = "IDL invocation succeeded but its response cannot be encoded"
 	encoded, err := (protojson.MarshalOptions{EmitUnpopulated: true, Resolver: types}).Marshal(output)
 	if err != nil {
-		return nil, idlCallError(ctx, encodingFailed, err)
+		return resp, idlCallError(ctx, encodingFailed, err)
 	}
 	var result any
 	if err = json.Unmarshal(encoded, &result); err != nil {
-		return nil, idlCallError(ctx, encodingFailed, err)
+		return resp, idlCallError(ctx, encodingFailed, err)
 	}
-	return result, nil
+	resp.RawResult = result
+	return resp, nil
 }
 
 // A fresh stream per query makes each version probe independent.
