@@ -403,9 +403,10 @@ func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvoke
 		if req.Generic == "false" {
 			for i, typ := range parameterTypes {
 				if typ != "java.lang.String" || !strings.HasPrefix(strings.TrimSpace(string(req.Args[i])), `"`) {
+					const alternatives = "true, gson, bean or protobuf-json"
 					return nil, &model.ServiceGenericInvokeValidationError{
-						Field: "generic", Expected: "true", Actual: req.Generic,
-						Message: "generic=false only supports no arguments or non-null java.lang.String arguments; use generic=true for other types",
+						Field: "generic", Expected: alternatives, Actual: req.Generic,
+						Message: "generic=false only supports no arguments or non-null java.lang.String arguments. For other types, use " + alternatives,
 					}
 				}
 			}

@@ -621,6 +621,9 @@ func TestInvokeServiceGenericInvalidArgsNoRPC(t *testing.T) {
 	if resp != nil || !errors.As(err, &validationErr) || validationErr.Field != "generic" {
 		t.Fatalf("expected a generic mode error before RPC, got %v, %v", resp, err)
 	}
+	if validationErr.Expected != "true, gson, bean or protobuf-json" || validationErr.Actual != "false" {
+		t.Fatalf("unexpected generic mode alternatives: %+v", validationErr)
+	}
 
 	if rpcCallCount != 0 {
 		t.Fatalf(

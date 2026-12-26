@@ -20,7 +20,9 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
+	"time"
 
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
@@ -101,6 +103,38 @@ func TestGenericInvokeSDKModes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDirectInvokeDubboHessian2(t *testing.T) {
+	const serviceName = "example.DirectEcho"
+	port := reserveLocalTCPPort(t)
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	url, err := common.NewURL("dubbo://" + addr + "/" + serviceName + "?interface=" + serviceName + "&serialization=hessian2")
+	require.NoError(t, err)
+
+	// Export a real Dubbo server and return what it decoded over the wire.
+	exporter := extension.GetProtocol("dubbo").Export(&captureInvokeInvoker{
+		BaseInvoker: base.NewBaseInvoker(url),
+		invoke: func(_ *common.URL, inv base.Invocation) result.Result {
+			return &result.RPCResult{Rest: map[string]any{"method": inv.MethodName(), "values": inv.Arguments()}}
+		},
+	})
+	t.Cleanup(exporter.UnExport)
+	require.True(t, waitForLocalTCPReady(addr, 3*time.Second))
+
+	instance := meshresource.NewRPCInstanceResourceWithAttributes("instance", "mesh")
+	instance.Spec.Ip = "127.0.0.1"
+	target := &genericInvokeTarget{instance: instance, protocol: "dubbo", port: int64(port), serialization: "hessian2"}
+	invocation := genericInvocation{
+		Generic: "false", ServiceName: serviceName, MethodName: "echo", Timeout: 3 * time.Second,
+		ParameterTypes: []string{"java.lang.String"}, Args: []hessian.Object{"hello"},
+	}
+	resp, err := invokeGenericServiceWithTargets(context.Background(), model.ServiceGenericInvokeReq{}, []*genericInvokeTarget{target}, invocation)
+	require.NoError(t, err)
+	require.Equal(t, "false", resp.Generic)
+	require.Equal(t, "dubbo", resp.Protocol)
+	require.Equal(t, "hessian2", resp.Serialization)
+	require.Equal(t, map[string]any{"method": "echo", "values": []any{"hello"}}, resp.RawResult)
 }
 
 func TestGenericInvokeReportsAttemptedTransport(t *testing.T) {

@@ -18,13 +18,54 @@
 package handler
 
 import (
-	"github.com/gin-gonic/gin"
-	"github.com/stretchr/testify/require"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+
+	"github.com/apache/dubbo-admin/pkg/common/bizerror"
+	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
+	"github.com/apache/dubbo-admin/pkg/console/model"
 )
+
+func TestServiceGenericInvokeFailureData(t *testing.T) {
+	const body = `{"mesh":"test","serviceName":"Echo","instanceName":"provider","methodName":"echo",
+		"signature":"java.lang.String->java.lang.String","generic":"false","args":["hello"]}`
+	attempted := &model.ServiceGenericInvokeResp{Generic: "false", Protocol: "dubbo", Serialization: "hessian2", ElapsedMs: 42}
+	rpcErr := fmt.Errorf("invoke: %w", bizerror.New(bizerror.InternalError, "RPC failed"))
+	for _, tc := range []struct {
+		name string
+		resp *model.ServiceGenericInvokeResp
+		err  error
+		want string
+	}{
+		{"attempted", attempted, rpcErr, `{"code":"InternalError","message":"RPC failed",
+			"data":{"generic":"false","protocol":"dubbo","serialization":"hessian2","elapsedMs":42,"rawResult":null}}`},
+		{"before RPC", &model.ServiceGenericInvokeResp{Generic: "false", ElapsedMs: 2}, rpcErr,
+			`{"code":"InternalError","message":"RPC failed","data":null}`},
+		{"non-business error", attempted, errors.New("unexpected failure"),
+			`{"code":"UnknownError","message":"unexpected failure","data":null}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			invoke := func(consolectx.Context, model.ServiceGenericInvokeReq) (*model.ServiceGenericInvokeResp, error) {
+				return tc.resp, tc.err
+			}
+			router := gin.New()
+			router.POST("/invoke", serviceGenericInvoke(nil, invoke))
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodPost, "/invoke", strings.NewReader(body))
+			request.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(recorder, request)
+			require.Equal(t, http.StatusOK, recorder.Code)
+			require.JSONEq(t, tc.want, recorder.Body.String())
+		})
+	}
+}
 
 func TestServiceGenericInvokeRejectsUnknownModeBeforeService(t *testing.T) {
 	// A nil service context would panic if validation reached discovery or RPC.
