@@ -17,6 +17,7 @@
 
 import { ref, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { formatRouteCondition } from './conditionFormat'
 
 // Type definitions
 export interface ConditionItem {
@@ -298,13 +299,11 @@ export default function useRoutingRule() {
         routeItem.routeDistribute
       )
 
-      // Only add condition if there's actual content in match part
-      if (matchStr.length > 0) {
-        if (toStr.length > 0) {
-          conditions.push(`${matchStr} => ${toStr}`)
-        } else {
-          conditions.push(matchStr)
-        }
+      // A route without request matches applies to every request, but an
+      // entirely empty row can still be skipped.
+      const condition = formatRouteCondition(matchStr, toStr)
+      if (condition !== null) {
+        conditions.push(condition)
       }
     })
 
