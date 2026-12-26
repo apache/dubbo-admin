@@ -197,6 +197,10 @@ func trailingSlashRedirectMiddleware(matcher *routeMatcher) gin.HandlerFunc {
 
 // redirectLocationPath mirrors Gin's redirectTrailingSlash URL construction,
 // including its X-Forwarded-Prefix sanitization, without Gin's debug logging.
+// The sanitized prefix is trimmed and joined onto target so the result is
+// always a single-slash site-local path. An empty sanitized prefix (for
+// example "...", "???" or "/") falls back to target instead of producing a
+// protocol-relative "//host/..." redirect.
 func redirectLocationPath(c *gin.Context, target string) string {
 	prefix := path.Clean(c.Request.Header.Get("X-Forwarded-Prefix"))
 	if prefix == "." {
@@ -204,11 +208,11 @@ func redirectLocationPath(c *gin.Context, target string) string {
 	}
 	prefix = redirectSafePrefix.ReplaceAllString(prefix, "")
 	prefix = redirectRepeatedSlash.ReplaceAllString(prefix, "/")
-	p := prefix + "/" + c.Request.URL.Path
-	if len(p) > 1 && strings.HasSuffix(p, "/") {
-		return p[:len(p)-1]
+	prefix = strings.Trim(prefix, "/")
+	if prefix == "" {
+		return target
 	}
-	return p + "/"
+	return "/" + prefix + target
 }
 
 func trailingSlashRedirectTarget(matcher *routeMatcher, method, path string) (string, string, bool) {

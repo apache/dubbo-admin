@@ -24,10 +24,10 @@ import (
 	"io"
 )
 
-// DecodeJSONValue decodes one JSON value into out while preserving numeric
-// literals as json.Number, so large integer identifiers are not rounded
-// through float64. Trailing data is rejected like json.Unmarshal.
-func DecodeJSONValue(data []byte, out *any) error {
+// DecodeJSON decodes one JSON value into out while preserving numeric literals
+// as json.Number, so large integer identifiers are not rounded through float64.
+// Trailing data is rejected like json.Unmarshal.
+func DecodeJSON(data []byte, out any) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 	if err := decoder.Decode(out); err != nil {
@@ -40,4 +40,10 @@ func DecodeJSONValue(data []byte, out *any) error {
 		return err
 	}
 	return nil
+}
+
+// DecodeJSONValue decodes one JSON value into out while preserving numeric
+// literals as json.Number. Trailing data is rejected like json.Unmarshal.
+func DecodeJSONValue(data []byte, out *any) error {
+	return DecodeJSON(data, out)
 }

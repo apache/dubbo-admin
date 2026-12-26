@@ -1462,7 +1462,7 @@ func cloneMessage(message *ai.Message) (*ai.Message, error) {
 		return nil, err
 	}
 	var copy ai.Message
-	if err := json.Unmarshal(data, &copy); err != nil {
+	if err := conversationstore.DecodeJSON(data, &copy); err != nil {
 		return nil, err
 	}
 	return &copy, nil

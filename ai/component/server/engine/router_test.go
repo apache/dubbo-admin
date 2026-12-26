@@ -304,16 +304,33 @@ func TestRouterTrailingSlashRedirectPreservesForwardedPrefix(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = router.Close() })
 
-	for _, prefix := range []string{"/api", "/api/", "../../api#?"} {
+	cases := []struct {
+		prefix string
+		want   string
+	}{
+		{"/api", "/api/api/v1/ai/sessions?access_token=redirect-secret"},
+		{"/api/", "/api/api/v1/ai/sessions?access_token=redirect-secret"},
+		{"../../api#?", "/api/api/v1/ai/sessions?access_token=redirect-secret"},
+		{"...", "/api/v1/ai/sessions?access_token=redirect-secret"},
+		{"???", "/api/v1/ai/sessions?access_token=redirect-secret"},
+		{"/", "/api/v1/ai/sessions?access_token=redirect-secret"},
+		{"", "/api/v1/ai/sessions?access_token=redirect-secret"},
+		{"evil.com", "/evilcom/api/v1/ai/sessions?access_token=redirect-secret"},
+	}
+	for _, tc := range cases {
 		request := httptest.NewRequest(http.MethodGet, "/api/v1/ai/sessions/?access_token=redirect-secret", nil)
-		request.Header.Set("X-Forwarded-Prefix", prefix)
+		request.Header.Set("X-Forwarded-Prefix", tc.prefix)
 		response := httptest.NewRecorder()
 		router.GetEngine().ServeHTTP(response, request)
 		if response.Code != http.StatusMovedPermanently {
-			t.Fatalf("prefix %q: status = %d, body = %s", prefix, response.Code, response.Body.String())
+			t.Fatalf("prefix %q: status = %d, body = %s", tc.prefix, response.Code, response.Body.String())
 		}
-		if location := response.Header().Get("Location"); location != "/api/api/v1/ai/sessions?access_token=redirect-secret" {
-			t.Fatalf("prefix %q: redirect location = %q", prefix, location)
+		location := response.Header().Get("Location")
+		if strings.HasPrefix(location, "//") {
+			t.Fatalf("prefix %q: protocol-relative redirect location = %q", tc.prefix, location)
+		}
+		if location != tc.want {
+			t.Fatalf("prefix %q: redirect location = %q, want %q", tc.prefix, location, tc.want)
 		}
 	}
 }

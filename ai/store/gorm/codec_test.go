@@ -52,6 +52,28 @@ func TestMessageCodecRoundTrip(t *testing.T) {
 	}
 }
 
+func TestMessageCodecPreservesMetadataIntegerPrecision(t *testing.T) {
+	original := ai.NewMessage(ai.RoleUser, map[string]any{"resourceId": int64(9007199254740993)})
+	payload, err := encodeMessage(original)
+	if err != nil {
+		t.Fatalf("encodeMessage() error = %v", err)
+	}
+	decoded, err := decodeMessage(42, payload)
+	if err != nil {
+		t.Fatalf("decodeMessage() error = %v", err)
+	}
+	if got := decoded.Metadata["resourceId"]; got != json.Number("9007199254740993") {
+		t.Fatalf("decoded metadata resourceId = %#v, want json.Number(9007199254740993)", got)
+	}
+	decodedJSON, err := json.Marshal(decoded)
+	if err != nil {
+		t.Fatalf("marshal decoded message error = %v", err)
+	}
+	if !bytes.Contains(decodedJSON, []byte("9007199254740993")) {
+		t.Fatalf("decoded message JSON = %s, want resourceId 9007199254740993 preserved", decodedJSON)
+	}
+}
+
 func TestMessageCodecRejectsNilMessage(t *testing.T) {
 	if _, err := encodeMessage(nil); err == nil {
 		t.Fatal("encodeMessage(nil) succeeded, want error")
