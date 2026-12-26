@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+import '@/components/editor/workers'
 import * as monaco from 'monaco-editor'
 
 export default function useMonaco(language = 'json') {
