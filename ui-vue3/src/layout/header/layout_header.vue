@@ -181,6 +181,7 @@ const onSelect = () => {}
 </script>
 <style lang="less" scoped>
 .__container_layout_header {
+  container-type: inline-size;
   .header {
     height: 60px;
     line-height: 60px;
@@ -284,6 +285,34 @@ const onSelect = () => {}
 
     .search-group .input-keywords {
       width: 150px;
+    }
+  }
+}
+@container (max-width: 570px) {
+  .__container_layout_header {
+    .header {
+      height: auto;
+      padding: 8px 12px;
+    }
+    .header-inner {
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: 6px;
+      line-height: normal;
+    }
+    .header-center {
+      grid-row: 2;
+      grid-column: 1 / -1;
+    }
+    .header-center,
+    .header-right,
+    .mesh-switcher,
+    .mesh-select {
+      min-width: 0;
+      width: 100%;
+    }
+    .search-group .input-keywords {
+      flex: 1;
+      min-width: 0;
     }
   }
 }

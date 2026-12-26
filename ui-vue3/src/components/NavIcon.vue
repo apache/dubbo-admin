@@ -24,6 +24,7 @@
 import { computed, type Component } from 'vue'
 import {
   ApartmentOutlined,
+  AuditOutlined,
   ApiOutlined,
   AppstoreOutlined,
   BarChartOutlined,
@@ -51,6 +52,7 @@ import {
 
 const ANTD_ICONS: Record<string, Component> = {
   ApartmentOutlined,
+  AuditOutlined,
   ApiOutlined,
   AppstoreOutlined,
   BarChartOutlined,
