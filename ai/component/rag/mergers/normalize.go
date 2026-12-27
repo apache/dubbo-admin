@@ -23,13 +23,13 @@ import "math"
 type NormalizeMethod string
 
 const (
-	NormalizeNone   NormalizeMethod = "none"   // No normalization
-	NormalizeMinMax NormalizeMethod = "minmax" // Min-max scaling to [0, 1]
-	NormalizeZScore NormalizeMethod = "zscore" // Z-score standardization
-	NormalizeRank   NormalizeMethod = "rank"   // Rank-based normalization
+	NormalizeNone    NormalizeMethod = "none"    // No normalization
+	NormalizeMinMax  NormalizeMethod = "minmax"  // Min-max scaling to [0, 1]
+	NormalizeZScore  NormalizeMethod = "zscore"  // Z-score standardization
+	NormalizeRank    NormalizeMethod = "rank"    // Rank-based normalization
 	NormalizeSoftmax NormalizeMethod = "softmax" // Softmax transformation
 	NormalizeSigmoid NormalizeMethod = "sigmoid" // Sigmoid transformation
-	NormalizeLog    NormalizeMethod = "log"    // Logarithmic scaling
+	NormalizeLog     NormalizeMethod = "log"     // Logarithmic scaling
 )
 
 // ScoreNormalizer normalizes scores to a common scale.

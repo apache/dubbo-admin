@@ -82,6 +82,7 @@ func (p *LegacyProcessor) Process(ctx context.Context, query string) (string, er
 func (p *LegacyProcessor) GetLayer() *Layer {
 	return p.layer
 }
+
 // NewQueryProcessor creates a QueryProcessor using the legacy configuration.
 // This function maintains backward compatibility with the old factory pattern.
 func NewQueryProcessor(g interface{}, cfg *QueryProcessorConfig, promptBasePath string) (QueryProcessor, error) {

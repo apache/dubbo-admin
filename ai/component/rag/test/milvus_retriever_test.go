@@ -20,8 +20,8 @@
 package ragtest
 
 import (
-	"github.com/milvus-io/milvus/client/v2/milvusclient"
 	"context"
+	"github.com/milvus-io/milvus/client/v2/milvusclient"
 	"os"
 	"testing"
 
@@ -51,15 +51,15 @@ func TestMilvusRetrieverConfig(t *testing.T) {
 		{
 			name: "valid_config",
 			config: &retrievers.MilvusConfig{
-				Address:      "localhost:19530",
-				Collection:   "test",
-				Embedder:     "text-embedding-v4",
-				SearchType:   "dense",
-				DenseField:   "vector",
-				DenseTopK:    10,
-				MetricType:   "COSINE",
-				SourceField:  "source",
-				TitleField:   "title",
+				Address:     "localhost:19530",
+				Collection:  "test",
+				Embedder:    "text-embedding-v4",
+				SearchType:  "dense",
+				DenseField:  "vector",
+				DenseTopK:   10,
+				MetricType:  "COSINE",
+				SourceField: "source",
+				TitleField:  "title",
 			},
 			wantErr: false,
 		},
@@ -257,17 +257,17 @@ func TestMilvusRetriever_Retrieve(t *testing.T) {
 
 	// Create retriever
 	retrieverCfg := &retrievers.MilvusConfig{
-		Address:       host,
-		Token:         token,
-		Collection:    collectionName,
-		Embedder:      "dashscope/text-embedding-v4",
-		SearchType:    "dense",
-		DenseField:    "vector",
-		DenseTopK:     5,
-		MetricType:    "COSINE",
+		Address:        host,
+		Token:          token,
+		Collection:     collectionName,
+		Embedder:       "dashscope/text-embedding-v4",
+		SearchType:     "dense",
+		DenseField:     "vector",
+		DenseTopK:      5,
+		MetricType:     "COSINE",
 		EnableMetadata: true,
-		SourceField:   "source",
-		TitleField:    "title",
+		SourceField:    "source",
+		TitleField:     "title",
 	}
 
 	rtv, err := retrievers.NewMilvusRetriever(g, retrieverCfg)
