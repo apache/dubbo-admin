@@ -19,11 +19,19 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 
+	"dubbo-admin-ai/runtime"
+
+	"github.com/firebase/genkit/go/genkit"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
@@ -54,5 +62,49 @@ func TestSendRequestInjectsTraceContext(t *testing.T) {
 	}
 	if traceparent == "" {
 		t.Fatal("outbound MCP request did not include traceparent")
+	}
+}
+
+func TestMCPBusinessErrorBecomesToolFailureWithoutUpstreamContent(t *testing.T) {
+	const diagnostic = "upstream-sensitive-business-diagnostic"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request JSONRPCRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch request.Method {
+		case "tools/list":
+			_, _ = fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"business_error","description":"business error","inputSchema":{}}]}}`)
+		case "tools/call":
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":%q}],"isError":true}}`, diagnostic)
+		default:
+			t.Errorf("unexpected MCP method %q", request.Method)
+		}
+	}))
+	defer server.Close()
+	host, portText, err := net.SplitHostPort(server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry := genkit.Init(context.Background())
+	rt := runtime.NewRuntime()
+	rt.SetGenkitRegistry(registry)
+	_, err = NewMCPToolManager(rt, host, port, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Call(context.Background(), registry, "business_error", map[string]any{})
+	var businessErr *MCPToolBusinessError
+	if !errors.As(err, &businessErr) || businessErr.ToolName != "business_error" {
+		t.Fatalf("Call() error = %T %v, want MCPToolBusinessError", err, err)
+	}
+	if strings.Contains(err.Error(), diagnostic) {
+		t.Fatalf("business error retained upstream content: %v", err)
 	}
 }

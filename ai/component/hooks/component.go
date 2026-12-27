@@ -173,7 +173,7 @@ func (c *Component) initTracing(rt *runtime.Runtime, spec TracingSpec) error {
 	}
 	res := resource.NewSchemaless(attribute.String("service.name", spec.ServiceName))
 	provider := sdktrace.NewTracerProvider(
-		sdktrace.WithBatcher(exporter), sdktrace.WithResource(res),
+		sdktrace.WithBatcher(newMetadataOnlySpanExporter(exporter)), sdktrace.WithResource(res),
 		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(spec.SampleRatio))),
 	)
 	registration := NewTracingRegistration(provider.Tracer("dubbo-admin-ai/hooks"), spec.CaptureContent)

@@ -19,12 +19,14 @@ package react
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
 	"testing"
 
 	"dubbo-admin-ai/component/memory"
+	toolEngine "dubbo-admin-ai/component/tools/engine"
 
 	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/genkit"
@@ -200,6 +202,40 @@ func TestRun_ToolErrorDegradesNotAborts(t *testing.T) {
 	}
 	if strings.Contains(text, secret) {
 		t.Fatalf("degraded tool output leaked the raw error: %q", text)
+	}
+}
+
+func TestRun_MCPBusinessErrorUsesStableFailureSummary(t *testing.T) {
+	g := genkit.Init(context.Background())
+	genkit.DefineTool(g, "mcp_business", "MCP business failure", func(ctx *ai.ToolContext, input map[string]any) (map[string]any, error) {
+		return nil, &toolEngine.MCPToolBusinessError{ToolName: "mcp_business"}
+	})
+	script := &scriptPrompt{resps: []*ai.ModelResponse{
+		toolReqResp("mcp_business", map[string]any{"x": 1}),
+		textResp("Answered despite the business failure."),
+	}}
+	ra := testAgent(g, 2, script)
+	ctx, _ := contextWithHistory("mcp-business")
+	if _, err := ra.run(ctx, nil, nil, &interactionTrace{}); err != nil {
+		t.Fatalf("MCP business failure aborted the interaction: %v", err)
+	}
+	want := `tool "mcp_business" failed (dubbo-admin-ai/component/tools/engine.MCPToolBusinessError)`
+	found := false
+	for _, messages := range script.messages[1:] {
+		for _, message := range messages {
+			for _, part := range message.Content {
+				var output toolEngine.ToolOutput
+				if json.Unmarshal([]byte(part.Text), &output) == nil && output.ToolName == "mcp_business" {
+					found = true
+					if output.Summary != want {
+						t.Fatalf("next model turn summary = %q, want %q", output.Summary, want)
+					}
+				}
+			}
+		}
+	}
+	if !found {
+		t.Fatal("next model turn did not receive the MCP failure output")
 	}
 }
 

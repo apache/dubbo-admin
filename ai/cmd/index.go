@@ -167,16 +167,10 @@ func executeIndexing(cmd *IndexCommand) error {
 		return nil
 	}
 
-	// Split documents (semantic/header or recursive based on config)
-	splitDocs, err := sys.Split(ctx, docs)
-	if err != nil {
-		return fmt.Errorf("failed to split documents: %w", err)
-	}
-
-	// Index documents (namespace is a per-call runtime parameter)
-	namespace := targetIndex
-	if _, err := sys.Index(ctx, namespace, splitDocs, compRag.WithIndexerTargetIndex(targetIndex)); err != nil {
-		return fmt.Errorf("failed to index documents: %w", err)
+	// Ingest validates complete sources before splitting and validates chunks
+	// again at the index boundary.
+	if _, err := sys.Ingest(ctx, targetIndex, docs, 0, compRag.WithIndexerTargetIndex(targetIndex)); err != nil {
+		return fmt.Errorf("failed to ingest documents: %w", err)
 	}
 
 	return nil

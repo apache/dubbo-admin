@@ -740,8 +740,11 @@ func TestSanitizeJSONPartFailsClosedForUnparseableJSON(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := DefaultSanitizer().SanitizeJSONPart(tt.input)
-			if result.Value != redactedValue || len(result.Findings) == 0 {
+			if result.Value != encodeJSONString(redactedValue) || len(result.Findings) == 0 {
 				t.Fatalf("unparseable JSON part was not redacted: value=%q findings=%#v", result.Value, result.Findings)
+			}
+			if !json.Valid([]byte(result.Value)) {
+				t.Fatalf("redacted JSON part is invalid: %q", result.Value)
 			}
 		})
 	}
@@ -750,8 +753,11 @@ func TestSanitizeJSONPartFailsClosedForUnparseableJSON(t *testing.T) {
 func TestSanitizeJSONPartFailsClosedWhenOversized(t *testing.T) {
 	oversized := `{"password":"` + testSecret + `","pad":"` + strings.Repeat("x", maxStructuredBytes) + `"}`
 	result := DefaultSanitizer().SanitizeJSONPart(oversized)
-	if result.Value != redactedValue || len(result.Findings) == 0 {
+	if result.Value != encodeJSONString(redactedValue) || len(result.Findings) == 0 {
 		t.Fatalf("oversized JSON part was not redacted: value=%q findings=%#v", result.Value, result.Findings)
+	}
+	if !json.Valid([]byte(result.Value)) {
+		t.Fatalf("redacted oversized JSON part is invalid: %q", result.Value)
 	}
 
 	small := `{"password":"` + testSecret + `"}`
@@ -1198,14 +1204,14 @@ func TestSanitizeTextRedactsPercentEncodedJSONKeys(t *testing.T) {
 	}
 }
 
-func TestSanitizeStructuredKeepsNonStringPassValues(t *testing.T) {
-	result := DefaultSanitizer().SanitizeStructured(map[string]any{"pass": true, "pwd": 3})
+func TestSanitizeStructuredKeepsBenignScalarPassValues(t *testing.T) {
+	result := DefaultSanitizer().SanitizeStructured(map[string]any{"pass": true, "pwd": 3, "nil_pass": nil})
 	encoded, err := json.Marshal(result.Value)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(encoded), redactedValue) || len(result.Findings) != 0 {
-		t.Fatalf("non-string pass/pwd field was redacted: value=%s findings=%#v", encoded, result.Findings)
+		t.Fatalf("benign scalar pass/pwd field was redacted: value=%s findings=%#v", encoded, result.Findings)
 	}
 	result = DefaultSanitizer().SanitizeStructured(map[string]any{"pass": testSecret})
 	encoded, _ = json.Marshal(result.Value)
@@ -1239,5 +1245,67 @@ func TestSanitizeTextUnterminatedFallbackKeepsTerminatedQuotes(t *testing.T) {
 	result := DefaultSanitizer().SanitizeText(input)
 	if result.Value != `password: '[REDACTED]'` {
 		t.Fatalf("terminated quoted value was handled by the fallback: %q", result.Value)
+	}
+}
+
+func TestSanitizeTextBracketAssignmentConsumesEndOfRecord(t *testing.T) {
+	input := `password=[` + testSecret + ` host=metadata-like]`
+	result := DefaultSanitizer().SanitizeText(input)
+	if result.Value != `password=[REDACTED]` || len(result.Findings) == 0 {
+		t.Fatalf("bracket assignment was truncated: value=%q findings=%#v", result.Value, result.Findings)
+	}
+	if _, findings, err := NewKnowledgeIndexPolicy().Prepare(input, nil); !errors.Is(err, ErrSensitiveDerivedData) || len(findings) == 0 {
+		t.Fatalf("bracket assignment was accepted by index policy: err=%v findings=%#v", err, findings)
+	}
+}
+
+func TestSanitizeStructuredRedactsWeakPassContainers(t *testing.T) {
+	for _, key := range []string{"pass", "pwd"} {
+		for _, value := range []any{
+			map[string]any{"status": "ok"},
+			[]any{"ok"},
+		} {
+			input := map[string]any{key: value}
+			result := DefaultSanitizer().SanitizeStructured(input)
+			clean, ok := result.Value.(map[string]any)
+			if !ok || clean[key] != redactedValue || len(result.Findings) == 0 {
+				t.Fatalf("sensitive container was preserved: key=%q value=%#v findings=%#v", key, result.Value, result.Findings)
+			}
+			encoded, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			jsonResult := DefaultSanitizer().SanitizeJSONPart(string(encoded))
+			if !json.Valid([]byte(jsonResult.Value)) || !strings.Contains(jsonResult.Value, `"`+key+`":"[REDACTED]"`) || len(jsonResult.Findings) == 0 {
+				t.Fatalf("JSON sensitive container was not redacted: key=%q value=%q findings=%#v", key, jsonResult.Value, jsonResult.Findings)
+			}
+			if _, findings, err := NewKnowledgeIndexPolicy().Prepare(string(encoded), nil); !errors.Is(err, ErrSensitiveDerivedData) || len(findings) == 0 {
+				t.Fatalf("sensitive container was accepted by index policy: key=%q err=%v findings=%#v", key, err, findings)
+			}
+		}
+	}
+}
+
+func TestSanitizeStructuredPreservesLargeJSONNumbers(t *testing.T) {
+	const identifier = "9007199254740993"
+	input := map[string]any{"id": int64(9007199254740993)}
+	result := DefaultSanitizer().SanitizeStructured(input)
+	clean, ok := result.Value.(map[string]any)
+	if !ok {
+		t.Fatalf("structured result type = %T", result.Value)
+	}
+	number, ok := clean["id"].(json.Number)
+	if !ok || number.String() != identifier {
+		t.Fatalf("large integer changed: value=%#v", clean["id"])
+	}
+	encoded, err := json.Marshal(result.Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), `"id":`+identifier) {
+		t.Fatalf("large integer was not preserved in JSON: %s", encoded)
+	}
+	if input["id"] != int64(9007199254740993) {
+		t.Fatal("SanitizeStructured mutated canonical input")
 	}
 }

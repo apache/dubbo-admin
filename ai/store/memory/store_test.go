@@ -527,6 +527,24 @@ func TestPrepareInteractionRetryPrunesReleasedToolBatches(t *testing.T) {
 	}
 }
 
+func TestCloneMessagePreservesMetadataIntegerPrecision(t *testing.T) {
+	original := ai.NewMessage(ai.RoleUser, map[string]any{"resourceId": int64(9007199254740993)})
+	cloned, err := cloneMessage(original)
+	if err != nil {
+		t.Fatalf("cloneMessage() error = %v", err)
+	}
+	if got := cloned.Metadata["resourceId"]; got != json.Number("9007199254740993") {
+		t.Fatalf("cloned metadata resourceId = %#v, want json.Number(9007199254740993)", got)
+	}
+	clonedJSON, err := json.Marshal(cloned)
+	if err != nil {
+		t.Fatalf("marshal cloned message error = %v", err)
+	}
+	if !strings.Contains(string(clonedJSON), "9007199254740993") {
+		t.Fatalf("cloned message JSON = %s, want resourceId 9007199254740993 preserved", clonedJSON)
+	}
+}
+
 func TestSummarySnapshotRequiresBoundRunningInteraction(t *testing.T) {
 	for _, scenario := range []string{"valid", "missing", "wrong session", "wrong turn", "not running", "expired"} {
 		t.Run(scenario, func(t *testing.T) {
