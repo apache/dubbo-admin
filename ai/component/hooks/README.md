@@ -106,6 +106,26 @@ auditing and is not provided by this component. Configuring the previous
 `truncated` or `full` values now fails validation at startup; `hooks.schema.json`
 also constrains the field to `none`.
 
+## Context size observations
+
+Recording ReAct model-call spans include three numeric attributes for the
+selected context:
+
+- `agent.context.message_count` counts the selected messages.
+- `agent.context.json_bytes` measures their UTF-8 Genkit JSON encoding.
+- `agent.context.estimated_tokens` divides that byte count by four and rounds up.
+
+The measurement includes selected tool results and any summaries or recalled
+memory selected by the compiler. It excludes the system template, tool
+definitions, and provider framing. The compiler's input estimate is available
+under `ai.context.estimated_input_tokens`, and reported provider usage is
+available under `gen_ai.usage.*`.
+
+Tracing measures the messages already selected for the call and exports only
+the numbers. A non-recording span skips the measurement. Custom hooks can read
+it through `state.ContextSize()`, and observers of the same event share the
+calculation. A JSON encoding failure leaves only the message count available.
+
 ## Available events
 
 Hooks observe lifecycle events. `hooks.schema.json` enumerates these 16 values

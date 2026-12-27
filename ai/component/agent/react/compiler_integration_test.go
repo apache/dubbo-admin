@@ -464,9 +464,18 @@ func TestCompiledReActProviderReceivesNativeBatchAndRestoredHistory(t *testing.T
 	f := &providerFixture{first: `{"role":"assistant","tool_calls":[{"id":"call-one","type":"function","function":{"name":"lookup","arguments":"{\"name\":\"ok\"}"}},{"id":"call-two","type":"function","function":{"name":"lookup","arguments":"{\"name\":\"fail\"}"}}]}`}
 	ra, s, spec, g, executions := compilerAgentFixture(t, f)
 	var reports []hooks.State
+	var sizes []hooks.ContextSize
 	manager := hooks.NewManager(nil)
-	if err := manager.Register(hooks.Registration{Events: []hooks.Event{hooks.EventModelCallEnd}, Hook: func(ctx context.Context, state hooks.State) context.Context {
-		reports = append(reports, state)
+	if err := manager.Register(hooks.Registration{Events: []hooks.Event{hooks.EventModelCallStart, hooks.EventModelCallEnd}, Hook: func(ctx context.Context, state hooks.State) context.Context {
+		if state.Event == hooks.EventModelCallStart {
+			size, ok := state.ContextSize()
+			if !ok {
+				t.Error("compiled model call did not supply context size")
+			}
+			sizes = append(sizes, size)
+		} else {
+			reports = append(reports, state)
+		}
 		return ctx
 	}}); err != nil {
 		t.Fatal(err)
@@ -482,6 +491,9 @@ func TestCompiledReActProviderReceivesNativeBatchAndRestoredHistory(t *testing.T
 	}
 	if len(reports) != 2 || reports[1].EstimatedInputTokens == 0 || reports[1].InputTokens != 17 || reports[1].EstimatorVersion == "" {
 		t.Fatalf("missing independent usage estimate: %+v", reports)
+	}
+	if len(sizes) != 2 || sizes[0].Messages != 1 || sizes[0].JSONBytes <= 0 || sizes[1].JSONBytes <= sizes[0].JSONBytes {
+		t.Fatalf("context sizes = %+v, want one user message without the template, then tool context", sizes)
 	}
 	f.mu.Lock()
 	requests := append([]map[string]any(nil), f.requests...)

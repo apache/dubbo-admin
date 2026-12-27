@@ -21,16 +21,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"time"
 
+	storefactory "dubbo-admin-ai/component/memory/store_factory"
 	"dubbo-admin-ai/runtime"
 	"dubbo-admin-ai/security"
 	conversationstore "dubbo-admin-ai/store"
-	gormstore "dubbo-admin-ai/store/gorm"
-	memorystore "dubbo-admin-ai/store/memory"
-	"gorm.io/gorm"
 )
 
 // MemoryComponent owns the single conversation Store shared by runtime
@@ -46,8 +45,9 @@ type MemoryComponent struct {
 	legacyErr             error
 	memoryCtx             context.Context
 	memory                *HistoryMemory
+	storeMu               sync.RWMutex
 	store                 conversationstore.BackendStore
-	gormStore             *gormstore.GormStore
+	storeCloser           io.Closer
 	rt                    *runtime.Runtime
 	cleanupCtx            context.Context
 	cleanupCancel         context.CancelFunc
@@ -140,7 +140,7 @@ func (m *MemoryComponent) Validate() error {
 	return m.spec.Validate()
 }
 
-func (m *MemoryComponent) Init(rt *runtime.Runtime) error {
+func (m *MemoryComponent) Init(rt *runtime.Runtime) (err error) {
 	m.rt = rt
 	quota := conversationstore.QuotaPolicy{
 		ExplicitMemory:       m.spec.ExplicitMemory,
@@ -151,60 +151,46 @@ func (m *MemoryComponent) Init(rt *runtime.Runtime) error {
 	lifecycle := m.GetLifecyclePolicy()
 	usageAudit := conversationstore.UsageAuditPolicy{Retention: time.Duration(m.spec.UsageAudit.RetentionSeconds) * time.Second, MaxUsageEvents: m.spec.UsageAudit.MaxUsageEvents, MaxAuditEvents: m.spec.UsageAudit.MaxAuditEvents, CleanupBatchSize: m.spec.UsageAudit.CleanupBatchSize}
 	m.usageAuditPolicy = usageAudit
-	backend := m.spec.Backend
-	if backend == "" {
-		backend = DefaultBackend
+	config := storefactory.Config{
+		Backend:    m.spec.Backend,
+		Quota:      quota,
+		Lifecycle:  lifecycle,
+		UsageAudit: usageAudit,
 	}
-	switch backend {
-	case "memory":
-		m.store = memorystore.NewMemoryStoreWithPolicies(quota, lifecycle)
-		m.store.(*memorystore.MemoryStore).SetUsageAuditPolicy(usageAudit)
-	case "gorm":
-		if m.spec.Database == nil {
-			return fmt.Errorf("database is required for gorm backend")
+	if m.spec.Database != nil {
+		config.Database = &storefactory.DatabaseConfig{
+			Driver:       m.spec.Database.Driver,
+			DSN:          m.spec.Database.DSN,
+			MaxOpenConns: m.spec.Database.MaxOpenConns,
+			MaxIdleConns: m.spec.Database.MaxIdleConns,
 		}
-		db, err := gormstore.Open(m.spec.Database.Driver, m.spec.Database.DSN, &gorm.Config{})
-		if err != nil {
-			return fmt.Errorf("failed to open conversation database: %w", err)
-		}
-		sqlDB, err := db.DB()
-		if err != nil {
-			if closeDB, closeErr := db.DB(); closeErr == nil {
-				_ = closeDB.Close()
-			}
-			return fmt.Errorf("failed to access conversation database: %w", err)
-		}
-		sqlDB.SetMaxOpenConns(m.spec.Database.MaxOpenConns)
-		sqlDB.SetMaxIdleConns(m.spec.Database.MaxIdleConns)
-		gormStore, err := gormstore.NewGormStoreWithPolicies(db, quota, lifecycle)
-		if err != nil {
-			_ = sqlDB.Close()
-			return fmt.Errorf("failed to create gorm conversation store: %w", err)
-		}
-		if err := gormStore.Migrate(context.Background()); err != nil {
-			_ = gormStore.Close()
-			return fmt.Errorf("failed to migrate conversation database: %w", err)
-		}
-		gormStore.SetUsageAuditPolicy(usageAudit)
-		m.gormStore = gormStore
-		m.store = gormStore
-	default:
-		return fmt.Errorf("unsupported memory backend %q", backend)
 	}
-	if summaries, ok := m.store.(conversationstore.SummaryMaintenanceStore); ok {
+	store, closer, err := storefactory.Open(config)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil && closer != nil {
+			_ = closer.Close()
+		}
+	}()
+	if summaries, ok := store.(conversationstore.SummaryMaintenanceStore); ok {
 		if err := m.RegisterDerivedArtifactCleanupHandler(conversationstore.SummaryArtifactKind, conversationstore.DerivedArtifactCleanupFunc(func(ctx context.Context, artifact conversationstore.DerivedArtifact) error {
 			return summaries.DeleteSummary(ctx, security.SystemAccessContext(), artifact)
 		})); err != nil {
 			return err
 		}
 	}
-	if memories, ok := m.store.(conversationstore.ExplicitMemoryMaintenanceStore); ok {
+	if memories, ok := store.(conversationstore.ExplicitMemoryMaintenanceStore); ok {
 		if err := m.RegisterDerivedArtifactCleanupHandler(conversationstore.MemoryArtifactKind, conversationstore.DerivedArtifactCleanupFunc(func(ctx context.Context, artifact conversationstore.DerivedArtifact) error {
 			return memories.DeleteSourceMemory(ctx, security.SystemAccessContext(), artifact)
 		})); err != nil {
 			return err
 		}
 	}
+	m.storeMu.Lock()
+	m.store, m.storeCloser = store, closer
+	m.storeMu.Unlock()
 	rt.GetLogger().Info("Memory component initialized",
 		"history_key", m.historyKey,
 		"retention", time.Duration(m.spec.Lifecycle.RetentionSeconds)*time.Second)
@@ -213,8 +199,8 @@ func (m *MemoryComponent) Init(rt *runtime.Runtime) error {
 }
 
 func (m *MemoryComponent) Start() error {
-	if m.store == nil {
-		return fmt.Errorf("store not initialized")
+	if _, err := m.GetStore(); err != nil {
+		return err
 	}
 	m.cleanupCtx, m.cleanupCancel = context.WithCancel(context.Background())
 	m.cleanupWG.Add(1)
@@ -227,10 +213,12 @@ func (m *MemoryComponent) Stop() error {
 		m.cleanupCancel()
 	}
 	m.cleanupWG.Wait()
-	if m.gormStore != nil {
-		err := m.gormStore.Close()
-		m.gormStore = nil
-		return err
+	m.storeMu.Lock()
+	closer := m.storeCloser
+	m.store, m.storeCloser = nil, nil
+	m.storeMu.Unlock()
+	if closer != nil {
+		return closer.Close()
 	}
 	return nil
 }
@@ -350,6 +338,8 @@ func (m *MemoryComponent) GetContext() context.Context {
 
 // GetStore returns the single conversation Store shared by runtime consumers.
 func (m *MemoryComponent) GetStore() (conversationstore.Store, error) {
+	m.storeMu.RLock()
+	defer m.storeMu.RUnlock()
 	if m.store == nil {
 		return nil, fmt.Errorf("store not initialized")
 	}
@@ -359,6 +349,8 @@ func (m *MemoryComponent) GetStore() (conversationstore.Store, error) {
 // GetMaintenanceStore returns the privileged lifecycle contract for runtime
 // components that own cleanup or migration.
 func (m *MemoryComponent) GetMaintenanceStore() (conversationstore.MaintenanceStore, error) {
+	m.storeMu.RLock()
+	defer m.storeMu.RUnlock()
 	if m.store == nil {
 		return nil, fmt.Errorf("store not initialized")
 	}
