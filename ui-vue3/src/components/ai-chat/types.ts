@@ -15,6 +15,8 @@
  * limitations under the License.
  */
 
+import type { Component } from 'vue'
+
 export interface Session {
   session_id: string
   created_at: string
@@ -56,14 +58,28 @@ export interface ChatService<TContext = unknown> {
 }
 
 export interface ChatSuggestion {
-  icon: string
-  iconColor: string
+  icon: string | Component
+  iconColor?: string
   title: string
   content: string
 }
 
 export interface AIChatLabels {
   title: string
+  close: string
+  questions: string
+  moreQuestions: string
+  followUp: string
+  checklist: string
+  resetChecklist: string
+  code: string
+  copyCode: string
+  usage: string
+  copy: string
+  copied: string
+  copyFailed: string
+  send: string
+  shortcut: string
   welcomeMessage: string
   welcomeTagline: string
   inputTokens: string
@@ -72,6 +88,9 @@ export interface AIChatLabels {
   newChat: string
   history: string
   clearHistory: string
+  clearHistoryConfirm: string
+  deleteConversation: string
+  cancel: string
   placeholder: string
   thinking: string
   errorTitle: string
@@ -103,6 +122,20 @@ export interface AIChatLabels {
 
 export const DEFAULT_AI_CHAT_LABELS: AIChatLabels = {
   title: 'AI Assistant',
+  close: 'Close',
+  questions: 'Quick questions',
+  moreQuestions: 'More ideas',
+  followUp: 'Follow up',
+  checklist: 'Checklist',
+  resetChecklist: 'Reset checklist',
+  code: 'Code',
+  copyCode: 'Copy code',
+  usage: 'Token usage',
+  copy: 'Copy answer',
+  copied: 'Copied',
+  copyFailed: 'Could not copy. Select the answer to copy it manually.',
+  send: 'Send',
+  shortcut: 'Enter to send · Shift + Enter for newline',
   welcomeMessage: 'Ask a question to start a conversation.',
   welcomeTagline: 'Suggested questions',
   inputTokens: 'Input tokens',
@@ -110,7 +143,11 @@ export const DEFAULT_AI_CHAT_LABELS: AIChatLabels = {
   totalTokens: 'Total tokens',
   newChat: 'New chat',
   history: 'History',
-  clearHistory: 'Clear history',
+  clearHistory: 'Clear current chat',
+  clearHistoryConfirm:
+    'All messages in this conversation will be deleted. This cannot be undone. Other conversations will be kept.',
+  deleteConversation: 'Delete conversation',
+  cancel: 'Cancel',
   placeholder: 'Ask a question. Press Shift + Enter for a new line.',
   thinking: 'Thinking...',
   errorTitle: 'Something went wrong',
@@ -129,14 +166,14 @@ export const DEFAULT_AI_CHAT_LABELS: AIChatLabels = {
   waitForResponse: 'Wait for the current response to finish',
   messageTooLarge: 'The message exceeds the 8 MiB limit. Shorten or split it before sending.',
   unknownStreamError: 'An unknown error occurred while processing the response',
-  parseStreamError: 'Failed to parse the server response',
+  parseStreamError: 'The response was interrupted or incomplete. Please retry.',
   requestFailed: 'Failed to send the message. Please try again later.',
   networkError: 'Network connection failed. Check your connection and retry.',
   serverError: 'The server returned an error. Please try again later.',
   persistenceDegraded:
     'The answer was generated, but a storage error occurred. Check the conversation history before continuing.',
   processingError: 'Sorry, an error occurred while processing the message.',
-  historyCleared: 'History cleared',
+  historyCleared: 'Current conversation cleared',
   newChatCreated: 'New chat created',
   loadSessionFailed: 'Failed to load the session'
 }

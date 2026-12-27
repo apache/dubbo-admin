@@ -18,6 +18,7 @@
 import { defineComponent, h, reactive } from 'vue'
 import { flushPromises, mount, shallowMount } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
+import en from '@/base/i18n/en'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
@@ -88,7 +89,7 @@ vi.mock('@/components/ai-chat/ChatInput.vue', async () => {
       name: 'ChatInput',
       props: ['messages', 'isLoading', 'labels', 'showHistory'],
       emits: ['sendMessage'],
-      setup(_, { emit, expose }) {
+      setup(_, { emit, expose, slots }) {
         const inputMessage = ref('')
         expose({
           inputMessage,
@@ -96,7 +97,8 @@ vi.mock('@/components/ai-chat/ChatInput.vue', async () => {
             inputMessage.value = value
           }
         })
-        return () => h('button', { onClick: () => emit('sendMessage') }, 'send')
+        return () =>
+          h('div', [slots.default?.(), h('button', { onClick: () => emit('sendMessage') }, 'send')])
       }
     })
   }
@@ -179,6 +181,7 @@ const searchTableStubs = {
 }
 
 const instanceDetailStubs = {
+  'a-empty': true,
   'a-card': true,
   'a-card-grid': true,
   'a-col': true,
@@ -453,7 +456,7 @@ describe('AI explicit matching request integration', () => {
     const wrapper = mount(AgentDrawer, {
       props: { agentDrawerOpen: true },
       global: {
-        plugins: [createI18n({ legacy: false, locale: 'en', messages: { en: {} } })],
+        plugins: [createI18n({ legacy: false, locale: 'en', messages: { en } })],
         stubs: {
           'a-drawer': { template: '<div><slot /></div>' }
         }
@@ -490,7 +493,7 @@ describe('AI explicit matching request integration', () => {
     const wrapper = mount(AgentDrawer, {
       props: { agentDrawerOpen: true },
       global: {
-        plugins: [createI18n({ legacy: false, locale: 'en', messages: { en: {} } })],
+        plugins: [createI18n({ legacy: false, locale: 'en', messages: { en } })],
         stubs: {
           'a-drawer': { template: '<div><slot /></div>' }
         }
@@ -528,7 +531,7 @@ describe('AI explicit matching request integration', () => {
     const wrapper = mount(AgentDrawer, {
       props: { agentDrawerOpen: true },
       global: {
-        plugins: [createI18n({ legacy: false, locale: 'en', messages: { en: {} } })],
+        plugins: [createI18n({ legacy: false, locale: 'en', messages: { en } })],
         stubs: {
           'a-drawer': { template: '<div><slot /></div>' }
         }

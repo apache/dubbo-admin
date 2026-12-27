@@ -21,34 +21,50 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import ChatInput from '../ChatInput.vue'
 import { DEFAULT_AI_CHAT_LABELS } from '../types'
 
-const ButtonStub = {
-  name: 'AButton',
-  emits: ['click'],
-  template: '<button type="button" @click="$emit(\'click\')"><slot /></button>'
-}
+describe('ChatInput controls', () => {
+  it('keeps conversation actions out of the composer', async () => {
+    const wrapper = mount(ChatInput, {
+      props: { isLoading: false, labels: DEFAULT_AI_CHAT_LABELS },
+      slots: { default: '<span class="context">Context</span>' }
+    })
+    await wrapper.get('textarea').setValue('hello')
+    expect(wrapper.findAll('button')).toHaveLength(1)
+    expect(wrapper.get('button.send').text()).toBe(DEFAULT_AI_CHAT_LABELS.send)
+    expect(wrapper.get('.composer-tools .context').text()).toBe('Context')
+    await wrapper.get('button.send').trigger('click')
+    expect(wrapper.emitted('sendMessage')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('disables send for an empty or busy composer and allows Shift + Enter', async () => {
+    const wrapper = mount(ChatInput, {
+      props: { isLoading: false, labels: DEFAULT_AI_CHAT_LABELS }
+    })
+    const field = wrapper.get('textarea')
+    expect(wrapper.get<HTMLButtonElement>('button.send').element.disabled).toBe(true)
+    await field.setValue('检查实例')
+    expect(wrapper.get<HTMLButtonElement>('button.send').element.disabled).toBe(false)
+    await field.trigger('keydown', { key: 'Enter', shiftKey: true })
+    expect(wrapper.emitted('sendMessage')).toBeUndefined()
+    expect(wrapper.emitted('keydown')?.[0][0]).toMatchObject({ key: 'Enter', shiftKey: true })
+    await wrapper.setProps({ isLoading: true })
+    expect(wrapper.get<HTMLButtonElement>('button.send').element.disabled).toBe(true)
+  })
+})
 
 describe('ChatInput request budget', () => {
-  afterEach(() => vi.restoreAllMocks())
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
 
   it('preserves oversized input and blocks both click and Enter submission', async () => {
     const warning = vi.spyOn(message, 'warning').mockImplementation(() => undefined as never)
     const wrapper = mount(ChatInput, {
-      props: {
-        messages: [],
-        isLoading: false,
-        labels: DEFAULT_AI_CHAT_LABELS,
-        showHistory: false,
-        maxRequestBytes: 8
-      },
-      global: {
-        stubs: {
-          'a-button': ButtonStub
-        }
-      }
+      props: { isLoading: false, labels: DEFAULT_AI_CHAT_LABELS, maxRequestBytes: 8 }
     })
     const textarea = wrapper.find('textarea')
     await textarea.setValue('123456789')
-    await wrapper.find('button').trigger('click')
+    await wrapper.get('button.send').trigger('click')
     await textarea.trigger('keydown', { key: 'Enter', shiftKey: false })
     await flushPromises()
 

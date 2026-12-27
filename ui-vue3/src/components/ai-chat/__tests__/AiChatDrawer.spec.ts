@@ -52,16 +52,12 @@ const MessageListStub = defineComponent({
 
 const ChatInputStub = defineComponent({
   name: 'ChatInput',
-  props: ['labels', 'showHistory'],
-  emits: ['sendMessage', 'handleNewChat'],
+  props: ['labels'],
+  emits: ['sendMessage'],
   setup(_, { emit, expose }) {
     const inputMessage = ref('')
     expose({ inputMessage, focus: vi.fn() })
-    return () =>
-      h('div', [
-        h('button', { class: 'send-message', onClick: () => emit('sendMessage') }),
-        h('button', { class: 'new-chat', onClick: () => emit('handleNewChat') })
-      ])
+    return () => h('button', { class: 'send-message', onClick: () => emit('sendMessage') })
   }
 })
 
@@ -196,8 +192,7 @@ describe('AiChatDrawer', () => {
 
     expect(service.sendChatMessage).toHaveBeenCalledOnce()
     const key = vi.mocked(service.sendChatMessage).mock.calls[0][3]
-    expect(typeof key).toBe('string')
-    expect(key.length).toBeGreaterThan(0)
+    expect(key).toEqual(expect.stringMatching(/.+/))
   })
 
   it('builds a UUID from getRandomValues when randomUUID is absent', async () => {
@@ -267,6 +262,88 @@ describe('AiChatDrawer', () => {
     expect(renderedMessages.map((item) => item.role)).toEqual(['user', 'assistant'])
   })
 
+  it('cycles through suggestions, preserves edited drafts and never auto-sends follow-ups', async () => {
+    const suggestions = Array.from({ length: 8 }, (_, i) => ({
+      title: 'Topic ' + i,
+      icon: '?',
+      content: 'Question ' + i
+    }))
+    const followUps = [{ title: 'Verify', icon: '?', content: 'How can I verify this?' }]
+    const service = {
+      createSession: vi.fn().mockResolvedValue('session-1'),
+      sendChatMessage: vi.fn().mockResolvedValue(createMessageStream('Check the provider.'))
+    }
+    const wrapper = mount(AiChatDrawer, {
+      props: { open: true, service, suggestions, followUps },
+      global: { stubs: { 'a-drawer': DrawerStub, 'a-button': true } }
+    })
+    const field = wrapper.get('textarea')
+    const newChat = wrapper.get('[data-testid="new-chat"]')
+    expect(newChat.attributes('disabled')).toBeDefined()
+    expect(wrapper.findAll('.question')).toHaveLength(4)
+    await wrapper.get('.question').trigger('click')
+    expect(field.element.value).toBe('Question 0')
+    await wrapper.get('.next-questions').trigger('click')
+    await wrapper.get('.question').trigger('click')
+    expect(field.element.value).toBe('Question 4')
+    await wrapper.get('.next-questions').trigger('click')
+    expect(wrapper.get('.question').text()).toContain('Topic 0')
+    expect(service.createSession).not.toHaveBeenCalled()
+    await wrapper.get('.send').trigger('click')
+    await flushPromises()
+    expect(newChat.attributes('disabled')).toBeUndefined()
+    await field.setValue('I checked the logs')
+    const follow = wrapper.get('.follow-ups button')
+    await follow.trigger('click')
+    await follow.trigger('click')
+    expect(field.element.value).toBe('I checked the logs\nHow can I verify this?')
+    await field.setValue('Notes  \n\n')
+    await follow.trigger('click')
+    expect(field.element.value).toBe('Notes\nHow can I verify this?')
+    await field.setValue('Notes\nHow can I verify this?\nMore notes')
+    await follow.trigger('click')
+    expect(field.element.value).toBe('Notes\nHow can I verify this?\nMore notes')
+    expect(service.sendChatMessage).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('keeps usage open during selection and closes on outside pointer, focus or Escape', async () => {
+    const wrapper = mountDrawer({
+      createSession: vi.fn().mockResolvedValue('session-1'),
+      sendChatMessage: vi
+        .fn()
+        .mockResolvedValue(createMessageStream('Answer', { usage: { totalTokens: 29 } }))
+    })
+    const exposed = wrapper.findComponent(ChatInputStub).vm.$.exposed as {
+      inputMessage: { value: string }
+    }
+    exposed.inputMessage.value = 'question'
+    await wrapper.get('.send-message').trigger('click')
+    await flushPromises()
+    const panel = wrapper.get('details')
+    panel.element.open = true
+    await panel.trigger('toggle')
+    await panel.get('summary').trigger('focusout', { relatedTarget: panel.get('b').element })
+    await panel.get('.usage-panel').trigger('pointerdown')
+    await panel.get('summary').trigger('focusout', { relatedTarget: null })
+    expect(panel.element.open).toBe(true)
+    document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+    expect(panel.element.open).toBe(false)
+    panel.element.open = true
+    await panel.trigger('toggle')
+    document.body.dispatchEvent(new Event('focusin', { bubbles: true }))
+    expect(panel.element.open).toBe(false)
+    const escape = vi.fn()
+    wrapper.element.addEventListener('keydown', escape)
+    panel.element.open = true
+    await panel.get('summary').trigger('keydown', { key: 'Escape' })
+    expect(panel.element.open).toBe(false)
+    expect(escape).not.toHaveBeenCalled()
+    await panel.get('summary').trigger('keydown', { key: 'Escape' })
+    expect(escape).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
+
   it('works without session history and forwards labels and suggestions', () => {
     const service: ChatService<unknown> = {
       createSession: vi.fn().mockResolvedValue('session-1'),
@@ -280,7 +357,7 @@ describe('AiChatDrawer', () => {
       suggestions
     })
 
-    expect(wrapper.findComponent(ChatInputStub).props('showHistory')).toBe(false)
+    expect(wrapper.find('[data-testid="chat-history"]').exists()).toBe(false)
     expect(wrapper.findComponent(SessionHistoryModalStub).exists()).toBe(false)
     expect(wrapper.findComponent(MessageListStub).props('labels').title).toBe('Project Assistant')
     expect(wrapper.findComponent(MessageListStub).props('suggestions')).toEqual(suggestions)
@@ -296,7 +373,7 @@ describe('AiChatDrawer', () => {
     }
     const wrapper = mountDrawer(service)
 
-    expect(wrapper.findComponent(ChatInputStub).props('showHistory')).toBe(true)
+    expect(wrapper.find('[data-testid="chat-history"]').exists()).toBe(true)
     expect(wrapper.findComponent(SessionHistoryModalStub).exists()).toBe(true)
   })
 
@@ -393,39 +470,6 @@ describe('AiChatDrawer', () => {
     expect(service.sendChatMessage).toHaveBeenCalledOnce()
   })
 
-  it('drops the trailing error bubble when retrying a failed session creation', async () => {
-    const service: ChatService<unknown> = {
-      createSession: vi
-        .fn()
-        .mockRejectedValueOnce(new Error('session failed'))
-        .mockResolvedValue('session-1'),
-      sendChatMessage: vi.fn().mockResolvedValue(createEmptyStream())
-    }
-    const wrapper = mountDrawer(service)
-    const input = wrapper.findComponent(ChatInputStub)
-    const exposed = input.vm.$.exposed as { inputMessage: { value: string } }
-
-    exposed.inputMessage.value = 'hello'
-    await input.find('.send-message').trigger('click')
-    await flushPromises()
-
-    const afterFailure = wrapper.findComponent(MessageListStub).props('messages') as Array<{
-      role: string
-      type?: string
-    }>
-    expect(afterFailure.map((item) => item.type)).toEqual(['error'])
-
-    await wrapper.find('.retry-message').trigger('click')
-    await flushPromises()
-
-    const afterRetry = wrapper.findComponent(MessageListStub).props('messages') as Array<{
-      role: string
-      type?: string
-    }>
-    expect(afterRetry.map((item) => item.role)).toEqual(['user', 'assistant'])
-    expect(afterRetry.some((item) => item.type === 'error')).toBe(false)
-  })
-
   it('does not retry the previous request after a context snapshot failure', async () => {
     let collectCalls = 0
     const collectContext = vi.fn(() => {
@@ -474,7 +518,7 @@ describe('AiChatDrawer', () => {
     await flushPromises()
     expect(service.sendChatMessage).toHaveBeenCalledTimes(1)
 
-    await wrapper.find('.new-chat').trigger('click')
+    await wrapper.get('.new-chat').trigger('click')
     await flushPromises()
     await wrapper.find('.retry-message').trigger('click')
     await flushPromises()
@@ -483,24 +527,41 @@ describe('AiChatDrawer', () => {
     expect(service.sendChatMessage).toHaveBeenCalledTimes(1)
   })
 
-  it('allows another new chat after session creation fails', async () => {
+  it('keeps an empty chat local and can retry a failed first send', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined)
     const service: ChatService<unknown> = {
       createSession: vi
         .fn()
         .mockRejectedValueOnce(new Error('session failed'))
         .mockResolvedValue('session-2'),
-      sendChatMessage: vi.fn().mockResolvedValue(createEmptyStream())
+      sendChatMessage: vi.fn().mockResolvedValue(createMessageStream('answer'))
     }
     const wrapper = mountDrawer(service)
-    const input = wrapper.findComponent(ChatInputStub)
-
-    await input.find('.new-chat').trigger('click')
+    const messages = () => wrapper.findComponent(MessageListStub).props('messages')
+    await wrapper.get('.new-chat').trigger('click')
     await flushPromises()
-    await input.find('.new-chat').trigger('click')
+    await wrapper.get('.new-chat').trigger('click')
     await flushPromises()
 
+    expect(service.createSession).not.toHaveBeenCalled()
+    const composer = wrapper.findComponent(ChatInputStub).vm.$.exposed as {
+      inputMessage: { value: string }
+    }
+    composer.inputMessage.value = 'first send'
+    await wrapper.get('.send-message').trigger('click')
+    await flushPromises()
+    expect(messages()).toMatchObject([{ type: 'error' }])
+    expect(composer.inputMessage.value).toBe('first send')
+    await wrapper.get('.retry-message').trigger('click')
+    await flushPromises()
     expect(service.createSession).toHaveBeenCalledTimes(2)
+    expect(service.sendChatMessage).toHaveBeenCalledOnce()
+    expect(messages()).toMatchObject([
+      { role: 'user', content: 'first send' },
+      { role: 'assistant', content: 'answer' }
+    ])
+    expect(messages()).not.toContainEqual(expect.objectContaining({ type: 'error' }))
+    wrapper.unmount()
   })
 
   it('shows a persistence warning without hiding the generated answer', async () => {

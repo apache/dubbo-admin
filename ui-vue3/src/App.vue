@@ -20,7 +20,8 @@ import enUS from 'ant-design-vue/es/locale/en_US'
 import zhCN from 'ant-design-vue/es/locale/zh_CN'
 import { provide, reactive, ref, watch } from 'vue'
 import dayjs from 'dayjs'
-import { QuestionCircleOutlined, SlackOutlined } from '@ant-design/icons-vue'
+import { QuestionCircleOutlined } from '@ant-design/icons-vue'
+import ChatMark from '@/components/ai-chat/ChatMark.vue'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
 import { PRIMARY_COLOR } from '@/base/constants'
 import { i18n, localeConfig } from '@/base/i18n'
@@ -73,10 +74,12 @@ const openAgentDrawer = () => {
       :style="{
         right: '100px'
       }"
+      :aria-label="i18n.global.t('aiChat.title')"
+      :title="i18n.global.t('aiChat.title')"
       @click="openAgentDrawer"
     >
       <template #icon>
-        <SlackOutlined />
+        <ChatMark class="chat-launcher" />
       </template>
     </a-float-button>
 
@@ -91,6 +94,15 @@ const openAgentDrawer = () => {
 </template>
 
 <style lang="less">
+.chat-launcher {
+  width: 26px;
+  max-width: none;
+  margin: -4px;
+  rect {
+    fill: transparent;
+  }
+}
+
 .__global_float_button_question {
   right: 24px;
 }

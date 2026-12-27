@@ -19,37 +19,43 @@
   <a-modal
     :open="open"
     :title="t('aiMemory.title')"
+    class="ai-memory-panel"
     :width="720"
     :footer="null"
     @cancel="emit('close')"
   >
-    <p>{{ t('aiMemory.retentionHint') }}</p>
+    <p class="memory-hint">{{ t('aiMemory.retentionHint') }}</p>
     <a-alert v-if="loadError" type="error" :message="loadError" show-icon class="mb-3" />
     <a-alert v-if="mutationError" type="error" :message="mutationError" show-icon class="mb-3" />
-    <a-space wrap class="mb-3">
-      <a-button data-testid="memory-refresh" :loading="loading" :disabled="busy" @click="load()">{{
-        t('aiMemory.refresh')
-      }}</a-button>
+    <a-space wrap class="memory-actions">
       <a-button
         data-testid="memory-add"
         type="primary"
         :disabled="!settings?.enabled || loading || busy"
         @click="edit()"
-        >{{ t('aiMemory.add') }}</a-button
       >
+        <template #icon><PlusOutlined /></template>
+        {{ t('aiMemory.add') }}
+      </a-button>
+      <a-button data-testid="memory-refresh" :loading="loading" :disabled="busy" @click="load()">
+        <template #icon><ReloadOutlined /></template>
+        {{ t('aiMemory.refresh') }}
+      </a-button>
       <a-button
         data-testid="memory-toggle"
         :disabled="!settings || loading || busy"
         @click="confirm('toggle')"
-        >{{ t(settings?.enabled ? 'aiMemory.disable' : 'aiMemory.enable') }}</a-button
       >
-      <a-button
+        <template #icon><PoweroffOutlined /></template>
+        {{ t(settings?.enabled ? 'aiMemory.disable' : 'aiMemory.enable') }}
+      </a-button>
+      <DeleteButton
+        has-dialog
         data-testid="memory-clear"
-        danger
+        :label="t('aiMemory.clear')"
         :disabled="!settings || loading || busy"
         @click="confirm('clear')"
-        >{{ t('aiMemory.clear') }}</a-button
-      >
+      />
     </a-space>
     <a-alert
       v-if="settings && !settings.enabled"
@@ -64,11 +70,12 @@
       class="memory-record"
       data-testid="memory-record"
     >
-      <div class="flex justify-between gap-3">
-        <strong>{{ categoryLabel(record) }}</strong>
+      <div class="record-heading">
+        <strong><BookOutlined />{{ categoryLabel(record) }}</strong>
         <a-space>
           <a-button
             size="small"
+            type="text"
             data-testid="memory-edit"
             :disabled="
               !settings?.enabled ||
@@ -78,23 +85,25 @@
               (record.status === 'source_unavailable' && !drafts[record.id])
             "
             @click="edit(record)"
-            >{{ t('aiMemory.edit') }}</a-button
           >
-          <a-button
-            size="small"
-            danger
+            <template #icon><EditOutlined /></template>
+            {{ t('aiMemory.edit') }}
+          </a-button>
+          <DeleteButton
+            has-dialog
             data-testid="memory-delete"
+            icon-only
+            :label="t('aiMemory.delete') + ' · ' + categoryLabel(record)"
             :disabled="busy || loading"
             @click="confirm('delete', record)"
-            >{{ t('aiMemory.delete') }}</a-button
-          >
+          />
         </a-space>
       </div>
       <p class="memory-value">{{ record.value }}</p>
       <a-tag v-if="record.status === 'source_unavailable'" color="orange">
         {{ t('aiMemory.sourceUnavailable') }}
       </a-tag>
-      <div class="text-gray-500 text-xs">
+      <div class="record-meta">
         <div>
           {{ t('aiMemory.project') }}:
           {{ record.applicability.projectRef || t('aiMemory.noProject') }} ·
@@ -142,29 +151,36 @@
       @saved="saved"
       @stale="refreshEditor"
     />
-    <a-modal
+    <ActionConfirm
       :open="Boolean(pending)"
-      :title="t('aiMemory.confirm')"
-      :confirm-loading="busy"
-      :closable="!busy"
-      :mask-closable="false"
+      :busy="busy"
+      :neutral="pending?.action === 'toggle'"
+      :title="
+        pendingAction === 'delete' ? t('aiMemory.deleteMemory') : t('aiMemory.' + pendingAction)
+      "
+      :description="t('aiMemory.' + pendingAction + 'Hint')"
+      :preview="
+        pending?.record &&
+        (pending.record.status === 'source_unavailable' ? undefined : pending.record.value)
+      "
+      :confirm-text="t('aiMemory.' + pendingAction)"
+      :cancel-text="t('aiMemory.cancel')"
       @cancel="cancel"
-      @ok="mutate"
-    >
-      <p>
-        {{
-          pending?.action === 'delete'
-            ? t('aiMemory.deleteHint')
-            : pending?.action === 'clear'
-              ? t('aiMemory.clearHint')
-              : t(pending?.settings.enabled ? 'aiMemory.disableHint' : 'aiMemory.enableHint')
-        }}
-      </p>
-    </a-modal>
+      @confirm="mutate"
+    />
   </a-modal>
 </template>
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
+import DeleteButton from '../ai-chat/DeleteButton.vue'
+import ActionConfirm from '../ai-chat/ActionConfirm.vue'
+import {
+  EditOutlined,
+  ReloadOutlined,
+  PlusOutlined,
+  PoweroffOutlined,
+  BookOutlined
+} from '@ant-design/icons-vue'
 import { useI18n } from 'vue-i18n'
 import {
   aiMemoryService,
@@ -201,6 +217,11 @@ const pending = ref<{
   record?: ExplicitMemory
   settings: MemorySettings
 }>()
+const pendingAction = computed(() => {
+  const target = pending.value
+  if (target?.action === 'toggle') return target.settings.enabled ? 'disable' : 'enable'
+  return target?.action === 'clear' ? 'clear' : 'delete'
+})
 let requestVersion = 0
 let editorRefreshVersion = 0
 watch(
@@ -345,14 +366,84 @@ async function mutate() {
   }
 }
 </script>
-<style scoped>
+<style scoped lang="less">
+:global(.ai-memory-panel .ant-modal-content) {
+  border-radius: 20px;
+}
+
+.memory-actions :deep(.ant-btn),
+.record-heading :deep(.ant-btn) {
+  display: inline-flex;
+  align-items: center;
+  height: 34px;
+  border-radius: 10px;
+  font-size: 13px;
+}
+.memory-actions :deep(.ant-btn-default:not(:disabled)),
+.record-heading :deep(.ant-btn-text:not(:disabled)) {
+  color: #3e5a69;
+  background: #f1f5f7;
+  border-color: transparent;
+  box-shadow: none;
+  &:hover {
+    background: #e4eeef;
+    color: #183a48;
+  }
+}
+.memory-actions :deep(.ant-btn-primary:not(:disabled)) {
+  background: #07886e;
+}
+.memory-actions :deep(.ant-btn-primary:hover:not(:disabled)) {
+  background: #056d59;
+}
+.record-heading {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 4px;
+  strong {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 14px;
+    color: #126c5d;
+  }
+  :deep(.ant-btn) {
+    height: 36px;
+    padding-inline: 11px;
+  }
+}
+.record-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  color: #607182;
+  font-size: 12px;
+}
 .memory-record {
-  padding: 14px 0;
-  border-top: 1px solid #e5e7eb;
+  padding: 16px;
+  border-radius: 14px;
+  background: linear-gradient(112deg, #f4fcf9, #fff 78%);
+  border: 1px solid #e4eaed;
+  margin-top: 16px;
+  overflow-wrap: anywhere;
+}
+.memory-hint {
+  margin: 12px 0 16px;
+  color: #607182;
+  font-size: 13px;
+  line-height: 1.7;
+}
+.memory-actions {
+  display: flex;
+  margin-bottom: 16px;
 }
 .memory-value {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  margin: 8px 0;
+  margin: 8px 0 12px;
+  font-size: 15px;
+  color: #172e3a;
 }
 </style>
