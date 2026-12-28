@@ -47,11 +47,12 @@ func referencedFiles(body string) []string {
 }
 
 // validateSkill checks a skill at startup. The body must only point at
-// reference files that really exist inside the skill directory. The
-// description, the body and every file that read_skill_file can serve must
-// not carry credentials, private keys or environment-specific identifiers:
-// all of them can enter the model context. A failure names the file and the
-// problem so that the operator can fix the asset.
+// reference files that really exist inside the skill directory. Every field
+// that can enter the model context -- the name, description, applies_to/origin
+// metadata, body and every file that read_skill_file can serve -- must not
+// carry credentials, private keys or environment-specific identifiers. A
+// failure names the file and the problem so that the operator can fix the
+// asset.
 //
 // tolerateContentFindings turns a sensitive-content finding into a warning for
 // a skill named in validation_allowlist. Structural problems (a bad reference
@@ -93,18 +94,30 @@ func validateSkillReferences(fsys fs.FS, dir string, skill Skill) error {
 }
 
 // sensitiveContentFindings applies the sensitive-content detector to
-// everything that can enter the model context: the description, the body and
-// every file that read_skill_file can serve. The tool accepts any .md or .txt
-// file under the skill directory, not only the ones the body names, so all of
-// them are checked. Files with other extensions are skipped because the tool
-// refuses them.
+// everything that can enter the model context: the name, description,
+// applies_to and origin metadata, the body and every file that read_skill_file
+// can serve. The tool accepts any .md or .txt file under the skill directory,
+// not only the ones the body names, so all of them are checked. Files with
+// other extensions are skipped because the tool refuses them.
 func sensitiveContentFindings(fsys fs.FS, dir string, skill Skill, policy ContentPolicy) ([]string, error) {
 	var findings []string
-	if kinds := ValidateSkillContent(skill.Description, policy); len(kinds) > 0 {
-		findings = append(findings, fmt.Sprintf("%s description carries sensitive content: %s", SkillFileName, strings.Join(kinds, ", ")))
+	fields := []struct {
+		label string
+		text  string
+	}{
+		{"name", skill.Name},
+		{"description", skill.Description},
+		{"applies_to", skill.Meta.AppliesTo},
+		{"origin", skill.Meta.Origin},
+		{"body", skill.Body},
 	}
-	if kinds := ValidateSkillContent(skill.Body, policy); len(kinds) > 0 {
-		findings = append(findings, fmt.Sprintf("%s body carries sensitive content: %s", SkillFileName, strings.Join(kinds, ", ")))
+	for _, field := range fields {
+		if field.text == "" {
+			continue
+		}
+		if kinds := ValidateSkillContent(field.text, policy); len(kinds) > 0 {
+			findings = append(findings, fmt.Sprintf("%s %s carries sensitive content: %s", SkillFileName, field.label, strings.Join(kinds, ", ")))
+		}
 	}
 	referenceFindings, err := referenceContentFindings(fsys, dir, policy)
 	if err != nil {

@@ -149,6 +149,15 @@ type CompileRequest struct {
 	Tools                                     []Tool // already filtered by system/template/caller policy
 	ContextTokens, OutputTokens, SafetyMargin int
 	Temperature, TopP                         float64
+	// RuntimePolicy is server-owned act-phase policy assembled for this request
+	// (for example the current skill catalog and tool instructions). It is
+	// appended after the pinned template rendering, is never part of the
+	// template identity, and is counted by the request budget.
+	RuntimePolicy string
+	// RuntimePolicyTools requires every named tool to survive the template and
+	// runtime filters before RuntimePolicy is appended. An empty list appends
+	// RuntimePolicy unconditionally.
+	RuntimePolicyTools []string
 }
 
 type CompilationDecision struct {

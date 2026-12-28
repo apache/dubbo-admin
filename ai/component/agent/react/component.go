@@ -106,12 +106,12 @@ func (a *AgentComponent) Init(rt *runtime.Runtime) error {
 		// become visible to the already initialized Agent.
 		hookManager = component.GetManager()
 	}
-	// The skill component is optional. When it is present, its rules explain
-	// the mechanism to the agent; when it is absent, the agent simply has no
-	// skill tools. The rules name the skill tools, so they may only reach the
-	// act prompt when those tools are actually registered: otherwise the model
-	// calls nonexistent tools and burns iterations.
+	// The skill component is optional. When it is present, its rules are
+	// assembled per request from the live catalog; the request compiler gates
+	// them on the final tool set after allowed_tools and scope filters. The
+	// registry check below still warns early about missing internal tools.
 	var skillRules string
+	var skillRulesProvider func() string
 	if skillComp, skillErr := rt.GetComponent("skill"); skillErr == nil {
 		component, ok := skillComp.(*skill.Component)
 		if !ok {
@@ -124,6 +124,7 @@ func (a *AgentComponent) Init(rt *runtime.Runtime) error {
 					"hint", "the skill tools are internal tools; enable tools.spec.enable_internal_tools")
 			} else {
 				skillRules = rules
+				skillRulesProvider = component.GetSkillRules
 			}
 		}
 	}
@@ -131,6 +132,7 @@ func (a *AgentComponent) Init(rt *runtime.Runtime) error {
 	if err != nil {
 		return fmt.Errorf("failed to create ReAct agent: %w", err)
 	}
+	reactAgent.skillRulesProvider = skillRulesProvider
 
 	a.Agent = reactAgent
 

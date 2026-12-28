@@ -29,6 +29,7 @@ import (
 	"time"
 
 	comp "dubbo-admin-ai/component/context"
+	compSkill "dubbo-admin-ai/component/skill"
 	toolengine "dubbo-admin-ai/component/tools/engine"
 	"dubbo-admin-ai/security"
 	"dubbo-admin-ai/store"
@@ -49,7 +50,11 @@ func (ra *ReActAgent) initCompiler(spec *AgentSpec, refs []ai.ToolRef) error {
 	for key := range spec.TemplateVariables {
 		variables[key] = comp.Variable{Required: true, MaxBytes: 4096}
 	}
-	t := comp.Template{ID: spec.TemplateID, Version: spec.TemplateVersion, Shared: string(shared), Act: actPhasePolicy(ra.skillRules), Answer: finalAnswerPolicy, Variables: variables}
+	// The pinned identity carries only versioned static policy. Dynamic skill
+	// rules and the live catalog are assembled per request after tool filtering
+	// (see compile), so catalog or tool-registry changes cannot invalidate a
+	// Session pinned to this template version.
+	t := comp.Template{ID: spec.TemplateID, Version: spec.TemplateVersion, Shared: string(shared), Act: actPolicy, Answer: finalAnswerPolicy, Variables: variables}
 	for _, ref := range refs {
 		allowed := len(spec.AllowedTools) == 0
 		for _, name := range spec.AllowedTools {
@@ -66,7 +71,7 @@ func (ra *ReActAgent) initCompiler(spec *AgentSpec, refs []ai.ToolRef) error {
 	}
 	templates := []comp.Template{t}
 	for _, file := range spec.TemplateArchiveFiles {
-		data, err := os.ReadFile(file)
+		data, err := os.ReadFile(resolveTemplateArchivePath(spec, file))
 		if err != nil {
 			return err
 		}
@@ -113,6 +118,25 @@ func (ra *ReActAgent) initCompiler(spec *AgentSpec, refs []ai.ToolRef) error {
 	return nil
 }
 
+// resolveTemplateArchivePath keeps archive paths relative to the prompt base
+// when possible, so configuration stays portable when prompt_base_path is
+// rewritten to an absolute path. Absolute paths and existing cwd-relative
+// paths keep their prior behavior.
+func resolveTemplateArchivePath(spec *AgentSpec, file string) string {
+	if filepath.IsAbs(file) {
+		return file
+	}
+	if candidate := filepath.Join(spec.PromptBasePath, file); fileExists(candidate) {
+		return candidate
+	}
+	return file
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
 func (ra *ReActAgent) compile(ctx context.Context, state *interactionState, s *interactionTrace, answer bool) (*comp.CompiledRequest, error) {
 	ctx, cancel := withTimeout(ctx, ra.callTimeout)
 	defer cancel()
@@ -145,6 +169,10 @@ func (ra *ReActAgent) compile(ctx context.Context, state *interactionState, s *i
 		CollectRequest: comp.CollectRequest{Summary: state.summaryResult.Summary, HistorySnapshot: state.summaryResult.Snapshot, SummaryReason: state.summaryResult.Reason, Access: state.access, SessionTenantID: state.sessionTenant, SessionOwnerID: state.sessionOwner, SessionID: s.Session, InteractionID: s.InteractionID, TurnID: state.turnID, Turns: state.turns, Recovery: state.recovery, MaxItems: 1000, MaxBytes: ra.compilerSpec.MaxContextBytes, MaxCollectBytes: ra.compilerSpec.MaxCollectBytes, NotAfter: time.Now()},
 		Model:          ra.model, Phase: phase, TemplateRef: state.templateRef, Variables: ra.compilerSpec.TemplateVariables, Tools: tools,
 		ContextTokens: ra.compilerSpec.ContextTokens, OutputTokens: ra.compilerSpec.MaxTokens, SafetyMargin: ra.compilerSpec.SafetyMargin, Temperature: ra.compilerSpec.Temperature, TopP: ra.compilerSpec.TopP,
+	}
+	if phase == "act" {
+		request.RuntimePolicy = ra.currentSkillRules()
+		request.RuntimePolicyTools = compSkill.ToolNames()
 	}
 	request.SummaryCalls = state.summaryResult.Calls
 	request.MatchContext = state.matchContext

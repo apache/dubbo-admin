@@ -20,6 +20,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,9 +36,18 @@ import (
 // skillRuntime builds a runtime that serves the skills of one directory.
 func skillRuntime(t *testing.T, root string) *runtime.Runtime {
 	t.Helper()
+	return skillRuntimeWithSpec(t, root, nil)
+}
+
+// skillRuntimeWithSpec builds a runtime with a customized skill spec.
+func skillRuntimeWithSpec(t *testing.T, root string, configure func(*compSkill.Spec)) *runtime.Runtime {
+	t.Helper()
 	rt := runtime.NewRuntime()
 	rt.SetGenkitRegistry(genkit.Init(context.Background()))
 	spec := compSkill.Spec{CustomerPaths: []string{root}}
+	if configure != nil {
+		configure(&spec)
+	}
 	spec.ApplyDefaults()
 	component := compSkill.NewComponent(spec)
 	if err := component.Init(rt); err != nil {
@@ -179,5 +189,40 @@ func TestDefineSkillToolsWithoutAComponent(t *testing.T) {
 	rt.SetGenkitRegistry(genkit.Init(context.Background()))
 	if tools := defineSkillTools(rt, nil); tools != nil {
 		t.Fatalf("defineSkillTools() = %v, want no tools", tools)
+	}
+}
+
+func TestSearchSkillsToolUsesConfiguredDefaultTopK(t *testing.T) {
+	root := t.TempDir()
+	for i := 0; i < 6; i++ {
+		writeSkill(t, root, fmt.Sprintf("dns-failure-%d", i), "Use when CoreDNS resolution fails and the pod cannot reach a sibling service.")
+	}
+	rt := skillRuntimeWithSpec(t, root, func(spec *compSkill.Spec) {
+		spec.SearchTopK = 1
+		builtin := false
+		spec.Builtin = &builtin
+	})
+	component, err := rt.GetComponent("skill")
+	if err != nil {
+		t.Fatalf("GetComponent(skill) error: %v", err)
+	}
+	tools := defineSkillTools(rt, component.(*compSkill.Component))
+	search := toolByName(t, tools, SearchSkillsTool)
+
+	resultCount := func(output string) int {
+		t.Helper()
+		var envelope struct {
+			Result []map[string]any `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(output), &envelope); err != nil {
+			t.Fatalf("decode tool output %s: %v", output, err)
+		}
+		return len(envelope.Result)
+	}
+	if n := resultCount(runTool(t, search, map[string]any{"query": "CoreDNS resolution fails"})); n != 1 {
+		t.Fatalf("search_skills default result count = %d, want configured search_top_k=1", n)
+	}
+	if n := resultCount(runTool(t, search, map[string]any{"query": "CoreDNS resolution fails", "top_k": 3})); n != 3 {
+		t.Fatalf("search_skills explicit top_k=3 result count = %d, want 3", n)
 	}
 }

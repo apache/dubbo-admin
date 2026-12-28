@@ -28,7 +28,11 @@ spec:
   max_context_bytes: 8388608
   max_collect_bytes: 8388608
   template_id: react
-  template_version: "1"
+  template_version: "2"
+  # Archived definitions keep Sessions pinned to older template versions alive.
+  # Relative paths are resolved against prompt_base_path.
+  template_archive_files:
+    - "react-v1.json"
   # Explicit cross-session Memory is independent from conversation summaries.
   explicit_memory:
     enabled: false

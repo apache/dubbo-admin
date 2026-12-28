@@ -64,10 +64,12 @@ type ReActAgent struct {
 	answerPrompt ai.Prompt // tool-less; forces a final answer when the budget is exhausted
 	toolTimeouts toolTimeoutResolver
 	hookManager  *hooks.Manager
-	// skillRules is the static rule block that tells the agent how the skill
-	// mechanism works. It is assembled once, when the agent is built.
-	skillRules string
-	model      string
+	// skillRules is the fallback rule block for direct callers. AgentComponent
+	// installs skillRulesProvider instead, so each request assembles the live
+	// catalog and instructions without changing the pinned template.
+	skillRules         string
+	skillRulesProvider func() string
+	model              string
 
 	maxIterations      int
 	contextWindowTurns int

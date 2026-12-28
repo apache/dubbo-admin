@@ -50,10 +50,11 @@ names the skill, the file and the problem when:
   `` `references/network.md` ``;
 - a reference path escapes the skill directory or is not a `.md` / `.txt` file
   (the same rule `read_skill_file` enforces);
-- the description, the body, or any `.md` / `.txt` file under the skill
-  directory carries sensitive content: a credential assignment, a PEM private
-  key, URL userinfo, or a private-range IPv4 address. The description and the
-  reference contents are checked because they also enter the model context.
+- the name, description, `applies_to`/`origin` metadata, the body, or any
+  `.md` / `.txt` file under the skill directory carries sensitive content: a
+  credential assignment, a PEM private key, URL userinfo, or a private-range
+  IPv4 address. All of these fields can enter the model context, so all of
+  them are checked before a skill is exposed.
 
 Reference files are read through `os.Root` rooted at the skill directory, so a
 symbolic link that points outside the directory cannot be used to read another

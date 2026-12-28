@@ -203,6 +203,9 @@ func (c *Compiler) Compile(ctx context.Context, req CompileRequest) (*CompiledRe
 	if _, err := json.Marshal(tools); err != nil {
 		return nil, fmt.Errorf("invalid tool schema: %w", err)
 	}
+	if req.Phase == "act" && strings.TrimSpace(req.RuntimePolicy) != "" && containsAllTools(tools, req.RuntimePolicyTools) {
+		system = strings.TrimSpace(system) + "\n\n" + strings.TrimSpace(req.RuntimePolicy)
+	}
 	out := &CompiledRequest{Model: req.Model, Phase: req.Phase, TemplateRef: req.TemplateRef, PolicyVersion: "core-v1", Tools: tools, OutputTokens: req.OutputTokens, SafetyMargin: req.SafetyMargin, Temperature: req.Temperature, TopP: req.TopP}
 	out.ContextTokens = req.ContextTokens
 	out.Messages = []Message{{Role: "system", Text: system}}
@@ -475,6 +478,24 @@ func (c *Compiler) Compile(ctx context.Context, req CompileRequest) (*CompiledRe
 		return nil, store.ErrResourceExhausted
 	}
 	return out, nil
+}
+
+// containsAllTools reports whether every required tool survived the final
+// template and runtime filters.
+func containsAllTools(tools []Tool, required []string) bool {
+	if len(required) == 0 {
+		return true
+	}
+	available := make(map[string]struct{}, len(tools))
+	for _, tool := range tools {
+		available[tool.Name] = struct{}{}
+	}
+	for _, name := range required {
+		if _, ok := available[name]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // trimRequiredEvidence shrinks trimmable required candidates with explicit

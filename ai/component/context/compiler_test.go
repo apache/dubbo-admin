@@ -743,3 +743,54 @@ func TestLargeToolResultsAreBoundedBeforeRequestBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestRuntimePolicyIsGatedByFinalToolsAndBudgeted(t *testing.T) {
+	c, req := fixture(t)
+	req.Turns = req.Turns[1:] // keep only the mandatory current input
+	req.Tools = []Tool{{Name: "lookup"}, {Name: "search_skills"}}
+
+	baseline, err := c.Compile(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.RuntimePolicy = "Runtime skill rules and catalog"
+	req.RuntimePolicyTools = []string{"lookup"}
+	withPolicy, err := c.Compile(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(withPolicy.Messages[0].Text, "Runtime skill rules and catalog") {
+		t.Fatalf("runtime policy was not appended: %q", withPolicy.Messages[0].Text)
+	}
+	if withPolicy.Report.InputTokens <= baseline.Report.InputTokens {
+		t.Fatalf("runtime policy was not included in the input budget: %d <= %d", withPolicy.Report.InputTokens, baseline.Report.InputTokens)
+	}
+
+	req.RuntimePolicyTools = []string{"lookup", "missing_skill_tool"}
+	gated, err := c.Compile(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(gated.Messages[0].Text, "Runtime skill rules and catalog") {
+		t.Fatalf("runtime policy was appended without its required tools: %q", gated.Messages[0].Text)
+	}
+	if gated.Report.InputTokens != baseline.Report.InputTokens {
+		t.Fatalf("omitted runtime policy still consumed budget: %d != %d", gated.Report.InputTokens, baseline.Report.InputTokens)
+	}
+
+	req.RuntimePolicyTools = []string{"lookup"}
+	req.Phase = "answer"
+	answer, err := c.Compile(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(answer.Messages[0].Text, "Runtime skill rules and catalog") {
+		t.Fatalf("runtime act policy leaked into the answer phase: %q", answer.Messages[0].Text)
+	}
+
+	req.Phase = "act"
+	req.ContextTokens = withPolicy.Report.InputTokens + req.OutputTokens + req.SafetyMargin - 1
+	if _, err := c.Compile(context.Background(), req); !errors.Is(err, ErrMandatoryBudget) {
+		t.Fatalf("runtime policy overflow did not fail mandatory budget: %v", err)
+	}
+}

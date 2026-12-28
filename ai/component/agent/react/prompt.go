@@ -73,21 +73,30 @@ func (ra *ReActAgent) buildPrompts(g *genkit.Genkit, spec *AgentSpec, model stri
 	// The skill rules tell the agent how the skill mechanism works. They
 	// belong to the act phase only: the answer phase has no tools, so a
 	// mention of the retrieval tools there would be misleading.
-	actSystemPrompt := assembleSystemPrompt(string(sharedPolicy), actPhasePolicy(ra.skillRules))
+	actSystemPrompt := assembleSystemPrompt(string(sharedPolicy), actPhasePolicy(ra.currentSkillRules()))
 	answerSystemPrompt := assembleSystemPrompt(string(sharedPolicy), finalAnswerPolicy)
 	act = buildPrompt(g, "react_act", actSystemPrompt, spec, model, toolRefs)
 	answer = buildPrompt(g, "react_answer", answerSystemPrompt, spec, model, nil)
 	return act, answer, nil
 }
 
-// actPhasePolicy returns the act phase policy with the skill rules appended.
-// Both the prompt builder and the compiled template use this so the model
-// receives the same skill mechanism rules on either path.
+// actPhasePolicy returns the act phase policy with the skill rules appended for
+// the legacy prompt builder. The compiled path keeps actPolicy static in the
+// pinned template and appends the live skill rules per request instead.
 func actPhasePolicy(skillRules string) string {
 	if skillRules == "" {
 		return actPolicy
 	}
 	return assembleSystemPrompt(actPolicy, skillRules)
+}
+
+// currentSkillRules returns the live skill rules when a provider is installed
+// (production AgentComponent) or the static fallback used by direct callers.
+func (ra *ReActAgent) currentSkillRules() string {
+	if ra.skillRulesProvider != nil {
+		return ra.skillRulesProvider()
+	}
+	return ra.skillRules
 }
 
 func assembleSystemPrompt(sharedPolicy, phasePolicy string) string {

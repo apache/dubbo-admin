@@ -53,7 +53,8 @@ type ReadSkillFileInput struct {
 
 // skillTools serves the skill mechanism to the agent.
 type skillTools struct {
-	catalog compSkill.Catalog
+	catalog     compSkill.Catalog
+	defaultTopK int
 }
 
 // defineSkillTools returns the skill tools, or nothing when the mechanism is
@@ -66,7 +67,11 @@ func defineSkillTools(rt *runtime.Runtime, component *compSkill.Component) []ai.
 	if catalog == nil {
 		return nil
 	}
-	tools := &skillTools{catalog: catalog}
+	defaultTopK := component.GetSpec().SearchTopK
+	if defaultTopK <= 0 {
+		defaultTopK = compSkill.DefaultSearchTopK
+	}
+	tools := &skillTools{catalog: catalog, defaultTopK: defaultTopK}
 	return []ai.Tool{
 		tools.searchSkills(rt),
 		tools.loadSkill(rt),
@@ -84,7 +89,10 @@ func (t *skillTools) searchSkills(rt *runtime.Runtime) ai.Tool {
 			if input.Query == "" {
 				return ToolOutput{}, fmt.Errorf("query is required")
 			}
-			topK := compSkill.DefaultSearchTopK
+			topK := t.defaultTopK
+			if topK <= 0 {
+				topK = compSkill.DefaultSearchTopK
+			}
 			if input.TopK != nil && *input.TopK > 0 {
 				topK = *input.TopK
 			}

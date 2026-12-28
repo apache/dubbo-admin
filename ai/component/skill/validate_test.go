@@ -20,10 +20,12 @@ package skill
 import (
 	"bytes"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/fstest"
 )
 
 // writeReference creates one reference file inside a skill directory.
@@ -207,5 +209,137 @@ func TestCatalogRefreshRejectsSensitiveContent(t *testing.T) {
 				t.Fatalf("Refresh() error = %v, want %q", err, tt.kind)
 			}
 		})
+	}
+}
+
+// writeMetadataSkill creates a skill with optional frontmatter metadata fields.
+func writeMetadataSkill(t *testing.T, root, name, description, appliesTo, origin, body string) string {
+	t.Helper()
+	dir := filepath.Join(root, name)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("create skill directory: %v", err)
+	}
+	content := "---\nname: " + name + "\ndescription: " + description + "\n"
+	if appliesTo != "" {
+		content += "applies_to: " + appliesTo + "\n"
+	}
+	if origin != "" {
+		content += "origin: " + origin + "\n"
+	}
+	content += "---\n\n" + body + "\n"
+	if err := os.WriteFile(filepath.Join(dir, SkillFileName), []byte(content), 0o600); err != nil {
+		t.Fatalf("write skill file: %v", err)
+	}
+	return dir
+}
+
+func TestCatalogRefreshRejectsSensitiveAppliesToAcrossCuratedSources(t *testing.T) {
+	for _, source := range []string{SourceEnterprise, SourceCustomer} {
+		t.Run(source, func(t *testing.T) {
+			root := t.TempDir()
+			writeMetadataSkill(t, root, "leaky-applies", "Use when the skill applies.", "10.1.2.3", "", "body")
+
+			catalog := NewCatalog(NewDirSource(root, source, 0))
+			err := catalog.Refresh()
+			if err == nil || !strings.Contains(err.Error(), "applies_to carries sensitive content") ||
+				!strings.Contains(err.Error(), "private address") {
+				t.Fatalf("Refresh() error = %v, want the applies_to rejection", err)
+			}
+		})
+	}
+}
+
+func TestCatalogSkipsUserSkillWithSensitiveAppliesTo(t *testing.T) {
+	root := t.TempDir()
+	writeMetadataSkill(t, root, "leaky-applies", "Use when the user skill leaks.", "10.1.2.3", "", "body")
+	writeMetadataSkill(t, root, "clean-user", "Use when the user skill is clean.", "dubbo 3.3", "", "body")
+
+	var logs bytes.Buffer
+	source := NewDirSource(root, SourceUser, 0)
+	source.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	catalog := NewCatalog(source)
+	if err := catalog.Refresh(); err != nil {
+		t.Fatalf("Refresh() error = %v, want the invalid user skill skipped", err)
+	}
+	if _, ok := catalog.Get("leaky-applies"); ok {
+		t.Fatal("the user skill with sensitive applies_to entered the catalog")
+	}
+	if _, ok := catalog.Get("clean-user"); !ok {
+		t.Fatal("the clean user skill is missing from the catalog")
+	}
+	if got := logs.String(); !strings.Contains(got, "Skipping a user-level skill") ||
+		!strings.Contains(got, "leaky-applies") || !strings.Contains(got, "applies_to carries sensitive content") {
+		t.Fatalf("the skip did not report the metadata finding: %q", got)
+	}
+}
+
+func TestEmbeddedSourceRejectsSensitiveMetadata(t *testing.T) {
+	source := &EmbeddedSource{
+		fsys: fstest.MapFS{
+			"builtin/leaky/SKILL.md": &fstest.MapFile{
+				Data: []byte("---\nname: leaky\ndescription: Use when the embedded skill leaks.\napplies_to: 10.1.2.3\n---\n\nbody\n"),
+			},
+		},
+		root:     "builtin",
+		priority: 100,
+	}
+	_, err := source.Discover()
+	if err == nil || !strings.Contains(err.Error(), "applies_to carries sensitive content") ||
+		!strings.Contains(err.Error(), "private address") {
+		t.Fatalf("Discover() error = %v, want the metadata rejection", err)
+	}
+}
+
+func TestCatalogRefreshRejectsSensitiveName(t *testing.T) {
+	root := t.TempDir()
+	writeMetadataSkill(t, root, "10.1.2.3", "Use when the name leaks.", "", "", "body")
+
+	catalog := NewCatalog(NewDirSource(root, SourceCustomer, 0))
+	err := catalog.Refresh()
+	if err == nil || !strings.Contains(err.Error(), "name carries sensitive content") ||
+		!strings.Contains(err.Error(), "private address") {
+		t.Fatalf("Refresh() error = %v, want the name rejection", err)
+	}
+}
+
+func TestCatalogValidationAllowlistToleratesSensitiveMetadata(t *testing.T) {
+	root := t.TempDir()
+	writeMetadataSkill(t, root, "leaky-meta", "Use when the curated skill applies.", "10.1.2.3", "", "body")
+
+	var logs bytes.Buffer
+	source := NewDirSource(root, SourceCustomer, 0)
+	source.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	source.SetValidationAllowlist([]string{"leaky-meta"})
+
+	catalog := NewCatalog(source)
+	if err := catalog.Refresh(); err != nil {
+		t.Fatalf("Refresh() error = %v, want the allowlisted metadata tolerated", err)
+	}
+	if _, ok := catalog.Get("leaky-meta"); !ok {
+		t.Fatalf("the allowlisted skill is missing: %+v", catalog.List())
+	}
+	got := logs.String()
+	if !strings.Contains(got, "level=WARN") || !strings.Contains(got, "applies_to carries sensitive content") {
+		t.Fatalf("the tolerated metadata finding was not logged as a warning: %q", got)
+	}
+}
+
+func TestCatalogRefreshAllowsConfiguredPrivateMetadata(t *testing.T) {
+	root := t.TempDir()
+	writeMetadataSkill(t, root, "kube-dns", "Use when CoreDNS resolution fails.", "10.96.0.10", "", "body")
+	_, network, err := net.ParseCIDR("10.96.0.0/12")
+	if err != nil {
+		t.Fatalf("parse the test CIDR: %v", err)
+	}
+
+	policy := ContentPolicy{AllowedPrivateCIDRs: []*net.IPNet{network}}
+	source := NewDirSource(root, SourceCustomer, 0)
+	source.policy = policy
+	catalog := NewCatalogWithOptions(CatalogOptions{Policy: policy}, source)
+	if err := catalog.Refresh(); err != nil {
+		t.Fatalf("Refresh() error = %v, want the allowlisted metadata address accepted", err)
+	}
+	if _, ok := catalog.Get("kube-dns"); !ok {
+		t.Fatalf("the skill with an allowlisted metadata address is missing: %+v", catalog.List())
 	}
 }
