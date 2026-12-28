@@ -169,7 +169,13 @@ const words: I18nType = {
     username: '用户名',
     password: '密码',
     login: '登录',
-    authFail: '认证失败',
+    authFail: '登录失败，请检查用户名和密码后重试。',
+    configurationFailed: '暂时无法加载登录方式。',
+    retry: '重试',
+    providerSetupRequired: '待配置',
+    providerNotConfiguredTitle: '尚未配置 {provider} 登录',
+    providerNotConfiguredDescription:
+      '请联系管理员，在 dubbo-admin.yaml 的 console.auth.providers 中添加 {provider} 配置。',
     orContinueWith: '或使用第三方登录',
     showPassword: '显示密码',
     hidePassword: '隐藏密码'

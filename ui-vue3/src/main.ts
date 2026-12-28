@@ -47,9 +47,9 @@ async function bootstrap() {
   pinia.use(piniaPluginPersistedstate)
 
   router.beforeEach(async (to) => {
-    await loadAuthConfiguration()
     if (to.path.startsWith('/login')) return true
     try {
+      await loadAuthConfiguration()
       await syncAuthenticatedPrincipal()
       return true
     } catch {

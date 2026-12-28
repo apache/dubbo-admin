@@ -53,8 +53,11 @@ export const logout = (): Promise<any> => {
   })
 }
 
-export const getAuthProviders = (): Promise<{ data: AuthConfiguration }> =>
-  request({ url: '/auth/providers', method: 'get' })
+export const getAuthProviders = (): Promise<{ data: AuthConfiguration }> => {
+  // The login page provides a localized error and a retry action.
+  const config = { url: '/auth/providers', method: 'get', silentError: true }
+  return request(config)
+}
 
 export const getUserInfo = (): Promise<{ data: Principal }> =>
   request({ url: '/auth/userinfo', method: 'get' })
