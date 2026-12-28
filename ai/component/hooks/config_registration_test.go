@@ -26,6 +26,8 @@ import (
 
 	"dubbo-admin-ai/runtime"
 	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 	"gopkg.in/yaml.v3"
 )
@@ -210,7 +212,163 @@ func TestConfiguredHookDefaultsAndLegacyCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if entries[0].tracing.SampleRatio != 0 || entries[0].tracing.ServiceName != "dubbo-admin-ai" || entries[0].tracing.CaptureContent != CaptureFull || entries[0].tracing.CaptureReasoning != CaptureFull {
+	if entries[0].tracing.SampleRatio != 0 || entries[0].tracing.ServiceName != "dubbo-admin-ai" || entries[0].tracing.CaptureContent != CaptureNone || entries[0].tracing.CaptureReasoning != CaptureNone {
 		t.Fatalf("wrong tracing defaults: %+v", entries[0].tracing)
+	}
+}
+
+// TestTracingDefaultsKeepSpansAndUsageWithoutContentMarkers pins the shipped
+// security default: enabling tracing while omitting capture fields, or setting
+// capture_content: none explicitly, keeps the complete 15-span tree and token
+// usage but exports no prompt, tool argument/result, or reasoning marker.
+func TestTracingDefaultsKeepSpansAndUsageWithoutContentMarkers(t *testing.T) {
+	const (
+		promptMarker     = "DEFAULT_TRACE_PROMPT_MARKER"
+		toolArgMarker    = "DEFAULT_TRACE_TOOL_ARG_MARKER"
+		toolResultMarker = "DEFAULT_TRACE_TOOL_RESULT_MARKER"
+		reasoningMarker  = "DEFAULT_TRACE_REASONING_MARKER"
+	)
+	for _, tc := range []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "omitted capture fields",
+			yaml: "hooks: [{name: trace, type: tracing, config: {sample_ratio: 1}}]",
+		},
+		{
+			name: "explicit capture none",
+			yaml: "hooks: [{name: trace, type: tracing, config: {sample_ratio: 1, capture_content: none}}]",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := componentFromHookYAML(t, tc.yaml)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entries, err := c.spec.normalizedHooks()
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec := entries[0].tracing
+			if spec.captureContentPolicy() != CaptureNone || spec.captureReasoningPolicy() != CaptureNone {
+				t.Fatalf("tracing capture policies = %q/%q, want none/none", spec.captureContentPolicy(), spec.captureReasoningPolicy())
+			}
+
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+			manager := testManager()
+			registration := NewTracingRegistration(provider.Tracer("default-policy"), spec.captureContentPolicy())
+			registration.CaptureReasoning = spec.captureReasoningPolicy()
+			if err := manager.Register(registration); err != nil {
+				t.Fatal(err)
+			}
+
+			messages := func(marker string) any {
+				return []map[string]any{{
+					"role": "assistant",
+					"parts": []map[string]any{
+						{"type": "reasoning", "content": reasoningMarker},
+						{"type": "text", "content": marker},
+					},
+				}}
+			}
+			interactionCtx := manager.Emit(context.Background(), State{
+				Event: EventInteractionStart, InteractionID: "interaction", SessionID: "session",
+			})
+			for i := 1; i <= 4; i++ {
+				iterCtx := manager.Emit(interactionCtx, State{
+					Event: EventIterationStart, InteractionID: "interaction", SessionID: "session", Iteration: i,
+				})
+				stageCtx := manager.Emit(iterCtx, State{
+					Event: EventStageStart, InteractionID: "interaction", SessionID: "session", Iteration: i, Stage: "reasonAct",
+				})
+				modelStart := State{
+					Event: EventModelCallStart, InteractionID: "interaction", SessionID: "session",
+					Iteration: i, Stage: "reasonAct", Model: "test/model",
+				}.WithInputContent(func() any { return messages(promptMarker) })
+				modelCtx := manager.Emit(stageCtx, modelStart)
+				modelEnd := State{
+					Event: EventModelCallEnd, InteractionID: "interaction", SessionID: "session",
+					Iteration: i, Stage: "reasonAct", Model: "test/model",
+					InputTokens: 5, OutputTokens: 2, TotalTokens: 7, UsagePresent: true,
+				}.WithOutputContent(func() any { return messages(promptMarker) })
+				manager.Emit(modelCtx, modelEnd)
+				if i <= 2 {
+					toolStart := State{
+						Event: EventToolCallStart, InteractionID: "interaction", SessionID: "session",
+						Iteration: i, Stage: "reasonAct", Model: "test/model",
+						ToolName: "lookup", ToolCallID: "call-1",
+					}.WithInputContent(func() any {
+						return map[string]any{"argument": toolArgMarker}
+					})
+					toolCtx := manager.Emit(stageCtx, toolStart)
+					toolEnd := State{
+						Event: EventToolCallEnd, InteractionID: "interaction", SessionID: "session",
+						Iteration: i, Stage: "reasonAct", Model: "test/model",
+						ToolName: "lookup", ToolCallID: "call-1",
+					}.WithOutputContent(func() any {
+						return map[string]any{"result": toolResultMarker}
+					})
+					manager.Emit(toolCtx, toolEnd)
+				}
+				manager.Emit(stageCtx, State{
+					Event: EventStageEnd, InteractionID: "interaction", SessionID: "session", Iteration: i, Stage: "reasonAct",
+				})
+				manager.Emit(iterCtx, State{
+					Event: EventIterationEnd, InteractionID: "interaction", SessionID: "session", Iteration: i,
+				})
+			}
+			manager.Emit(interactionCtx, State{
+				Event: EventInteractionEnd, InteractionID: "interaction", SessionID: "session",
+				InputTokens: 34, OutputTokens: 10, TotalTokens: 44, UsagePresent: true,
+			})
+
+			spans := recorder.Ended()
+			if len(spans) != 15 {
+				t.Fatalf("ended spans = %d, want 15", len(spans))
+			}
+			var root sdktrace.ReadOnlySpan
+			modelSpans := 0
+			for _, span := range spans {
+				if span.Name() == "invoke_agent "+AgentName {
+					root = span
+				}
+				if span.Name() == "chat model" {
+					modelSpans++
+				}
+			}
+			if root == nil {
+				t.Fatal("missing invoke_agent root span")
+			}
+			assertSpanIntAttribute(t, root.Attributes(), "gen_ai.usage.input_tokens", 34)
+			assertSpanIntAttribute(t, root.Attributes(), "gen_ai.usage.output_tokens", 10)
+			if modelSpans != 4 {
+				t.Fatalf("model spans = %d, want 4", modelSpans)
+			}
+			// Span relationships stay intact: the stages are nested under their
+			// iterations and the models/tools under the stages.
+			var rootSpanID trace.SpanID
+			rootSpanID = root.SpanContext().SpanID()
+			for _, span := range spans {
+				if span.Name() == "agent.iteration 1" && span.Parent().SpanID() != rootSpanID {
+					t.Fatal("iteration span is not a child of the root span")
+				}
+			}
+			for _, marker := range []string{promptMarker, toolArgMarker, toolResultMarker, reasoningMarker} {
+				if exportedTraceContains(spans, marker) {
+					t.Fatalf("trace leaked content marker %q under the default policy", marker)
+				}
+			}
+			for _, span := range spans {
+				for _, attr := range span.Attributes() {
+					switch string(attr.Key) {
+					case "gen_ai.input.messages", "gen_ai.output.messages", "gen_ai.tool.call.arguments", "gen_ai.tool.call.result":
+						t.Fatalf("default trace exported content attribute %s", attr.Key)
+					}
+				}
+			}
+		})
 	}
 }

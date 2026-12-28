@@ -26,6 +26,8 @@ import (
 	"strings"
 	"sync"
 
+	"dubbo-admin-ai/security"
+
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
@@ -82,6 +84,7 @@ func safeSpanString(value string) string {
 	if value == "" {
 		return ""
 	}
+	value = security.DefaultSanitizer().SanitizeText(value).Value
 	if runes := []rune(value); len(runes) > maxSpanStringLen {
 		return string(runes[:maxSpanStringLen]) + "..."
 	}
@@ -100,6 +103,9 @@ func TraceIDFromContext(ctx context.Context) string {
 // registration. Its lifecycle events are intentionally not configurable so a
 // partial registration cannot leak a span or end an unrelated parent span.
 func NewTracingRegistration(tracer trace.Tracer, captureContent string) Registration {
+	if captureContent == "" {
+		captureContent = CaptureNone
+	}
 	return Registration{
 		Events:         AllEvents(),
 		Tools:          []string{AllTools},
@@ -111,6 +117,9 @@ func NewTracingRegistration(tracer trace.Tracer, captureContent string) Registra
 }
 
 func newTracingHook(tracer trace.Tracer, captureContent string) Hook {
+	if captureContent == "" {
+		captureContent = CaptureNone
+	}
 	exceptions := &exceptionRecorder{}
 	return func(ctx context.Context, state State) context.Context {
 		if eventStartsSpan(state.Event) {
@@ -120,10 +129,13 @@ func newTracingHook(tracer trace.Tracer, captureContent string) Hook {
 				trace.WithSpanKind(spanKind(state.Event)),
 				trace.WithAttributes(attrs...),
 			)
-			// The span that starts the operation carries the input of that
-			// operation, so the payload has to be attached here. The events
-			// that close the span attach the output.
 			if span.IsRecording() {
+				if state.Event == EventModelCallStart {
+					span.SetAttributes(contextSizeAttributes(state)...)
+				}
+				// The span that starts the operation carries the input of that
+				// operation, so the payload has to be attached here. The events
+				// that close the span attach the output.
 				span.SetAttributes(contentAttributes(state, captureContent, true)...)
 			}
 			return ctx
@@ -745,6 +757,21 @@ var wellKnownGenAIProviders = map[string]struct{}{
 	"openai":             {},
 	"perplexity":         {},
 	"x_ai":               {},
+}
+
+func contextSizeAttributes(state State) []attribute.KeyValue {
+	size, ok := state.ContextSize()
+	if !ok {
+		return nil
+	}
+	attrs := []attribute.KeyValue{attribute.Int("agent.context.message_count", size.Messages)}
+	if size.JSONBytes >= 0 {
+		attrs = append(attrs, attribute.Int("agent.context.json_bytes", size.JSONBytes))
+	}
+	if size.EstimatedTokens >= 0 {
+		attrs = append(attrs, attribute.Int("agent.context.estimated_tokens", size.EstimatedTokens))
+	}
+	return attrs
 }
 
 // providerName returns the provider prefix of a "provider/model" identifier.

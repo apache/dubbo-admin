@@ -33,6 +33,9 @@ import (
 	"dubbo-admin-ai/store"
 	"dubbo-admin-ai/testutils"
 	"github.com/firebase/genkit/go/ai"
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 type summaryUsageRecorder struct {
@@ -130,6 +133,82 @@ func TestSummaryReachesProviderAndAccountsAuxiliaryCalls(t *testing.T) {
 	}
 	if aux != summaryCalls {
 		t.Fatalf("auxiliary events=%d provider calls=%d", aux, summaryCalls)
+	}
+}
+
+func TestSummaryUsageIsIncludedInAgentSpan(t *testing.T) {
+	provider := &providerFixture{summaries: true}
+	_, backend, spec, g, _ := compilerAgentFixture(t, provider)
+	ctx := testutils.ContextWithTestAccess(context.Background())
+	access := testutils.TestAccess()
+	seed, err := backend.PrepareInteraction(ctx, access, "compiled", "seed-trace", "seed-trace", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.AddHistoryToTurn(ctx, access, "compiled", seed.TurnID, ai.NewUserTextMessage("initial goal: identify outage"), ai.NewModelTextMessage("original answer")); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.CompleteInteraction(ctx, access, "compiled", seed.InteractionID, seed.TurnID, "original answer"); err != nil {
+		t.Fatal(err)
+	}
+	spec.ConversationSummary.Enabled = true
+	spec.ConversationSummary.TriggerHeadroomTurns = 1
+	spec.ConversationSummary.MaxCalls = 1
+	spec.ConversationSummary.RecoveryMaxCalls = 1
+	spec.ContextWindowTurns = 2
+	spec.MaxIterations = 1
+	recorder := tracetest.NewSpanRecorder()
+	traceProvider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	t.Cleanup(func() { _ = traceProvider.Shutdown(context.Background()) })
+	manager := hooks.NewManager(nil)
+	if err := manager.Register(hooks.NewTracingRegistration(traceProvider.Tracer("summary-usage"), hooks.CaptureNone)); err != nil {
+		t.Fatal(err)
+	}
+	ra, err := NewReActAgentWithStore(g, backend, spec, newToolTimeoutResolver(5, nil), manager, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ra.Stop)
+
+	for i := 0; i < 5; i++ {
+		prepared, err := backend.PrepareInteraction(ctx, access, "compiled", fmt.Sprintf("usage-%d", i), fmt.Sprintf("usage-%d", i), time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		channels := ra.Interact(store.WithPreparedInteraction(ctx, prepared), &schema.UserInput{Content: "check the service"}, "compiled")
+		_, final, interactionErr := collectInteraction(t, channels)
+		if interactionErr != nil {
+			t.Fatal(interactionErr)
+		}
+		if final == nil || final.UsageInfo == nil || final.UsageInfo.InputTokens != 17 || final.UsageInfo.OutputTokens != 5 {
+			t.Fatalf("main observation usage = %+v, want the main answer usage 17/5", final)
+		}
+	}
+	reader := func(attrs []attribute.KeyValue, key string) int64 {
+		for _, attr := range attrs {
+			if string(attr.Key) == key {
+				return attr.Value.AsInt64()
+			}
+		}
+		return 0
+	}
+	foundCombined := false
+	for _, span := range recorder.Ended() {
+		if span.Name() != "invoke_agent "+hooks.AgentName {
+			continue
+		}
+		input := reader(span.Attributes(), "gen_ai.usage.input_tokens")
+		output := reader(span.Attributes(), "gen_ai.usage.output_tokens")
+		if input == 34 && output == 10 {
+			foundCombined = true
+			continue
+		}
+		if (input != 17 || output != 5) && !(input == 0 && output == 0) {
+			t.Fatalf("agent span usage = %d/%d, want 17/5 or the summary-combined 34/10", input, output)
+		}
+	}
+	if !foundCombined {
+		t.Fatal("agent root span did not include the summary model call usage (34/10)")
 	}
 }
 

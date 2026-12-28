@@ -75,6 +75,7 @@ func (ra *ReActAgent) generateSummary(ctx context.Context, r summary.GenerateReq
 			hook.Error = hooks.ErrorMessage(err)
 			hook.ErrorType = hooks.ErrorType(err)
 		}
+		traceUsageFromContext(ctx).record(hook)
 		emitHook(ra.hookManager, ctx, hook)
 	}()
 	t := comp.Template{ID: "conversation-summary", Version: summary.TemplateVersion, Shared: summary.SystemPrompt}

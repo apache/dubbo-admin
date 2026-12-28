@@ -22,9 +22,13 @@ const (
 	derivedArtifactRetryMax  = time.Hour
 )
 
-// DerivedArtifactRetryAt returns a bounded exponential retry time. Attempt is
-// one-based so the first cleanup failure waits for the base interval.
+// DerivedArtifactRetryAt returns the next eligible artifact cleanup time.
 func DerivedArtifactRetryAt(failedAt time.Time, attempt uint32) time.Time {
+	return CleanupRetryAt(failedAt, attempt)
+}
+
+// CleanupRetryAt applies bounded exponential backoff to one-based attempts.
+func CleanupRetryAt(failedAt time.Time, attempt uint32) time.Time {
 	if attempt == 0 {
 		attempt = 1
 	}
@@ -35,7 +39,9 @@ func DerivedArtifactRetryAt(failedAt time.Time, attempt uint32) time.Time {
 			delay = derivedArtifactRetryMax
 		}
 	}
-	return failedAt.Add(delay)
+	// Round up to the precision shared by PostgreSQL and MySQL DATETIME(6).
+	// Rounding down could make a retry eligible before the interval expires.
+	return failedAt.Add(delay + time.Microsecond - time.Nanosecond).Truncate(time.Microsecond)
 }
 
 type QuotaPolicy struct {

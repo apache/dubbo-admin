@@ -319,7 +319,7 @@ spec:
 				if !spec.Logging.Enabled {
 					t.Fatal("hooks logging default was not injected")
 				}
-				if spec.Tracing.ServiceName != "dubbo-admin-ai" || spec.Tracing.SampleRatio != 1 || spec.Tracing.CaptureContent != hooks.CaptureFull {
+				if spec.Tracing.ServiceName != "dubbo-admin-ai" || spec.Tracing.SampleRatio != 1 || spec.Tracing.CaptureContent != hooks.CaptureNone || spec.Tracing.CaptureReasoning != hooks.CaptureNone {
 					t.Fatalf("hooks tracing defaults not injected: %+v", spec.Tracing)
 				}
 			},

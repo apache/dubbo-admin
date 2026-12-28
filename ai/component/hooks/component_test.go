@@ -138,6 +138,28 @@ func TestComponentRequestsContentOnlyForTracingCapture(t *testing.T) {
 			t.Fatal("tracing hook requested tool content")
 		}
 	})
+
+	t.Run("tracing explicit content opt-in", func(t *testing.T) {
+		component := NewComponent(Spec{Tracing: TracingSpec{
+			Enabled: true, ServiceName: "test", SampleRatio: 0,
+			CaptureContent: CaptureFull, CaptureReasoning: CaptureFull,
+		}})
+		if err := component.Init(runtime.NewRuntime()); err != nil {
+			t.Fatalf("Init() error = %v", err)
+		}
+		t.Cleanup(func() {
+			if err := component.Stop(); err != nil {
+				t.Errorf("Stop() error = %v", err)
+			}
+		})
+		manager := component.GetActiveManager()
+		if !manager.NeedsContent(EventModelCallStart, "") || !manager.NeedsContent(EventToolCallStart, "lookup_service") {
+			t.Fatal("explicit content capture did not request content")
+		}
+		if got := manager.ReasoningPolicy(); got != CaptureFull {
+			t.Fatalf("ReasoningPolicy() = %q, want %q", got, CaptureFull)
+		}
+	})
 }
 
 func TestComponentValidatesTracingContentCapture(t *testing.T) {

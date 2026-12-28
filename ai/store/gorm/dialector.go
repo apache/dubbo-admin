@@ -25,6 +25,7 @@ import (
 	"gorm.io/driver/postgres"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 // Open opens a Gorm database using one of the supported driver names.
@@ -41,6 +42,7 @@ func Open(driver, dsn string, config *gorm.Config) (*gorm.DB, error) {
 		config = &gorm.Config{}
 	}
 	config.DisableForeignKeyConstraintWhenMigrating = true
+	config.Logger = newMetadataGORMLogger(nil, defaultSlowQueryThreshold, gormlogger.Warn)
 
 	switch strings.ToLower(strings.TrimSpace(driver)) {
 	case "mysql":

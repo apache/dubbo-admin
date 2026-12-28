@@ -198,6 +198,21 @@ func TestRunAppendsToolOutputToContextSnapshotWithoutReloading(t *testing.T) {
 		maxIterations:      2,
 		contextWindowTurns: 5,
 	}
+	var sizes []hooks.ContextSize
+	ra.hookManager = hooks.NewManager(nil)
+	if err := ra.hookManager.Register(hooks.Registration{
+		Events: []hooks.Event{hooks.EventModelCallStart},
+		Hook: func(ctx context.Context, state hooks.State) context.Context {
+			size, ok := state.ContextSize()
+			if !ok {
+				t.Error("model call did not supply context size")
+			}
+			sizes = append(sizes, size)
+			return ctx
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	interactionCtx, state, err := ra.newInteraction(ctx, &schema.UserInput{Content: "use a tool"}, "tool-snapshot-session")
 	if err != nil {
 		t.Fatalf("newInteraction() error = %v", err)
@@ -223,6 +238,12 @@ func TestRunAppendsToolOutputToContextSnapshotWithoutReloading(t *testing.T) {
 	}
 	if len(state.messages) != 2 || !strings.Contains(state.messages[1].Text(), "snapshot_tool") {
 		t.Fatalf("tool output was not appended to context snapshot: %#v", state.messages)
+	}
+	if len(sizes) != 2 || sizes[0].Messages != 1 || sizes[1].Messages != 2 {
+		t.Fatalf("model context sizes = %+v, want one then two messages", sizes)
+	}
+	if sizes[0].JSONBytes <= 0 || sizes[1].JSONBytes <= sizes[0].JSONBytes || sizes[1].EstimatedTokens <= sizes[0].EstimatedTokens {
+		t.Fatalf("tool output did not increase context measurements: %+v", sizes)
 	}
 }
 
@@ -459,7 +480,14 @@ func collectInteraction(t *testing.T, channels *agent.Channels) (string, *schema
 			for {
 				select {
 				case feedback := <-channels.UserRespChan:
+					if feedback.IsFinal() {
+						final, _ = feedback.Final().(*schema.Observation)
+					}
 					text.WriteString(feedback.Text())
+				case err := <-channels.ErrorChan:
+					if err != nil && interactionErr == nil {
+						interactionErr = err
+					}
 				default:
 					return text.String(), final, interactionErr
 				}
@@ -568,7 +596,7 @@ func TestPreparedInteractionRepairsFinalAnswerBeforeNextTurn(t *testing.T) {
 	}
 	channels := ra.Interact(conversationstore.WithPreparedInteraction(ctx, prepared), &schema.UserInput{Content: "hello"}, "prepared-answer-repair-session")
 	text, final, err := collectInteraction(t, channels)
-	if err != nil || !strings.Contains(text, "repaired answer") || final == nil || !final.Degraded {
+	if err != nil || text != "repaired answer" || final == nil || !final.Degraded {
 		t.Fatalf("repaired interaction = %q, %+v, %v", text, final, err)
 	}
 	messages, err := baseStore.AllMemory(context.Background(), testutils.TestAccess(), "prepared-answer-repair-session")

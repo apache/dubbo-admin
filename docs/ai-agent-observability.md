@@ -57,8 +57,8 @@ hooks:
       protocol: grpc                       # grpc | http/protobuf
       service_name: dubbo-admin-ai        # 后端里显示的服务名
       sample_ratio: 1.0                   # 开发/测试保持 1.0
-      capture_content: full                # none | truncated | full；本分支默认 full
-      capture_reasoning: full             # none | truncated | full；本分支默认 full
+      capture_content: none                # none | truncated | full；shipped 默认 none
+      capture_reasoning: none             # none | truncated | full；shipped 默认 none
 ```
 
 导出目标由标准的 OpenTelemetry 环境变量决定，无需改配置：
@@ -74,7 +74,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
 
 ### 3.2 两个采集开关是**正交**的
 
-`capture_content` 接受 `none` / `truncated` / `full`，本分支（评审/测试模式）默认 `full`；`capture_reasoning` 同样接受 `none` / `truncated` / `full`，本分支默认 `full`。
+`capture_content` 接受 `none` / `truncated` / `full`，shipped 默认 `none`；`capture_reasoning` 同样接受 `none` / `truncated` / `full`，默认 `none`。需要本地评审/测试全量采集时，使用独立示例 `docs/examples/observability/hooks-full-content.yaml` 覆盖，不要修改 shipped 默认配置。
 
 | `capture_content` | `capture_reasoning` | 效果 |
 | --- | --- | --- |
@@ -87,7 +87,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
 
 **为什么拆成两个开关**：它们是两类不同的风险。提示词与工具入参/返回值是**业务数据**（可能含用户标识、订单信息）；模型思考过程是另一类内容，敏感度与用途都不同。合成一个开关，就没法做到「开发期要盯思考过程、生产期要把它藏起来」的同时不误开业务数据。
 
-**建议**（按环境控制；本分支当前默认 `full` / `full`，接入生产后端前请按需调整）：
+**建议**（按环境控制；shipped 默认 `none` / `none`，仅在授权和保留策略允许时显式开启）：
 
 | 环境 | `capture_content` | `capture_reasoning` |
 | --- | --- | --- |
@@ -107,7 +107,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
            {"type": "text", "content": "检索到 3 条含错误 span 的链路……"}]}
 ```
 
-`gen_ai.input.messages` 与 `gen_ai.output.messages` 的 schema 都定义了 `ReasoningPart`（`type: "reasoning"`）。此前 Agent 在把模型响应转换成消息时**只处理 text / tool_call / tool_call_response 三种 part，thinking 内容被直接丢弃**——这也是「看不到思考过程」的直接原因。本次补上了 reasoning part 的转换，并由 `capture_reasoning` 策略决定是否注入模型响应、是否保留、是否截断：`none`、`capture_content: none` 或 tracing 关闭时 reasoning part 根本不会进入 `ModelResponse`；本分支 `capture_content` 与 `capture_reasoning` 默认都是 `full`。
+`gen_ai.input.messages` 与 `gen_ai.output.messages` 的 schema 都定义了 `ReasoningPart`（`type: "reasoning"`）。此前 Agent 在把模型响应转换成消息时**只处理 text / tool_call / tool_call_response 三种 part，thinking 内容被直接丢弃**——这也是「看不到思考过程」的直接原因。本次补上了 reasoning part 的转换，并由 `capture_reasoning` 策略决定是否注入模型响应、是否保留、是否截断：`none`、`capture_content: none` 或 tracing 关闭时 reasoning part 根本不会进入 `ModelResponse`；shipped 默认 `capture_content` 与 `capture_reasoning` 都是 `none`，需要本地全量验证时使用 `docs/examples/observability/hooks-full-content.yaml`。
 
 ---
 
@@ -140,7 +140,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
 >
 > 异常事件**不记 `exception.stacktrace`**：hook 只看得到错误消息，在 hook 边界采到的栈对每一次失败都一样，说不出失败发生在哪里。规范里该属性是 Recommended，缺失不违规；分类信息由 `exception.type` 与 span 状态承担。
 >
-> `exception.message` 跟随内容采集策略。`capture_content` 为 `none` 时，异常事件**只带 `exception.type`**：provider / 工具错误文本可能回显请求片段或业务字符串，不能把整段错误当作安全元数据；`truncated` / `full` 时记录经过长度限制的 `exception.message`。hook 写入的异常事件始终不记录 `exception.stacktrace`（hook 只看得到错误文本，采到的栈对每次失败都一样）。本分支 `capture_content` 默认 `full`，需要 metadata-only 时显式配置 `none`。原生 Genkit span 上的异常文本与 stack trace 由导出器按同一策略处理（`none` 时丢弃，`truncated` / `full` 时保留并限制长度）。
+> `exception.message` 跟随内容采集策略。`capture_content` 为 `none` 时，异常事件**只带 `exception.type`**：provider / 工具错误文本可能回显请求片段或业务字符串，不能把整段错误当作安全元数据；`truncated` / `full` 时记录经过长度限制的 `exception.message`。hook 写入的异常事件始终不记录 `exception.stacktrace`（hook 只看得到错误文本，采到的栈对每次失败都一样）。shipped `capture_content` 默认 `none`，异常文本只有在显式开启内容采集后才按策略导出。原生 Genkit span 上的异常文本与 stack trace 由导出器按同一策略处理（`none` 时丢弃，`truncated` / `full` 时保留并限制长度）。
 
 **span 命名**也遵循规范，所以后端能直接把它读成 Agent 结构：
 
@@ -174,13 +174,13 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
 | 我想知道… | 去哪看 |
 | --- | --- |
 | 某次会话的**全过程** | 用 `gen_ai.conversation.id`（Langfuse 里就是 Session ID）过滤 |
-| **这一轮聊了什么、答了什么** | `invoke_agent` span 上的 `gen_ai.input.messages` / `gen_ai.output.messages`（随 `capture_content` 策略导出；本分支默认 `full`）——Langfuse 的 trace Input / Output 就是取自这里 |
+| **这一轮聊了什么、答了什么** | `invoke_agent` span 上的 `gen_ai.input.messages` / `gen_ai.output.messages`（需显式开启内容采集，随 `capture_content` 策略导出）——Langfuse 的 trace Input / Output 就是取自这里 |
 | Agent **怎么发起调用** | span 层级树：interaction → iteration → stage → model_call / tool_call |
 | **用了哪些 tools** | `gen_ai.tool.name` + span 名 `execute_tool <tool>` |
-| 工具的**入参与返回值** | `gen_ai.tool.call.arguments` / `gen_ai.tool.call.result`（随 `capture_content` 策略导出；本分支默认 `full`） |
-| **思考过程** | `gen_ai.output.messages` 里的 `type: "reasoning"` part（需 `capture_content` 非 `none` 且 `capture_reasoning` 非 `none`；本分支默认 `full` / `full`） |
-| **输入输出** | `gen_ai.input.messages` / `gen_ai.output.messages`（随 `capture_content` 策略导出；本分支默认 `full`） |
-| **哪里失败了、为什么** | span 状态 + `error.type` + 对应操作的异常事件（`gen_ai.client.inference.exception` / `gen_ai.execute_tool.exception` / `gen_ai.invoke_agent.exception`）的 `exception.type`（`capture_content` 非 `none` 时带长度受限的 `exception.message`，本分支默认 `full`；`none` 时不带 `exception.message`） |
+| 工具的**入参与返回值** | `gen_ai.tool.call.arguments` / `gen_ai.tool.call.result`（需显式开启内容采集，随 `capture_content` 策略导出） |
+| **思考过程** | `gen_ai.output.messages` 里的 `type: "reasoning"` part（需 `capture_content` 非 `none` 且 `capture_reasoning` 非 `none`） |
+| **输入输出** | `gen_ai.input.messages` / `gen_ai.output.messages`（需显式开启内容采集，随 `capture_content` 策略导出） |
+| **哪里失败了、为什么** | span 状态 + `error.type` + 对应操作的异常事件（`gen_ai.client.inference.exception` / `gen_ai.execute_tool.exception` / `gen_ai.invoke_agent.exception`）的 `exception.type`（`capture_content` 非 `none` 时带长度受限的 `exception.message`；`none` 时不带 `exception.message`） |
 | **模型与 token / 成本** | `gen_ai.request.model` + `gen_ai.usage.*`（成本由后端按价格表算） |
 | 有没有**走降级 / 兜底** | `agent.degraded` / `agent.fallback.used` / `agent.fallback.reason` |
 
@@ -214,7 +214,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
 | **span 事件无法表达 severity** | GenAI 异常事件规范要求 severity 为 WARN(13)，但 OTel Go SDK 的 span 事件结构里没有 severity 字段，且 `trace.EventOption` 无法在包外实现。当前用 span status = Error 兜底。 |
 | **总量口径只有一种** | 规范只定义输入与输出两个 token 属性，总量是两者之和。provider 自报的非规范 `gen_ai.usage.total_tokens` 只保留在单次调用明细里，不参与汇总。 |
 | **成本不在 Admin 侧计算** | Admin 只给出「模型名 + token 数」，成本由企业自己的 API 网关或后端平台核算。 |
-| **内容采集策略** | 本分支 `capture_content` 接受 `none` / `truncated` / `full` 且默认 `full`，`capture_reasoning` 默认 `full`。需要关闭内容导出时显式配置 `capture_content: none`（此时异常事件只带 `exception.type`，不记录 `exception.message`）；`genkit:input` / `genkit:output` 与原生 Genkit 异常文本同样遵循该策略。`truncated` 会把内容文档截断到内容预算。 |
+| **内容采集策略** | shipped 默认 `capture_content: none`、`capture_reasoning: none`，内容属性 metadata-only；需要评审/测试全量内容时使用 `docs/examples/observability/hooks-full-content.yaml` 本地覆盖。`capture_content` 接受 `none` / `truncated` / `full`（异常事件 `none` 时只带 `exception.type`）；`genkit:input` / `genkit:output` 与原生 Genkit 异常文本同样遵循该策略。`truncated` 会把内容文档截断到内容预算；当 OTel SDK 的属性长度限制把 JSON 截断为不可解析文本时，导出器会丢弃该内容属性，避免绕过 reasoning 预算。 |
 | **思考内容由适配层补齐，且只在策略允许时注入** | genkit v1.2.0 的 `compat_oai` 插件不把 OpenAI 兼容响应的 `reasoning_content` 映射成 `ai.NewReasoningPart`，所以本实现在适配层补上：`ai/component/models/reasoning.go` 的 middleware 读出响应里的 `reasoning_content`，`reasoningModel` 把它作为 reasoning part 追加到消息上，采集策略才有内容可过滤。追加受 hooks 组件的 `capture_reasoning` 策略约束：只有 `truncated` / `full` 且 `capture_content` 非 `none` 时才把 reasoning part 注入 `ModelResponse`；`none`、`capture_content: none` 或 tracing 关闭时**根本不注入**——`contentScrubbingExporter` 只保护它自己安装的 TracerProvider，不注入才能保证其他 Genkit 消费者（开发 trace store、其他 SpanProcessor）看不到原文。 |
 | **Genkit 自身的 span 由导出器兜底** | `otel.SetTracerProvider` 让 genkit 与本实现共用同一个导出 provider，而 genkit v1.2.0 的 `core/tracing` 会直接在 span 上写 `genkit:input` / `genkit:output` 并调用 `RecordError` / `SetStatus` 写入原始错误文本，这些都不经过 Manager 的采集策略。`ai/component/hooks/exporter.go` 的 `contentScrubbingExporter` 在导出边界上统一处理：内容采集为 `none` 时丢弃 `genkit:input` / `genkit:output`、异常事件的 `exception.message` / `exception.stacktrace`，并把 span status description 替换为固定脱敏文案，同时保留低基数的 `exception.type` 与 Error 状态用于诊断；`truncated` / `full` 时按策略过滤 reasoning 部分（同时支持 ModelResponse 与带顶层 `messages` 数组的 payload）、按预算截断并保留异常信息。 |
 

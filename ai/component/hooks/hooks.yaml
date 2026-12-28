@@ -44,20 +44,19 @@ spec:
         level: info
     - name: otel-tracing
       type: tracing
-      enabled: true
+      enabled: false
       # Tracing always subscribes to all lifecycle events and all tools.
       config:
         protocol: grpc
-        service_name: dubbo-admin-ai-1616
+        service_name: dubbo-admin-ai
         sample_ratio: 1.0
-        # Content capture policy: none | truncated | full.
-        # This review/testing branch defaults to full, so model messages, tool
-        # arguments/results, Genkit input/output and exception messages follow
-        # the policy below instead of being dropped.
-        capture_content: full
+        # Content capture policy: none | truncated | full. The shipped default
+        # is metadata-only; opt into content capture explicitly with an
+        # example/override such as docs/examples/observability/hooks-full-content.yaml.
+        capture_content: none
         # Reasoning (thinking) policy, independent of capture_content:
-        # none | truncated | full. Defaults to full on this branch; it has no
-        # effect while capture_content is none.
-        capture_reasoning: full
+        # none | truncated | full. Defaults to none; it has no effect while
+        # capture_content is none.
+        capture_reasoning: none
         # Genkit's own action spans: keep | drop.
         genkit_spans: keep

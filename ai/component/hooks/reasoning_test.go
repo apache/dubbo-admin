@@ -183,8 +183,8 @@ func TestCaptureReasoningConfiguration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if entries[0].tracing.CaptureReasoning != CaptureFull {
-			t.Fatalf("capture_reasoning = %q, want %q", entries[0].tracing.CaptureReasoning, CaptureFull)
+		if entries[0].tracing.CaptureReasoning != CaptureNone {
+			t.Fatalf("capture_reasoning = %q, want %q", entries[0].tracing.CaptureReasoning, CaptureNone)
 		}
 	})
 
@@ -298,7 +298,7 @@ func TestManagerReasoningPolicyIgnoresNonCapturingRegistrations(t *testing.T) {
 }
 
 func TestComponentRegistersCaptureReasoningPolicy(t *testing.T) {
-	c, err := componentFromHookYAML(t, "hooks: [{name: trace, type: tracing, config: {sample_ratio: 0, capture_reasoning: truncated}}]")
+	c, err := componentFromHookYAML(t, "hooks: [{name: trace, type: tracing, config: {sample_ratio: 0, capture_content: full, capture_reasoning: truncated}}]")
 	if err != nil {
 		t.Fatal(err)
 	}

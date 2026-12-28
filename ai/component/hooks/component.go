@@ -111,8 +111,8 @@ func (s TracingSpec) validate() error {
 		return fmt.Errorf("tracing protocol must be %q or %q", ProtocolGRPC, ProtocolHTTP)
 	}
 	// capture_content accepts none, truncated and full. The shipped
-	// configuration on this branch defaults to full.
-	switch s.CaptureContent {
+	// configuration defaults to none; content capture is an explicit opt-in.
+	switch s.captureContentPolicy() {
 	case CaptureNone, CaptureTruncated, CaptureFull:
 	default:
 		return fmt.Errorf("tracing capture_content must be one of %q, %q, or %q", CaptureNone, CaptureTruncated, CaptureFull)
@@ -139,12 +139,22 @@ func (s TracingSpec) genkitSpansPolicy() string {
 	return s.GenkitSpans
 }
 
+// captureContentPolicy returns the configured content capture policy. An
+// unset value defaults to CaptureNone so content is never exported unless the
+// operator explicitly opts in.
+func (s TracingSpec) captureContentPolicy() string {
+	if s.CaptureContent == "" {
+		return CaptureNone
+	}
+	return s.CaptureContent
+}
+
 // captureReasoningPolicy returns the configured reasoning capture policy.
-// An unset value defaults to CaptureFull on this branch so basic reasoning
-// content is kept unless the operator lowers it.
+// An unset value defaults to CaptureNone so reasoning content is never
+// exported unless the operator explicitly opts in.
 func (s TracingSpec) captureReasoningPolicy() string {
 	if s.CaptureReasoning == "" {
-		return CaptureFull
+		return CaptureNone
 	}
 	return s.CaptureReasoning
 }
@@ -206,15 +216,16 @@ func (c *Component) Init(rt *runtime.Runtime) error {
 }
 
 func (c *Component) initTracing(rt *runtime.Runtime, spec TracingSpec) error {
+	captureContent := spec.captureContentPolicy()
 	// With capture_content: none no content reaches the spans, and the models
 	// component resolves the reasoning policy to none because the tracing
 	// registration does not capture content. capture_reasoning is still a
 	// valid configuration axis, but it has no effect in that combination, so
 	// say so at startup instead of letting the operator believe the reasoning
 	// is being captured.
-	if spec.CaptureContent == CaptureNone && spec.captureReasoningPolicy() != CaptureNone {
+	if captureContent == CaptureNone && spec.captureReasoningPolicy() != CaptureNone {
 		rt.GetLogger().Warn("tracing capture_reasoning has no effect while capture_content is none",
-			"capture_reasoning", spec.captureReasoningPolicy(), "capture_content", spec.CaptureContent)
+			"capture_reasoning", spec.captureReasoningPolicy(), "capture_content", captureContent)
 	}
 	exporter, err := newTraceExporter(rt.GetContext(), spec.exportProtocol())
 	if err != nil {
@@ -226,16 +237,24 @@ func (c *Component) initTracing(rt *runtime.Runtime, spec TracingSpec) error {
 	// the whole trace.
 	scrubbing := &contentScrubbingExporter{
 		inner:            exporter,
-		captureContent:   spec.CaptureContent,
+		captureContent:   captureContent,
 		captureReasoning: spec.captureReasoningPolicy(),
 		dropGenkitSpans:  spec.genkitSpansPolicy() == GenkitSpansDrop,
 	}
+	// An explicit content capture policy opts into the configured diagnostic
+	// content. With the default none policy the metadata-only exporter adds
+	// defense in depth over the scrubbing exporter, matching the baseline
+	// sensitive-data boundary even if a new Genkit attribute is introduced.
+	var exported sdktrace.SpanExporter = scrubbing
+	if captureContent == CaptureNone {
+		exported = newMetadataOnlySpanExporter(scrubbing)
+	}
 	res := resource.NewSchemaless(attribute.String("service.name", spec.ServiceName))
 	provider := sdktrace.NewTracerProvider(
-		sdktrace.WithBatcher(scrubbing), sdktrace.WithResource(res),
+		sdktrace.WithBatcher(exported), sdktrace.WithResource(res),
 		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(spec.SampleRatio))),
 	)
-	registration := NewTracingRegistration(provider.Tracer("dubbo-admin-ai/hooks"), spec.CaptureContent)
+	registration := NewTracingRegistration(provider.Tracer("dubbo-admin-ai/hooks"), captureContent)
 	registration.CaptureReasoning = spec.captureReasoningPolicy()
 	if err := c.manager.Register(registration); err != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

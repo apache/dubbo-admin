@@ -64,7 +64,7 @@
                     "truncated",
                     "full"
                   ],
-                  "default": "full"
+                  "default": "none"
                 },
                 "capture_reasoning": {
                   "type": "string",
@@ -73,7 +73,7 @@
                     "truncated",
                     "full"
                   ],
-                  "default": "full"
+                  "default": "none"
                 },
                 "genkit_spans": {
                   "type": "string",
@@ -173,7 +173,7 @@
             "truncated",
             "full"
           ],
-          "default": "full"
+          "default": "none"
         },
         "capture_reasoning": {
           "type": "string",
@@ -182,7 +182,7 @@
             "truncated",
             "full"
           ],
-          "default": "full"
+          "default": "none"
         },
         "genkit_spans": {
           "type": "string",

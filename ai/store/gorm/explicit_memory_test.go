@@ -52,6 +52,16 @@ func TestExplicitMemoryQuotaRelease(t *testing.T) {
 	})
 }
 
+func TestDeleteSourceMemoryRejectsInvalidArtifactOwner(t *testing.T) {
+	s := newSQLiteStore(t, filepath.Join(t.TempDir(), "invalid-memory-owner.db"))
+	artifact := store.DerivedArtifact{
+		TenantID: "tenant", Kind: store.MemoryArtifactKind, CanonicalSourceID: "session:legacy", Locator: " :memory-id",
+	}
+	if err := s.DeleteSourceMemory(context.Background(), security.SystemAccessContext(), artifact); !errors.Is(err, store.ErrMemoryInvalid) {
+		t.Fatalf("DeleteSourceMemory() = %v, want ErrMemoryInvalid", err)
+	}
+}
+
 func TestExplicitMemoryDeleteClampsAccountingUnderflow(t *testing.T) {
 	s := newSQLiteStore(t, filepath.Join(t.TempDir(), "memory-underflow.db"), 20)
 	ctx := context.Background()

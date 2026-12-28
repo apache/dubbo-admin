@@ -108,7 +108,7 @@ func SummaryToolEvidence(batch ToolBatch) ([]byte, error) {
 			continue
 		}
 		var output any
-		if err := json.Unmarshal(call.Output, &output); err != nil {
+		if err := DecodeJSONValue(call.Output, &output); err != nil {
 			return nil, err
 		}
 		clean := security.DefaultSanitizer().SanitizeStructured(output)

@@ -67,6 +67,58 @@ func TestGenAIOutputIncludesFinishReason(t *testing.T) {
 	}
 }
 
+// TestGenAIOutputFinishReasonMatchesSpanReasons pins that the message finish
+// reason and gen_ai.response.finish_reasons use the same provider choice value
+// (falling back to the adapter value when the endpoint reason is unavailable).
+func TestGenAIOutputFinishReasonMatchesSpanReasons(t *testing.T) {
+	toolResponse := &ai.ModelResponse{
+		Message: ai.NewModelMessage(ai.NewToolRequestPart(&ai.ToolRequest{
+			Ref: "call-1", Name: "lookup", Input: map[string]any{"city": "Paris"},
+		})),
+		FinishReason: ai.FinishReasonStop,
+		Custom:       map[string]any{"finish_reasons": []string{"tool_calls"}},
+	}
+	finalText := &ai.ModelResponse{
+		Message:      ai.NewModelTextMessage("done"),
+		FinishReason: ai.FinishReasonStop,
+		Custom:       map[string]any{"finish_reasons": []string{"stop"}},
+	}
+	fallback := &ai.ModelResponse{
+		Message:      ai.NewModelTextMessage("done"),
+		FinishReason: ai.FinishReasonStop,
+	}
+	for _, tc := range []struct {
+		name     string
+		response *ai.ModelResponse
+		want     string
+	}{
+		{"tool call", toolResponse, "tool_calls"},
+		{"final text", finalText, "stop"},
+		{"adapter fallback", fallback, "stop"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spanReasons := finishReasons(tc.response)
+			if len(spanReasons) != 1 || spanReasons[0] != tc.want {
+				t.Fatalf("finishReasons() = %v, want [%s]", spanReasons, tc.want)
+			}
+			content, err := json.Marshal(genAIOutputMessages(tc.response))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var decoded []map[string]any
+			if err := json.Unmarshal(content, &decoded); err != nil {
+				t.Fatal(err)
+			}
+			if len(decoded) != 1 {
+				t.Fatalf("output messages = %v, want 1", decoded)
+			}
+			if got := decoded[0]["finish_reason"]; got != spanReasons[0] {
+				t.Fatalf("output finish_reason = %v, want %s", got, spanReasons[0])
+			}
+		})
+	}
+}
+
 func TestGenAIInputIncludesReasoningPart(t *testing.T) {
 	messages := []*ai.Message{
 		ai.NewModelMessage(

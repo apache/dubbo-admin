@@ -25,6 +25,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"dubbo-admin-ai/security"
 )
 
 // Event identifies a stable boundary in an agent interaction.
@@ -180,6 +182,8 @@ type State struct {
 	// reasoningPolicy filters the reasoning parts of the captured content.
 	// The Manager sets it from the registration that captured the content.
 	reasoningPolicy string
+	// contextSize is the numeric measurement of the selected model context.
+	contextSize *lazyContextSize
 }
 
 type lazyContentSnapshot struct {
@@ -269,7 +273,7 @@ func ErrorMessage(err error) string {
 	if err == nil {
 		return ""
 	}
-	return fmt.Sprint(err)
+	return security.SafeError(err)
 }
 
 // ErrorType snapshots the concrete error type for OpenTelemetry error.type.
@@ -294,9 +298,10 @@ func SnapshotContent(value any) string {
 	if value == nil {
 		return ""
 	}
-	content, err := json.Marshal(value)
+	sanitized := security.DefaultSanitizer().SanitizeStructured(value)
+	content, err := json.Marshal(sanitized.Value)
 	if err == nil {
 		return string(content)
 	}
-	return strconv.Quote(fmt.Sprint(value))
+	return strconv.Quote(security.DefaultSanitizer().SanitizeText(fmt.Sprint(value)).Value)
 }

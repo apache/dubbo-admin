@@ -31,6 +31,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/openai/openai-go"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -68,6 +69,80 @@ type interactionTrace struct {
 	TopP             float64
 	MaxTokens        int
 	ToolDescriptions map[string]string
+}
+
+// traceUsageContextKey carries the per-interaction trace usage tracker. It is
+// installed before the summary model call so the root span aggregates every
+// model_call.end in the trace, while the main response accounting stays
+// unchanged.
+type traceUsageContextKey struct{}
+
+type traceUsageTracker struct {
+	mu    sync.Mutex
+	usage ai.GenerationUsage
+}
+
+func newTraceUsageTracker() *traceUsageTracker {
+	return &traceUsageTracker{}
+}
+
+func withTraceUsage(ctx context.Context, tracker *traceUsageTracker) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, traceUsageContextKey{}, tracker)
+}
+
+func traceUsageFromContext(ctx context.Context) *traceUsageTracker {
+	if ctx == nil {
+		return nil
+	}
+	tracker, _ := ctx.Value(traceUsageContextKey{}).(*traceUsageTracker)
+	return tracker
+}
+
+// record adds one completed model call exactly once. Only provider-observed or
+// response-reported usage is accumulated.
+func (t *traceUsageTracker) record(state hooks.State) {
+	if t == nil || !state.UsagePresent {
+		return
+	}
+	t.mu.Lock()
+	t.usage.InputTokens += state.InputTokens
+	t.usage.OutputTokens += state.OutputTokens
+	t.usage.TotalTokens += state.TotalTokens
+	t.mu.Unlock()
+}
+
+func (t *traceUsageTracker) snapshot() *ai.GenerationUsage {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	usage := t.usage
+	if usage.Custom != nil {
+		custom := make(map[string]float64, len(usage.Custom))
+		for k, v := range usage.Custom {
+			custom[k] = v
+		}
+		usage.Custom = custom
+	}
+	return &usage
+}
+
+func (t *traceUsageTracker) applyTo(state *hooks.State) {
+	if state == nil {
+		return
+	}
+	usage := t.snapshot()
+	if usage == nil {
+		return
+	}
+	state.InputTokens = usage.InputTokens
+	state.OutputTokens = usage.OutputTokens
+	state.TotalTokens = usage.TotalTokens
+	state.UsagePresent = usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.TotalTokens > 0
 }
 
 func emitStageEnd(s *interactionTrace, ctx context.Context, startedAt time.Time, err error) {
@@ -133,6 +208,15 @@ func executeModelCall(
 	startState.Temperature, startState.TopP, startState.MaxTokens = s.Temperature, s.TopP, s.MaxTokens
 	if s.Compilation != nil {
 		startState.TemplateRef = s.Compilation.TemplateRef
+	}
+	if messages, ok := input.([]*ai.Message); ok && s.hookManager.HasHooks() {
+		// The compiler puts the rendered system template before the selected context.
+		if s.Compilation != nil && len(messages) > 0 && messages[0].Role == ai.RoleSystem {
+			messages = messages[1:]
+		}
+		startState = startState.WithContextSize(func() hooks.ContextSize {
+			return measureContextSize(messages)
+		})
 	}
 	startState = withHookInput(s.hookManager, hooks.EventModelCallStart, "", startState, func() any {
 		return genAIInputMessages(input)
@@ -224,7 +308,17 @@ func emitModelCallEnd(ctx context.Context, s *interactionTrace, callID string, s
 			endState.InputTokens, endState.OutputTokens, endState.TotalTokens = tokens.Input, tokens.Output, tokens.Total
 		}
 	}
+	traceUsageFromContext(ctx).record(endState)
 	emitHook(s.hookManager, ctx, endState)
+}
+
+func rawFinishReasons(response *ai.ModelResponse) []string {
+	if custom, ok := response.Custom.(map[string]any); ok {
+		if raw, _ := custom["finish_reasons"].([]string); len(raw) > 0 {
+			return raw
+		}
+	}
+	return nil
 }
 
 // finishReasons returns the reason each generation stopped, in the shape the
@@ -233,15 +327,26 @@ func emitModelCallEnd(ctx context.Context, s *interactionTrace, callID string, s
 // value the adapter maps them onto, which reports "stop" for a response that
 // carries tool calls.
 func finishReasons(response *ai.ModelResponse) []string {
-	if custom, ok := response.Custom.(map[string]any); ok {
-		if raw, _ := custom["finish_reasons"].([]string); len(raw) > 0 {
-			return raw
-		}
+	if raw := rawFinishReasons(response); len(raw) > 0 {
+		return raw
 	}
 	if response.FinishReason == "" {
 		return nil
 	}
 	return []string{string(response.FinishReason)}
+}
+
+// responseFinishReason returns the finish reason of the provider choice that
+// corresponds to the response message. The provider-reported choice wins over
+// the adapter's normalized value, matching gen_ai.response.finish_reasons.
+func responseFinishReason(response *ai.ModelResponse) string {
+	if response == nil {
+		return ""
+	}
+	if raw := rawFinishReasons(response); len(raw) > 0 {
+		return raw[0]
+	}
+	return string(response.FinishReason)
 }
 
 // responseIdentity returns the completion id and the model name the endpoint

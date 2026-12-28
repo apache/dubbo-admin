@@ -215,7 +215,7 @@ func TestTracingHookRecordsExceptionMessageOnlyWithContentCapture(t *testing.T) 
 				assertNoEventAttribute(t, event, "exception.message")
 				return
 			}
-			assertEventAttribute(t, event, "exception.message", "provider rejected token=message-secret-value")
+			assertEventAttribute(t, event, "exception.message", "provider rejected token=[REDACTED]")
 		})
 	}
 }
@@ -1020,13 +1020,18 @@ func TestTracingHookOmitsAgentSpanContentWhenCaptureIsNone(t *testing.T) {
 	}
 }
 
-func TestStateAttributesPreserveToolCallIDAndModelNamesForReview(t *testing.T) {
+func TestStateAttributesSanitizeToolCallIDAndModelNames(t *testing.T) {
 	const secret = "tracing-secret-value"
 
 	toolAttrs := stateAttributes(State{
 		Event: EventToolCallStart, ToolName: "lookup", ToolCallID: "token=" + secret,
 	})
-	assertSpanAttribute(t, toolAttrs, "gen_ai.tool.call.id", "token="+secret)
+	assertSpanAttribute(t, toolAttrs, "gen_ai.tool.call.id", "token=[REDACTED]")
+
+	normalAttrs := stateAttributes(State{
+		Event: EventToolCallStart, ToolName: "lookup", ToolCallID: "call-lookup-1",
+	})
+	assertSpanAttribute(t, normalAttrs, "gen_ai.tool.call.id", "call-lookup-1")
 
 	modelAttrs := stateAttributes(State{
 		Event: EventModelCallStart, Model: "provider/sk-" + secret,
@@ -1037,8 +1042,8 @@ func TestStateAttributesPreserveToolCallIDAndModelNamesForReview(t *testing.T) {
 			model = attr.Value.AsString()
 		}
 	}
-	if model != "sk-"+secret {
-		t.Fatalf("gen_ai.request.model = %q, want %q", model, "sk-"+secret)
+	if model == "" || strings.Contains(model, secret) || !strings.Contains(model, "[REDACTED]") {
+		t.Fatalf("gen_ai.request.model = %q, want a redacted value", model)
 	}
 }
 

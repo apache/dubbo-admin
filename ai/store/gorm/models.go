@@ -17,7 +17,12 @@
 
 package gormstore
 
-import "time"
+import (
+	"time"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
+)
 
 // SessionModel is the database representation of a conversation session.
 // Associations are intentionally represented by ordinary indexed columns;
@@ -33,6 +38,8 @@ type SessionModel struct {
 	ExpiresAt           *time.Time `gorm:"index"`
 	Status              string     `gorm:"size:24;not null;index"`
 	ActiveInteractionID *string    `gorm:"size:64;index"`
+	CleanupRetryAt      *time.Time `gorm:"precision:6"`
+	CleanupAttempts     uint32     `gorm:"not null;default:0"`
 	StoredBytes         int64      `gorm:"not null;default:0"`
 }
 
@@ -83,17 +90,36 @@ type MessageModel struct {
 
 func (MessageModel) TableName() string { return "ai_messages" }
 
+// Idempotency keys are opaque. MySQL's default collation may equate
+// distinct keys. Allow all bytes of a legacy VARCHAR(128) in utf8mb4.
+type storedIdempotencyKey string
+
+func (storedIdempotencyKey) GormDBDataType(db *gorm.DB, _ *schema.Field) string {
+	switch db.Dialector.Name() {
+	case "mysql":
+		return "VARBINARY(512)"
+	case "postgres":
+		return "VARCHAR(128)"
+	default:
+		return ""
+	}
+}
+
 type InteractionModel struct {
-	ID             string     `gorm:"primaryKey;size:64"`
-	TenantID       string     `gorm:"size:128;not null;uniqueIndex:uidx_ai_interaction_key,priority:1"`
-	OwnerID        string     `gorm:"size:128;not null;uniqueIndex:uidx_ai_interaction_key,priority:2"`
-	SessionID      string     `gorm:"size:64;not null;uniqueIndex:uidx_ai_interaction_key,priority:3;index"`
-	IdempotencyKey string     `gorm:"size:128;not null;uniqueIndex:uidx_ai_interaction_key,priority:4"`
-	RequestHash    string     `gorm:"size:64;not null"`
-	TurnID         uint64     `gorm:"not null;index"`
-	Status         string     `gorm:"size:24;not null;index"`
-	Attempt        uint32     `gorm:"not null"`
-	Result         string     `gorm:"type:text"`
+	ID             string               `gorm:"primaryKey;size:64"`
+	TenantID       string               `gorm:"size:128;not null;uniqueIndex:uidx_ai_interaction_key,priority:1"`
+	OwnerID        string               `gorm:"size:128;not null;uniqueIndex:uidx_ai_interaction_key,priority:2"`
+	SessionID      string               `gorm:"size:64;not null;uniqueIndex:uidx_ai_interaction_key,priority:3;index"`
+	IdempotencyKey storedIdempotencyKey `gorm:"not null;uniqueIndex:uidx_ai_interaction_key,priority:4"`
+	RequestHash    string               `gorm:"size:64;not null"`
+	TurnID         uint64               `gorm:"not null;index"`
+	Status         string               `gorm:"size:24;not null;index"`
+	Attempt        uint32               `gorm:"not null"`
+	// An unbounded string maps to LONGTEXT on MySQL and TEXT elsewhere.
+	Result string
+	// PostgreSQL text cannot represent NUL. Preserve those replies verbatim
+	// without changing the representation of ordinary or historical results.
+	ResultPayload  []byte
 	LeaseExpiresAt time.Time  `gorm:"not null;index"`
 	CreatedAt      time.Time  `gorm:"not null"`
 	UpdatedAt      time.Time  `gorm:"not null"`
@@ -101,6 +127,10 @@ type InteractionModel struct {
 }
 
 func (InteractionModel) TableName() string { return "ai_interactions" }
+
+func (m *InteractionModel) replayResult() string {
+	return storedAnswer(m.Result, m.ResultPayload)
+}
 
 type DerivedArtifactModel struct {
 	ID                string     `gorm:"primaryKey;size:64"`
@@ -112,7 +142,7 @@ type DerivedArtifactModel struct {
 	Status            string     `gorm:"size:24;not null;index"`
 	CleanupAttempts   uint32     `gorm:"not null;default:0"`
 	LastErrorCode     string     `gorm:"size:64"`
-	NextRetryAt       *time.Time `gorm:"index"`
+	NextRetryAt       *time.Time `gorm:"precision:6;index"`
 	CreatedAt         time.Time  `gorm:"not null"`
 	UpdatedAt         time.Time  `gorm:"not null"`
 }
@@ -126,7 +156,7 @@ type CleanupJobModel struct {
 	Status            string     `gorm:"size:24;not null;index"`
 	Attempts          uint32     `gorm:"not null"`
 	LastErrorCode     string     `gorm:"size:64"`
-	NextRetryAt       *time.Time `gorm:"index"`
+	NextRetryAt       *time.Time `gorm:"precision:6;index"`
 	CreatedAt         time.Time  `gorm:"not null"`
 	UpdatedAt         time.Time  `gorm:"not null"`
 }

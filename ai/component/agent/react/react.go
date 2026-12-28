@@ -216,6 +216,8 @@ func (ra *ReActAgent) Interact(parent context.Context, input *schema.UserInput, 
 	}
 	interactionStartedAt := time.Now()
 	interactionCtx = context.WithValue(interactionCtx, interactionTraceIDContextKey, interactionID)
+	traceUsage := newTraceUsageTracker()
+	interactionCtx = withTraceUsage(interactionCtx, traceUsage)
 	interactionCtx = emitHook(ra.hookManager, interactionCtx, hooks.State{
 		Event:         hooks.EventInteractionStart,
 		InteractionID: interactionID,
@@ -262,11 +264,7 @@ func (ra *ReActAgent) Interact(parent context.Context, input *schema.UserInput, 
 					StartedAt:     interactionStartedAt,
 					EndedAt:       endedAt,
 				}
-				if interactionState != nil && interactionState.Usage != nil {
-					errorState.InputTokens = interactionState.Usage.InputTokens
-					errorState.OutputTokens = interactionState.Usage.OutputTokens
-					errorState.TotalTokens = interactionState.Usage.TotalTokens
-				}
+				traceUsage.applyTo(&errorState)
 				emitHook(ra.hookManager, interactionCtx, errorState)
 			} else if interactionState != nil && (interactionState.FallbackUsed || interactionState.Degraded) {
 				// Emit degrade event if fallback was used or any tool degraded
@@ -280,11 +278,7 @@ func (ra *ReActAgent) Interact(parent context.Context, input *schema.UserInput, 
 					StartedAt:      interactionStartedAt,
 					EndedAt:        endedAt,
 				}
-				if interactionState.Usage != nil {
-					degradeState.InputTokens = interactionState.Usage.InputTokens
-					degradeState.OutputTokens = interactionState.Usage.OutputTokens
-					degradeState.TotalTokens = interactionState.Usage.TotalTokens
-				}
+				traceUsage.applyTo(&degradeState)
 				emitHook(ra.hookManager, interactionCtx, degradeState)
 			}
 
@@ -310,12 +304,8 @@ func (ra *ReActAgent) Interact(parent context.Context, input *schema.UserInput, 
 				endState = withHookOutput(ra.hookManager, hooks.EventInteractionEnd, "", endState, func() any {
 					return genAIAssistantMessages(interactionState.Answer)
 				})
-				if interactionState.Usage != nil {
-					endState.InputTokens = interactionState.Usage.InputTokens
-					endState.OutputTokens = interactionState.Usage.OutputTokens
-					endState.TotalTokens = interactionState.Usage.TotalTokens
-				}
 			}
+			traceUsage.applyTo(&endState)
 			emitHook(ra.hookManager, interactionCtx, endState)
 			chans.Close()
 		}()

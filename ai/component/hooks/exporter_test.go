@@ -424,6 +424,80 @@ func TestExporterTruncatesGenkitContentAttributes(t *testing.T) {
 	}
 }
 
+// TestGenkitReasoningCaptureHonorsPolicyWhenSDKTruncatesAttributes pins the
+// fail-closed behavior when the OTel SDK truncates a Genkit content attribute
+// before the exporter sees it. With
+// OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT=1024 a long reasoning payload becomes
+// an unparsable JSON prefix; a marker past the 512-byte reasoning budget must
+// not leak even when the SDK limit is large enough for the payload to parse.
+func TestGenkitReasoningCaptureHonorsPolicyWhenSDKTruncatesAttributes(t *testing.T) {
+	const marker = "REVIEW_SDK_TRUNCATION_REASONING_MARKER"
+	longReasoning := strings.Repeat("a", 600) + marker
+	for _, tc := range []struct {
+		name  string
+		limit int
+	}{
+		{name: "sdk limit 1024", limit: 1024},
+		{name: "sdk limit 8192", limit: 8192},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exporter := &recordingExporter{}
+			provider := sdktrace.NewTracerProvider(
+				sdktrace.WithSpanLimits(sdktrace.SpanLimits{AttributeValueLengthLimit: tc.limit}),
+				sdktrace.WithSpanProcessor(sdktrace.NewSimpleSpanProcessor(&contentScrubbingExporter{
+					inner:            exporter,
+					captureContent:   CaptureFull,
+					captureReasoning: CaptureTruncated,
+				})),
+			)
+			t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+			previous := otel.GetTracerProvider()
+			otel.SetTracerProvider(provider)
+			t.Cleanup(func() { otel.SetTracerProvider(previous) })
+
+			g := genkit.Init(context.Background())
+			model := genkit.DefineModel(g, "sdkLimitReviewModel", &ai.ModelOptions{},
+				func(_ context.Context, _ *ai.ModelRequest, _ ai.ModelStreamCallback) (*ai.ModelResponse, error) {
+					return &ai.ModelResponse{
+						Message: ai.NewMessage(ai.RoleModel, nil,
+							ai.NewReasoningPart(longReasoning, nil),
+							ai.NewTextPart("REVIEW_ANSWER_SENTINEL"),
+						),
+					}, nil
+				})
+			if _, err := genkit.Generate(context.Background(), g,
+				ai.WithModel(model),
+				ai.WithMessages(ai.NewMessage(ai.RoleUser, nil, ai.NewTextPart("REVIEW_INPUT_SENTINEL"))),
+			); err != nil {
+				t.Fatalf("generate: %v", err)
+			}
+
+			if exportedTraceContains(exporter.spans, marker) {
+				t.Fatal("reasoning marker past the capture budget leaked through the SDK attribute limit")
+			}
+			outputFound := false
+			for _, span := range exporter.spans {
+				for _, attr := range span.Attributes() {
+					if string(attr.Key) != genkitOutputAttribute {
+						continue
+					}
+					outputFound = true
+					value := attr.Value.AsString()
+					if !json.Valid([]byte(value)) {
+						t.Fatalf("exported genkit:output is not valid JSON after scrubbing: %s", value)
+					}
+					if len(value) > truncatedContentLimit {
+						t.Fatalf("genkit:output length = %d, want at most %d", len(value), truncatedContentLimit)
+					}
+				}
+			}
+			if tc.limit >= 8192 && !outputFound {
+				t.Fatal("the parsed Genkit payload was unexpectedly dropped")
+			}
+		})
+	}
+}
+
 func decodeGenkitJSONObject(t *testing.T, document string) map[string]any {
 	t.Helper()
 	var value map[string]any
@@ -524,10 +598,13 @@ func TestGenkitExceptionTextFollowsContentPolicy(t *testing.T) {
 				}
 				return
 			}
-			wantMessage := "provider rejected " + sentinel + " token=" + secret
+			wantMessage := "provider rejected " + sentinel + " token=[REDACTED]"
 			assertEventAttribute(t, exceptionEvent, "exception.message", wantMessage)
 			if got := failedSpan.Status().Description; got != wantMessage {
 				t.Fatalf("span status description = %q, want %q", got, wantMessage)
+			}
+			if exportedTraceContains(exporter.spans, secret) {
+				t.Fatal("the exported trace carries the unredacted secret from the error")
 			}
 		})
 	}
@@ -607,10 +684,13 @@ func TestExporterScrubsNativeExceptionStackTraceAndStatus(t *testing.T) {
 				}
 				return
 			}
-			wantMessage := "provider rejected " + sentinel + " token=review-secret-value"
+			wantMessage := "provider rejected " + sentinel + " token=[REDACTED]"
 			assertEventAttribute(t, event, "exception.message", wantMessage)
 			if got := exported.Status().Description; got != wantMessage {
 				t.Fatalf("span status description = %q, want %q", got, wantMessage)
+			}
+			if exportedTraceContains(exporter.spans, "review-secret-value") {
+				t.Fatal("the exported trace carries the unredacted secret from the error")
 			}
 			assertEventAttributeNonEmpty(t, event, "exception.stacktrace")
 		})

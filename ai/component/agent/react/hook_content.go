@@ -47,7 +47,7 @@ func genAIOutputMessages(output any) any {
 	if !ok || response == nil || response.Message == nil {
 		return nil
 	}
-	return convertGenAIMessages([]*ai.Message{response.Message}, string(response.FinishReason))
+	return convertGenAIMessages([]*ai.Message{response.Message}, responseFinishReason(response))
 }
 
 // genAIAssistantMessages renders the agent's final answer as a GenAI assistant

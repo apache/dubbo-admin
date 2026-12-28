@@ -20,8 +20,8 @@ spec:
         protocol: grpc # grpc | http/protobuf
         service_name: dubbo-admin-ai
         sample_ratio: 1.0
-        capture_content: full # none | truncated | full; defaults to full on this branch
-        capture_reasoning: full # none | truncated | full; independent reasoning policy
+        capture_content: none # none | truncated | full; defaults to none
+        capture_reasoning: none # none | truncated | full; independent reasoning policy
 ```
 
 ## Configuration-based registration
@@ -63,7 +63,7 @@ all lifecycle events and tools to preserve complete span trees. Omit its
 `events` and `tools` selectors, or provide the full event set and `["*"]`.
 Partial selections are rejected before creating an exporter. Tracing parameters
 default to gRPC, service name `dubbo-admin-ai`, sampling ratio `1.0`, content
-capture `full`, and reasoning capture `full` on this branch. An explicit
+capture `none`, and reasoning capture `none`. An explicit
 sampling ratio of `0` is preserved.
 
 ### Compatibility with the previous configuration
@@ -102,7 +102,9 @@ export OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer%20token
 The default ports are conventionally 4317 for gRPC and 4318 for HTTP/protobuf.
 
 `capture_content` accepts `none`, `truncated`, and `full`, and defaults to
-`full` on this branch. The policy governs every content attribute the hooks
+`none` in the shipped configuration. Content capture is an explicit opt-in;
+see `docs/examples/observability/hooks-full-content.yaml` for a local
+review/testing override. The policy governs every content attribute the hooks
 component emits, including model messages, model output, tool arguments and
 results, and the Genkit attributes and exception text described below:
 
@@ -132,8 +134,8 @@ a failure is reported exactly once and is not duplicated for compatibility.
 `capture_reasoning` is an independent axis that controls only the model
 reasoning (thinking) content carried inside the message parts, which the
 OpenTelemetry generative AI conventions model as a `reasoning` part of
-`gen_ai.input.messages` and `gen_ai.output.messages`. It defaults to `full` on
-this branch. It is orthogonal to `capture_content`:
+`gen_ai.input.messages` and `gen_ai.output.messages`. It defaults to `none`.
+It is orthogonal to `capture_content`:
 
 | `capture_content` | `capture_reasoning` | Effect |
 | --- | --- | --- |
@@ -169,6 +171,26 @@ The reasoning policy is applied to the messages of a model and to nothing
 else. The arguments and the result of a tool call are business data: a tool
 that uses the field names of a message is reported in the trace as it was
 passed, because a rewritten argument would report a call that never happened.
+
+## Context size observations
+
+Recording ReAct model-call spans include three numeric attributes for the
+selected context:
+
+- `agent.context.message_count` counts the selected messages.
+- `agent.context.json_bytes` measures their UTF-8 Genkit JSON encoding.
+- `agent.context.estimated_tokens` divides that byte count by four and rounds up.
+
+The measurement includes selected tool results and any summaries or recalled
+memory selected by the compiler. It excludes the system template, tool
+definitions, and provider framing. The compiler's input estimate is available
+under `ai.context.estimated_input_tokens`, and reported provider usage is
+available under `gen_ai.usage.*`.
+
+Tracing measures the messages already selected for the call and exports only
+the numbers. A non-recording span skips the measurement. Custom hooks can read
+it through `state.ContextSize()`, and observers of the same event share the
+calculation. A JSON encoding failure leaves only the message count available.
 
 ## Available events
 
