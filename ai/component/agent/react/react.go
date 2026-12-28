@@ -365,6 +365,12 @@ func (ra *ReActAgent) Interact(parent context.Context, input *schema.UserInput, 
 				// The degradation is flagged so hooks and usage auditing can tell
 				// this interaction apart from one whose history was kept.
 				interactionState.Degraded = true
+				if interactionState.DegradationReason == "" {
+					interactionState.DegradationReason = schema.DegradationReasonPersistenceUnavailable
+				}
+				if interactionState.FallbackReason == "" {
+					interactionState.FallbackReason = schema.DegradationReasonPersistenceUnavailable
+				}
 				if interactionState.FinalAnswerPersistenceFailed {
 					rt.GetLogger().Error("Failed to finalize turn after final answer persistence failure",
 						"session_id", sessionID, "turn_id", state.turnID, "error_type", hooks.ErrorType(completeErr))
@@ -385,9 +391,12 @@ func (ra *ReActAgent) Interact(parent context.Context, input *schema.UserInput, 
 		if interactionState.Degraded {
 			final.Degraded = true
 		}
-		if interactionState.FinalAnswerPersistenceFailed {
+		if interactionState.FinalAnswerPersistenceFailed || interactionState.DegradationReason != "" {
 			final.Degraded = true
-			final.DegradationReason = schema.DegradationReasonPersistenceUnavailable
+			final.DegradationReason = interactionState.DegradationReason
+			if final.DegradationReason == "" {
+				final.DegradationReason = schema.DegradationReasonPersistenceUnavailable
+			}
 		}
 		chans.Send(schema.StreamFinal(final))
 
@@ -489,8 +498,9 @@ func (ra *ReActAgent) newInteraction(parent context.Context, input *schema.UserI
 		} else {
 			// Opening the turn is a store call too, so it takes its own budget.
 			// Without one a stalled store holds the interaction for as long as
-			// the caller is willing to wait.
-			beginCtx, cancelBegin := persistenceContext(parent)
+			// the caller is willing to wait. It keeps the parent's cancellation
+			// so Agent Stop() can still unblock a stalled store during shutdown.
+			beginCtx, cancelBegin := context.WithTimeout(parent, persistenceTimeout)
 			turnID, err = ra.messageStore.BeginTurn(beginCtx, access, sessionID)
 			cancelBegin()
 			if err != nil {
@@ -499,8 +509,9 @@ func (ra *ReActAgent) newInteraction(parent context.Context, input *schema.UserI
 		}
 		// The user message is a write too, so it takes its own budget. Without
 		// one a stalled store holds the interaction for as long as the caller
-		// is willing to wait.
-		writeCtx, cancelWrite := persistenceContext(parent)
+		// is willing to wait. It keeps the parent's cancellation so Stop() can
+		// unblock it without waiting out the persistence budget.
+		writeCtx, cancelWrite := context.WithTimeout(parent, persistenceTimeout)
 		writeErr := ra.messageStore.AddHistoryToTurn(writeCtx, access, sessionID, turnID, ai.NewUserMessage(ai.NewTextPart(input.Content)))
 		cancelWrite()
 		if writeErr != nil {
@@ -520,8 +531,9 @@ func (ra *ReActAgent) newInteraction(parent context.Context, input *schema.UserI
 		var messages []*ai.Message
 		if ra.compiler == nil {
 			// Loading the context window is a store call as well, so it takes its own
-			// budget instead of inheriting the caller's.
-			windowCtx, cancelWindow := persistenceContext(parent)
+			// budget instead of inheriting the caller's. It still honors parent
+			// cancellation so Stop() can interrupt shutdown promptly.
+			windowCtx, cancelWindow := context.WithTimeout(parent, persistenceTimeout)
 			messages, err = ra.messageStore.ContextWindowForTurn(windowCtx, access, sessionID, turnID, ra.contextWindowTurns)
 			cancelWindow()
 		}

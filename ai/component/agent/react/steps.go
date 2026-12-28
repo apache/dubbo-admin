@@ -329,6 +329,7 @@ func (ra *ReActAgent) finish(ctx context.Context, chans *agent.Channels, history
 			if err := ra.messageStore.AddHistoryToTurn(persistCtx, access, s.Session, turnID, message); err != nil {
 				s.FinalAnswerPersistenceFailed = true
 				s.Degraded = true
+				s.DegradationReason = schema.DegradationReasonPersistenceUnavailable
 				s.FallbackReason = schema.DegradationReasonPersistenceUnavailable
 				runtime.GetLogger().Error("Failed to persist final answer",
 					"session_id", s.Session, "turn_id", turnID, "error_type", hooks.ErrorType(err))
