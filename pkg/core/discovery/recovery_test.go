@@ -29,12 +29,16 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/tools/cache"
 
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
 	discoverycfg "github.com/apache/dubbo-admin/pkg/config/discovery"
 	"github.com/apache/dubbo-admin/pkg/config/engine"
 	storecfg "github.com/apache/dubbo-admin/pkg/config/store"
+	"github.com/apache/dubbo-admin/pkg/core/controller"
 	"github.com/apache/dubbo-admin/pkg/core/discovery/subscriber"
 	"github.com/apache/dubbo-admin/pkg/core/events"
 	"github.com/apache/dubbo-admin/pkg/core/leader"
@@ -80,8 +84,9 @@ func (s *lostInsertAck) Update(obj any) error {
 }
 
 type rpcRecorder struct {
-	calls atomic.Int32
-	added atomic.Int32
+	calls   atomic.Int32
+	added   atomic.Int32
+	deleted atomic.Int32
 }
 
 func (*rpcRecorder) ResourceKind() model.ResourceKind { return mesh.RPCInstanceKind }
@@ -91,6 +96,9 @@ func (r *rpcRecorder) ProcessEvent(event events.Event) error {
 	r.calls.Add(1)
 	if event.Type() == cache.Added {
 		r.added.Add(1)
+	}
+	if event.Type() == cache.Deleted {
+		r.deleted.Add(1)
 	}
 	return nil
 }
@@ -112,6 +120,192 @@ func TestNacosInitialInsertLostAck(t *testing.T) {
 	require.Zero(t, rpcs.updates.Load())
 	require.EqualValues(t, 1, recorder.calls.Load())
 	require.EqualValues(t, 1, recorder.added.Load())
+}
+
+type uncertainWatchStore struct {
+	*lostInsertAck
+	unavailable atomic.Bool
+	reads       atomic.Int32
+}
+
+func (s *uncertainWatchStore) GetByKey(key string) (any, bool, error) {
+	s.reads.Add(1)
+	if s.unavailable.Load() {
+		return nil, false, context.DeadlineExceeded
+	}
+	return s.GormStore.GetByKey(key)
+}
+
+func TestWatchLostInsertAckRelist(t *testing.T) {
+	for _, name := range []string{"readable", "read_timeout"} {
+		t.Run(name, func(t *testing.T) {
+			bus := syncBus(t)
+			st, _ := rpcDatabase(t)
+			rpcs := &uncertainWatchStore{lostInsertAck: &lostInsertAck{GormStore: st}}
+			recorder := &rpcRecorder{}
+			require.NoError(t, bus.Subscribe(recorder))
+			watches := &relistTestLW{watchStarted: make(chan int, 2),
+				watchers: [2]*watch.RaceFreeFakeWatcher{watch.NewRaceFreeFake(), watch.NewRaceFreeFake()}}
+			var lists atomic.Int32
+			lw := &cache.ListWatch{
+				ListFunc: func(metav1.ListOptions) (k8sruntime.Object, error) {
+					lists.Add(1)
+					return mesh.NewRPCInstanceResourceListWithItems(), nil
+				},
+				WatchFunc: watches.Watch,
+			}
+			scoped := &meshScopedStore{ResourceStore: rpcs, mesh: "mesh"}
+			informer := controller.NewInformerWithOptions(lw, bus, scoped, keyFunc, controller.Options{RequireInitialSync: true})
+			stop := make(chan struct{})
+			go informer.Run(stop)
+			t.Cleanup(func() {
+				close(stop)
+				require.Eventually(t, informer.IsStopped, 5*time.Second, time.Millisecond)
+			})
+			require.Eventually(t, informer.HasSynced, 5*time.Second, time.Millisecond)
+			rpcs.unavailable.Store(name == "read_timeout")
+			watches.watchers[0].Add(mesh.ToRPCInstance("mesh", "orders", "10.0.0.1", 20880, nil))
+			require.Eventually(t, func() bool { return len(st.ListKeys()) == 1 }, 3*time.Second, time.Millisecond)
+			watches.watchers[0].Error(&metav1.Status{Status: metav1.StatusFailure, Reason: metav1.StatusReasonExpired, Code: 410})
+			require.Eventually(t, func() bool { return lists.Load() >= 2 }, 5*time.Second, time.Millisecond)
+			if name == "read_timeout" {
+				require.Eventually(t, func() bool { return rpcs.reads.Load() >= 2 }, 3*time.Second, time.Millisecond)
+				require.Len(t, st.ListKeys(), 1)
+				rpcs.unavailable.Store(false)
+			}
+			require.Eventually(t, func() bool {
+				return informer.HasSynced() && len(st.ListKeys()) == 0
+			}, 6*time.Second, 10*time.Millisecond)
+			require.EqualValues(t, 1, rpcs.adds.Load())
+			require.EqualValues(t, 1, recorder.deleted.Load())
+			if name == "readable" {
+				require.EqualValues(t, 1, recorder.added.Load())
+			}
+		})
+	}
+}
+
+type pausedRPCSubscriber struct {
+	events.Subscriber
+	entered, resume, done chan struct{}
+}
+
+func (s *pausedRPCSubscriber) ProcessEvent(event events.Event) error {
+	if event.Type() == cache.Deleted {
+		close(s.entered)
+		<-s.resume
+		defer close(s.done)
+	}
+	return s.Subscriber.ProcessEvent(event)
+}
+
+func TestNacosWatchUpdateWaitsForRPCDelete(t *testing.T) {
+	bus := syncBus(t)
+	rpcs, db := rpcDatabase(t)
+	le := leader.NewLeaderElection(db, runtime.ResourceDiscovery, "local")
+	require.NoError(t, le.EnsureTable())
+	require.True(t, le.TryAcquire(t.Context()))
+	rpc := mesh.ToRPCInstance("mesh", "orders", "10.0.0.1", 20880, nil)
+	require.NoError(t, rpcs.Add(rpc))
+	router := catalogTestRouter{mesh.RPCInstanceKind: rpcs, mesh.LifecycleEventKind: syncStore(t, mesh.LifecycleEventKind)}
+	nacos := subscriber.NewNacosServiceEventSubscriber(bus, router)
+	paused := &pausedRPCSubscriber{Subscriber: &rpcRecorder{}, entered: make(chan struct{}), resume: make(chan struct{}), done: make(chan struct{})}
+	require.NoError(t, bus.Subscribe(paused))
+	resume := sync.OnceFunc(func() { close(paused.resume) })
+	t.Cleanup(resume)
+	old := mesh.NewNacosServiceResourceWithAttributes("orders", "mesh")
+	old.Spec.Instances = []*meshproto.NacosInstance{{Ip: "10.0.0.1", Port: 20880}}
+	empty := mesh.NewNacosServiceResourceWithAttributes("orders", "mesh")
+	event := events.NewResourceChangedEvent(cache.Updated, old, empty)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- nacos.ProcessEvent(events.WithWriteGuard(ctx, event, le.CheckWrite)) }()
+	awaitCatalogSignal(t, paused.entered, "derived RPC delete")
+	require.Equal(t, []string{rpc.ResourceKey()}, rpcs.ListKeys())
+	resume()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.Empty(t, rpcs.ListKeys())
+}
+
+func TestWatchDeleteReplayedAfterLeaderChange(t *testing.T) {
+	rpcs, db := rpcDatabase(t)
+	pool := rpcs.Pool().(*dbcommon.ConnectionPool)
+	instances := dbcommon.NewGormStore(mesh.InstanceKind, t.Name(), pool)
+	apps := dbcommon.NewGormStore(mesh.ApplicationKind, t.Name(), pool)
+	require.NoError(t, instances.Init(nil))
+	require.NoError(t, apps.Init(nil))
+	previous := registry
+	registry = newDiscoveryFactoryRegistry()
+	t.Cleanup(func() { registry = previous })
+	factory := &termFactory{lists: make(chan *catalogTestLW, 2), rpc: true}
+	RegisterListWatcherFactory(factory)
+	paused := &pausedRPCSubscriber{entered: make(chan struct{}), resume: make(chan struct{}), done: make(chan struct{})}
+	replica := func(id string) *discoveryComponent {
+		bus := syncBus(t)
+		var rpcSub events.Subscriber = subscriber.NewRPCInstanceEventSubscriber(instances, nil, bus, &engine.Config{})
+		if id == "old" {
+			paused.Subscriber = rpcSub
+			rpcSub = paused
+		}
+		d := &discoveryComponent{
+			configs:             []*discoverycfg.Config{{ID: "mesh", Type: "catalog-test"}},
+			storeRouter:         catalogTestRouter{mesh.RPCInstanceKind: rpcs},
+			eventBus:            bus,
+			needsLeaderElection: true,
+			subscribers:         []events.Subscriber{rpcSub, subscriber.NewInstanceEventSubscriber(apps, instances, bus)},
+		}
+		d.leaderElection = leader.NewLeaderElection(db, runtime.ResourceDiscovery, id, leader.WithSyncCheck(d.localSynced))
+		d.started.Store(true)
+		return d
+	}
+	old, next := replica("old"), replica("new")
+	resume := sync.OnceFunc(func() { close(paused.resume) })
+	t.Cleanup(resume)
+	require.NoError(t, old.leaderElection.EnsureTable())
+	acquire := func(d *discoveryComponent) *catalogTestLW {
+		t.Helper()
+		require.True(t, d.leaderElection.TryAcquire(t.Context()))
+		d.startTerm()
+		t.Cleanup(d.stopTerm)
+		select {
+		case lw := <-factory.lists:
+			close(lw.allowList)
+			awaitCatalogSignal(t, lw.watchStarted, "RPC watch")
+			require.Eventually(t, d.localSynced, 5*time.Second, time.Millisecond)
+			require.True(t, d.leaderElection.Renew(t.Context()))
+			return lw
+		case <-time.After(5 * time.Second):
+			t.Fatal("missing RPC watcher")
+			return nil
+		}
+	}
+	lw := acquire(old)
+	rpc := mesh.ToRPCInstance("mesh", "orders", "10.0.0.1", 20880, nil)
+	lw.watcher.Add(rpc)
+	countIs := func(want int64) bool {
+		app, ok, err := apps.GetByKey(model.BuildResourceKey("mesh", "orders"))
+		return err == nil && ok && app.(*mesh.ApplicationResource).Spec.InstanceCount == want
+	}
+	require.Eventually(t, func() bool { return countIs(1) }, 5*time.Second, 10*time.Millisecond)
+	lw.watcher.Delete(rpc)
+	awaitCatalogSignal(t, paused.entered, "old leader's async delete")
+	require.Equal(t, []string{rpc.ResourceKey()}, rpcs.ListKeys())
+	old.stopTerm()
+	old.leaderElection.Release(t.Context())
+	acquire(next)
+	requireBothReady(t, next, old)
+	require.Empty(t, instances.ListKeys(), "the new leader must replay the interrupted watch delete")
+	require.Empty(t, rpcs.ListKeys())
+	require.True(t, countIs(0))
+	resume()
+	awaitCatalogSignal(t, paused.done, "old subscriber shutdown")
+	require.True(t, countIs(0))
 }
 
 func TestInitialInventoryRetriesBeforePublishingSync(t *testing.T) {

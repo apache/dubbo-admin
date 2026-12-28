@@ -69,7 +69,7 @@ type Options struct {
 	// period. If unset/unspecified, these are defaulted to 0 (do not resync).
 	ResyncPeriod time.Duration
 	// RequireInitialSync waits for successful writes and subscriber delivery
-	// before allowing the initial discovery list to finish.
+	// during initial discovery and before removing a source row on watch deletes.
 	RequireInitialSync bool
 	// ActiveCheck fences writes from a leadership term that has expired.
 	ActiveCheck func() bool
@@ -239,14 +239,27 @@ func (q *checkedQueue) Replace(items []any, version string) error {
 
 // record runs inside the FIFO's Pop callback. Track each successful delta
 // even if a subsequent delta in the same batch fails.
-func (q *checkedQueue) record(key string, kind cache.DeltaType) {
+func (q *checkedQueue) record(key string, present bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if kind == cache.Deleted {
-		delete(q.known, key)
-	} else {
+	if present {
 		q.known[key] = struct{}{}
+	} else {
+		delete(q.known, key)
 	}
+}
+
+// A failed write can still have committed. Keep an unreadable key in the
+// inventory so Replace rechecks it under the FIFO lock. If that lookup also
+// fails, the resulting tombstone retries by key before reporting a deletion.
+func (q *checkedQueue) confirmUpsert(resource model.Resource, writeErr error) error {
+	key := resource.ResourceKey()
+	current, exists, err := q.checkedKeyLister.GetByKey(key)
+	q.record(key, exists || err != nil)
+	if err == nil && exists && events.MatchesResource(current, resource) {
+		return nil
+	}
+	return writeErr
 }
 
 func (s *informer) Run(stopCh <-chan struct{}) {
@@ -360,15 +373,15 @@ func (s *informer) HandleDeltas(obj interface{}, isInInitialList bool) error {
 				key = obj.ResourceKey()
 			}
 		}
-		initial := s.requireInitialSync && (isInInitialList || s.isPending(key))
-		err := s.processDelta(ctx, delta, initial)
-		invalid := initial && errors.Is(err, events.ErrInvalidData)
+		waitForDelivery := s.requireInitialSync && (isInInitialList || delta.Type == cache.Deleted || s.isPending(key))
+		err := s.processDelta(ctx, delta, waitForDelivery)
+		invalid := waitForDelivery && errors.Is(err, events.ErrInvalidData)
 		if err != nil && !invalid {
 			return err
 		}
 		// Invalid subscriber data still has a persisted source row.
 		if s.inventory != nil && !(invalid && delta.Type == cache.Deleted) {
-			s.inventory.record(key, delta.Type)
+			s.inventory.record(key, delta.Type != cache.Deleted)
 		}
 		if invalid {
 			// Release Pop's queue lock. Only a new value or deletion for
@@ -378,7 +391,7 @@ func (s *informer) HandleDeltas(obj interface{}, isInInitialList bool) error {
 			s.startedLock.Unlock()
 			continue
 		}
-		if initial {
+		if waitForDelivery {
 			s.startedLock.Lock()
 			delete(s.pending, key)
 			s.startedLock.Unlock()
@@ -393,12 +406,12 @@ func (s *informer) isPending(key string) bool {
 	return s.pending[key]
 }
 
-// Keep transient retries on the failed stage. For initial deletion the
-// stored source row is the next leader's replay record until all derived
-// changes are acknowledged.
-func (s *informer) processDelta(ctx context.Context, delta cache.Delta, initial bool) error {
+// Keep transient retries on the failed stage. For both list and watch
+// deletions, the stored source row is the next leader's replay record
+// until all derived changes are acknowledged.
+func (s *informer) processDelta(ctx context.Context, delta cache.Delta, waitForDelivery bool) error {
 	emitter, acknowledged := s.emitter.(events.InitialEmitter)
-	deferDelete := initial && acknowledged && delta.Type == cache.Deleted
+	deferDelete := waitForDelivery && acknowledged && delta.Type == cache.Deleted
 	var event events.Event
 	delivered := false
 	for {
@@ -411,10 +424,10 @@ func (s *informer) processDelta(ctx context.Context, delta cache.Delta, initial 
 		var err error
 		if event == nil {
 			event, err = s.applyDelta(delta, deferDelete)
-			event = events.WithWriteGuard(event, s.writeGuard)
+			event = events.WithWriteGuard(ctx, event, s.writeGuard)
 		}
 		if event != nil && !delivered {
-			if !initial || !acknowledged {
+			if !waitForDelivery || !acknowledged {
 				s.emitter.Send(event)
 				return nil
 			}
@@ -431,7 +444,7 @@ func (s *informer) processDelta(ctx context.Context, delta cache.Delta, initial 
 			return nil
 		}
 		logger.Errorf("failed to process informer delta %s: %v", delta.Type, err)
-		if !initial || errors.Is(err, events.ErrInvalidData) {
+		if !waitForDelivery || errors.Is(err, events.ErrInvalidData) {
 			return err
 		}
 		select {
@@ -454,13 +467,18 @@ func (s *informer) applyDelta(delta cache.Delta, deferDelete bool) (events.Event
 			return nil, err
 		}
 		if exists {
-			if err := s.indexer.Update(resource); err != nil {
-				return nil, err
-			}
-			return events.NewResourceChangedEvent(cache.Updated, old.(model.Resource), resource), nil
+			err = s.indexer.Update(resource)
+		} else {
+			err = s.indexer.Add(resource)
 		}
-		if err := s.indexer.Add(resource); err != nil {
+		if err != nil && s.inventory != nil {
+			err = s.inventory.confirmUpsert(resource, err)
+		}
+		if err != nil {
 			return nil, err
+		}
+		if exists {
+			return events.NewResourceChangedEvent(cache.Updated, old.(model.Resource), resource), nil
 		}
 		return events.NewResourceChangedEvent(cache.Added, nil, resource), nil
 	case cache.Deleted:

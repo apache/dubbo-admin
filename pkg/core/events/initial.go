@@ -36,8 +36,8 @@ import (
 // Retrying the same payload would prevent the watch from delivering it.
 var ErrInvalidData = errors.New("invalid registry data")
 
-// InitialEmitter provides acknowledged delivery for the initial discovery list.
-// Live watch events continue to use the best-effort Send path.
+// InitialEmitter provides acknowledged delivery for the initial discovery
+// list and watch deletions. Live upserts still use best-effort Send.
 type InitialEmitter interface {
 	SendInitial(ctx context.Context, event Event) error
 }
@@ -52,15 +52,16 @@ type initialEvent struct {
 
 // WithWriteGuard attaches the active discovery term to an event. Subscribers
 // can use it to fence both direct and derived resource writes.
-func WithWriteGuard(event Event, guard store.WriteGuard) Event {
+func WithWriteGuard(ctx context.Context, event Event, guard store.WriteGuard) Event {
 	if guard == nil || event == nil {
 		return event
 	}
-	return &guardedEvent{Event: event, guard: guard}
+	return &guardedEvent{Event: event, ctx: ctx, guard: guard}
 }
 
 type guardedEvent struct {
 	Event
+	ctx   context.Context
 	guard store.WriteGuard
 }
 
@@ -75,7 +76,8 @@ func WriteGuardFor(event Event) store.WriteGuard {
 	}
 }
 
-// IsInitial reports whether the event participates in acknowledged discovery sync.
+// IsInitial reports whether the event participates in acknowledged discovery
+// sync, including watch deletions whose source rows are still present.
 func IsInitial(event Event) bool {
 	_, ok := event.(*initialEvent)
 	return ok
@@ -87,21 +89,22 @@ func DerivedEmitter(parent Event, fallback Emitter) Emitter {
 	if initial, ok := parent.(*initialEvent); ok {
 		return initial
 	}
-	if guard := WriteGuardFor(parent); guard != nil {
-		return guardedEmitter{fallback: fallback, guard: guard}
+	if guarded, ok := parent.(*guardedEvent); ok {
+		return guardedEmitter{fallback: fallback, ctx: guarded.ctx, guard: guarded.guard}
 	}
 	return fallback
 }
 
 type guardedEmitter struct {
 	fallback Emitter
+	ctx      context.Context
 	guard    store.WriteGuard
 }
 
-func (e guardedEmitter) Send(event Event) { e.fallback.Send(WithWriteGuard(event, e.guard)) }
+func (e guardedEmitter) Send(event Event) { e.fallback.Send(WithWriteGuard(e.ctx, event, e.guard)) }
 
 func (e *initialEvent) Send(child Event) {
-	e.children = append(e.children, WithWriteGuard(child, WriteGuardFor(e.Event)))
+	e.children = append(e.children, WithWriteGuard(e.ctx, child, WriteGuardFor(e.Event)))
 }
 
 // DeleteInitial treats a lost commit acknowledgement as success only when
@@ -117,13 +120,23 @@ func DeleteInitial(st cache.Store, resource model.Resource) error {
 }
 
 // DeleteAndNotify keeps a derived source row available for the next leader
-// until its subscribers have completed the initial deletion.
+// until its subscribers have completed the deletion.
 func DeleteAndNotify(emitter Emitter, st cache.Store, resource model.Resource) error {
 	event := NewResourceChangedEvent(cache.Deleted, resource, nil)
 	if initial, ok := emitter.(*initialEvent); ok {
 		initial.Send(event)
 		initial.afterChildren = append(initial.afterChildren, func() error { return DeleteInitial(st, resource) })
 		return nil
+	}
+	// A live Nacos service update can remove an RPC instance without a
+	// top-level Delete. Keep that row until its own subscribers finish.
+	if live, ok := emitter.(guardedEmitter); ok {
+		if bus, ok := live.fallback.(InitialEmitter); ok {
+			if err := bus.SendInitial(live.ctx, WithWriteGuard(live.ctx, event, live.guard)); err != nil {
+				return err
+			}
+			return DeleteInitial(st, resource)
+		}
 	}
 	if err := st.Delete(resource); err != nil {
 		return err
@@ -132,9 +145,9 @@ func DeleteAndNotify(emitter Emitter, st cache.Store, resource model.Resource) e
 	return nil
 }
 
-// Compare the persisted representation. A JSON round trip can turn
+// MatchesResource compares the persisted representation. A JSON round trip can turn
 // empty protobuf maps into nil without changing the stored resource.
-func matchesResource(current any, desired model.Resource) bool {
+func MatchesResource(current any, desired model.Resource) bool {
 	have, err := json.Marshal(current)
 	if err != nil {
 		return false
@@ -150,7 +163,7 @@ func AddResource(emitter Emitter, st cache.Store, resource model.Resource) error
 	err := st.Add(resource)
 	if _, initial := emitter.(*initialEvent); initial && err != nil {
 		current, exists, readErr := st.GetByKey(resource.ResourceKey())
-		if readErr == nil && exists && matchesResource(current, resource) {
+		if readErr == nil && exists && MatchesResource(current, resource) {
 			return nil
 		}
 	}
@@ -171,7 +184,7 @@ func UpsertAndNotify(emitter Emitter, st cache.Store, event Event) error {
 			if !exists {
 				return st.Add(desired)
 			}
-			if matchesResource(current, desired) {
+			if MatchesResource(current, desired) {
 				return nil
 			}
 			return st.Update(desired)
