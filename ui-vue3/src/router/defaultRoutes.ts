@@ -767,6 +767,14 @@ export const routes: Readonly<RouteRecordType[]> = [
         ]
       },
       {
+        path: '/audit',
+        name: 'operationAudit',
+        component: () => import('../views/audit/index.vue'),
+        meta: {
+          icon: 'AuditOutlined'
+        }
+      },
+      {
         path: '/common',
         name: 'commonDemo',
         redirect: 'tab',

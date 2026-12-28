@@ -21,6 +21,7 @@
 
 <script lang="ts" setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import '@/components/editor/workers'
 import * as monaco from 'monaco-editor'
 
 const props = defineProps({
@@ -76,6 +77,7 @@ const disposeModels = () => {
   // The diff editor does not own models passed through setModel. Dispose the
   // previous pair before each rebuild so Monaco workers do not retain snapshots.
   const model = diffEditor?.getModel()
+  diffEditor?.setModel(null)
   model?.original.dispose()
   model?.modified.dispose()
 }
@@ -99,6 +101,8 @@ onMounted(() => {
   diffEditor = monaco.editor.createDiffEditor(editorEl.value, {
     automaticLayout: true,
     renderSideBySide: props.renderSideBySide,
+    // The surrounding workbench already selects the layout for this viewport.
+    useInlineViewWhenSpaceIsLimited: false,
     readOnly: true,
     minimap: { enabled: false },
     renderOverviewRuler: false,

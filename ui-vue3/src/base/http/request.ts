@@ -30,6 +30,14 @@ import { useMeshStore } from '@/stores/mesh'
 import { message } from 'ant-design-vue'
 import { HTTP_STATUS } from './constants'
 
+declare module 'axios' {
+  interface AxiosRequestConfig {
+    silentError?: boolean
+    skipMeshInjection?: boolean
+    includeHttpStatus?: boolean
+  }
+}
+
 // 白名单：对于这些 URL 不进行 message 错误提示 不要 URL 前面的 /
 const SILENT_ERROR_URLS = ['promQL/query']
 
@@ -47,6 +55,7 @@ const service: AxiosInstance = axios.create({
   baseURL: '/api/v1',
   timeout: 30 * 1000
 })
+
 const request: AxiosInterceptorManager<InternalAxiosRequestConfig> = service.interceptors.request
 const response: AxiosInterceptorManager<AxiosResponse> = service.interceptors.response
 
@@ -62,8 +71,9 @@ request.use(
     if (!config.params) {
       config.params = {}
     }
-    const { mesh } = useMeshStore()
-    config.params['mesh'] = mesh
+    if (!config.skipMeshInjection && config.params.mesh === undefined) {
+      config.params.mesh = useMeshStore().mesh
+    }
     // NProgress.start()
     // console.log(config)
     return config
@@ -86,10 +96,10 @@ response.use(
 
     // Show error toast message
     const errorMsg = `${response.data.code}:${response.data.message}`
-    if (!shouldSilenceError(response.config as any)) {
+    if (!shouldSilenceError(response.config)) {
       message.error(errorMsg)
     }
-    if (!shouldSilenceError(response.config as any)) {
+    if (!shouldSilenceError(response.config)) {
       console.error(errorMsg)
     }
     return Promise.reject(response.data)
@@ -126,20 +136,23 @@ response.use(
     }
     if (response?.data) {
       const errorMsg = `${response.data?.code}:${response.data?.message}`
-      if (!shouldSilenceError(error.config as any)) {
+      if (!shouldSilenceError(error.config)) {
         message.error(errorMsg)
       }
-      if (!shouldSilenceError(error.config as any)) {
+      if (!shouldSilenceError(error.config)) {
         console.error(errorMsg)
       }
     } else {
       // Handle network or other errors
-      if (!shouldSilenceError(error.config as any)) {
+      if (!shouldSilenceError(error.config)) {
         message.error('NetworkError:请求失败，请检查网络连接')
       }
-      if (!shouldSilenceError(error.config as any)) {
+      if (!shouldSilenceError(error.config)) {
         console.error(error)
       }
+    }
+    if (error.config?.includeHttpStatus && response) {
+      return Promise.reject({ status: response.status, code: response.data?.code })
     }
     return Promise.reject(error.response?.data)
   }

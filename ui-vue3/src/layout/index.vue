@@ -19,6 +19,7 @@
     <a-layout style="height: 100vh">
       <a-layout-sider
         class="layout-sider"
+        breakpoint="md"
         width="240"
         v-model:collapsed="collapsed"
         theme="light"
