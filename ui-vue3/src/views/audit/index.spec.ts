@@ -16,7 +16,9 @@
  */
 
 import { mount, flushPromises } from '@vue/test-utils'
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest'
+import Antd, { RangePicker } from 'ant-design-vue'
+import dayjs from 'dayjs'
 import { createI18n } from 'vue-i18n'
 import { messages } from '@/base/i18n/messages'
 import { listAuditLogsAPI, getAuditLogAPI } from '@/api/service/audit'
@@ -156,5 +158,136 @@ describe('Operation audit', () => {
     await flushPromises()
     expect(wrapper.find('.audit-alert').exists()).toBe(false)
     wrapper.unmount()
+  })
+  it('resets an empty page without refetching and ignores an older refresh', async () => {
+    const api = vi.mocked(listAuditLogsAPI)
+    const wrapper = setup()
+    await flushPromises()
+    await wrapper.get('.next').trigger('click')
+    await flushPromises()
+    const empty = { code: 'Success', data: { list: [], pageInfo: { ...pageInfo, total: 0 } } }
+    let finishOldRefresh!: () => void
+    api.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishOldRefresh = () => resolve(empty)
+        })
+    )
+    await wrapper.get('.refresh-button').trigger('click')
+    await wrapper.get('.refresh-button').trigger('click')
+    await flushPromises()
+    finishOldRefresh()
+    await flushPromises()
+    expect(wrapper.find('.is-active').exists()).toBe(true)
+    api.mockResolvedValueOnce(empty)
+    await wrapper.get('.refresh-button').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.is-active').exists()).toBe(false)
+    await wrapper.get('.refresh-button').trigger('click')
+    expect(api.mock.calls.map(([params]) => params.pageOffset)).toEqual([0, 15, 15, 15, 15, 0])
+    wrapper.unmount()
+  })
+})
+
+describe('Audit filters and pagination with Ant Design Vue', () => {
+  function mountPage() {
+    const i18n = createI18n({ legacy: false, locale: 'en', messages })
+    return mount(Audit, { attachTo: document.body, global: { plugins: [i18n, Antd] } })
+  }
+
+  beforeEach(() => {
+    vi.stubGlobal('matchMedia', () => ({
+      matches: false,
+      addListener: vi.fn(),
+      removeListener: vi.fn()
+    }))
+    const style = window.getComputedStyle
+    vi.spyOn(window, 'getComputedStyle').mockImplementation((el) => style(el))
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  it('queries the seconds displayed when dates are selected from the panel', async () => {
+    vi.setSystemTime(new Date(2026, 0, 12, 3, 4, 5, 678))
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      const inputs = wrapper.findAll<HTMLInputElement>('.ant-picker input')
+      await inputs[0].trigger('mousedown')
+      for (const [index, date] of ['2026-01-13', '2026-01-14'].entries()) {
+        await flushPromises()
+        const cell = document.querySelector<HTMLElement>(`.ant-picker-cell[title="${date}"]`)!
+        cell.click()
+        await vi.waitFor(() => expect(inputs[index].element.value).toContain(date))
+        document.querySelector<HTMLButtonElement>('.ant-picker-ok button')!.click()
+      }
+      await flushPromises()
+      await vi.waitFor(() =>
+        expect(inputs.map((input) => input.element.value)).toEqual([
+          '2026-01-13 03:04:05',
+          '2026-01-14 03:04:05'
+        ])
+      )
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(listAuditLogsAPI).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          startTime: dayjs('2026-01-13 03:04:05').toISOString(),
+          endTime: dayjs('2026-01-14 03:04:05').toISOString()
+        }),
+        false
+      )
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('rejects a range whose endpoints only differ by hidden milliseconds', async () => {
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      const time = dayjs('2026-01-13 03:04:05')
+      wrapper
+        .getComponent(RangePicker)
+        .vm.$emit('update:value', [time.millisecond(100), time.millisecond(900)])
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(wrapper.find('.time-field.ant-form-item-has-error').exists()).toBe(true)
+      expect(listAuditLogsAPI).toHaveBeenCalledTimes(1)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('reloads the last valid page after retention removes the current page', async () => {
+    let total = 16
+    const api = vi.mocked(listAuditLogsAPI)
+    api.mockImplementation(async ({ pageOffset = 0 }) => ({
+      code: 'Success',
+      data: {
+        pageInfo: { ...pageInfo, total, pageOffset },
+        list: pageOffset < total ? [{ ...row, actor: 'actor-' + pageOffset }] : []
+      }
+    }))
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      await wrapper.get('.ant-pagination-item-2').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('.audit-table').text()).toContain('actor-15')
+      total = 15
+      await wrapper.get('.refresh-button').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('.audit-table').text()).toContain('actor-0')
+      expect(wrapper.get('.ant-pagination-item-active').text()).toBe('1')
+      await wrapper.get('.refresh-button').trigger('click')
+      expect(api.mock.calls.map(([params]) => params.pageOffset)).toEqual([0, 15, 15, 0, 0])
+    } finally {
+      wrapper.unmount()
+    }
   })
 })

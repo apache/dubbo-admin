@@ -35,6 +35,11 @@ export const ALL_MESHES = 0
 
 export const displayActor = (event: AuditSummary) => event.actorName || event.actor || '—'
 
+// The picker displays seconds but can retain milliseconds from the system clock.
+export function auditTimeRange(range: AuditFilters['timeRange']): [Dayjs, Dayjs] | undefined {
+  if (range) return [range[0].startOf('second'), range[1].startOf('second')]
+}
+
 export function buildAuditQuery(filters: AuditFilters, page: number, pageSize: number) {
   const { mesh, timeRange, status, ...fields } = filters
   const params: AuditQuery = { pageOffset: (page - 1) * pageSize, pageSize }
@@ -43,9 +48,10 @@ export function buildAuditQuery(filters: AuditFilters, page: number, pageSize: n
   }
   if (status) params.status = status
   if (mesh) params.mesh = mesh
-  if (timeRange) {
-    params.startTime = timeRange[0].toISOString()
-    params.endTime = timeRange[1].toISOString()
+  const range = auditTimeRange(timeRange)
+  if (range) {
+    params.startTime = range[0].toISOString()
+    params.endTime = range[1].toISOString()
   }
   return { params, allMeshes: mesh === ALL_MESHES }
 }

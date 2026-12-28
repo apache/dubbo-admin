@@ -246,6 +246,7 @@ import { meshesSearch } from '@/api/service/globalSearch'
 import { useMeshStore, type MeshOption } from '@/stores/mesh'
 import {
   ALL_MESHES,
+  auditTimeRange,
   buildAuditQuery,
   displayActor,
   auditError,
@@ -269,7 +270,7 @@ const loading = ref(false)
 const errorMessage = ref('')
 const lastUpdated = ref('')
 const invalidRange = computed(() => {
-  const range = filters.value.timeRange
+  const range = auditTimeRange(filters.value.timeRange)
   return range && !range[0].isBefore(range[1])
 })
 const moduleOptions = [
@@ -338,7 +339,7 @@ const rowProps = (record: AuditSummary) => ({
   }
 })
 let sequence = 0
-async function loadLogs() {
+async function loadLogs(): Promise<void> {
   const current = ++sequence
   loading.value = true
   errorMessage.value = ''
@@ -346,8 +347,13 @@ async function loadLogs() {
     const { params, allMeshes } = buildAuditQuery(applied.value, page.value, pageSize.value)
     const { data } = await listAuditLogsAPI(params, allMeshes)
     if (current !== sequence) return
-    items.value = data.list
     total.value = data.pageInfo.total
+    const lastPage = Math.max(1, Math.ceil(total.value / pageSize.value))
+    if (page.value > lastPage) {
+      page.value = lastPage
+      if (total.value > 0) return loadLogs()
+    }
+    items.value = data.list
     lastUpdated.value = dayjs().format('HH:mm:ss')
   } catch (error) {
     if (current !== sequence) return
