@@ -1,0 +1,50 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Local review/testing override for the DashScope-compatible review endpoint.
+# The shipped ai/component/models/models.yaml keeps the default
+# https://dashscope.aliyuncs.com/compatible-mode/v1 endpoint.
+type: models
+spec:
+  default_model: "dashscope/qwen-max"
+  default_embedding: "dashscope/text-embedding-v4"
+  providers:
+    dashscope:
+      api_key: "${DASHSCOPE_API_KEY}"
+      base_url: "https://cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1"
+      models:
+        - name: "qwen-max"
+          key: "qwen-max"
+          type: "chat"
+        - name: "qwen-plus"
+          key: "qwen-plus"
+          type: "chat"
+        - name: "qwen3.5-plus"
+          key: "qwen3.5-plus"
+          type: "chat"
+        - name: "qwen-flash"
+          key: "qwen-flash"
+          type: "chat"
+        - name: "qwen3-coder"
+          key: "qwen3-coder-plus"
+          type: "code"
+        - name: "qwen3.5-flash"
+          key: "qwen3.5-flash"
+          type: "chat"
+      embedders:
+        - name: "qwen3-embedding"
+          key: "text-embedding-v4"
+          type: "text"
+          dimensions: 1024

@@ -50,4 +50,13 @@ spec:
         protocol: grpc
         service_name: dubbo-admin-ai
         sample_ratio: 1.0
+        # Content capture policy: none | truncated | full. The shipped default
+        # is metadata-only; opt into content capture explicitly with an
+        # example/override such as docs/examples/observability/hooks-full-content.yaml.
         capture_content: none
+        # Reasoning (thinking) policy, independent of capture_content:
+        # none | truncated | full. Defaults to none; it has no effect while
+        # capture_content is none.
+        capture_reasoning: none
+        # Genkit's own action spans: keep | drop.
+        genkit_spans: keep

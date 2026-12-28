@@ -130,22 +130,28 @@ type configuredHook struct {
 // tracingOptions excludes enabled: enabling a list entry belongs on the entry,
 // while the legacy TracingSpec keeps its original Go/YAML contract.
 type tracingOptions struct {
-	Protocol       string  `yaml:"protocol"`
-	ServiceName    string  `yaml:"service_name"`
-	SampleRatio    float64 `yaml:"sample_ratio"`
-	CaptureContent string  `yaml:"capture_content"`
+	Protocol         string  `yaml:"protocol"`
+	ServiceName      string  `yaml:"service_name"`
+	SampleRatio      float64 `yaml:"sample_ratio"`
+	CaptureContent   string  `yaml:"capture_content"`
+	CaptureReasoning string  `yaml:"capture_reasoning"`
+	GenkitSpans      string  `yaml:"genkit_spans"`
 }
 
 func (s Spec) normalizedHooks() ([]configuredHook, error) {
 	if s.Hooks == nil {
-		if s.Tracing.Enabled {
-			if err := s.Tracing.validate(); err != nil {
+		tracing := s.Tracing
+		if tracing.Enabled {
+			if err := tracing.validate(); err != nil {
 				return nil, err
 			}
 		}
+		tracing.CaptureContent = tracing.captureContentPolicy()
+		tracing.CaptureReasoning = tracing.captureReasoningPolicy()
+		tracing.GenkitSpans = tracing.genkitSpansPolicy()
 		return []configuredHook{
 			{name: "logging", kind: "logging", enabled: s.Logging.Enabled, events: AllEvents(), tools: []string{AllTools}, level: slog.LevelInfo},
-			{name: "tracing", kind: "tracing", enabled: s.Tracing.Enabled, events: AllEvents(), tools: []string{AllTools}, tracing: s.Tracing},
+			{name: "tracing", kind: "tracing", enabled: tracing.Enabled, events: AllEvents(), tools: []string{AllTools}, tracing: tracing},
 		}, nil
 	}
 	if s.legacyConfigured || s.Logging != (LoggingSpec{}) || s.Tracing != (TracingSpec{}) {
@@ -238,11 +244,11 @@ func (s HookSpec) normalized() (configuredHook, error) {
 		if len(h.tools) != 1 || h.tools[0] != AllTools {
 			return h, fmt.Errorf("tracing requires all tools (tools: [\"*\"])")
 		}
-		options := tracingOptions{Protocol: ProtocolGRPC, ServiceName: "dubbo-admin-ai", SampleRatio: 1, CaptureContent: CaptureNone}
+		options := tracingOptions{Protocol: ProtocolGRPC, ServiceName: "dubbo-admin-ai", SampleRatio: 1, CaptureContent: CaptureNone, CaptureReasoning: CaptureNone, GenkitSpans: GenkitSpansKeep}
 		if err := decodeHookConfig(&s.Config, &options); err != nil {
 			return h, err
 		}
-		h.tracing = TracingSpec{Enabled: h.enabled, Protocol: options.Protocol, ServiceName: options.ServiceName, SampleRatio: options.SampleRatio, CaptureContent: options.CaptureContent}
+		h.tracing = TracingSpec{Enabled: h.enabled, Protocol: options.Protocol, ServiceName: options.ServiceName, SampleRatio: options.SampleRatio, CaptureContent: options.CaptureContent, CaptureReasoning: options.CaptureReasoning, GenkitSpans: options.GenkitSpans}
 		if err := h.tracing.validate(); err != nil {
 			return h, err
 		}
