@@ -46,9 +46,9 @@ jobs:
     strategy:
       # If you want to matrix build , you can append the following list.
       matrix:
+        # go.mod requires Go >= 1.24.0 and ai/go.mod requires Go >= 1.24.11.
         go_version:
           - "1.24"
-          - "1.23"
         os:
           - ubuntu-latest
     if: github.repository == 'apache/dubbo-admin'
@@ -72,8 +72,20 @@ jobs:
       - name: Setup Go ${{ matrix.go_version }}
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: ${{ matrix.go_version }}
           cache-dependency-path: go.sum
+      - name: Verify Go Version
+        run: |
+          actual="$(go env GOVERSION)"
+          expected="go${{ matrix.go_version }}"
+          echo "Expected Go toolchain ${expected}.x, detected ${actual}"
+          case "${actual}" in
+            "${expected}"|"${expected}".*) ;;
+            *)
+              echo "::error::Go toolchain mismatch: expected ${expected}.x, got ${actual}"
+              exit 1
+              ;;
+          esac
       - name: Check Code Format
         run: make fmt && git status && [[ -z $(git status -s) ]]
       - name: Run Unit Test

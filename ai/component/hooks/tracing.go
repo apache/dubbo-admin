@@ -71,10 +71,13 @@ func newTracingHook(tracer trace.Tracer, captureContent string) Hook {
 	return func(ctx context.Context, state State) context.Context {
 		if eventStartsSpan(state.Event) {
 			attrs := stateAttributes(state)
-			ctx, _ = tracer.Start(ctx, spanName(state),
+			ctx, span := tracer.Start(ctx, spanName(state),
 				trace.WithSpanKind(spanKind(state.Event)),
 				trace.WithAttributes(attrs...),
 			)
+			if state.Event == EventModelCallStart && span.IsRecording() {
+				span.SetAttributes(contextSizeAttributes(state)...)
+			}
 			return ctx
 		}
 
@@ -189,6 +192,21 @@ func stateAttributes(state State) []attribute.KeyValue {
 	}
 	if state.TotalTokens > 0 {
 		attrs = append(attrs, attribute.Int("agent.usage.total_tokens", state.TotalTokens))
+	}
+	return attrs
+}
+
+func contextSizeAttributes(state State) []attribute.KeyValue {
+	size, ok := state.ContextSize()
+	if !ok {
+		return nil
+	}
+	attrs := []attribute.KeyValue{attribute.Int("agent.context.message_count", size.Messages)}
+	if size.JSONBytes >= 0 {
+		attrs = append(attrs, attribute.Int("agent.context.json_bytes", size.JSONBytes))
+	}
+	if size.EstimatedTokens >= 0 {
+		attrs = append(attrs, attribute.Int("agent.context.estimated_tokens", size.EstimatedTokens))
 	}
 	return attrs
 }

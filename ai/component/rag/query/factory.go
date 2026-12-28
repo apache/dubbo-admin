@@ -31,15 +31,15 @@ import (
 // LayerSpec defines the configuration for creating a query processing layer.
 type LayerSpec struct {
 	// Global configuration
-	Model      string `yaml:"model"`      // Default model
-	Timeout    string `yaml:"timeout"`    // Default timeout (e.g., "5s")
+	Model       string  `yaml:"model"`       // Default model
+	Timeout     string  `yaml:"timeout"`     // Default timeout (e.g., "5s")
 	Temperature float64 `yaml:"temperature"` // Default temperature
 
 	// Step configurations
-	Intent     *StepSpec `yaml:"intent"`
-	Rewrite    *StepSpec `yaml:"rewrite"`
-	Expansion  *StepSpec `yaml:"expansion"`
-	HyDE       *StepSpec `yaml:"hyde"`
+	Intent    *StepSpec `yaml:"intent"`
+	Rewrite   *StepSpec `yaml:"rewrite"`
+	Expansion *StepSpec `yaml:"expansion"`
+	HyDE      *StepSpec `yaml:"hyde"`
 }
 
 // StepSpec defines configuration for a single processing step.

@@ -21,6 +21,8 @@ import (
 	"encoding/json"
 	"fmt"
 
+	conversationstore "dubbo-admin-ai/store"
+
 	"github.com/firebase/genkit/go/ai"
 )
 
@@ -33,7 +35,7 @@ func encodeMessage(message *ai.Message) ([]byte, error) {
 
 func decodeMessage(id uint64, payload []byte) (*ai.Message, error) {
 	var message ai.Message
-	if err := json.Unmarshal(payload, &message); err != nil {
+	if err := conversationstore.DecodeJSON(payload, &message); err != nil {
 		return nil, fmt.Errorf("failed to decode message %d: %w", id, err)
 	}
 	return &message, nil
