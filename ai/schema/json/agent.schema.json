@@ -108,6 +108,11 @@
           "maximum": 1,
           "default": 0.9
         },
+        "reasoning_effort": {
+          "type": "string",
+          "enum": ["", "minimal", "low", "medium", "high", "xhigh", "max"],
+          "description": "Abstract reasoning effort level (minimal, low, medium, high, xhigh, max). Empty or omitted disables reasoning. Which levels an endpoint accepts is endpoint-specific."
+        },
         "max_tokens": {
           "type": "integer",
           "minimum": 1,
