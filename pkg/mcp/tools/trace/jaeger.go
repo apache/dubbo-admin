@@ -359,29 +359,42 @@ func (p *jaegerProvider) searchByTraceID(ctx context.Context, query TraceSearchQ
 // matchesTraceSearch applies the search conditions to a trace that was resolved
 // by its identifier.
 //
-// The semantics follow the Jaeger v1 query API: service, operation, tags and
-// minDuration are span predicates and have to be satisfied by the same span.
-// Jaeger applies minDuration to span duration (memory validSpan and the
-// Elasticsearch/Cassandra duration indexes), not to the trace wall-clock
-// envelope. Checking the trace envelope here would accept a trace whose envelope
-// meets the threshold while every retained span is shorter. Matching service,
-// operation and tags on different spans would similarly let a checkout trace
-// match a reserve operation with an error tag when only its inventory child ran
-// reserve and failed.
-func matchesTraceSearch(_ TraceSummary, startMicros int64, raw jaegerTrace, query TraceSearchQuery) bool {
-	if startMicros > 0 {
-		startedAt := time.UnixMicro(startMicros)
-		if !query.StartTime.IsZero() && startedAt.Before(query.StartTime) {
-			return false
-		}
-		if !query.EndTime.IsZero() && startedAt.After(query.EndTime) {
-			return false
-		}
-	}
-	if query.Service == "" && query.Operation == "" && len(query.Tags) == 0 && query.MinDuration <= 0 {
+// The semantics follow the Jaeger v1 query API: service, operation, tags,
+// minDuration and the start/end window are span predicates and have to be
+// satisfied by the same span. Jaeger's memory validSpan applies minDuration to
+// the span duration and the time window to the span's own start time, not to
+// the trace wall-clock envelope or the earliest span of the trace. Checking the
+// trace envelope here would accept a trace whose envelope meets the threshold
+// while every retained span is shorter, and a cross-boundary trace would match
+// or miss based on a different span than the one selected by the filters.
+// Matching service, operation and tags on different spans would similarly let a
+// checkout trace match a reserve operation with an error tag when only its
+// inventory child ran reserve and failed.
+func matchesTraceSearch(_ TraceSummary, _ int64, raw jaegerTrace, query TraceSearchQuery) bool {
+	hasSpanPredicates := query.Service != "" || query.Operation != "" || len(query.Tags) > 0 || query.MinDuration > 0
+	hasTimeWindow := !query.StartTime.IsZero() || !query.EndTime.IsZero()
+	if !hasSpanPredicates && !hasTimeWindow {
 		return true
 	}
+	var startMicros, endMicros int64
+	if !query.StartTime.IsZero() {
+		startMicros = query.StartTime.UnixMicro()
+	}
+	if !query.EndTime.IsZero() {
+		endMicros = query.EndTime.UnixMicro()
+	}
 	for _, rawSpan := range raw.Spans {
+		// Jaeger's memory validSpan applies the time window to the span's own
+		// start time. Comparing it against the earliest start of the trace would
+		// drop a matching span that starts inside the window while the trace
+		// started before it, and accept a matching span that starts after the
+		// window because an earlier span of the trace started inside it.
+		if !query.StartTime.IsZero() && rawSpan.StartTime < startMicros {
+			continue
+		}
+		if !query.EndTime.IsZero() && rawSpan.StartTime > endMicros {
+			continue
+		}
 		if query.MinDuration > 0 && time.Duration(rawSpan.Duration)*time.Microsecond < query.MinDuration {
 			continue
 		}
@@ -395,12 +408,30 @@ func matchesTraceSearch(_ TraceSummary, startMicros int64, raw jaegerTrace, quer
 		if query.Operation != "" && rawSpan.OperationName != query.Operation {
 			continue
 		}
-		if len(query.Tags) > 0 && !spanHasTags(rawSpan.Tags, query.Tags) {
+		if len(query.Tags) > 0 && !spanHasTags(jaegerSpanTags(rawSpan, process), query.Tags) {
 			continue
 		}
 		return true
 	}
 	return false
+}
+
+// jaegerSpanTags flattens the tag sources of one span the way Jaeger's memory
+// store does in flattenTags: span tags, process tags and log fields all take
+// part in the tag filter. The sources are only merged inside the same span;
+// tags of another span in the trace are never borrowed.
+func jaegerSpanTags(rawSpan jaegerSpan, process jaegerProcess) []jaegerKeyValue {
+	total := len(rawSpan.Tags) + len(process.Tags)
+	for _, logEntry := range rawSpan.Logs {
+		total += len(logEntry.Fields)
+	}
+	tags := make([]jaegerKeyValue, 0, total)
+	tags = append(tags, rawSpan.Tags...)
+	tags = append(tags, process.Tags...)
+	for _, logEntry := range rawSpan.Logs {
+		tags = append(tags, logEntry.Fields...)
+	}
+	return tags
 }
 
 // spanHasTags reports whether the span carries all of the requested tags.

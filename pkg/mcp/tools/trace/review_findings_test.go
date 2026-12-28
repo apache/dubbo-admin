@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1200,11 +1201,408 @@ func TestTraceSearchMinDurationUsesSpanDurationOnBothPaths(t *testing.T) {
 	}
 }
 
+// TestTraceSearchTimeWindowUsesMatchingSpanStartTimeOnBothPaths protects the
+// time window semantics of a traceId lookup: Jaeger's memory validSpan applies
+// the start/end window to the matched span's own start time, not to the trace
+// earliest start time. A trace whose root starts at 2s and whose child starts
+// at 4s must be excluded for the child service in the 1s-3s window and included
+// in the 3s-5s window.
+func TestTraceSearchTimeWindowUsesMatchingSpanStartTimeOnBothPaths(t *testing.T) {
+	const traceID = "aabbccddeeff00112233445566778804"
+	base := time.Unix(1700000000, 0).UTC().UnixMicro()
+	fixture := jaegerTrace{
+		TraceID: traceID,
+		Spans: []jaegerSpan{
+			{
+				TraceID:       traceID,
+				SpanID:        "01",
+				OperationName: "pay",
+				StartTime:     base + 2_000_000,
+				Duration:      3_000_000,
+				ProcessID:     "p1",
+			},
+			{
+				TraceID:       traceID,
+				SpanID:        "02",
+				OperationName: "reserve",
+				References:    []jaegerReference{{RefType: "CHILD_OF", TraceID: traceID, SpanID: "01"}},
+				StartTime:     base + 4_000_000,
+				Duration:      1_000_000,
+				ProcessID:     "p2",
+			},
+		},
+		Processes: map[string]jaegerProcess{
+			"p1": {ServiceName: "checkout"},
+			"p2": {ServiceName: "inventory"},
+		},
+	}
+	provider := newJaegerFilterTestProvider(t, fixture)
+	window := func(startSecond, endSecond int64) (time.Time, time.Time) {
+		return time.UnixMicro(base + startSecond*1_000_000).UTC(), time.UnixMicro(base + endSecond*1_000_000).UTC()
+	}
+
+	tests := []struct {
+		name        string
+		service     string
+		operation   string
+		startSecond int64
+		endSecond   int64
+		useWindow   bool
+		want        bool
+	}{
+		{
+			name:      "trace id alone still matches",
+			useWindow: false,
+			want:      true,
+		},
+		{
+			name:        "matching child span inside the later window matches",
+			service:     "inventory",
+			operation:   "reserve",
+			startSecond: 3,
+			endSecond:   5,
+			useWindow:   true,
+			want:        true,
+		},
+		{
+			name:        "child span outside the earlier window does not borrow the root start",
+			service:     "inventory",
+			operation:   "reserve",
+			startSecond: 1,
+			endSecond:   3,
+			useWindow:   true,
+			want:        false,
+		},
+		{
+			name:        "root span inside the earlier window matches",
+			service:     "checkout",
+			operation:   "pay",
+			startSecond: 1,
+			endSecond:   3,
+			useWindow:   true,
+			want:        true,
+		},
+		{
+			name:        "trace id with window matches when a span starts inside",
+			startSecond: 3,
+			endSecond:   5,
+			useWindow:   true,
+			want:        true,
+		},
+		{
+			name:        "trace id with window excludes the trace when no span starts inside",
+			startSecond: 6,
+			endSecond:   8,
+			useWindow:   true,
+			want:        false,
+		},
+		{
+			name:        "window boundaries include the span start",
+			service:     "inventory",
+			operation:   "reserve",
+			startSecond: 4,
+			endSecond:   4,
+			useWindow:   true,
+			want:        true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			query := TraceSearchQuery{
+				Service:   test.service,
+				Operation: test.operation,
+				TraceID:   fixture.TraceID,
+			}
+			if test.useWindow {
+				query.StartTime, query.EndTime = window(test.startSecond, test.endSecond)
+			}
+			summary, startMicros := summarizeJaegerTrace(fixture)
+			if got := matchesTraceSearch(summary, startMicros, fixture, query); got != test.want {
+				t.Fatalf("local match = %v, want %v", got, test.want)
+			}
+			result, err := provider.SearchTraces(context.Background(), query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := result.Returned == 1; got != test.want {
+				t.Fatalf("trace id search returned %d traces, want match=%v", result.Returned, test.want)
+			}
+			if test.service == "" {
+				return
+			}
+			searchQuery := query
+			searchQuery.TraceID = ""
+			result, err = provider.SearchTraces(context.Background(), searchQuery)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := result.Returned == 1; got != test.want {
+				t.Fatalf("search returned %d traces, want match=%v", result.Returned, test.want)
+			}
+		})
+	}
+}
+
+// TestTraceSearchTagsUseSpanProcessAndLogSourcesOnBothPaths protects the tag
+// filter semantics of Jaeger's memory flattenTags: span tags, process tags and
+// log fields of the same span all satisfy a filter, while tags of different
+// spans are never combined. The window covers the whole trace so the tag check
+// is what decides the outcome.
+func TestTraceSearchTagsUseSpanProcessAndLogSourcesOnBothPaths(t *testing.T) {
+	const traceID = "aabbccddeeff00112233445566778805"
+	base := time.Unix(1700000000, 0).UTC().UnixMicro()
+	fixture := jaegerTrace{
+		TraceID: traceID,
+		Spans: []jaegerSpan{
+			{
+				TraceID:       traceID,
+				SpanID:        "01",
+				OperationName: "pay",
+				StartTime:     base,
+				Duration:      1_000_000,
+				Tags:          []jaegerKeyValue{{Key: "root.flag", Type: "string", Value: "yes"}},
+				Logs: []jaegerLog{{
+					Timestamp: base + 100_000,
+					Fields:    []jaegerKeyValue{{Key: "event", Type: "string", Value: "root-timeout"}},
+				}},
+				ProcessID: "p1",
+			},
+			{
+				TraceID:       traceID,
+				SpanID:        "02",
+				OperationName: "reserve",
+				References:    []jaegerReference{{RefType: "CHILD_OF", TraceID: traceID, SpanID: "01"}},
+				StartTime:     base + 200_000,
+				Duration:      500_000,
+				Tags:          []jaegerKeyValue{{Key: "span.flag", Type: "string", Value: "yes"}},
+				Logs: []jaegerLog{{
+					Timestamp: base + 300_000,
+					Fields:    []jaegerKeyValue{{Key: "event", Type: "string", Value: "timeout"}},
+				}},
+				ProcessID: "p2",
+			},
+		},
+		Processes: map[string]jaegerProcess{
+			"p1": {
+				ServiceName: "checkout",
+				Tags:        []jaegerKeyValue{{Key: "service.version", Type: "string", Value: "v1"}},
+			},
+			"p2": {
+				ServiceName: "inventory",
+				Tags:        []jaegerKeyValue{{Key: "service.version", Type: "string", Value: "v2"}},
+			},
+		},
+	}
+	provider := newJaegerFilterTestProvider(t, fixture)
+	start := time.UnixMicro(base - 1_000_000).UTC()
+	end := time.UnixMicro(base + 1_000_000).UTC()
+
+	tests := []struct {
+		name      string
+		service   string
+		operation string
+		tags      map[string]string
+		want      bool
+	}{
+		{
+			name:      "child process tag alone matches",
+			service:   "inventory",
+			operation: "reserve",
+			tags:      map[string]string{"service.version": "v2"},
+			want:      true,
+		},
+		{
+			name:      "child log field alone matches",
+			service:   "inventory",
+			operation: "reserve",
+			tags:      map[string]string{"event": "timeout"},
+			want:      true,
+		},
+		{
+			name:      "child process tag and log field on the same span match together",
+			service:   "inventory",
+			operation: "reserve",
+			tags:      map[string]string{"service.version": "v2", "event": "timeout"},
+			want:      true,
+		},
+		{
+			name:      "child span tag process tag and log field on the same span match together",
+			service:   "inventory",
+			operation: "reserve",
+			tags:      map[string]string{"span.flag": "yes", "service.version": "v2", "event": "timeout"},
+			want:      true,
+		},
+		{
+			name:      "root span tag process tag and log field on the same span match together",
+			service:   "checkout",
+			operation: "pay",
+			tags:      map[string]string{"root.flag": "yes", "service.version": "v1", "event": "root-timeout"},
+			want:      true,
+		},
+		{
+			name:    "root span tag cannot be combined with child process tag",
+			service: "inventory",
+			tags:    map[string]string{"root.flag": "yes", "service.version": "v2"},
+			want:    false,
+		},
+		{
+			name:    "root log field cannot be combined with child process tag",
+			service: "inventory",
+			tags:    map[string]string{"event": "root-timeout", "service.version": "v2"},
+			want:    false,
+		},
+		{
+			name:    "child process tag cannot be borrowed by the root service span",
+			service: "checkout",
+			tags:    map[string]string{"service.version": "v2"},
+			want:    false,
+		},
+		{
+			name:      "child log field is not borrowed by the root service span",
+			service:   "checkout",
+			operation: "pay",
+			tags:      map[string]string{"event": "timeout"},
+			want:      false,
+		},
+		{
+			name:      "root span tag cannot be combined with child span tag",
+			service:   "checkout",
+			operation: "pay",
+			tags:      map[string]string{"root.flag": "yes", "span.flag": "yes"},
+			want:      false,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			query := TraceSearchQuery{
+				Service:   test.service,
+				Operation: test.operation,
+				Tags:      test.tags,
+				StartTime: start,
+				EndTime:   end,
+				TraceID:   fixture.TraceID,
+			}
+			summary, startMicros := summarizeJaegerTrace(fixture)
+			if got := matchesTraceSearch(summary, startMicros, fixture, query); got != test.want {
+				t.Fatalf("local match = %v, want %v", got, test.want)
+			}
+			result, err := provider.SearchTraces(context.Background(), query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := result.Returned == 1; got != test.want {
+				t.Fatalf("trace id search returned %d traces, want match=%v", result.Returned, test.want)
+			}
+			searchQuery := query
+			searchQuery.TraceID = ""
+			result, err = provider.SearchTraces(context.Background(), searchQuery)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := result.Returned == 1; got != test.want {
+				t.Fatalf("search returned %d traces, want match=%v", result.Returned, test.want)
+			}
+		})
+	}
+}
+
+// newJaegerFilterTestProvider serves candidate traces through both Jaeger
+// endpoints and emulates the memory store's validSpan semantics, including the
+// span time window and flattenTags.
+func newJaegerFilterTestProvider(t *testing.T, candidates ...jaegerTrace) *jaegerProvider {
+	t.Helper()
+	byID := make(map[string]jaegerTrace, len(candidates))
+	for _, candidate := range candidates {
+		byID[candidate.TraceID] = candidate
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/traces/") {
+			candidate, ok := byID[strings.TrimPrefix(r.URL.Path, "/api/traces/")]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			body, err := json.Marshal(jaegerResponse{Data: []jaegerTrace{candidate}})
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write(body)
+			return
+		}
+		if r.URL.Path != "/api/traces" {
+			http.NotFound(w, r)
+			return
+		}
+		query := r.URL.Query()
+		startMicros, err := parseQueryMicros(query.Get("start"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		endMicros, err := parseQueryMicros(query.Get("end"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		minDuration := time.Duration(0)
+		if raw := query.Get("minDuration"); raw != "" {
+			parsed, err := time.ParseDuration(raw)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			minDuration = parsed
+		}
+		var tags map[string]string
+		if raw := query.Get("tags"); raw != "" {
+			if err := json.Unmarshal([]byte(raw), &tags); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+		data := make([]jaegerTrace, 0, len(candidates))
+		for _, candidate := range candidates {
+			if traceMatchesSearchQueryWithWindow(candidate, query.Get("service"), query.Get("operation"), tags, minDuration, startMicros, endMicros) {
+				data = append(data, candidate)
+			}
+		}
+		body, err := json.Marshal(jaegerResponse{Data: data})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(server.Close)
+	return newSearchProvider(t, server.URL)
+}
+
+func parseQueryMicros(raw string) (int64, error) {
+	if raw == "" {
+		return 0, nil
+	}
+	return strconv.ParseInt(raw, 10, 64)
+}
+
 // traceMatchesSearchQuery emulates the Jaeger query API: service, operation,
 // tags and minDuration have to be satisfied by the same span. Jaeger applies
 // minDuration to the span duration, not to the trace wall-clock envelope.
 func traceMatchesSearchQuery(trace jaegerTrace, service, operation string, tags map[string]string, minDuration time.Duration) bool {
+	return traceMatchesSearchQueryWithWindow(trace, service, operation, tags, minDuration, 0, 0)
+}
+
+// traceMatchesSearchQueryWithWindow emulates the Jaeger memory validSpan: the
+// time window applies to the span start time, and the tag filter flattens span
+// tags, process tags and log fields of that same span.
+func traceMatchesSearchQueryWithWindow(trace jaegerTrace, service, operation string, tags map[string]string, minDuration time.Duration, startMicros, endMicros int64) bool {
 	for _, span := range trace.Spans {
+		if startMicros != 0 && span.StartTime < startMicros {
+			continue
+		}
+		if endMicros != 0 && span.StartTime > endMicros {
+			continue
+		}
 		if minDuration > 0 && time.Duration(span.Duration)*time.Microsecond < minDuration {
 			continue
 		}
@@ -1218,10 +1616,16 @@ func traceMatchesSearchQuery(trace jaegerTrace, service, operation string, tags 
 		if operation != "" && span.OperationName != operation {
 			continue
 		}
+		spanTags := make([]jaegerKeyValue, 0, len(span.Tags)+len(process.Tags))
+		spanTags = append(spanTags, span.Tags...)
+		spanTags = append(spanTags, process.Tags...)
+		for _, logEntry := range span.Logs {
+			spanTags = append(spanTags, logEntry.Fields...)
+		}
 		tagsMatched := true
 		for key, wanted := range tags {
 			found := false
-			for _, tag := range span.Tags {
+			for _, tag := range spanTags {
 				if strings.EqualFold(tag.Key, key) && fmt.Sprint(tag.Value) == wanted {
 					found = true
 					break
