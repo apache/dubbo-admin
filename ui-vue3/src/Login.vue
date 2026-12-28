@@ -64,14 +64,14 @@ const providers = computed<LoginProvider[]>(() => {
   })
   return [...builtins, ...remaining.map((provider) => ({ ...provider, configured: true }))]
 })
-const loadingConfiguration = ref(true)
+const initializing = ref(true)
 const configurationFailed = ref(false)
 const setupNoticeKey = 'login-provider-setup'
 const submitting = ref(false)
 const loginFailed = ref(false)
 const showPassword = ref(false)
 const locale = ref(localeConfig.locale)
-const passwordEnabled = computed(() => methods.value.includes('password'))
+const passwordEnabled = computed(() => !initializing.value && methods.value.includes('password'))
 const router = useRouter()
 const route = useRoute()
 const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/'
@@ -85,23 +85,24 @@ function setLocale(val: string) {
 }
 
 async function loadOptions() {
-  loadingConfiguration.value = true
+  initializing.value = true
   configurationFailed.value = false
   try {
     const configuration = await loadAuthConfiguration()
     methods.value = configuration.methods ?? []
     configuredProviders.value = configuration.providers ?? []
+
+    // A late 401 from this check would clear a newly established session.
+    try {
+      await syncAuthenticatedPrincipal()
+      await router.replace(redirect)
+    } catch {
+      // No active Admin session: remain on the login page.
+    }
   } catch {
     configurationFailed.value = true
-    return
   } finally {
-    loadingConfiguration.value = false
-  }
-  try {
-    await syncAuthenticatedPrincipal()
-    await router.replace(redirect)
-  } catch {
-    // No active Admin session: remain on the login page.
+    initializing.value = false
   }
 }
 
@@ -171,7 +172,7 @@ function providerLogin(provider: LoginProvider) {
     </div>
 
     <div class="login-stage">
-      <a-card class="login-card" :bordered="false" :aria-busy="loadingConfiguration">
+      <a-card class="login-card" :bordered="false" :aria-busy="initializing">
         <div class="brand-header">
           <div class="brand-mark">
             <img :src="logo" alt="" />
@@ -270,7 +271,7 @@ function providerLogin(provider: LoginProvider) {
             size="large"
             class="provider-btn"
             :class="{ 'custom-provider': index >= builtinProviders.length }"
-            :disabled="loadingConfiguration || configurationFailed"
+            :disabled="initializing || configurationFailed"
             html-type="button"
             @click="providerLogin(provider)"
           >
@@ -285,7 +286,7 @@ function providerLogin(provider: LoginProvider) {
             <span class="provider-content">
               <span class="provider-label">{{ provider.displayName }}</span>
               <span
-                v-if="!loadingConfiguration && !configurationFailed && !provider.configured"
+                v-if="!initializing && !configurationFailed && !provider.configured"
                 class="provider-status"
               >
                 {{ $t('loginDomain.providerSetupRequired') }}

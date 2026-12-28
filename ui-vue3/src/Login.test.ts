@@ -16,6 +16,7 @@
 
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
+import { useRoute } from 'vue-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { i18n, localeConfig } from '@/base/i18n'
 import { login } from '@/api/service/login'
@@ -32,7 +33,7 @@ vi.mock('vue-router', async (importOriginal) => {
   return {
     ...original,
     useRouter: () => ({ replace }),
-    useRoute: () => ({ query: {} })
+    useRoute: vi.fn(() => ({ query: {} }))
   }
 })
 
@@ -175,6 +176,36 @@ describe('Login', () => {
     await flushPromises()
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
     expect(wrapper.findAll('.provider-status')).toHaveLength(2)
+  })
+
+  it('waits for the initial session check before allowing login to the requested page', async () => {
+    const redirect = '/resources/applications/list?name=orders'
+    vi.mocked(useRoute, { partial: true }).mockReturnValueOnce({ query: { redirect } })
+    let rejectSession!: (error: Error) => void
+    const pendingSession = new Promise((_, reject) => {
+      rejectSession = reject
+    })
+    syncAuthenticatedPrincipal
+      .mockReturnValueOnce(pendingSession)
+      .mockResolvedValue({ username: 'alice' })
+
+    const wrapper = renderLogin()
+    await flushPromises()
+    expect(syncAuthenticatedPrincipal).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('.password-form').exists()).toBe(false)
+    expect(wrapper.findAll('.provider-btn:disabled')).toHaveLength(2)
+
+    rejectSession(new Error('401 Unauthorized'))
+    await flushPromises()
+    expect(wrapper.findAll('.provider-btn:enabled')).toHaveLength(2)
+    expect(replace).not.toHaveBeenCalled()
+    await wrapper.get('[autocomplete="username"]').setValue('alice')
+    await wrapper.get('[autocomplete="current-password"]').setValue('example')
+    await wrapper.get('.password-form').trigger('submit')
+    await flushPromises()
+    expect(login).toHaveBeenCalledTimes(1)
+    expect(replace).toHaveBeenCalledTimes(1)
+    expect(replace).toHaveBeenCalledWith(redirect)
   })
 
   it('clears the password error when retrying and redirects after userinfo succeeds', async () => {
