@@ -48,6 +48,7 @@ type SSE struct {
 	ContentBlock *ContentBlock       `json:"content_block,omitempty"`
 	Delta        *Delta              `json:"delta,omitempty"`
 	Usage        *ai.GenerationUsage `json:"usage,omitempty"`
+	Final        *schema.Observation `json:"final,omitempty"`
 	Error        *ErrorInfo          `json:"error,omitempty"`
 }
 
@@ -170,7 +171,9 @@ func (sw *StreamWriter) WriteEvent(eventType SSEType, data any) error {
 				if usage, exists := deltaData["usage"]; exists {
 					eventData["usage"] = usage
 				}
-
+				if final, exists := deltaData["final"]; exists && final != nil {
+					eventData["final"] = final
+				}
 			}
 		case ErrorEvent:
 			if errorInfo, ok := data.(*ErrorInfo); ok {
@@ -224,12 +227,17 @@ func (sw *StreamWriter) WriteContentBlockStop(index int) error {
 	return sw.WriteEvent(ContentBlockStop, index)
 }
 
-// WriteMessageDelta writes message delta event
-func (sw *StreamWriter) WriteMessageDelta(delta *Delta, usage *ai.GenerationUsage) error {
+// WriteMessageDelta writes message delta event. The optional final observation
+// carries terminal metadata (including any degradation reason) alongside the
+// legacy delta/usage fields, without re-streaming the answer text.
+func (sw *StreamWriter) WriteMessageDelta(delta *Delta, usage *ai.GenerationUsage, final ...*schema.Observation) error {
 	dataMap := map[string]any{
 		"delta": delta,
 	}
 	dataMap["usage"] = usage
+	if len(final) > 0 && final[0] != nil {
+		dataMap["final"] = final[0]
+	}
 	return sw.WriteEvent(MessageDelta, dataMap)
 }
 
@@ -327,7 +335,25 @@ func (sh *SSEHandler) MessageDeltaWithUsage(stopReason string, output schema.Sch
 	delta := &Delta{
 		StopReason: &stopReason,
 	}
-	if err := sh.writer.WriteMessageDelta(delta, output.Usage()); err != nil {
+	var (
+		usage *ai.GenerationUsage
+		final *schema.Observation
+	)
+	if output != nil {
+		switch observation := output.(type) {
+		case *schema.Observation:
+			if observation != nil {
+				final = observation
+				usage = observation.Usage()
+			}
+		case schema.Observation:
+			final = &observation
+			usage = observation.Usage()
+		default:
+			usage = output.Usage()
+		}
+	}
+	if err := sh.writer.WriteMessageDelta(delta, usage, final); err != nil {
 		return err
 	}
 	return nil

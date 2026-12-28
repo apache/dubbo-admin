@@ -37,6 +37,7 @@ import (
 	memorystore "dubbo-admin-ai/store/memory"
 	"dubbo-admin-ai/testutils"
 
+	"github.com/firebase/genkit/go/ai"
 	"github.com/gin-gonic/gin"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
@@ -66,6 +67,20 @@ type invalidChannelsAgent struct{}
 
 func (*invalidChannelsAgent) Interact(context.Context, *schema.UserInput, string) *agent.Channels {
 	return &agent.Channels{}
+}
+
+type degradedFinalAgent struct {
+	answer string
+	final  *schema.Observation
+}
+
+func (a *degradedFinalAgent) Interact(context.Context, *schema.UserInput, string) *agent.Channels {
+	channels := agent.NewChannels(4)
+	channels.Send(schema.NewStreamFeedback(a.answer))
+	channels.Send(schema.StreamEnd())
+	channels.Send(schema.StreamFinal(a.final))
+	channels.Close()
+	return channels
 }
 
 type createQuotaStore struct {
@@ -585,4 +600,79 @@ func TestStreamChatMapsSessionLostDuringInteractionPreparation(t *testing.T) {
 	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "RESOURCE_NOT_ACCESSIBLE") {
 		t.Fatalf("StreamChat() = %d %s, want 400 RESOURCE_NOT_ACCESSIBLE", response.Code, response.Body.String())
 	}
+}
+
+func TestStreamChatDeliversDegradedFinalMetadataOnce(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	backend := memorystore.NewMemoryStore(2)
+	manager := session.NewManager(backend, backend)
+	t.Cleanup(func() { _ = manager.Close() })
+	access := testutils.TestAccess()
+	created, err := manager.CreateSession(context.Background(), access)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const answer = "answer-delivered-once-marker"
+	final := &schema.Observation{
+		Degraded:          true,
+		DegradationReason: schema.DegradationReasonPersistenceUnavailable,
+		UsageInfo:         &ai.GenerationUsage{InputTokens: 4, OutputTokens: 6, TotalTokens: 10},
+	}
+	handler := NewAgentHandler(&degradedFinalAgent{answer: answer, final: final}, manager, backend)
+	router := gin.New()
+	router.POST("/chat", handler.StreamChat)
+	requestBody := []byte(`{"message":"hello","sessionID":"` + created.ID + `"}`)
+	request := httptest.NewRequest(http.MethodPost, "/chat", bytes.NewReader(requestBody))
+	request = request.WithContext(testutils.ContextWithTestAccess(request.Context()))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Idempotency-Key", "degraded-final-stream")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+	}
+	body := response.Body.String()
+	if strings.Count(body, answer) != 1 {
+		t.Fatalf("SSE body = %q, want the answer exactly once", body)
+	}
+	if strings.Contains(body, "event: error") {
+		t.Fatalf("SSE body = %q, unexpected error event", body)
+	}
+	answerIndex := strings.Index(body, answer)
+	deltaIndex := strings.Index(body, "event: message_delta")
+	stopIndex := strings.Index(body, "event: message_stop")
+	if answerIndex < 0 || deltaIndex < answerIndex || stopIndex < deltaIndex {
+		t.Fatalf("SSE body = %q, want answer before ordered message_delta and message_stop", body)
+	}
+	payload := parseSSEEvent(t, body, "message_delta")
+	delta, ok := payload["delta"].(map[string]any)
+	if !ok || delta["stop_reason"] != "end_turn" {
+		t.Fatalf("message_delta payload = %#v, want end_turn", payload)
+	}
+	finalPayload, ok := payload["final"].(map[string]any)
+	if !ok || finalPayload["degraded"] != true || finalPayload["degradation_reason"] != schema.DegradationReasonPersistenceUnavailable {
+		t.Fatalf("message_delta final = %#v, want persistence degradation", payload["final"])
+	}
+	if _, exists := payload["usage"]; !exists {
+		t.Fatalf("message_delta payload = %#v, missing legacy usage", payload)
+	}
+}
+
+func parseSSEEvent(t *testing.T, body, eventType string) map[string]any {
+	t.Helper()
+	prefix := "event: " + eventType + "\ndata: "
+	start := strings.Index(body, prefix)
+	if start < 0 {
+		t.Fatalf("SSE body = %q, missing event %q", body, eventType)
+	}
+	start += len(prefix)
+	end := strings.Index(body[start:], "\n\n")
+	if end < 0 {
+		t.Fatalf("SSE body = %q, unterminated event %q", body, eventType)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(body[start:start+end]), &payload); err != nil {
+		t.Fatalf("event %q payload = %q, error = %v", eventType, body[start:start+end], err)
+	}
+	return payload
 }

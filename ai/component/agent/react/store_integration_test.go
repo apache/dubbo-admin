@@ -477,6 +477,10 @@ func collectInteraction(t *testing.T, channels *agent.Channels) (string, *schema
 				interactionErr = err
 			}
 		case <-channels.Done():
+			// Both channels can still hold buffered events after Done, and the
+			// error may have been queued just before the close. Draining only
+			// the response channel would drop it, which would hide the very
+			// failure a test is looking for.
 			for {
 				select {
 				case feedback := <-channels.UserRespChan:
@@ -677,5 +681,558 @@ func TestInteractionLongerThanPersistenceBudgetStillPersists(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("persisted history = %q, want to contain %q", joined, want)
 		}
+	}
+}
+
+// stallingMessageStore stalls on every history write, so the write budget is
+// the only thing that can end the call.
+type stallingMessageStore struct {
+	conversationstore.Store
+	stall time.Duration
+}
+
+func (s *stallingMessageStore) AddHistoryToTurn(ctx context.Context, access security.AccessContext, sessionID string, turnID uint64, messages ...*ai.Message) error {
+	select {
+	case <-time.After(s.stall):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// failingTurnCloseStore fails only the turn close. The turn content itself is
+// written normally, so a test can tell a failed close apart from a lost turn.
+type failingTurnCloseStore struct {
+	conversationstore.Store
+	err error
+}
+
+func (s *failingTurnCloseStore) NextTurnForTurn(ctx context.Context, access security.AccessContext, sessionID string, turnID uint64) error {
+	return s.err
+}
+
+// completionFailureStore fails only CompleteInteraction, so the final answer
+// write succeeds and the failure is observed strictly during turn close.
+type completionFailureStore struct {
+	conversationstore.Store
+	fail atomic.Bool
+}
+
+func (s *completionFailureStore) CompleteInteraction(ctx context.Context, access security.AccessContext, sessionID, interactionID string, turnID uint64, result string) error {
+	if s.fail.Load() {
+		return errors.New("injected completion failure")
+	}
+	return s.Store.CompleteInteraction(ctx, access, sessionID, interactionID, turnID, result)
+}
+
+// stopAwareStore blocks one initialization storage call until its context is
+// canceled, modeling a stalled store during Agent shutdown.
+type stopAwareStore struct {
+	conversationstore.Store
+	block   string
+	entered chan struct{}
+}
+
+func (s *stopAwareStore) markEntered() {
+	select {
+	case s.entered <- struct{}{}:
+	default:
+	}
+}
+
+func (s *stopAwareStore) BeginTurn(ctx context.Context, access security.AccessContext, sessionID string) (uint64, error) {
+	if s.block == "begin" {
+		s.markEntered()
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}
+	return s.Store.BeginTurn(ctx, access, sessionID)
+}
+
+func (s *stopAwareStore) AddHistoryToTurn(ctx context.Context, access security.AccessContext, sessionID string, turnID uint64, messages ...*ai.Message) error {
+	if s.block == "user" {
+		s.markEntered()
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return s.Store.AddHistoryToTurn(ctx, access, sessionID, turnID, messages...)
+}
+
+func (s *stopAwareStore) ContextWindowForTurn(ctx context.Context, access security.AccessContext, sessionID string, turnID uint64, completedLimit int) ([]*ai.Message, error) {
+	if s.block == "window" {
+		s.markEntered()
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return s.Store.ContextWindowForTurn(ctx, access, sessionID, turnID, completedLimit)
+}
+
+// The user message is a write too, so it must get its own budget. A store
+// that stalls must not hold the interaction for as long as the caller is
+// willing to wait.
+func TestUserMessageWriteHasItsOwnBudget(t *testing.T) {
+	setPersistenceTimeout(t, 20*time.Millisecond)
+
+	base := memorystore.NewMemoryStore(4)
+	createAgentSession(t, base, "user-write-budget-session")
+	store := &stallingMessageStore{Store: base, stall: 5 * time.Second}
+
+	script := &scriptPrompt{resps: []*ai.ModelResponse{textResp("answer")}}
+	ra := &ReActAgent{
+		registry:      genkit.Init(context.Background()),
+		messageStore:  store,
+		actPrompt:     script,
+		answerPrompt:  script,
+		maxIterations: 1,
+		bufferSize:    8,
+	}
+
+	started := time.Now()
+	channels := ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "hello"}, "user-write-budget-session")
+	_, _, err := collectInteraction(t, channels)
+	if err == nil {
+		t.Fatal("the stalled user message write did not fail the interaction")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("failure = %v, want a context deadline error", err)
+	}
+	// The write has to give up on its own budget instead of waiting for the
+	// stalled store to return.
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("the interaction took %v, want it bounded by the write budget", elapsed)
+	}
+	// Nothing was recorded: the write never completed.
+	assertNoStoredMessages(t, base, "user-write-budget-session")
+}
+
+// A failed turn close must not lock the session. A session allows one active
+// turn at a time - BeginTurn returns ErrSessionBusy while one is open - so a
+// turn that is never closed would make every later question in that session
+// fail. The turn is therefore aborted, which costs this turn's history, but
+// the answer still reaches the user and the next question still works.
+func TestTurnCloseFailureDoesNotLockTheSession(t *testing.T) {
+	base := memorystore.NewMemoryStore(4)
+	createAgentSession(t, base, "turn-close-failure-session")
+	store := &failingTurnCloseStore{Store: base, err: errors.New("injected turn close failure")}
+
+	script := &scriptPrompt{resps: []*ai.ModelResponse{textResp("answer that must reach the user")}}
+	ra := &ReActAgent{
+		registry:      genkit.Init(context.Background()),
+		messageStore:  store,
+		actPrompt:     script,
+		answerPrompt:  script,
+		maxIterations: 1,
+		bufferSize:    8,
+	}
+
+	channels := ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "hello"}, "turn-close-failure-session")
+	text, final, err := collectInteraction(t, channels)
+	if err != nil {
+		t.Fatalf("the failed turn close failed the interaction: %v", err)
+	}
+	if strings.Count(text, "answer that must reach the user") != 1 {
+		t.Fatalf("streamed text = %q, want the final answer once", text)
+	}
+	if final == nil || !final.Degraded || final.DegradationReason != schema.DegradationReasonPersistenceUnavailable {
+		t.Fatalf("final observation = %+v, want PERSISTENCE_UNAVAILABLE degradation", final)
+	}
+
+	// The session has to stay usable. If the failed turn were left open, this
+	// second question would come back with ErrSessionBusy.
+	second := &scriptPrompt{resps: []*ai.ModelResponse{textResp("second answer")}}
+	ra.actPrompt = second
+	ra.answerPrompt = second
+	channels = ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "second question"}, "turn-close-failure-session")
+	text, _, err = collectInteraction(t, channels)
+	if err != nil {
+		t.Fatalf("the second question failed after a failed turn close: %v", err)
+	}
+	if !strings.Contains(text, "second answer") {
+		t.Fatalf("streamed text = %q, want the second answer", text)
+	}
+}
+
+// The session being full is the one close failure the user has to act on - they
+// have to start a new session - so it still reaches them.
+func TestTurnLimitReachedStillReachesTheUser(t *testing.T) {
+	base := memorystore.NewMemoryStore(4)
+	createAgentSession(t, base, "turn-limit-session")
+	store := &failingTurnCloseStore{Store: base, err: conversationstore.ErrTurnLimitReached}
+
+	script := &scriptPrompt{resps: []*ai.ModelResponse{textResp("answer")}}
+	ra := &ReActAgent{
+		registry:      genkit.Init(context.Background()),
+		messageStore:  store,
+		actPrompt:     script,
+		answerPrompt:  script,
+		maxIterations: 1,
+		bufferSize:    8,
+	}
+
+	channels := ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "hello"}, "turn-limit-session")
+	_, _, err := collectInteraction(t, channels)
+	if err == nil {
+		t.Fatal("the full session did not reach the user")
+	}
+	if !errors.Is(err, conversationstore.ErrTurnLimitReached) {
+		t.Fatalf("failure = %v, want a turn limit error", err)
+	}
+}
+
+// stallingBeginTurnStore stalls only on BeginTurn, so the turn-open budget is
+// the only thing that can end the call.
+type stallingBeginTurnStore struct {
+	conversationstore.Store
+	stall time.Duration
+}
+
+func (s *stallingBeginTurnStore) BeginTurn(ctx context.Context, access security.AccessContext, sessionID string) (uint64, error) {
+	select {
+	case <-time.After(s.stall):
+		return s.Store.BeginTurn(ctx, access, sessionID)
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
+// Opening the turn is a store call too, so it must get its own budget. The
+// handler calls Interact with a context the request cannot cancel, so without
+// a budget a stalled store hangs the interaction for good.
+func TestBeginTurnHasItsOwnBudget(t *testing.T) {
+	setPersistenceTimeout(t, 20*time.Millisecond)
+
+	base := memorystore.NewMemoryStore(4)
+	createAgentSession(t, base, "begin-turn-budget-session")
+	store := &stallingBeginTurnStore{Store: base, stall: 5 * time.Second}
+
+	script := &scriptPrompt{resps: []*ai.ModelResponse{textResp("answer")}}
+	ra := &ReActAgent{
+		registry:      genkit.Init(context.Background()),
+		messageStore:  store,
+		actPrompt:     script,
+		answerPrompt:  script,
+		maxIterations: 1,
+		bufferSize:    8,
+	}
+
+	started := time.Now()
+	channels := ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "hello"}, "begin-turn-budget-session")
+	_, _, err := collectInteraction(t, channels)
+	if err == nil {
+		t.Fatal("the stalled BeginTurn did not fail the interaction")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("failure = %v, want a context deadline error", err)
+	}
+	// BeginTurn has to give up on its own budget instead of waiting for the
+	// stalled store to return.
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("the interaction took %v, want it bounded by the write budget", elapsed)
+	}
+	assertNoStoredMessages(t, base, "begin-turn-budget-session")
+}
+
+// A persistence degradation has to be visible to hooks and metrics: without
+// Degraded, a trace or usage audit cannot tell this interaction apart from one
+// whose history was kept.
+func TestFailedAnswerWriteEmitsDegradeEvent(t *testing.T) {
+	base := memorystore.NewMemoryStore(2)
+	createAgentSession(t, base, "answer-degrade-session")
+	store := &failingMessageStore{Store: base, failOn: 2}
+
+	manager := hooks.NewManager(nil)
+	var degradeEvents atomic.Int32
+	var degraded atomic.Bool
+	if err := manager.Register(hooks.Registration{
+		Events: []hooks.Event{hooks.EventInteractionDegrade},
+		Hook: func(ctx context.Context, event hooks.State) context.Context {
+			degradeEvents.Add(1)
+			degraded.Store(event.Degraded)
+			return ctx
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	script := &scriptPrompt{resps: []*ai.ModelResponse{textResp("answer that could not be saved")}}
+	ra := &ReActAgent{
+		registry:      genkit.Init(context.Background()),
+		messageStore:  store,
+		hookManager:   manager,
+		actPrompt:     script,
+		answerPrompt:  script,
+		maxIterations: 1,
+		bufferSize:    8,
+	}
+
+	channels := ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "hello"}, "answer-degrade-session")
+	if _, _, err := collectInteraction(t, channels); err != nil {
+		t.Fatalf("the failed answer write failed the interaction: %v", err)
+	}
+	if got := degradeEvents.Load(); got != 1 {
+		t.Fatalf("degrade events = %d, want 1", got)
+	}
+	if !degraded.Load() {
+		t.Fatal("the degrade event did not report Degraded")
+	}
+}
+
+// The same holds for the other degradation: a turn that could not be closed is
+// aborted, so its history is gone even though the interaction looks successful.
+func TestFailedTurnCloseEmitsDegradeEvent(t *testing.T) {
+	base := memorystore.NewMemoryStore(4)
+	createAgentSession(t, base, "turn-close-degrade-session")
+	store := &failingTurnCloseStore{Store: base, err: errors.New("injected turn close failure")}
+
+	manager := hooks.NewManager(nil)
+	var degradeEvents atomic.Int32
+	var degraded atomic.Bool
+	if err := manager.Register(hooks.Registration{
+		Events: []hooks.Event{hooks.EventInteractionDegrade},
+		Hook: func(ctx context.Context, event hooks.State) context.Context {
+			degradeEvents.Add(1)
+			degraded.Store(event.Degraded)
+			return ctx
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	script := &scriptPrompt{resps: []*ai.ModelResponse{textResp("answer that must reach the user")}}
+	ra := &ReActAgent{
+		registry:      genkit.Init(context.Background()),
+		messageStore:  store,
+		hookManager:   manager,
+		actPrompt:     script,
+		answerPrompt:  script,
+		maxIterations: 1,
+		bufferSize:    8,
+	}
+
+	channels := ra.Interact(testutils.ContextWithTestAccess(context.Background()), &schema.UserInput{Content: "hello"}, "turn-close-degrade-session")
+	if _, _, err := collectInteraction(t, channels); err != nil {
+		t.Fatalf("the failed turn close failed the interaction: %v", err)
+	}
+	if got := degradeEvents.Load(); got != 1 {
+		t.Fatalf("degrade events = %d, want 1", got)
+	}
+	if !degraded.Load() {
+		t.Fatal("the degrade event did not report Degraded")
+	}
+}
+
+// When CompleteInteraction fails after the answer was already streamed, the
+// final observation must warn the client that the turn was not saved. The
+// answer is emitted once, the session is released, and a same-key retry
+// reclaims the failed Interaction as a fresh attempt without duplicating
+// history; a replay after success returns the saved result without a new call.
+func TestPreparedInteractionCompletionFailureWarnsAndRetriesCleanly(t *testing.T) {
+	ctx := testutils.ContextWithTestAccess(context.Background())
+	access := testutils.TestAccess()
+	baseStore := memorystore.NewMemoryStore(10)
+	const sessionID = "prepared-completion-failure-session"
+	createAgentSession(t, baseStore, sessionID)
+	store := &completionFailureStore{Store: baseStore}
+	store.fail.Store(true)
+
+	const (
+		firstAnswer  = "answer that reached the user once"
+		retryAnswer  = "retry answer after failure"
+		followAnswer = "follow-up answer after retry"
+	)
+	script := &scriptPrompt{resps: []*ai.ModelResponse{
+		textResp(firstAnswer),
+		textResp(retryAnswer),
+		textResp(followAnswer),
+	}}
+	ra := &ReActAgent{
+		registry:           genkit.Init(ctx),
+		messageStore:       store,
+		actPrompt:          script,
+		answerPrompt:       script,
+		maxIterations:      1,
+		contextWindowTurns: 5,
+		bufferSize:         8,
+	}
+	prepared, err := baseStore.PrepareInteraction(ctx, access, sessionID, "same-key", "same-hash", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	channels := ra.Interact(conversationstore.WithPreparedInteraction(ctx, prepared), &schema.UserInput{Content: "hello"}, sessionID)
+	text, final, err := collectInteraction(t, channels)
+	if err != nil {
+		t.Fatalf("completion failure surfaced as an interaction error: %v", err)
+	}
+	if strings.Count(text, firstAnswer) != 1 {
+		t.Fatalf("streamed text = %q, want the generated answer exactly once", text)
+	}
+	if final == nil || !final.Degraded || final.DegradationReason != schema.DegradationReasonPersistenceUnavailable {
+		t.Fatalf("final observation = %+v, want PERSISTENCE_UNAVAILABLE", final)
+	}
+	assertNoStoredMessages(t, baseStore, sessionID)
+
+	// The same key resumes the failed Interaction as a new attempt rather than
+	// replaying a completed result, so the Session is free and no partial Turn
+	// from the failed attempt leaks into the retry.
+	retried, err := baseStore.PrepareInteraction(ctx, access, sessionID, "same-key", "same-hash", time.Minute)
+	if err != nil {
+		t.Fatalf("PrepareInteraction(retry) error = %v", err)
+	}
+	if retried.Replayed || retried.InteractionID != prepared.InteractionID || retried.TurnID == prepared.TurnID {
+		t.Fatalf("retried = %+v, prepared = %+v, want a fresh attempt on the same Interaction", retried, prepared)
+	}
+
+	store.fail.Store(false)
+	channels = ra.Interact(conversationstore.WithPreparedInteraction(ctx, retried), &schema.UserInput{Content: "hello"}, sessionID)
+	text, final, err = collectInteraction(t, channels)
+	if err != nil {
+		t.Fatalf("retry interaction failed: %v", err)
+	}
+	if strings.Count(text, retryAnswer) != 1 {
+		t.Fatalf("retry streamed text = %q, want the retry answer once", text)
+	}
+	if final == nil || final.Degraded {
+		t.Fatalf("retry final observation = %+v, want a clean final", final)
+	}
+	messages, err := baseStore.AllMemory(context.Background(), access, sessionID)
+	if err != nil || len(messages) != 2 || messages[0].Text() != "hello" || messages[1].Text() != retryAnswer {
+		t.Fatalf("retried history = %#v, error = %v", messages, err)
+	}
+	if script.calls != 2 {
+		t.Fatalf("model calls = %d, want one failed attempt and one retry", script.calls)
+	}
+
+	replayed, err := baseStore.PrepareInteraction(ctx, access, sessionID, "same-key", "same-hash", time.Minute)
+	if err != nil || !replayed.Replayed || replayed.InteractionID != prepared.InteractionID || replayed.Result != retryAnswer {
+		t.Fatalf("PrepareInteraction(replay) = %+v, %v, want the saved retry result", replayed, err)
+	}
+	if script.calls != 2 {
+		t.Fatalf("completed replay invoked the model: calls = %d", script.calls)
+	}
+
+	next, err := baseStore.PrepareInteraction(ctx, access, sessionID, "next-key", "next-hash", time.Minute)
+	if err != nil {
+		t.Fatalf("PrepareInteraction(next) error = %v", err)
+	}
+	channels = ra.Interact(conversationstore.WithPreparedInteraction(ctx, next), &schema.UserInput{Content: "follow-up"}, sessionID)
+	text, final, err = collectInteraction(t, channels)
+	if err != nil || strings.Count(text, followAnswer) != 1 || final == nil || final.Degraded {
+		t.Fatalf("follow-up interaction = %q, %+v, %v", text, final, err)
+	}
+	messages, err = baseStore.AllMemory(context.Background(), access, sessionID)
+	if err != nil || len(messages) != 4 {
+		t.Fatalf("final history = %#v, error = %v, want one completed retry exchange plus the follow-up", messages, err)
+	}
+	if len(script.messages) != 3 || len(script.messages[2]) != 3 {
+		t.Fatalf("follow-up model input = %#v, want the retried exchange in context", script.messages)
+	}
+	for i, want := range []string{"hello", retryAnswer, "follow-up"} {
+		if got := script.messages[2][i].Text(); got != want {
+			t.Fatalf("follow-up model roles[%d] = %q, want %q", i, got, want)
+		}
+	}
+}
+
+// The same warning path triggers from real quota enforcement when
+// CompleteInteraction cannot reserve the answer bytes.
+func TestPreparedInteractionQuotaCompletionFailureWarnsClient(t *testing.T) {
+	quota := conversationstore.DefaultQuotaPolicy()
+	quota.MaxSessionBytes = 1800
+	baseStore := memorystore.NewMemoryStoreWithPolicy(quota)
+	ctx := testutils.ContextWithTestAccess(context.Background())
+	access := testutils.TestAccess()
+	const sessionID = "prepared-quota-failure-session"
+	createAgentSession(t, baseStore, sessionID)
+	answer := strings.Repeat("a", 1200)
+	script := &scriptPrompt{resps: []*ai.ModelResponse{textResp(answer), textResp("next answer")}}
+	ra := &ReActAgent{
+		registry:           genkit.Init(ctx),
+		messageStore:       baseStore,
+		actPrompt:          script,
+		answerPrompt:       script,
+		maxIterations:      1,
+		contextWindowTurns: 5,
+		bufferSize:         8,
+	}
+	prepared, err := baseStore.PrepareInteraction(ctx, access, sessionID, "quota-key", "quota-hash", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	channels := ra.Interact(conversationstore.WithPreparedInteraction(ctx, prepared), &schema.UserInput{Content: "hello"}, sessionID)
+	text, final, err := collectInteraction(t, channels)
+	if err != nil {
+		t.Fatalf("quota completion failure surfaced as an interaction error: %v", err)
+	}
+	if strings.Count(text, answer) != 1 {
+		t.Fatalf("streamed answer length = %d, want the answer exactly once", len(text))
+	}
+	if final == nil || !final.Degraded || final.DegradationReason != schema.DegradationReasonPersistenceUnavailable {
+		t.Fatalf("final observation = %+v, want PERSISTENCE_UNAVAILABLE", final)
+	}
+	next, err := baseStore.PrepareInteraction(ctx, access, sessionID, "quota-next", "quota-next-hash", time.Minute)
+	if err != nil {
+		t.Fatalf("session remained locked after quota failure: %v", err)
+	}
+	if next.Replayed {
+		t.Fatal("quota failure unexpectedly completed the interaction")
+	}
+}
+
+// A stalled initialization store call must not delay Agent Stop() until the
+// persistence budget expires; parent cancellation has to interrupt BeginTurn,
+// the user message write, and the context-window load alike.
+func TestAgentStopCancelsInitializationStorageCalls(t *testing.T) {
+	cases := []struct {
+		name     string
+		block    string
+		prepared bool
+	}{
+		{name: "begin-turn", block: "begin"},
+		{name: "user-message", block: "user", prepared: true},
+		{name: "context-window", block: "window", prepared: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setPersistenceTimeout(t, time.Second)
+			base := memorystore.NewMemoryStore(4)
+			sessionID := "stop-cancels-" + tc.name
+			createAgentSession(t, base, sessionID)
+			ctx := testutils.ContextWithTestAccess(context.Background())
+			access := testutils.TestAccess()
+			if tc.prepared {
+				prepared, err := base.PrepareInteraction(ctx, access, sessionID, "request", "hash", time.Minute)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx = conversationstore.WithPreparedInteraction(ctx, prepared)
+			}
+			store := &stopAwareStore{Store: base, block: tc.block, entered: make(chan struct{}, 1)}
+			ra := &ReActAgent{messageStore: store, bufferSize: 8}
+
+			channels := ra.Interact(ctx, &schema.UserInput{Content: "hello"}, sessionID)
+			select {
+			case <-store.entered:
+			case <-time.After(time.Second):
+				t.Fatal("initialization storage call did not start")
+			}
+			stopped := make(chan struct{})
+			go func() {
+				ra.Stop()
+				close(stopped)
+			}()
+			select {
+			case <-stopped:
+			case <-time.After(500 * time.Millisecond):
+				t.Fatal("Stop() waited for the persistence budget instead of canceling the store call")
+			}
+			_, final, err := collectInteraction(t, channels)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("interaction error = %v, want context.Canceled", err)
+			}
+			if final != nil {
+				t.Fatalf("canceled initialization emitted final observation: %+v", final)
+			}
+			assertNoStoredMessages(t, base, sessionID)
+		})
 	}
 }

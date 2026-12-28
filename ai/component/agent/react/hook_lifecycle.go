@@ -47,6 +47,7 @@ type interactionTrace struct {
 	FallbackUsed                 bool
 	FallbackReason               string
 	Degraded                     bool
+	DegradationReason            string
 	FinalAnswer                  string
 	FinalAnswerPersistenceFailed bool
 }
