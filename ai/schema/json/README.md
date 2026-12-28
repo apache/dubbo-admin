@@ -10,6 +10,7 @@ This directory contains JSON Schema definitions for YAML configs.
 - `server.schema.json`: [`component/server/server.yaml`](../../component/server/server.yaml)
 - `rag.schema.json`: [`component/rag/rag.yaml`](../../component/rag/rag.yaml)
 - `agent.schema.json`: [`component/agent/agent.yaml`](../../component/agent/agent.yaml)
+- `skill.schema.json`: [`component/skill/skill.yaml`](../../component/skill/skill.yaml)
 
 Notes:
 - Schema draft: `2020-12`

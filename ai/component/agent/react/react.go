@@ -64,7 +64,12 @@ type ReActAgent struct {
 	answerPrompt ai.Prompt // tool-less; forces a final answer when the budget is exhausted
 	toolTimeouts toolTimeoutResolver
 	hookManager  *hooks.Manager
-	model        string
+	// skillRules is the fallback rule block for direct callers. AgentComponent
+	// installs skillRulesProvider instead, so each request assembles the live
+	// catalog and instructions without changing the pinned template.
+	skillRules         string
+	skillRulesProvider func() string
+	model              string
 
 	maxIterations      int
 	contextWindowTurns int
@@ -132,12 +137,12 @@ type interactionState struct {
 
 // NewReActAgent retains the old constructor signature for callers migrating to
 // explicit conversation storage. Model calls now require NewReActAgentWithStore.
-func NewReActAgent(g *genkit.Genkit, spec *AgentSpec, toolTimeouts toolTimeoutResolver, hookManager *hooks.Manager, toolRefs []ai.ToolRef) (*ReActAgent, error) {
-	return NewReActAgentWithStore(g, nil, spec, toolTimeouts, hookManager, toolRefs)
+func NewReActAgent(g *genkit.Genkit, spec *AgentSpec, toolTimeouts toolTimeoutResolver, hookManager *hooks.Manager, toolRefs []ai.ToolRef, skillRules string) (*ReActAgent, error) {
+	return NewReActAgentWithStore(g, nil, spec, toolTimeouts, hookManager, toolRefs, skillRules)
 }
 
 // NewReActAgentWithStore shares conversation storage with memory and tools.
-func NewReActAgentWithStore(g *genkit.Genkit, messageStore conversationstore.MessageStore, spec *AgentSpec, toolTimeouts toolTimeoutResolver, hookManager *hooks.Manager, toolRefs []ai.ToolRef) (*ReActAgent, error) {
+func NewReActAgentWithStore(g *genkit.Genkit, messageStore conversationstore.MessageStore, spec *AgentSpec, toolTimeouts toolTimeoutResolver, hookManager *hooks.Manager, toolRefs []ai.ToolRef, skillRules string) (*ReActAgent, error) {
 	if messageStore == nil {
 		return nil, fmt.Errorf("conversation store is required; use NewReActAgentWithStore")
 	}
@@ -156,6 +161,7 @@ func NewReActAgentWithStore(g *genkit.Genkit, messageStore conversationstore.Mes
 		messageStore:       messageStore,
 		toolTimeouts:       toolTimeouts,
 		hookManager:        hookManager,
+		skillRules:         skillRules,
 		model:              spec.Model,
 		maxIterations:      spec.MaxIterations,
 		contextWindowTurns: contextWindowTurns,

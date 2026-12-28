@@ -72,7 +72,7 @@ func TestSummaryReachesProviderAndAccountsAuxiliaryCalls(t *testing.T) {
 	if err := manager.Register(hooks.NewUsageAuditRegistration(recorder, nil)); err != nil {
 		t.Fatal(err)
 	}
-	ra, err := NewReActAgentWithStore(g, backend, spec, newToolTimeoutResolver(5, nil), manager, nil)
+	ra, err := NewReActAgentWithStore(g, backend, spec, newToolTimeoutResolver(5, nil), manager, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +140,7 @@ func TestSummaryDisabledAndMandatoryOverflowDoNotCallAuxiliaryModel(t *testing.T
 	spec.ContextTokens = 1100
 	spec.SafetyMargin = 100
 	spec.MaxTokens = 512
-	ra, err := NewReActAgentWithStore(g, backend, spec, newToolTimeoutResolver(5, nil), nil, nil)
+	ra, err := NewReActAgentWithStore(g, backend, spec, newToolTimeoutResolver(5, nil), nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}

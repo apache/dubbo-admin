@@ -47,7 +47,7 @@ func TestLargeSummaryFallsBackToRecentHistoryAtProvider(t *testing.T) {
 	spec.ConversationSummary.Enabled = true
 	spec.ConversationSummary.ContextTokens = 32768
 	spec.ConversationSummary.TriggerHeadroomTurns = 1
-	ra, err := NewReActAgentWithStore(g, backend, spec, newToolTimeoutResolver(5, nil), nil, nil)
+	ra, err := NewReActAgentWithStore(g, backend, spec, newToolTimeoutResolver(5, nil), nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
