@@ -357,6 +357,79 @@ func TestSummaryRequestsApplyProviderCompat(t *testing.T) {
 	}
 }
 
+// Explicit preserve_thinking has to reach both the compiled main request and
+// the auxiliary summary request even when the thinking switch is omitted for
+// that request, and only the preserve flag should remain in
+// chat_template_kwargs.
+func TestQwenChatTemplateKeepsExplicitPreserveThinkingWhenSwitchOmitted(t *testing.T) {
+	combinations := []struct {
+		name   string
+		mode   models.EnableThinkingMode
+		effort string
+	}{
+		{
+			name:   "never with reasoning requested",
+			mode:   models.EnableThinkingNever,
+			effort: "high",
+		},
+		{
+			name:   "when_requested without reasoning",
+			mode:   models.EnableThinkingWhenRequested,
+			effort: "",
+		},
+	}
+
+	for _, combination := range combinations {
+		for _, path := range []string{"compiled", "summary"} {
+			t.Run(combination.name+"/"+path, func(t *testing.T) {
+				provider := &providerFixture{summaries: path == "summary"}
+				compat := models.ResolveCompat(&models.Compat{
+					ThinkingFormat:   models.ThinkingFormatQwenChatTemplate,
+					EnableThinking:   combination.mode,
+					PreserveThinking: boolTestPtr(false),
+				}, nil)
+				ra, backend, _, _, _ := compilerAgentFixtureWith(t, provider, compat, func(spec *AgentSpec) {
+					spec.ReasoningEffort = combination.effort
+					if path == "summary" {
+						spec.ConversationSummary.Enabled = true
+					}
+				})
+
+				if path == "compiled" {
+					runCompiledInteraction(t, ra, backend, "qwen-chat-template-preserve")
+				} else {
+					ctx := testutils.ContextWithTestAccess(context.Background())
+					if _, err := ra.generateSummary(ctx, summary.GenerateRequest{
+						ActiveTurn:    1,
+						Access:        testutils.TestAccess(),
+						SessionID:     "compiled",
+						InteractionID: "qwen-chat-template-preserve",
+						Model:         ra.model,
+						OutputTokens:  768,
+						Batch:         store.SummaryBatch{Text: "summary evidence"},
+					}); err != nil {
+						t.Fatalf("generate summary: %v", err)
+					}
+				}
+
+				body := singleProviderRequest(t, provider)
+				kwargs, ok := body["chat_template_kwargs"].(map[string]any)
+				if !ok {
+					t.Fatalf("chat_template_kwargs = %v, want a map; body: %s", body["chat_template_kwargs"], mustJSON(body))
+				}
+				got, present := kwargs["preserve_thinking"]
+				if !present || got != false {
+					t.Fatalf("preserve_thinking = %v (present=%v), want false; body: %s", got, present, mustJSON(body))
+				}
+				if value, present := kwargs["enable_thinking"]; present {
+					t.Fatalf("enable_thinking = %v, want it absent when the thinking switch is omitted; body: %s", value, mustJSON(body))
+				}
+				requireRequestAbsent(t, body, "enable_thinking")
+			})
+		}
+	}
+}
+
 // TestShippedDashScopeCompatWithoutReasoningEffort pins the shipped default on
 // the wire. With no reasoning_effort configured, the DashScope compat still
 // sends enable_thinking: false on every request, uses max_tokens, and carries

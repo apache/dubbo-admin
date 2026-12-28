@@ -849,6 +849,22 @@ func TestValidateResolved(t *testing.T) {
 			model:    Compat{ThinkingFormat: ThinkingFormatOpenAI},
 			wantErr:  "chat_template_key only applies to",
 		},
+		{
+			// qwen-chat-template always writes preserve_thinking into the same
+			// chat_template_kwargs map as the thinking switch, so the map literal
+			// would overwrite the switch with the preserve value.
+			name:     "qwen chat template rejects preserve_thinking as the switch key",
+			provider: Compat{ThinkingFormat: ThinkingFormatQwenChatTemplate, ChatTemplateKey: "preserve_thinking"},
+			wantErr:  `collides with "preserve_thinking"`,
+		},
+		{
+			// The collision can arrive from the model level while the format is
+			// inherited from the provider; validation has to see the merged view.
+			name:     "model-supplied preserve_thinking key collides with inherited qwen chat template format",
+			provider: Compat{ThinkingFormat: ThinkingFormatQwenChatTemplate},
+			model:    Compat{ChatTemplateKey: "preserve_thinking"},
+			wantErr:  `collides with "preserve_thinking"`,
+		},
 	}
 
 	for _, tc := range tests {
@@ -1009,6 +1025,137 @@ func TestApplyRequest_PreserveThinkingIsConfigurable(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Explicitly configured preserve_thinking must survive when the thinking
+// switch itself is omitted for this request, and the whole chat_template_kwargs
+// map is omitted only when neither field has anything to send.
+func TestApplyRequest_QwenChatTemplateKeepsExplicitPreserveThinkingWhenSwitchOmitted(t *testing.T) {
+	tests := []struct {
+		name     string
+		provider Compat
+		model    Compat
+		effort   string
+		want     map[string]any // nil means chat_template_kwargs is absent
+	}{
+		{
+			name: "never with reasoning keeps explicit preserve_thinking",
+			provider: Compat{
+				ThinkingFormat: ThinkingFormatQwenChatTemplate,
+				EnableThinking: EnableThinkingNever,
+			},
+			model:  Compat{PreserveThinking: bp(false)},
+			effort: "high",
+			want:   map[string]any{"preserve_thinking": false},
+		},
+		{
+			name: "when_requested without reasoning keeps explicit preserve_thinking",
+			provider: Compat{
+				ThinkingFormat: ThinkingFormatQwenChatTemplate,
+				EnableThinking: EnableThinkingWhenRequested,
+			},
+			model:  Compat{PreserveThinking: bp(false)},
+			effort: "",
+			want:   map[string]any{"preserve_thinking": false},
+		},
+		{
+			name: "never keeps an explicit true",
+			provider: Compat{
+				ThinkingFormat: ThinkingFormatQwenChatTemplate,
+				EnableThinking: EnableThinkingNever,
+			},
+			model:  Compat{PreserveThinking: bp(true)},
+			effort: "high",
+			want:   map[string]any{"preserve_thinking": true},
+		},
+		{
+			name: "provider-level explicit preserve_thinking is inherited",
+			provider: Compat{
+				ThinkingFormat:   ThinkingFormatQwenChatTemplate,
+				EnableThinking:   EnableThinkingNever,
+				PreserveThinking: bp(false),
+			},
+			effort: "high",
+			want:   map[string]any{"preserve_thinking": false},
+		},
+		{
+			name: "when_requested without reasoning omits the map when preserve_thinking is unset",
+			provider: Compat{
+				ThinkingFormat: ThinkingFormatQwenChatTemplate,
+				EnableThinking: EnableThinkingWhenRequested,
+			},
+			effort: "",
+		},
+		{
+			name: "never omits the map when preserve_thinking is unset",
+			provider: Compat{
+				ThinkingFormat: ThinkingFormatQwenChatTemplate,
+				EnableThinking: EnableThinkingNever,
+			},
+			effort: "high",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := newParams()
+			ResolveCompat(&tc.provider, &tc.model).ApplyRequest(cfg, 0, tc.effort)
+			body := requestBody(t, cfg)
+			if tc.want == nil {
+				if value, present := body["chat_template_kwargs"]; present {
+					t.Fatalf("chat_template_kwargs = %#v, want it absent", value)
+				}
+				return
+			}
+			got, present := body["chat_template_kwargs"]
+			if !present {
+				t.Fatalf("chat_template_kwargs is absent, want %#v; body %v", tc.want, body)
+			}
+			if !jsonEqual(got, tc.want) {
+				t.Errorf("chat_template_kwargs = %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveCompat_KeepsExplicitConfigurationFlags(t *testing.T) {
+	t.Run("unset fields are not marked configured", func(t *testing.T) {
+		resolved := ResolveCompat(&Compat{ThinkingFormat: ThinkingFormatQwenChatTemplate}, nil)
+		if resolved.EnableThinkingConfigured {
+			t.Error("EnableThinkingConfigured should be false when enable_thinking was not set")
+		}
+		if resolved.PreserveThinkingConfigured {
+			t.Error("PreserveThinkingConfigured should be false when preserve_thinking was not set")
+		}
+	})
+
+	t.Run("model overrides mark both fields configured", func(t *testing.T) {
+		provider := &Compat{ThinkingFormat: ThinkingFormatQwenChatTemplate}
+		model := &Compat{
+			EnableThinking:   EnableThinkingWhenRequested,
+			PreserveThinking: bp(false),
+		}
+		resolved := ResolveCompat(provider, model)
+		if !resolved.EnableThinkingConfigured {
+			t.Error("EnableThinkingConfigured should be true after a model override")
+		}
+		if !resolved.PreserveThinkingConfigured {
+			t.Error("PreserveThinkingConfigured should be true after a model override")
+		}
+	})
+
+	t.Run("provider values stay configured after merging an unset model", func(t *testing.T) {
+		provider := &Compat{
+			ThinkingFormat:   ThinkingFormatQwenChatTemplate,
+			EnableThinking:   EnableThinkingNever,
+			PreserveThinking: bp(false),
+		}
+		resolved := ResolveCompat(provider, &Compat{})
+		if !resolved.EnableThinkingConfigured || !resolved.PreserveThinkingConfigured {
+			t.Errorf("explicit provider flags were lost: enable=%v preserve=%v",
+				resolved.EnableThinkingConfigured, resolved.PreserveThinkingConfigured)
+		}
+	})
 }
 
 // The boolean thinking switch has to travel even when no reasoning was

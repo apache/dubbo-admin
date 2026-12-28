@@ -532,7 +532,9 @@ func (c *Compat) Resolved() ResolvedCompat {
 		ThinkingBudget:                       intValue(c.ThinkingBudget),
 		ChatTemplateKey:                      c.effectiveChatTemplateKey(),
 		PreserveThinking:                     boolValueOr(c.PreserveThinking, true),
+		PreserveThinkingConfigured:           c.PreserveThinking != nil,
 		EnableThinking:                       c.effectiveEnableThinking(),
+		EnableThinkingConfigured:             c.EnableThinking != "",
 		KeepSamplingParamsWithReasoning:      c.effectiveKeepSamplingParamsWithReasoning(),
 		ThinkingField:                        c.ThinkingField,
 		SendBackThinking:                     c.effectiveSendBackThinking(),
@@ -556,13 +558,21 @@ func (c *Compat) Resolved() ResolvedCompat {
 // one-to-one with the config. Only the applied fields change the request;
 // the reserved ones are resolved but not yet read by anything.
 type ResolvedCompat struct {
-	ThinkingFormat                       ThinkingFormat
-	MaxTokensField                       string
-	ThinkingBudgetField                  string
-	ThinkingBudget                       int // 0 = no cap: unset or explicitly cancelled
-	ChatTemplateKey                      string
-	PreserveThinking                     bool
-	EnableThinking                       EnableThinkingMode
+	ThinkingFormat      ThinkingFormat
+	MaxTokensField      string
+	ThinkingBudgetField string
+	ThinkingBudget      int // 0 = no cap: unset or explicitly cancelled
+	ChatTemplateKey     string
+	PreserveThinking    bool
+	// PreserveThinkingConfigured reports whether preserve_thinking was set at
+	// either level rather than falling back to its default. It is kept so the
+	// qwen-chat-template format can still honour an explicit value when the
+	// thinking switch itself is omitted.
+	PreserveThinkingConfigured bool
+	EnableThinking             EnableThinkingMode
+	// EnableThinkingConfigured reports whether enable_thinking was set at
+	// either level rather than falling back to the default.
+	EnableThinkingConfigured             bool
 	KeepSamplingParamsWithReasoning      bool
 	ThinkingField                        string
 	SendBackThinking                     SendBackThinkingMode
@@ -663,6 +673,15 @@ func (r ResolvedCompat) Validate(providerName string) error {
 				"templates, thinking on others), so the inner key has to be chosen. "+
 				"Set providers.%s.compat.chat_template_key",
 			providerName, ThinkingFormatChatTemplate, providerName)
+	}
+
+	if r.ThinkingFormat == ThinkingFormatQwenChatTemplate && r.ChatTemplateKey == "preserve_thinking" {
+		return fmt.Errorf(
+			"provider %q: chat_template_key %q collides with \"preserve_thinking\", "+
+				"which thinking_format %q always writes into chat_template_kwargs; "+
+				"the preserve_thinking value would overwrite the thinking switch. "+
+				"Choose a different chat_template_key (the default is enable_thinking)",
+			providerName, r.ChatTemplateKey, r.ThinkingFormat)
 	}
 
 	if r.ThinkingFormat == ThinkingFormatQwen || r.ThinkingFormat == ThinkingFormatQwenChatTemplate {
@@ -897,11 +916,8 @@ func (r ResolvedCompat) ApplyRequest(cfg *openai.ChatCompletionNewParams, maxTok
 				extra["enable_thinking"] = true
 			}
 		case ThinkingFormatQwenChatTemplate:
-			if r.sendsThinkingSwitch(true) {
-				extra["chat_template_kwargs"] = map[string]any{
-					r.ChatTemplateKey:   true,
-					"preserve_thinking": r.PreserveThinking,
-				}
+			if kwargs := r.qwenChatTemplateKwargs(true); kwargs != nil {
+				extra["chat_template_kwargs"] = kwargs
 			}
 		case ThinkingFormatChatTemplate:
 			// vLLM keys the flag per model family, so the inner key has to be
@@ -930,11 +946,8 @@ func (r ResolvedCompat) ApplyRequest(cfg *openai.ChatCompletionNewParams, maxTok
 				extra["enable_thinking"] = false
 			}
 		case ThinkingFormatQwenChatTemplate:
-			if r.sendsThinkingSwitch(false) {
-				extra["chat_template_kwargs"] = map[string]any{
-					r.ChatTemplateKey:   false,
-					"preserve_thinking": r.PreserveThinking,
-				}
+			if kwargs := r.qwenChatTemplateKwargs(false); kwargs != nil {
+				extra["chat_template_kwargs"] = kwargs
 			}
 		case ThinkingFormatChatTemplate:
 			if r.ChatTemplateKey != "" && r.sendsThinkingSwitch(false) {
@@ -965,6 +978,28 @@ func (r ResolvedCompat) ApplyRequest(cfg *openai.ChatCompletionNewParams, maxTok
 	if len(extra) > 0 {
 		cfg.SetExtraFields(extra)
 	}
+}
+
+// qwenChatTemplateKwargs builds the inner map for the qwen-chat-template
+// format. The thinking switch and preserve_thinking are independent: a switch
+// suppressed by enable_thinking (never, or when_requested without a reasoning
+// request) must not discard an explicitly configured preserve_thinking. When
+// the switch is sent, preserve_thinking travels next to it as before, using its
+// resolved default if it was not configured. When the switch is omitted and
+// preserve_thinking was not configured either, the whole map is omitted so a
+// pure reasoning endpoint that refuses chat_template_kwargs stays reachable.
+func (r ResolvedCompat) qwenChatTemplateKwargs(thinking bool) map[string]any {
+	kwargs := map[string]any{}
+	if r.sendsThinkingSwitch(thinking) {
+		kwargs[r.ChatTemplateKey] = thinking
+	}
+	if len(kwargs) > 0 || r.PreserveThinkingConfigured {
+		kwargs["preserve_thinking"] = r.PreserveThinking
+	}
+	if len(kwargs) == 0 {
+		return nil
+	}
+	return kwargs
 }
 
 // ExtractThinking pulls thinking content out of a raw response object, probing

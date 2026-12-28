@@ -77,6 +77,58 @@ func TestValidate_RejectsAnIllegalCombinationAcrossLevels(t *testing.T) {
 	}
 }
 
+// The qwen-chat-template format writes both the thinking switch and
+// preserve_thinking into chat_template_kwargs. Naming preserve_thinking as the
+// switch key would make the preserve value overwrite the switch, whether the
+// collision is configured on the provider or supplied by a model that inherits
+// the format.
+func TestValidate_RejectsPreserveThinkingKeyCollision(t *testing.T) {
+	tests := []struct {
+		name     string
+		provider *Compat
+		model    *Compat
+	}{
+		{
+			name: "provider configures the colliding key",
+			provider: &Compat{
+				ThinkingFormat:  ThinkingFormatQwenChatTemplate,
+				ChatTemplateKey: "preserve_thinking",
+			},
+		},
+		{
+			name:     "model configures the colliding key and inherits the format",
+			provider: &Compat{ThinkingFormat: ThinkingFormatQwenChatTemplate},
+			model:    &Compat{ChatTemplateKey: "preserve_thinking"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			comp := newTestComponent(t, map[string]ProviderConfig{
+				"prov": {
+					APIKey:  "x",
+					BaseURL: "http://example.invalid",
+					Compat:  tc.provider,
+					Models: []ModelInfo{{
+						Name:   "chat",
+						Key:    "chat-plus",
+						Type:   "chat",
+						Compat: tc.model,
+					}},
+				},
+			})
+
+			err := comp.Validate()
+			if err == nil {
+				t.Fatal("Validate() accepted qwen-chat-template with preserve_thinking as the switch key")
+			}
+			if !strings.Contains(err.Error(), `collides with "preserve_thinking"`) {
+				t.Errorf("Validate() error = %v, want it to mention the preserve_thinking collision", err)
+			}
+		})
+	}
+}
+
 // A provider with no models of its own is still validated on its own.
 func TestValidate_RejectsAnIncompleteProviderWithoutModels(t *testing.T) {
 	comp := newTestComponent(t, map[string]ProviderConfig{

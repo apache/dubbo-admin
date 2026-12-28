@@ -22,7 +22,7 @@ wire. It reads these fields:
 | `chat_template_key` | The inner key of `chat_template_kwargs` that carries the thinking flag. |
 | `max_tokens_field` | `max_tokens` or `max_completion_tokens`. |
 | `enable_thinking` | When the boolean thinking switch travels. Defaults to `always`, so boolean-switch formats send the switch on every request — including `false` when no reasoning was requested. The shipped `dashscope` config sets it explicitly. |
-| `preserve_thinking` | Whether the endpoint keeps the thinking content of an earlier turn in the conversation. Travels inside `chat_template_kwargs`, next to the thinking flag. Defaults to `true`. |
+| `preserve_thinking` | Whether the endpoint keeps the thinking content of an earlier turn in the conversation. Travels inside `chat_template_kwargs`, next to the thinking flag. Defaults to `true`. When set explicitly on `qwen-chat-template`, it is still sent if the thinking switch is suppressed by `enable_thinking` (`never`, or `when_requested` without a reasoning request). |
 | `keep_sampling_params_with_reasoning` | Overrides whether `temperature` and `top_p` accompany a reasoning request. Unset follows the format default: `openai` and `openrouter` drop them, the others keep them. Read by the request builder before `ApplyRequest`, which is why it decides whether those fields are cleared. |
 
 ## When the thinking switch travels
@@ -197,8 +197,10 @@ it.
 The checks are the cross-field constraints a JSON Schema cannot express:
 an unknown `thinking_format`, a `thinking_budget` without the field name that
 carries it, a `chat_template_key` on a format that does not use one, a
-`thinking_format: qwen` combined with `supports_strict_mode: true` — two
-individually reasonable settings that together always produce a 400.
+`qwen-chat-template` whose `chat_template_key` is `preserve_thinking` (the
+two would share the same `chat_template_kwargs` key), a `thinking_format: qwen`
+combined with `supports_strict_mode: true` — two individually reasonable
+settings that together always produce a 400.
 
 A field that is configured but not applied is refused here too. That check
 runs last, so a mistake with a more specific explanation is reported with
