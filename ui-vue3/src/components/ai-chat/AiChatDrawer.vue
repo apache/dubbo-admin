@@ -149,7 +149,7 @@ import {
 } from 'vue'
 import { message } from 'ant-design-vue'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
-import { isCompleted, reconcileHistory, type LocalAnswer } from './transcript'
+import { isCompleted, precedingQuestionIds, reconcileHistory, type LocalAnswer } from './transcript'
 import { InvalidChatStream, readChatEvents, type TokenUsage } from './stream'
 import MarkdownIt from 'markdown-it'
 import hljs from 'highlight.js'
@@ -812,8 +812,8 @@ async function sendMessage(replay?: PendingTurn) {
       retained.push({
         question: turn.question,
         answer: aiMessage,
-        // History omits failed attempts. Count only completed pairs before this one.
-        position: (visiblePairCount() - 1) * 2
+        position: (visiblePairCount() - 1) * 2,
+        precedingIds: precedingQuestionIds(messages.value.slice(0, -2))
       })
       localAnswers.set(id, retained)
     }

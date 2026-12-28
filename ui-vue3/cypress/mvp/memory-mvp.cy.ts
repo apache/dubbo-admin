@@ -460,6 +460,43 @@ describe('MVP real HTTP and Provider user flows', () => {
     })
   })
 
+  it('matches a saved retry to the first attempt when the retry response is lost', () => {
+    // Fail after the server has issued an ID, then restore the template for the retry.
+    control(false, true, { language: '' })
+    const question = 'check the timeout'
+    cy.get('.ant-drawer textarea').type(question + '{enter}')
+    cy.wait('@chat').then(({ request, response }) => {
+      const session = request.body.sessionID
+      const messageID = response?.headers['x-chat-message-id']
+      expect(messageID).to.be.a('string').and.not.be.empty
+      cy.contains('.ant-drawer', 'A required server template value is unavailable').should('exist')
+      control()
+      cy.intercept({ method: 'POST', url: api + '/chat/stream', times: 1 }, (retry) => {
+        expect(retry.headers['idempotency-key']).to.equal(request.headers['idempotency-key'])
+        retry.continue((result) => {
+          expect(result.body).to.contain('message_stop')
+          delete result.headers['x-chat-message-id']
+          result.send({ statusCode: 502, body: { code: 'REQUEST_FAILED' } })
+        })
+      }).as('lostRetry')
+      cy.contains('.ant-drawer button', 'Retry').click()
+      cy.wait('@lostRetry').its('response.headers').should('not.have.property', 'x-chat-message-id')
+      cy.request(api + '/sessions/' + session).then(({ body }) => {
+        const messages = body.data.messages
+        expect(messages).to.have.length(2)
+        expect(messages[0].id).to.equal(messageID)
+        cy.get(testID('new-chat')).click()
+        cy.get(testID('chat-history')).click()
+        cy.get('[data-session-id="' + session + '"]').click()
+        cy.get('.ant-drawer .markdown-body').should('have.length', 1)
+        cy.get('.ant-drawer').should(($drawer) => {
+          expect($drawer.text().split(question)).to.have.length(2)
+        })
+        cy.contains('.ant-drawer button', 'Retry').should('not.exist')
+      })
+    })
+  })
+
   it('replays the same turn on Enter when the response is lost after the server completes it', () => {
     // Let the real handler finish before simulating a gateway failure.
     cy.intercept({ method: 'POST', url: `${api}/chat/stream`, times: 1 }, (request) => {

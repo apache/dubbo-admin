@@ -255,6 +255,9 @@ func RunStoreContractTests(t *testing.T, newStore func() conversationstore.Backe
 		if err != nil || len(turns) != 2 || turns[0].ID != legacy || turns[0].Question != "first" || turns[0].Answer != "answer" || turns[1].Question != "second" || turns[1].Answer != "final" || turns[1].CreatedAt.IsZero() {
 			t.Fatalf("history = %#v, err = %v", turns, err)
 		}
+		if turns[0].InteractionID != "" || turns[1].InteractionID != p.InteractionID {
+			t.Fatalf("history lost interaction identity: %#v", turns)
+		}
 		canceled, cancel := context.WithCancel(ctx)
 		cancel()
 		if turns, err := s.ChatHistory(canceled, contractAccess, session.ID); !errors.Is(err, context.Canceled) || len(turns) != 0 {

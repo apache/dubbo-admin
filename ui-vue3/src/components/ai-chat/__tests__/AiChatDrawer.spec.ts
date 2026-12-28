@@ -1952,17 +1952,57 @@ describe('Drafts and history across tabs and retries', () => {
     { id: id + '-user', role: 'user', content: q, timestamp: id },
     { id: id + '-assistant', role: 'assistant', content: 'answer ' + id, timestamp: id }
   ]
+  const reply = (id: number, local = false) => ({
+    userMessageId: id + '-user',
+    stream: createMessageStream(
+      'answer ' + id,
+      local ? { degraded: true, degradation_reason: 'PERSISTENCE_UNAVAILABLE' } : undefined
+    )
+  })
+
+  it.each([true, false])(
+    'orders local answers after an interrupted turn only if history confirms it (saved=%s)',
+    async (saved) => {
+      vi.spyOn(message, 'warning').mockImplementation(vi.fn())
+      const service = historyService()
+      service.sendChatMessage
+        .mockResolvedValueOnce({
+          userMessageId: '1-user',
+          stream: new ReadableStream({ start: (controller) => controller.close() })
+        })
+        .mockResolvedValueOnce(reply(2, true))
+        .mockResolvedValueOnce(reply(3, true))
+      const wrapper = mountConversation(service)
+      try {
+        await send(wrapper, 'Q1')
+        await send(wrapper, 'Q2')
+        await send(wrapper, 'Q3')
+        await clickAction(wrapper, DEFAULT_AI_CHAT_LABELS.newChat)
+        const history = [...(saved ? pair(1, 'Q1') : []), ...pair(4, 'Q4')]
+        service.getSessionInfo.mockResolvedValue({
+          data: { session_id: 'first', messages: history }
+        })
+        await load(wrapper)
+        await load(wrapper)
+        expect(rows(wrapper).map((m) => m.content)).toEqual([
+          ...(saved ? ['Q1', 'answer 1'] : []),
+          'Q2',
+          'answer 2',
+          'Q3',
+          'answer 3',
+          'Q4',
+          'answer 4'
+        ])
+        expect(service.sendChatMessage).toHaveBeenCalledTimes(3)
+      } finally {
+        wrapper.unmount()
+      }
+    }
+  )
 
   it('keeps a local-only answer in order after a rejected project selection', async () => {
     vi.spyOn(message, 'warning').mockImplementation(vi.fn())
     const service = historyService()
-    const reply = (id: number, local = false) => ({
-      userMessageId: id + '-user',
-      stream: createMessageStream(
-        'answer ' + id,
-        local ? { degraded: true, degradation_reason: 'PERSISTENCE_UNAVAILABLE' } : undefined
-      )
-    })
     service.sendChatMessage
       .mockResolvedValueOnce(reply(1))
       .mockRejectedValueOnce(new AIAPIError('RESOURCE_NOT_ACCESSIBLE', 404))

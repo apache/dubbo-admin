@@ -21,10 +21,24 @@ export interface LocalAnswer {
   question: ChatMessage
   answer: ChatMessage
   position: number
+  precedingIds: string[]
 }
 
 function finalReply(row?: ChatMessage) {
   return row?.role === 'assistant' && !!row.content.trim() && (!row.type || row.type === 'normal')
+}
+
+// A disconnected stream may still complete on the server. Keep the IDs of
+// those attempts back to the last complete pair, without retaining their text.
+export function precedingQuestionIds(rows: ChatMessage[]) {
+  const ids: string[] = []
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i]
+    if (row.role !== 'user') continue
+    ids.push(row.serverId ?? row.id)
+    if (finalReply(rows[i + 1])) break
+  }
+  return ids
 }
 
 export function isCompleted(rows: ChatMessage[], userId?: string) {
@@ -50,11 +64,11 @@ export function reconcileHistory(
       pairs.set(q.serverId ?? q.id, [q.id, current[i + 1].id])
     }
   })
-  const saved = new Set<string>()
+  const saved = new Map<string, number>()
   const messages = history.map((row, i) => {
     const question = row.role === 'user' ? row : history[i - 1]
     if (question?.role !== 'user') return row
-    if (row.role === 'assistant' && finalReply(row)) saved.add(question.id)
+    if (finalReply(row)) saved.set(question.id, i + 1)
     const keys = pairs.get(question.id)
     if (!keys) return row
     const id = keys[row.role === 'user' ? 0 : 1]
@@ -63,8 +77,12 @@ export function reconcileHistory(
   // A storage warning can mean either a repaired write or an unsaved
   // answer. Retain only unconfirmed pairs, even across a session switch.
   const remaining = local.filter(({ question }) => !saved.has(question.serverId ?? question.id))
-  for (const { question, answer, position } of remaining) {
-    messages.splice(position, 0, question, answer)
-  }
+  // Only confirmed predecessors advance the insertion point. Earlier local
+  // pairs also take up two rows each, even if they share the same predecessor.
+  let historyEnd = 0
+  remaining.forEach(({ question, answer, position, precedingIds }, index) => {
+    for (const id of precedingIds) historyEnd = Math.max(historyEnd, saved.get(id) ?? 0)
+    messages.splice(Math.max(position, historyEnd + index * 2), 0, question, answer)
+  })
   return { messages, remaining }
 }

@@ -142,7 +142,7 @@ func (h *AgentHandler) StreamChat(c *gin.Context) {
 		c.Header("X-Interaction-ID", prepared.InteractionID)
 		// The drawer can reconcile a replay with a concurrent history read
 		// without disclosing request keys or comparing question text.
-		c.Header("X-Chat-Message-ID", chatMessageID(prepared.TurnID, "user"))
+		c.Header("X-Chat-Message-ID", chatMessageID(prepared.InteractionID, prepared.TurnID, "user"))
 		handlerOwnsInteraction = !prepared.Replayed
 		defer func() {
 			if !handlerOwnsInteraction {
@@ -433,7 +433,7 @@ func (h *AgentHandler) GetSession(c *gin.Context) {
 					return
 				}
 				messages = append(messages, chatMessage{
-					ID:   chatMessageID(turn.ID, role),
+					ID:   chatMessageID(turn.InteractionID, turn.ID, role),
 					Role: role, Content: content, Timestamp: turn.CreatedAt.UnixMilli(),
 				})
 			}
@@ -447,7 +447,12 @@ func (h *AgentHandler) GetSession(c *gin.Context) {
 	c.JSON(http.StatusOK, NewSuccessResponse(info))
 }
 
-func chatMessageID(turnID uint64, role string) string {
+func chatMessageID(interactionID string, turnID uint64, role string) string {
+	// Retrying a failed interaction allocates a new turn. Only legacy turns
+	// lack the stable interaction ID shared by all attempts.
+	if interactionID != "" {
+		return interactionID + "-" + role
+	}
 	return fmt.Sprintf("%d-%s", turnID, role)
 }
 

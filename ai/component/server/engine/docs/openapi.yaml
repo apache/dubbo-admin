@@ -93,7 +93,7 @@ paths:
               schema:
                 type: string
             X-Chat-Message-ID:
-              description: 与会话历史中本轮用户消息的 id 一致，重放同一轮时保持不变。未启用交互存储时省略。
+              description: 与会话历史中用户消息的 id 一致。使用同一幂等键重试失败的请求或重放已完成的回答时保持不变。未启用交互存储时省略。
               schema: { type: string }
           content:
             text/event-stream:

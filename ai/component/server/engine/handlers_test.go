@@ -208,7 +208,8 @@ func TestStreamChatRequiresAndEnforcesIdempotencyKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := NewAgentHandler(&captureAgent{}, manager, store)
+	captured := &captureAgent{}
+	handler := NewAgentHandler(captured, manager, store)
 	router := gin.New()
 	router.POST("/chat", handler.StreamChat)
 	body := []byte(`{"message":"hello","sessionID":"` + created.ID + `"}`)
@@ -241,6 +242,23 @@ func TestStreamChatRequiresAndEnforcesIdempotencyKey(t *testing.T) {
 	concurrent := send("request-2")
 	if concurrent.Code != http.StatusConflict || !strings.Contains(concurrent.Body.String(), "SESSION_BUSY") {
 		t.Fatalf("concurrent response = %d %s", concurrent.Code, concurrent.Body.String())
+	}
+	// A retry after failure gets a new turn, but the client may only have
+	// received the headers of the first attempt.
+	attempt, ok := conversationstore.PreparedInteractionFromContext(captured.ctx)
+	if !ok {
+		t.Fatal("missing prepared interaction")
+	}
+	if err := store.FailInteraction(context.Background(), access, created.ID, attempt.InteractionID, attempt.TurnID); err != nil {
+		t.Fatal(err)
+	}
+	restarted := send("request-1")
+	next, ok := conversationstore.PreparedInteractionFromContext(captured.ctx)
+	if restarted.Code != http.StatusOK || !ok || next.TurnID == attempt.TurnID {
+		t.Fatalf("expected a new turn after failure, got %d %s", restarted.Code, restarted.Body.String())
+	}
+	if got, want := restarted.Header().Get("X-Chat-Message-ID"), first.Header().Get("X-Chat-Message-ID"); got != want {
+		t.Fatalf("message ID changed on retry: %q -> %q", want, got)
 	}
 }
 
@@ -635,8 +653,11 @@ func TestGetSessionReturnsOnlyPublicMessages(t *testing.T) {
 		t.Fatal(err)
 	}
 	messages := load()
-	if len(messages) != 2 || messages[0].Content != "question" || messages[0].Role != "user" || messages[1].Role != "assistant" || messages[1].Content != "answer" || messages[0].ID == messages[1].ID || messages[0].Timestamp <= 0 {
+	if len(messages) != 2 || messages[0].Content != "question" || messages[0].Role != "user" || messages[1].Role != "assistant" || messages[1].Content != "answer" || messages[0].Timestamp <= 0 {
 		t.Fatalf("messages = %#v", messages)
+	}
+	if messages[0].ID != fmt.Sprintf("%d-user", turn) || messages[1].ID != fmt.Sprintf("%d-assistant", turn) {
+		t.Fatalf("legacy message IDs changed: %q, %q", messages[0].ID, messages[1].ID)
 	}
 }
 

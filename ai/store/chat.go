@@ -27,14 +27,15 @@ import (
 // ChatTurn is the user-visible projection of a completed turn. Never expose
 // the raw message list: it may contain instructions, tool output or reasoning.
 type ChatTurn struct {
-	ID        uint64
-	CreatedAt time.Time
-	Question  string
-	Answer    string
+	ID            uint64
+	InteractionID string
+	CreatedAt     time.Time
+	Question      string
+	Answer        string
 }
 
 func VisibleChatTurn(id uint64, created time.Time, messages []*ai.Message, interactionID, result string) (ChatTurn, bool) {
-	turn := ChatTurn{ID: id, CreatedAt: created, Answer: result}
+	turn := ChatTurn{ID: id, InteractionID: interactionID, CreatedAt: created, Answer: result}
 	for _, m := range messages {
 		if m != nil && m.Role == ai.RoleUser {
 			turn.Question = chatText(m)
