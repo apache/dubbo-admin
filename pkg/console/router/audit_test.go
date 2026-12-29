@@ -26,6 +26,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -185,7 +186,7 @@ func (h *auditHTTP) call(method, path, body string) (int, routerRuleAPIResponse)
 	return resp.StatusCode, result
 }
 
-func (h *auditHTTP) check(method, path, body, kind, name, action, status string) {
+func (h *auditHTTP) check(method, path, body, kind, name, action, status string) audit.AuditEvent {
 	t := h.t
 	t.Helper()
 	code, resp := h.call(method, path, body)
@@ -257,6 +258,72 @@ func (h *auditHTTP) check(method, path, body, kind, name, action, status string)
 	}
 	t.Logf("%s %s HTTP %d %s -> %s/%s %s, list + detail OK", method, path, code, resp.Code, kind, action, status)
 	h.total++
+	return event
+}
+
+func TestAuditEnableDuplicateConditions(t *testing.T) {
+	svc := audit.NewService(audit.NewMemoryRepository(4), *auditcfg.Default())
+	defer svc.Close(context.Background())
+	r, cookie := newAuditServer(t, svc, 0)
+	server := httptest.NewServer(r)
+	defer server.Close()
+	h := auditHTTP{t: t, server: server, cookie: cookie, svc: svc}
+	const path = "/instance/config/trafficDisable?mesh=mesh&appName=demo&instanceIP="
+	h.check("POST", "/condition-rule/demo.condition-router?mesh=mesh",
+		`{"key":"demo","configVersion":"v3.0","scope":"application","enabled":true,"conditions":["=>host!=127.0.0.1","=>host!=127.0.0.2","=>host != 127.0.0.1"]}`,
+		"ConditionRoute", "demo.condition-router", "create", "success")
+	e := h.check("PUT", path+"127.0.0.1&trafficDisable=false", "", "Instance", "demo@127.0.0.1", "enable", "success")
+	require.JSONEq(t, `{"trafficDisable":true}`, e.BeforeSnapshot)
+	require.JSONEq(t, `{"trafficDisable":false}`, e.AfterSnapshot)
+	_, enabled := h.call("GET", path+"127.0.0.1", "")
+	require.JSONEq(t, e.AfterSnapshot, string(enabled.Data))
+	_, other := h.call("GET", path+"127.0.0.2", "")
+	require.JSONEq(t, `{"trafficDisable":true}`, string(other.Data))
+}
+
+func TestAuditOIDCSubject(t *testing.T) {
+	svc := audit.NewService(audit.NewMemoryRepository(4), *auditcfg.Default())
+	defer svc.Close(context.Background())
+	r, _ := newAuditServer(t, svc, 0)
+	provider := strings.Repeat("p", 64)
+	prefix := provider + ":" + strings.Repeat("s", 254)
+	r.GET("/session/:suffix", func(c *gin.Context) {
+		session := sessions.Default(c)
+		require.NoError(t, auth.PutPrincipal(session, auth.Principal{
+			Subject: prefix + c.Param("suffix"), Username: "demo", AuthType: "oidc", Provider: provider,
+		}))
+		require.NoError(t, session.Save())
+	})
+	server := httptest.NewServer(r)
+	defer server.Close()
+	h := auditHTTP{t: t, server: server, svc: svc}
+	for _, suffix := range []string{"a", "b"} {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest("GET", "/session/"+suffix, nil))
+		require.NotEmpty(t, rec.Result().Cookies())
+		h.cookie = rec.Result().Cookies()[0]
+		body := fmt.Sprintf(`{"key":%q,"configVersion":"v3.0","scope":"application","enabled":true}`, suffix)
+		_, resp := h.call("POST", "/condition-rule/"+suffix+".condition-router?mesh=mesh", body)
+		require.Equal(t, "Success", resp.Code)
+	}
+	require.NoError(t, svc.Flush(context.Background()))
+	for _, suffix := range []string{"a", "b"} {
+		actor := prefix + suffix
+		code, resp := h.call("GET", "/audit/logs?actor="+url.QueryEscape(actor), "")
+		require.Equal(t, http.StatusOK, code)
+		var page struct{ List []audit.AuditEvent }
+		require.NoError(t, json.Unmarshal(resp.Data, &page))
+		require.Len(t, page.List, 1)
+		require.Equal(t, actor, page.List[0].Actor)
+		_, detail := h.call("GET", "/audit/logs/"+page.List[0].ID, "")
+		var e audit.AuditEvent
+		require.NoError(t, json.Unmarshal(detail.Data, &e))
+		require.Equal(t, actor, e.Actor)
+		require.Equal(t, "oidc", e.ActorType)
+		require.Equal(t, suffix+".condition-router", e.ResourceName)
+	}
+	code, _ := h.call("GET", "/audit/logs?actor="+url.QueryEscape(prefix+"ab"), "")
+	require.Equal(t, http.StatusBadRequest, code)
 }
 
 func TestAuditHTTP(t *testing.T) {

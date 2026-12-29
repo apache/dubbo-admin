@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/duke-git/lancet/v2/convertor"
@@ -176,104 +177,62 @@ func UpdateInstanceTrafficStatus(ctx consolectx.Context, mesh string, appName st
 	return UpdateInstanceTrafficWithAudit(ctx, mesh, appName, instanceIP, newDisabled, nil)
 }
 
-func UpdateInstanceTrafficWithAudit(ctx consolectx.Context, mesh, appName, instanceIP string, newDisabled bool, event *audit.AuditEvent) (err error) {
+func UpdateInstanceTrafficWithAudit(ctx consolectx.Context, mesh, appName, instanceIP string, newDisabled bool, event *audit.AuditEvent) error {
 	if event != nil {
 		event.ErrorMessage = "traffic change failed"
-		defer func() {
-			if err == nil {
-				event.Status = audit.StatusSuccess
-				event.AfterSnapshot = fmt.Sprintf(`{"trafficDisable":%t}`, newDisabled)
-			}
-		}()
 	}
-	conditionRuleName := appName + constants.ConditionRuleDotSuffix
-	conditionRuleRes, err := GetConditionRule(ctx, conditionRuleName, mesh)
+	name := appName + constants.ConditionRuleDotSuffix
+	rule, err := GetConditionRule(ctx, name, mesh)
 	if err != nil {
-		logger.Errorf("get condition rule for %s failed, cause: %s", appName, err)
 		return err
 	}
-	if conditionRuleRes != nil && conditionRuleRes.Spec != nil {
-		// The memory store may return a shared pointer. Never edit its live spec in place.
-		conditionRuleRes = conditionRuleRes.DeepCopyObject().(*meshresource.ConditionRouteResource)
-	}
+	disabled := trafficDisabled(rule, instanceIP)
 	if event != nil {
-		disabled := false
-		if conditionRuleRes != nil && conditionRuleRes.Spec != nil {
-			for _, condition := range conditionRuleRes.Spec.Conditions {
-				if isInstanceTrafficDisabled(condition, instanceIP) {
-					disabled = true
-					break
-				}
-			}
-		}
 		event.BeforeSnapshot = fmt.Sprintf(`{"trafficDisable":%t}`, disabled)
 	}
-	// if no condition rule for application exists
-	if conditionRuleRes == nil || conditionRuleRes.Spec == nil {
-		// if disable traffic is false, and rule doesn't exist, directly return
-		if !newDisabled {
-			return nil
+
+	if disabled != newDisabled {
+		if rule == nil || rule.Spec == nil {
+			rule = meshresource.NewConditionRouteResourceWithAttributes(name, mesh)
+			rule.Spec = generateDefaultConditionV3(true, true, true, appName, constants.ScopeApplication)
+			rule.Spec.Conditions = []string{disableExpression(instanceIP)}
+			err = CreateConditionRule(ctx, rule)
+		} else {
+			// The memory store may return a shared pointer. Only edit a private copy.
+			rule = rule.DeepCopyObject().(*meshresource.ConditionRouteResource)
+			if newDisabled {
+				rule.Spec.Conditions = append(rule.Spec.Conditions, disableExpression(instanceIP))
+			} else {
+				rule.Spec.Conditions = slices.DeleteFunc(rule.Spec.Conditions, func(condition string) bool {
+					return isInstanceTrafficDisabled(condition, instanceIP)
+				})
+			}
+			err = UpdateConditionRule(ctx, rule)
 		}
-		conditionRoute := generateDefaultConditionV3(true, true, true, appName, constants.ScopeApplication)
-		conditionRoute.Conditions = append(conditionRoute.Conditions, disableExpression(instanceIP))
-		resName := appName + constants.ConditionRuleDotSuffix
-		conditionRuleRes = meshresource.NewConditionRouteResourceWithAttributes(resName, mesh)
-		conditionRuleRes.Spec = conditionRoute
-		err := CreateConditionRule(ctx, conditionRuleRes)
 		if err != nil {
-			logger.Errorf("create condition rule for app %s failed, cause: %s", appName, err)
 			return err
 		}
-		return nil
 	}
-	// otherwise, checkout condition one by one
-	for i, condition := range conditionRuleRes.Spec.Conditions {
-		oldDisabled := isInstanceTrafficDisabled(condition, instanceIP)
-		// if user needs to disable traffic and instance's traffic is already disabled, skip updating, directly return
-		if newDisabled && oldDisabled {
-			logger.Warnf("The instance %s has been disabled, skip updating condition rule", instanceIP)
-			return nil
-		}
-		// if user needs to enable traffic while instance's traffic is disabled, update condition rule
-		if !newDisabled && oldDisabled {
-			conditionRuleRes.Spec.Conditions = append(conditionRuleRes.Spec.Conditions[:i], conditionRuleRes.Spec.Conditions[i+1:]...)
-			if err = UpdateConditionRule(ctx, conditionRuleRes); err != nil {
-				logger.Errorf("update condition rule for app %s failed, cause: %s", appName, err)
-				return err
-			}
-			return nil
-		}
-	}
-	// if user needs to enable traffic while instance's traffic is already enabled, directly return
-	if !newDisabled {
-		logger.Warnf("the instance %s has been enabled, skip updating condition rule", instanceIP)
-		return nil
-	}
-	// else user needs ato disable traffic, add a disable condition
-	conditionRuleRes.Spec.Conditions = append(conditionRuleRes.Spec.Conditions, disableExpression(instanceIP))
-	if err := UpdateConditionRule(ctx, conditionRuleRes); err != nil {
-		logger.Errorf("update condition rule for app %s failed, cause: %s", appName, err)
-		return err
+	if event != nil {
+		event.Status = audit.StatusSuccess
+		event.AfterSnapshot = fmt.Sprintf(`{"trafficDisable":%t}`, trafficDisabled(rule, instanceIP))
 	}
 	return nil
 }
 
 func GetInstanceTrafficStatus(ctx consolectx.Context, mesh string, appName string, instanceIP string) (bool, error) {
-	resName := appName + constants.ConditionRuleDotSuffix
-	res, err := GetConditionRule(ctx, resName, mesh)
+	res, err := GetConditionRule(ctx, appName+constants.ConditionRuleDotSuffix, mesh)
 	if err != nil {
 		logger.Errorf("get condition rule for %s failed, cause: %s", appName, err)
 		return true, err
 	}
-	if res == nil {
-		return false, nil
-	}
-	disabled := false
-	slice.ForEachWithBreak(res.Spec.Conditions, func(_ int, condition string) bool {
-		disabled = isInstanceTrafficDisabled(condition, instanceIP)
-		return disabled
+	return trafficDisabled(res, instanceIP), nil
+}
+
+func trafficDisabled(rule *meshresource.ConditionRouteResource, instanceIP string) bool {
+	return rule != nil && rule.Spec != nil && slices.ContainsFunc(rule.Spec.Conditions, func(condition string) bool {
+		return isInstanceTrafficDisabled(condition, instanceIP)
 	})
-	return disabled, nil
 }
 
 func disableExpression(instanceIP string) string {

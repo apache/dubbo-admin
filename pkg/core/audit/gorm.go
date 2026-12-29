@@ -29,7 +29,7 @@ import (
 type auditModel struct {
 	ID             string `gorm:"column:id;primaryKey;size:36;index:idx_audit_time,priority:2;index:idx_audit_mesh_time,priority:3;index:idx_audit_actor_time,priority:3;index:idx_audit_module_action_time,priority:4"`
 	OccurredAt     int64  `gorm:"column:occurred_at;not null;index:idx_audit_time,priority:1;index:idx_audit_mesh_time,priority:2;index:idx_audit_actor_time,priority:2;index:idx_audit_module_action_time,priority:3"`
-	Actor          string `gorm:"column:actor;size:255;index:idx_audit_actor_time,priority:1"`
+	Actor          string `gorm:"column:actor;size:320;index:idx_audit_actor_time,priority:1"`
 	ActorName      string `gorm:"column:actor_name;size:255"`
 	ActorType      string `gorm:"column:actor_type;size:32"`
 	Module         string `gorm:"column:module;size:64;index:idx_audit_module_action_time,priority:1"`

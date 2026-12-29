@@ -20,7 +20,9 @@ package audit
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -74,11 +76,20 @@ var (
 	ErrInvalid     = errors.New("invalid audit input")
 )
 
+// The subject includes a provider ID (up to 64 characters), a colon and
+// the OIDC sub (up to 255 characters). Match the actor column in auditModel.
+const maxActorChars = 64 + 1 + 255
+
+func validActor(actor string) bool {
+	return len(actor) <= maxActorChars*utf8.UTFMax && utf8.ValidString(actor) &&
+		!strings.ContainsRune(actor, 0) && utf8.RuneCountInString(actor) <= maxActorChars
+}
+
 func (q AuditQuery) Valid() bool {
 	return q.PageOffset >= 0 && q.PageSize >= 1 && q.PageSize <= 100 &&
 		(q.Status == "" || q.Status == StatusSuccess || q.Status == StatusFailure) &&
 		(q.StartTime == nil || q.EndTime == nil || q.StartTime.Before(*q.EndTime)) &&
-		len(q.Actor) <= 255 && len(q.Module) <= 64 && len(q.Action) <= 64 && len(q.Mesh) <= 128 && len(q.ResourceKind) <= 128 && len(q.ResourceName) <= 512
+		validActor(q.Actor) && len(q.Module) <= 64 && len(q.Action) <= 64 && len(q.Mesh) <= 128 && len(q.ResourceKind) <= 128 && len(q.ResourceName) <= 512
 }
 
 // AuditRecorder accepts events from HTTP and non-HTTP callers. The recorder

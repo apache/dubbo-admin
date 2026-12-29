@@ -46,9 +46,10 @@ func init() {
 }
 
 type consoleWebServer struct {
-	Engine *gin.Engine
-	cfg    *console.Config
-	cs     consolectx.Context
+	Engine  *gin.Engine
+	cfg     *console.Config
+	cs      consolectx.Context
+	drained chan struct{}
 }
 
 func (c *consoleWebServer) RequiredDependencies() []runtime.ComponentType {
@@ -68,6 +69,7 @@ func (c *consoleWebServer) Order() int {
 
 func (c *consoleWebServer) Init(ctx runtime.BuilderContext) error {
 	c.cfg = ctx.Config().Console
+	c.drained = make(chan struct{})
 	r := gin.New()
 	// Admin UI
 	r.StaticFS("/admin", http.FS(ui.FS()))
@@ -104,7 +106,12 @@ func adminSessionOptions(cfg *configauth.Config) sessions.Options {
 	}
 }
 
+// RequestsDrained signals that Shutdown has waited for the HTTP handlers,
+// including their deferred audit submissions.
+func (c *consoleWebServer) RequestsDrained() <-chan struct{} { return c.drained }
+
 func (c *consoleWebServer) Start(coreRt runtime.Runtime, stop <-chan struct{}) error {
+	defer close(c.drained)
 	errChan := make(chan error)
 	c.cs = consolectx.NewConsoleContext(coreRt)
 	if err := router.InitRouter(c.Engine, c.cs); err != nil {

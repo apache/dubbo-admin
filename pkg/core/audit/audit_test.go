@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	auditcfg "github.com/apache/dubbo-admin/pkg/config/audit"
+	"github.com/apache/dubbo-admin/pkg/core/runtime"
 )
 
 func testEvent(id string, at time.Time) AuditEvent {
@@ -92,9 +93,11 @@ func repositoryContract(t *testing.T, repo Repository) {
 	t.Helper()
 	ctx := context.Background()
 	base := time.Date(2026, 5, 1, 12, 0, 0, 123000000, time.FixedZone("test", 8*3600))
+	actor := strings.Repeat("p", 64) + ":" + strings.Repeat("名", 255)
 	for i := range 30 {
 		id := fmt.Sprintf("00000000-0000-4000-8000-%012d", i)
 		e := testEvent(id, base.Add(time.Duration(i/3)*time.Millisecond))
+		e.Actor, e.ActorType = actor, ActorTypeOIDC
 		e.ResourceName = "blue_%'规则"
 		e.AfterSnapshot = `{"enabled":true}`
 		if i%3 == 0 {
@@ -103,7 +106,7 @@ func repositoryContract(t *testing.T, repo Repository) {
 		require.NoError(t, repo.Append(ctx, e))
 	}
 	start, end := base.Add(time.Millisecond), base.Add(6*time.Millisecond+1)
-	q := AuditQuery{Actor: "local:admin", Action: "update", Module: "traffic", Mesh: "mesh", Status: "success", ResourceKind: "ConditionRoute", ResourceName: "blue_%'规则", StartTime: &start, EndTime: &end, PageSize: 5}
+	q := AuditQuery{Actor: actor, Action: "update", Module: "traffic", Mesh: "mesh", Status: "success", ResourceKind: "ConditionRoute", ResourceName: "blue_%'规则", StartTime: &start, EndTime: &end, PageSize: 5}
 	var ids []string
 	for offset := 0; offset < 15; offset += 5 {
 		q.PageOffset = offset
@@ -118,6 +121,7 @@ func repositoryContract(t *testing.T, repo Repository) {
 	require.Equal(t, []string{"20", "19", "17", "16", "14", "13", "11", "10", "08", "07", "05", "04"}, ids)
 	detail, err := repo.Get(ctx, "00000000-0000-4000-8000-000000000020")
 	require.NoError(t, err)
+	require.Equal(t, actor, detail.Actor)
 	require.Equal(t, base.UTC().Add(6*time.Millisecond), detail.OccurredAt)
 	require.JSONEq(t, `{"enabled":true}`, detail.AfterSnapshot)
 	_, err = repo.Get(ctx, uuid.NewString())
@@ -194,4 +198,137 @@ func TestSnapshotBounds(t *testing.T) {
 	require.JSONEq(t, `{"items":[{"api_key":"[REDACTED]","SeCreT":"[REDACTED]","script":"[REDACTED]"}]}`,
 		snapshot(`{"items":[{"api_key":"a","SeCreT":"b","script":"c"}]}`, 256))
 	require.Equal(t, "名", bounded("名称", 4))
+}
+
+func TestActorBounds(t *testing.T) {
+	ctx := context.Background()
+	svc := NewService(NewMemoryRepository(1), *auditcfg.Default())
+	defer svc.Close(ctx)
+	e := testEvent("", time.Time{})
+	e.ActorType = ActorTypeOIDC
+	e.Actor = strings.Repeat("p", 64) + ":" + strings.Repeat("名", 255)
+	require.NoError(t, svc.Record(ctx, e))
+	require.NoError(t, svc.Flush(ctx))
+	page, err := svc.List(ctx, AuditQuery{Actor: e.Actor})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), page.Total)
+	for _, invalid := range []string{e.Actor + "a", "a\x00", "a\xff"} {
+		e.Actor = invalid
+		require.ErrorIs(t, svc.Record(ctx, e), ErrInvalid)
+		_, err := svc.List(ctx, AuditQuery{Actor: invalid})
+		require.ErrorIs(t, err, ErrInvalid)
+	}
+}
+
+type shutdownRuntime struct {
+	runtime.Runtime
+	console *drainingConsole
+}
+
+func (r shutdownRuntime) GetComponent(typ runtime.ComponentType) (runtime.Component, error) {
+	if typ == runtime.Console {
+		return r.console, nil
+	}
+	return nil, ErrUnavailable
+}
+
+type drainingConsole struct {
+	runtime.Component
+	waiting, drained chan struct{}
+}
+
+func (c *drainingConsole) RequestsDrained() <-chan struct{} {
+	close(c.waiting)
+	return c.drained
+}
+
+func TestShutdownWaitsForDeferredRecordBeforeRelease(t *testing.T) {
+	ctx := context.Background()
+	server := &drainingConsole{waiting: make(chan struct{}), drained: make(chan struct{})}
+	svc := NewService(NewMemoryRepository(1), *auditcfg.Default())
+	var releases int
+	var persisted int64
+	c := &component{service: svc, done: make(chan struct{}), release: func() error {
+		releases++
+		page, err := svc.List(ctx, AuditQuery{})
+		if err == nil {
+			persisted = page.Total
+		}
+		return err
+	}}
+	stop := make(chan struct{})
+	result := make(chan error, 1)
+	go func() { result <- c.Start(shutdownRuntime{console: server}, stop) }()
+	close(stop)
+	select {
+	case <-server.waiting:
+	case <-c.done:
+		t.Fatal("writer stopped before console drained")
+	case <-time.After(3 * time.Second):
+		t.Fatal("audit did not start waiting for console")
+	}
+	// The in-flight handler submits from its defer before Shutdown returns.
+	err := svc.Record(ctx, testEvent("", time.Time{}))
+	close(server.drained)
+	require.NoError(t, err)
+	require.NoError(t, <-result)
+	require.Equal(t, 1, releases)
+	require.Equal(t, int64(1), persisted)
+	require.ErrorIs(t, svc.Record(ctx, testEvent("", time.Time{})), ErrUnavailable)
+}
+
+func TestRequestDrainTimeout(t *testing.T) {
+	server := &drainingConsole{waiting: make(chan struct{}), drained: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		waitForRequests(shutdownRuntime{console: server}, time.Millisecond)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		close(server.drained)
+		t.Fatal("stalled request prevented shutdown")
+	}
+}
+
+func TestCleanupReschedulesBothPolicies(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	cfg := auditcfg.Default()
+	cfg.MaxRecords, cfg.CleanupBatchSize = 200, 1
+	// Scale the 100k limit and 18k hourly inserts down by the batch size.
+	for _, expired := range []bool{false, true} {
+		repo := NewMemoryRepository(256)
+		c := &component{service: NewService(repo, *cfg)}
+		defer c.service.Close(ctx)
+		if !expired {
+			for range cfg.MaxRecords {
+				require.NoError(t, repo.Append(ctx, testEvent("", now)))
+			}
+		}
+		for range 3 {
+			at := now
+			if expired {
+				at = now.AddDate(0, 0, -cfg.RetentionDays-1)
+			}
+			for range 36 {
+				require.NoError(t, repo.Append(ctx, testEvent("", at)))
+			}
+			for _, delay := range []time.Duration{time.Second, time.Hour} {
+				more, err := c.runCleanup(ctx, nil, now)
+				require.NoError(t, err)
+				require.Equal(t, delay, nextCleanup(time.Hour, more, err))
+			}
+			page, err := c.service.List(ctx, AuditQuery{})
+			require.NoError(t, err)
+			if expired {
+				require.Zero(t, page.Total)
+			} else {
+				require.Equal(t, cfg.MaxRecords, page.Total)
+			}
+			now = now.Add(time.Hour)
+		}
+	}
+	require.Equal(t, time.Second, nextCleanup(time.Hour, false, context.DeadlineExceeded))
 }

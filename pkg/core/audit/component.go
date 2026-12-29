@@ -19,6 +19,7 @@ package audit
 
 import (
 	"context"
+	"errors"
 	"math"
 	"time"
 
@@ -120,6 +121,24 @@ func (c *component) WaitForDone() {
 	}
 }
 
+// The runtime signals all components at once. Give active requests a bounded
+// chance to submit before closing the queue, independently of the writer budget.
+func waitForRequests(rt runtime.Runtime, timeout time.Duration) {
+	if rt == nil {
+		return
+	}
+	console, _ := rt.GetComponent(runtime.Console)
+	server, ok := console.(interface{ RequestsDrained() <-chan struct{} })
+	if !ok {
+		return
+	}
+	select {
+	case <-server.RequestsDrained():
+	case <-time.After(timeout):
+		logger.Warnf("operation audit timed out waiting for console requests after %s", timeout)
+	}
+}
+
 func (c *component) Start(rt runtime.Runtime, stop <-chan struct{}) error {
 	defer close(c.done)
 	if c.service == nil {
@@ -135,30 +154,43 @@ func (c *component) Start(rt runtime.Runtime, stop <-chan struct{}) error {
 		locker, _ = lock.GetLockFromRuntime(rt)
 	}
 	interval, _ := time.ParseDuration(c.service.cfg.CleanupInterval)
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
 	for {
 		select {
 		case <-stop:
+			waitForRequests(rt, 5*time.Second)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			return c.service.Close(ctx)
-		case now := <-ticker.C:
-			if err := c.runCleanup(rt.AppContext(), locker, now); err != nil {
-				logger.Warnf("operation audit cleanup failed (%T)", err)
-			}
+		case now := <-timer.C:
+			more, err := c.runCleanup(rt.AppContext(), locker, now)
+			timer.Reset(nextCleanup(interval, more, err))
 		}
 	}
 }
 
-func (c *component) runCleanup(parent context.Context, locker lock.Lock, now time.Time) error {
+func nextCleanup(interval time.Duration, more bool, err error) time.Duration {
+	if err != nil {
+		logger.Warnf("operation audit cleanup failed (%T)", err)
+	}
+	if more || errors.Is(err, context.DeadlineExceeded) {
+		// Yield the distributed lock between passes and avoid a tight retry loop.
+		const retry = time.Second
+		logger.Warnf("operation audit cleanup budget reached, backlog may remain, retrying in %s", retry)
+		return retry
+	}
+	return interval
+}
+
+func (c *component) runCleanup(parent context.Context, locker lock.Lock, now time.Time) (bool, error) {
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	if locker != nil {
 		const key = "operation-audit-cleanup"
 		acquired, err := locker.TryLock(ctx, key, time.Minute)
 		if err != nil || !acquired {
-			return err
+			return false, err
 		}
 		defer func() {
 			unlockCtx, cancel := context.WithTimeout(context.Background(), time.Second)

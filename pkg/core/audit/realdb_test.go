@@ -79,11 +79,18 @@ func TestAuditRealDB(t *testing.T) {
 				require.NoError(t, <-errs)
 			}
 			t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(&auditModel{})) })
+			// Upgrade the original actor column with its composite index in place.
+			alter := "ALTER TABLE operation_audit_logs MODIFY COLUMN actor VARCHAR(255)"
+			if dialect == "postgres" {
+				alter = "ALTER TABLE operation_audit_logs ALTER COLUMN actor TYPE VARCHAR(255)"
+			}
+			require.NoError(t, db.Exec(alter).Error)
+			require.NoError(t, migrate(ctx, db))
 			require.NoError(t, migrate(ctx, db))
 			for _, idx := range []string{"idx_audit_time", "idx_audit_actor_time", "idx_audit_module_action_time", "idx_audit_mesh_time"} {
 				require.True(t, db.Migrator().HasIndex(&auditModel{}, idx), idx)
 			}
-			t.Log("6 independent cold-start migrations, restart and four indexes OK")
+			t.Log("6 independent cold-start migrations, actor column upgrade, restart and four indexes OK")
 			repo := NewGormRepository(db)
 			repositoryContract(t, repo)
 			// Exercise the cleanup job with a real retention cutoff, not just its SQL helpers.
@@ -97,7 +104,9 @@ func TestAuditRealDB(t *testing.T) {
 				require.NoError(t, repo.Append(ctx, testEvent(uuid.NewString(), now.Add(-25*time.Hour+time.Duration(i)*time.Second))))
 			}
 			require.NoError(t, repo.Append(ctx, testEvent(uuid.NewString(), now.Add(-24*time.Hour))))
-			require.NoError(t, svc.cleanup(ctx, now))
+			more, err := svc.cleanup(ctx, now)
+			require.NoError(t, err)
+			require.False(t, more)
 			page, err := svc.List(ctx, AuditQuery{})
 			require.NoError(t, err)
 			require.Equal(t, int64(1), page.Total)
@@ -160,6 +169,20 @@ func explainAudit(t *testing.T, db *gorm.DB) {
 		explain(t, db, sql)
 	}
 	explain(t, db, "SELECT id FROM operation_audit_logs WHERE occurred_at < 1735690200000 ORDER BY occurred_at ASC, id ASC LIMIT 500")
+
+	// With the default 500-row batches, 18,000 excess rows need two passes.
+	cfg := auditcfg.Default()
+	cfg.MaxRecords = total - 18000
+	svc := NewService(NewGormRepository(db), *cfg)
+	defer svc.Close(context.Background())
+	for i, want := range []int64{90000, 82000} {
+		more, err := svc.cleanup(context.Background(), end)
+		require.NoError(t, err)
+		require.Equal(t, i == 0, more)
+		require.NoError(t, db.Model(&auditModel{}).Count(&count).Error)
+		require.Equal(t, want, count)
+	}
+	t.Log("capacity backlog cleared in two passes: 100000 -> 90000 -> 82000")
 }
 
 func explain(t *testing.T, db *gorm.DB, sql string) {

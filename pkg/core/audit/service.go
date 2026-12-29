@@ -60,12 +60,12 @@ func NewService(repo Repository, cfg auditcfg.Config) *Service {
 // of the request lifetime, including requests cancelled by the client.
 func (s *Service) Record(_ context.Context, e AuditEvent) error {
 	if e.Actor == "" || e.ActorType == "" || e.Module == "" || e.Action == "" ||
-		len(e.Actor) > 255 || len(e.ActorType) > 32 || len(e.Module) > 64 || len(e.Action) > 64 ||
+		!validActor(e.Actor) || len(e.ActorType) > 32 || len(e.Module) > 64 || len(e.Action) > 64 ||
 		len(e.Mesh) > 128 || len(e.ResourceKind) > 128 ||
 		(e.Status != StatusSuccess && e.Status != StatusFailure) {
 		return ErrInvalid
 	}
-	for _, v := range []string{e.Actor, e.ActorType, e.Module, e.Action, e.Mesh, e.ResourceKind} {
+	for _, v := range []string{e.ActorType, e.Module, e.Action, e.Mesh, e.ResourceKind} {
 		if strings.ContainsRune(v, 0) || !utf8.ValidString(v) {
 			return ErrInvalid
 		}
@@ -177,25 +177,32 @@ func (s *Service) Close(ctx context.Context) error {
 	}
 }
 
-func (s *Service) cleanup(ctx context.Context, now time.Time) error {
+// cleanup reports whether either policy exhausted its batch budget. Give
+// each a turn even when the other has a large backlog.
+func (s *Service) cleanup(ctx context.Context, now time.Time) (bool, error) {
+	const batchesPerPolicy = 20
+	more := false
 	before := now.UTC().AddDate(0, 0, -s.cfg.RetentionDays).Truncate(time.Millisecond)
 	batch := s.cfg.CleanupBatchSize
 	for _, remove := range []func() (int, error){
 		func() (int, error) { return s.repo.DeleteBefore(ctx, before, batch) },
 		func() (int, error) { return s.repo.TrimTo(ctx, s.cfg.MaxRecords, batch) },
 	} {
-		for range 20 {
+		for i := range batchesPerPolicy {
 			if err := ctx.Err(); err != nil {
-				return err
+				return more, err
 			}
 			n, err := remove()
 			if err != nil {
-				return err
+				return more, err
 			}
 			if n < batch {
 				break
 			}
+			if i == batchesPerPolicy-1 {
+				more = true
+			}
 		}
 	}
-	return nil
+	return more, nil
 }
