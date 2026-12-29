@@ -207,14 +207,15 @@ func (m manager) read(ctx context.Context) (*installation, error) {
 	if !ok || json.Unmarshal([]byte(raw), &state) != nil || state.Current.Namespace != m.system {
 		return nil, fmt.Errorf("invalid installation state in %s/%s", m.system, stateName)
 	}
-	// Read pre-store installations for upgrade. Render still validates every
-	// deployment, including rollback, against the current requirements.
-	legacyStore := state.Current.Store.Type == ""
+	// Uninstall persists the memory default when updating a pre-store record.
+	// Keep both cleanup phases readable across retries. Render still requires
+	// shared storage for every multi-replica deployment, including rollback.
+	allowMultiReplicaMemory := state.Current.Store.Type == "" || state.Phase == "Uninstalling" || state.Phase == "Uninstalled"
 	state.Current.upgradeStoredDefaults()
 	if state.Previous != nil {
 		state.Previous.upgradeStoredDefaults()
 	}
-	if state.Current.validate(legacyStore) != nil {
+	if state.Current.validate(allowMultiReplicaMemory) != nil {
 		return nil, fmt.Errorf("invalid installation state in %s/%s", m.system, stateName)
 	}
 	return &state, nil

@@ -185,6 +185,72 @@ func TestInstallResumeAndRemove(t *testing.T) {
 	}
 }
 
+func TestLegacyMultiReplicaUninstall(t *testing.T) {
+	ctx := t.Context()
+	m, _, client := newManager(t)
+	o, err := LoadOptions("production", "", []string{"istio.mode=existing,nacos.mode=disabled,store.type=mysql,store.secret=admin-store"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Old production records predate the store field entirely.
+	current, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(current, "store")
+	raw, err := json.Marshal(map[string]any{"Current": current, "Phase": "Ready", "Version": Release, "Istio": IstioVersion})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj := resourceID{"v1", "ConfigMap", m.system, stateName}.object()
+	mark(obj, o, "installer")
+	obj.Object["data"] = map[string]any{"installation.json": string(raw)}
+	if err := m.apply(ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+
+	read := func(phase string) *installation {
+		t.Helper()
+		state, err := m.read(ctx)
+		if err != nil || state == nil || state.Phase != phase {
+			t.Fatalf("could not reload %s record: %v", phase, err)
+		}
+		if _, err := Render(ctx, state.Current, Secrets{}); err == nil || !strings.Contains(err.Error(), "store.type") {
+			t.Fatalf("expected shared store validation in %s, got %v", phase, err)
+		}
+		return state
+	}
+	interrupted := errors.New("interrupted during cleanup")
+	fail := true
+	client.PrependReactor("list", "virtualservices", func(ktest.Action) (bool, runtime.Object, error) {
+		if fail {
+			return true, nil, interrupted
+		}
+		return false, nil, nil
+	})
+	if err := m.uninstall(ctx, read("Ready")); !errors.Is(err, interrupted) {
+		t.Fatalf("expected interrupted uninstall, got %v", err)
+	}
+	fail = false
+	if err := m.uninstall(ctx, read("Uninstalling")); err != nil {
+		t.Fatal(err)
+	}
+	done := read("Uninstalled")
+
+	// The exception applies only to the replica count during cleanup.
+	done.Current.Store.Type = "memory"
+	for _, phase := range []string{"Ready", "Installing"} {
+		done.Phase = phase
+		if err := m.save(ctx, *done); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.read(ctx); err == nil {
+			t.Fatalf("accepted a multi-replica memory installation in %s", phase)
+		}
+	}
+}
+
 func TestExternalZooKeeperPreflight(t *testing.T) {
 	m, _, _ := newManager(t)
 	o, err := LoadOptions("kubernetes", "", []string{"istio.mode=existing,source=zookeeper,zookeeper.mode=existing,zookeeper.address=registry:2181,zookeeper.xdsSecret=zk-xds,zookeeper.traditional=false"})

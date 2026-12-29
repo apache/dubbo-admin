@@ -213,14 +213,14 @@ func (o Options) Validate() error {
 	return o.validate(false)
 }
 
-func (o Options) validate(legacyStore bool) error {
+func (o Options) validate(allowMultiReplicaMemory bool) error {
 	console := o.Federation == nil || o.Federation.Link.Console
 	switch o.Store.Type {
 	case "memory":
 		if o.Store.Secret != "" {
 			return fmt.Errorf("store.secret requires store.type=mysql or postgres")
 		}
-		if console && o.Replicas > 1 && !legacyStore {
+		if console && o.Replicas > 1 && !allowMultiReplicaMemory {
 			return fmt.Errorf("multiple Admin replicas require store.type=mysql or postgres and store.secret")
 		}
 	case "mysql", "postgres":
