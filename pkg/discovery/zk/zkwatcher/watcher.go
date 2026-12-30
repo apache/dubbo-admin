@@ -46,9 +46,16 @@ type ZookeeperEvent struct {
 	LeafNode bool
 }
 
+// Connection is the subset of the ZooKeeper client used for recursive watches.
+type Connection interface {
+	Children(string) ([]string, *zk.Stat, error)
+	ChildrenW(string) ([]string, *zk.Stat, *zk.Watcher, error)
+	GetW(string) ([]byte, *zk.Stat, *zk.Watcher, error)
+}
+
 // RecursiveWatcher recursive watcher
 type RecursiveWatcher struct {
-	conn      *zk.Conn
+	conn      Connection
 	basePath  string
 	eventChan chan ZookeeperEvent
 	stopChan  chan struct{}
@@ -56,7 +63,7 @@ type RecursiveWatcher struct {
 }
 
 // NewRecursiveWatcher create a new recursive watcher
-func NewRecursiveWatcher(conn *zk.Conn, basePath string) *RecursiveWatcher {
+func NewRecursiveWatcher(conn Connection, basePath string) *RecursiveWatcher {
 	return &RecursiveWatcher{
 		conn:      conn,
 		basePath:  basePath,
@@ -87,16 +94,14 @@ func (rw *RecursiveWatcher) EventChan() <-chan ZookeeperEvent {
 
 // watchPathRecursively watch path recursively
 func (rw *RecursiveWatcher) watchPathRecursively(path string) error {
-	// Watch data changes for the current path
-	go rw.watchDataChanges(path)
-
 	// Get children of current path and watch
 	children, _, err := rw.conn.Children(path)
 	if err != nil {
 		logger.Errorf("Failed to get children of path: %s, cause: %v", path, err)
 		return err
 	}
-	// Watch children list changes
+	// Do not leave a data watch on the connection if startup failed.
+	go rw.watchDataChanges(path)
 	go rw.watchChildrenChanges(path)
 
 	// Recursively watch child nodes

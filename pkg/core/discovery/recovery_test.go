@@ -40,6 +40,7 @@ import (
 	storecfg "github.com/apache/dubbo-admin/pkg/config/store"
 	"github.com/apache/dubbo-admin/pkg/core/controller"
 	"github.com/apache/dubbo-admin/pkg/core/discovery/subscriber"
+	enginesub "github.com/apache/dubbo-admin/pkg/core/engine/subscriber"
 	"github.com/apache/dubbo-admin/pkg/core/events"
 	"github.com/apache/dubbo-admin/pkg/core/leader"
 	mesh "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
@@ -197,6 +198,64 @@ func (s *pausedRPCSubscriber) ProcessEvent(event events.Event) error {
 		defer close(s.done)
 	}
 	return s.Subscriber.ProcessEvent(event)
+}
+
+func TestRuntimeMergeDuringDeferredInstanceDelete(t *testing.T) {
+	for _, backend := range []string{"gorm", "memory"} {
+		t.Run(backend, func(t *testing.T) {
+			bus := syncBus(t)
+			var instances, apps store.ResourceStore
+			if backend == "gorm" {
+				rpcs, _ := rpcDatabase(t)
+				pool := rpcs.Pool().(*dbcommon.ConnectionPool)
+				instanceStore := dbcommon.NewGormStore(mesh.InstanceKind, t.Name(), pool)
+				appStore := dbcommon.NewGormStore(mesh.ApplicationKind, t.Name(), pool)
+				require.NoError(t, instanceStore.Init(nil))
+				require.NoError(t, appStore.Init(nil))
+				instances, apps = instanceStore, appStore
+			} else {
+				instances = syncStore(t, mesh.InstanceKind)
+				apps = syncStore(t, mesh.ApplicationKind)
+			}
+			rpc := mesh.ToRPCInstance("mesh", "orders", "10.0.0.1", 20880, nil)
+			rpc.Spec.RegisterTime = "registered"
+			require.NoError(t, instances.Add(mesh.FromRPCInstance(rpc)))
+			app := subscriber.BuildAppResource("mesh", "orders", 1)
+			require.NoError(t, apps.Add(app))
+			paused := &pausedRPCSubscriber{
+				Subscriber: subscriber.NewInstanceEventSubscriber(apps, instances, bus),
+				entered:    make(chan struct{}), resume: make(chan struct{}), done: make(chan struct{}),
+			}
+			require.NoError(t, bus.Subscribe(paused))
+			require.NoError(t, bus.Subscribe(subscriber.NewRPCInstanceEventSubscriber(instances, nil, bus, &engine.Config{})))
+			resume := sync.OnceFunc(func() { close(paused.resume) })
+			t.Cleanup(resume)
+			ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				done <- bus.(events.InitialEmitter).SendInitial(ctx, events.NewResourceChangedEvent(cache.Deleted, rpc, nil))
+			}()
+			awaitCatalogSignal(t, paused.entered, "instance count update")
+			pod := mesh.NewRuntimeInstanceResourceWithAttributes("orders-pod", "mesh")
+			pod.Spec.AppName, pod.Spec.Ip, pod.Spec.RpcPort = "orders", "10.0.0.1", 20880
+			pod.Spec.SourceEngineType, pod.Spec.WorkloadName = string(engine.Kubernetes), "orders-pod"
+			runtimeSub := enginesub.NewRuntimeInstanceEventSubscriber(instances, bus)
+			require.NoError(t, runtimeSub.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, pod)))
+			resume()
+			require.NoError(t, <-done)
+			obj, found, err := instances.GetByKey(rpc.ResourceKey())
+			require.NoError(t, err)
+			require.True(t, found, "deferred deletion must preserve the runtime instance")
+			instance := obj.(*mesh.InstanceResource)
+			require.Equal(t, "orders-pod", instance.Spec.WorkloadName)
+			require.False(t, mesh.HasRPCInstanceSource(instance))
+			obj, found, err = apps.GetByKey(app.ResourceKey())
+			require.NoError(t, err)
+			require.True(t, found)
+			require.EqualValues(t, 1, obj.(*mesh.ApplicationResource).Spec.InstanceCount)
+		})
+	}
 }
 
 func TestNacosWatchUpdateWaitsForRPCDelete(t *testing.T) {

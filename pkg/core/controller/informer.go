@@ -26,9 +26,11 @@ import (
 	"time"
 
 	"github.com/go-logr/zapr"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
@@ -118,6 +120,7 @@ type informer struct {
 
 	started, stopped bool
 	synced           bool
+	watchStarted     bool
 	pending          map[string]bool
 	stopCh           <-chan struct{}
 	startedLock      sync.Mutex
@@ -256,10 +259,28 @@ func (q *checkedQueue) confirmUpsert(resource model.Resource, writeErr error) er
 	key := resource.ResourceKey()
 	current, exists, err := q.checkedKeyLister.GetByKey(key)
 	q.record(key, exists || err != nil)
-	if err == nil && exists && events.MatchesResource(current, resource) {
+	if err == nil && exists && store.MatchesResource(current, resource) {
 		return nil
 	}
 	return writeErr
+}
+
+// A successful List can drain before the first Watch has even started.
+// Keep client-go's context-aware methods when observing watch establishment.
+func (s *informer) discoveryListWatch() cache.ListerWatcher {
+	lw := cache.ToListerWatcherWithContext(s.listerWatcher)
+	return &cache.ListWatch{
+		ListWithContextFunc: lw.ListWithContext,
+		WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
+			w, err := lw.WatchWithContext(ctx, options)
+			if err == nil && w != nil {
+				s.startedLock.Lock()
+				s.watchStarted = true
+				s.startedLock.Unlock()
+			}
+			return w, err
+		},
+	}
 }
 
 func (s *informer) Run(stopCh <-chan struct{}) {
@@ -308,6 +329,9 @@ func (s *informer) Run(stopCh <-chan struct{}) {
 			WatchErrorHandler: s.watchErrorHandler,
 		}
 
+		if s.requireInitialSync {
+			cfg.ListerWatcher = s.discoveryListWatch()
+		}
 		s.controller = cache.New(cfg)
 		s.stopCh = stopCh
 		s.started = true
@@ -338,7 +362,7 @@ func (s *informer) HasSynced() bool {
 	case <-s.stopCh:
 		return false
 	default:
-		return s.synced && len(s.pending) == 0 && !s.stopped
+		return s.synced && (!s.requireInitialSync || s.watchStarted) && len(s.pending) == 0 && !s.stopped
 	}
 }
 
@@ -363,7 +387,7 @@ func (s *informer) HandleDeltas(obj interface{}, isInInitialList bool) error {
 		return errors.New("object given as Process argument is not Deltas")
 	}
 	ctx := wait.ContextForChannel(s.stopCh)
-	for _, delta := range deltas {
+	for i, delta := range deltas {
 		key := ""
 		if s.requireInitialSync {
 			switch obj := delta.Object.(type) {
@@ -377,6 +401,11 @@ func (s *informer) HandleDeltas(obj interface{}, isInInitialList bool) error {
 		err := s.processDelta(ctx, delta, waitForDelivery)
 		invalid := waitForDelivery && errors.Is(err, events.ErrInvalidData)
 		if err != nil && !invalid {
+			// Pop already removed the entire batch. A newer delta for this
+			// same key supersedes a failed best-effort watch upsert.
+			if s.requireInitialSync && !waitForDelivery && i+1 < len(deltas) && ctx.Err() == nil {
+				continue
+			}
 			return err
 		}
 		// Invalid subscriber data still has a persisted source row.

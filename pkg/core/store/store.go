@@ -18,6 +18,8 @@
 package store
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -42,6 +44,25 @@ type ResourceStore interface {
 	ListByIndexes(indexes []index.IndexCondition) ([]model.Resource, error)
 	// PageListByIndexes list resources by index conditions pageable
 	PageListByIndexes(indexes []index.IndexCondition, pq model.PageReq) (*model.PageData[model.Resource], error)
+}
+
+// ConditionalDeleter atomically verifies a deferred delete's original snapshot.
+// ErrResourceChanged asks the caller to re-evaluate the deletion on fresh data.
+type ConditionalDeleter interface {
+	DeleteIfUnchanged(model.Resource) error
+}
+
+var ErrResourceChanged = errors.New("resource changed before deferred deletion")
+
+// MatchesResource compares the persisted representation. A JSON round trip can turn
+// empty protobuf maps into nil without changing the stored resource.
+func MatchesResource(current any, desired model.Resource) bool {
+	have, err := json.Marshal(current)
+	if err != nil {
+		return false
+	}
+	want, err := json.Marshal(desired)
+	return err == nil && bytes.Equal(have, want)
 }
 
 // WriteGuard validates that a resource write still belongs to the active

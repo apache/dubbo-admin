@@ -103,6 +103,8 @@ func (s *RuntimeInstanceEventSubscriber) processUpsert(rtInstanceRes *meshresour
 	// if instance resource exists, that is to say the rpc instance exists in remote registry and has been watched by discovery.
 	// so we should merge the runtime info into it
 	if instanceResource != nil {
+		// Memory stores share object pointers with outstanding discovery events.
+		instanceResource = instanceResource.DeepCopyObject().(*meshresource.InstanceResource)
 		meshresource.MergeRuntimeInstanceIntoInstance(rtInstanceRes, instanceResource)
 		if err = s.instanceStore.Update(instanceResource); err != nil {
 			return err
@@ -143,6 +145,7 @@ func (s *RuntimeInstanceEventSubscriber) processDelete(rtInstanceRes *meshresour
 		logger.Warnf("cannot find instance resource by runtime instance %s, skipped deleting instance", rtInstanceRes.ResourceKey())
 		return nil
 	}
+	instanceResource = instanceResource.DeepCopyObject().(*meshresource.InstanceResource)
 	meshresource.ClearRuntimeInstanceFromInstance(instanceResource)
 	if meshresource.HasRPCInstanceSource(instanceResource) {
 		if err = s.instanceStore.Update(instanceResource); err != nil {

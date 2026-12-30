@@ -40,10 +40,16 @@ type ToUpsertResourceFunc func(mesh, nodePath, nodeData string) coremodel.Resour
 
 type ToDeleteResourceFunc func(mesh, nodePath string) coremodel.Resource
 
+type connection interface {
+	zkwatcher.Connection
+	Get(string) ([]byte, *zk.Stat, error)
+	Close()
+}
+
 type ListerWatcher[T coremodel.Resource] struct {
 	basePath             string
 	rk                   coremodel.ResourceKind
-	conn                 *zk.Conn
+	conn                 connection
 	cfg                  *discoverycfg.Config
 	zkAddress            string
 	toUpsertResourceFunc ToUpsertResourceFunc
@@ -51,6 +57,7 @@ type ListerWatcher[T coremodel.Resource] struct {
 	newResourceFunc      coremodel.NewResourceFunc
 	newResListFunc       coremodel.NewResourceListFunc
 	watcher              *zkwatcher.RecursiveWatcher
+	watcherMu            sync.Mutex
 	stopOnce             sync.Once
 	resultChan           chan watch.Event
 	stopChan             chan struct{}
@@ -148,6 +155,21 @@ func (lw *ListerWatcher[T]) listRecursively(path string) ([]coremodel.Resource, 
 
 func (lw *ListerWatcher[T]) Watch(_ metav1.ListOptions) (watch.Interface, error) {
 	watcher := zkwatcher.NewRecursiveWatcher(lw.conn, lw.basePath)
+	if err := watcher.StartAsync(); err != nil {
+		// A failed attempt may have started data watches. Stop only those
+		// workers so the reflector can retry List/Watch on this connection.
+		watcher.Stop()
+		return nil, err
+	}
+	lw.watcherMu.Lock()
+	defer lw.watcherMu.Unlock()
+	select {
+	case <-lw.stopChan:
+		watcher.Stop()
+		return nil, zk.ErrConnectionClosed
+	default:
+		lw.watcher = watcher
+	}
 	go func() {
 		for {
 			select {
@@ -164,12 +186,6 @@ func (lw *ListerWatcher[T]) Watch(_ metav1.ListOptions) (watch.Interface, error)
 
 		}
 	}()
-	err := watcher.StartAsync()
-	lw.watcher = watcher
-	if err != nil {
-		lw.Stop()
-		return nil, err
-	}
 	return lw, nil
 }
 
@@ -247,9 +263,11 @@ func (lw *ListerWatcher[T]) TransformFunc() cache.TransformFunc {
 func (lw *ListerWatcher[T]) Stop() {
 	lw.stopOnce.Do(func() {
 		close(lw.stopChan)
+		lw.watcherMu.Lock()
 		if lw.watcher != nil {
 			lw.watcher.Stop()
 		}
+		lw.watcherMu.Unlock()
 		lw.conn.Close()
 	})
 }

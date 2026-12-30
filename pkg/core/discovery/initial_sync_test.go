@@ -182,6 +182,77 @@ func TestIncompleteNacosListDoesNotReplaceStore(t *testing.T) {
 	require.ElementsMatch(t, []string{"mesh/orders", "mesh/payments"}, rs.ListKeys())
 }
 
+type failWatchGet struct {
+	store.ResourceStore
+	fail atomic.Bool
+}
+
+func (st *failWatchGet) Get(obj any) (any, bool, error) {
+	if st.fail.Swap(false) {
+		return nil, false, context.DeadlineExceeded
+	}
+	return st.ResourceStore.Get(obj)
+}
+
+func TestWatchBatchDeleteAfterFailedUpdate(t *testing.T) {
+	bus := syncBus(t)
+	rpcs := &failWatchGet{ResourceStore: syncStore(t, mesh.RPCInstanceKind)}
+	instances := syncStore(t, mesh.InstanceKind)
+	rpc := mesh.ToRPCInstance("mesh", "orders", "10.0.0.1", 20880, nil)
+	require.NoError(t, instances.Add(mesh.FromRPCInstance(rpc)))
+	require.NoError(t, bus.Subscribe(subscriber.NewRPCInstanceEventSubscriber(instances, nil, bus, nil)))
+	informer, _, _ := runInitialList(t, mesh.NewRPCInstanceResourceListWithItems(rpc), bus, rpcs)
+	require.Eventually(t, informer.HasSynced, 5*time.Second, time.Millisecond)
+	// Pop a single live batch without depending on reflector scheduling.
+	fifo := cache.NewDeltaFIFOWithOptions(cache.DeltaFIFOOptions{KeyFunction: keyFunc})
+	require.NoError(t, fifo.Replace(nil, ""))
+	require.NoError(t, fifo.Update(rpc))
+	require.NoError(t, fifo.Delete(rpc))
+	rpcs.fail.Store(true)
+	handler := informer.(interface{ HandleDeltas(any, bool) error })
+	_, err := fifo.Pop(handler.HandleDeltas)
+	require.NoError(t, err)
+	require.False(t, rpcs.fail.Load())
+	require.Empty(t, rpcs.ListKeys())
+	require.Empty(t, instances.ListKeys())
+}
+
+func TestDiscoveryWaitsForFirstSuccessfulWatch(t *testing.T) {
+	bus := syncBus(t)
+	st := syncStore(t, mesh.RPCInstanceKind)
+	failed := make(chan struct{}, 1)
+	var recovered atomic.Bool
+	watcher := watch.NewRaceFreeFake()
+	lw := &cache.ListWatch{
+		ListFunc: func(metav1.ListOptions) (k8sruntime.Object, error) {
+			return mesh.NewRPCInstanceResourceListWithItems(), nil
+		},
+		WatchFunc: func(metav1.ListOptions) (watch.Interface, error) {
+			if !recovered.Load() {
+				select {
+				case failed <- struct{}{}:
+				default:
+				}
+				return nil, errors.New("temporary disconnect")
+			}
+			return watcher, nil
+		},
+	}
+	informer := controller.NewInformerWithOptions(lw, bus, st, keyFunc, controller.Options{RequireInitialSync: true})
+	stop := make(chan struct{})
+	go informer.Run(stop)
+	t.Cleanup(func() {
+		close(stop)
+		require.Eventually(t, informer.IsStopped, 5*time.Second, time.Millisecond)
+	})
+	awaitCatalogSignal(t, failed, "failed Watch after successful List")
+	require.Never(t, informer.HasSynced, 300*time.Millisecond, time.Millisecond)
+	recovered.Store(true)
+	require.Eventually(t, informer.HasSynced, 5*time.Second, time.Millisecond)
+	watcher.Add(mesh.ToRPCInstance("mesh", "orders", "10.0.0.1", 20880, nil))
+	require.Eventually(t, func() bool { return len(st.ListKeys()) == 1 }, 5*time.Second, time.Millisecond)
+}
+
 type slowAddStore struct {
 	store.ResourceStore
 	entered, release chan struct{}

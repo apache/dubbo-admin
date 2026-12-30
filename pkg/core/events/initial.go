@@ -18,9 +18,7 @@
 package events
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"slices"
 	"time"
@@ -125,7 +123,12 @@ func DeleteAndNotify(emitter Emitter, st cache.Store, resource model.Resource) e
 	event := NewResourceChangedEvent(cache.Deleted, resource, nil)
 	if initial, ok := emitter.(*initialEvent); ok {
 		initial.Send(event)
-		initial.afterChildren = append(initial.afterChildren, func() error { return DeleteInitial(st, resource) })
+		initial.afterChildren = append(initial.afterChildren, func() error {
+			if conditional, ok := st.(store.ConditionalDeleter); ok {
+				return conditional.DeleteIfUnchanged(resource)
+			}
+			return DeleteInitial(st, resource)
+		})
 		return nil
 	}
 	// A live Nacos service update can remove an RPC instance without a
@@ -145,17 +148,6 @@ func DeleteAndNotify(emitter Emitter, st cache.Store, resource model.Resource) e
 	return nil
 }
 
-// MatchesResource compares the persisted representation. A JSON round trip can turn
-// empty protobuf maps into nil without changing the stored resource.
-func MatchesResource(current any, desired model.Resource) bool {
-	have, err := json.Marshal(current)
-	if err != nil {
-		return false
-	}
-	want, err := json.Marshal(desired)
-	return err == nil && bytes.Equal(have, want)
-}
-
 // AddResource verifies an uncertain insert before a subscriber emits its
 // child event. On conflict let the subscriber re-read and merge shared
 // Application or Instance state instead of overwriting another writer.
@@ -163,7 +155,7 @@ func AddResource(emitter Emitter, st cache.Store, resource model.Resource) error
 	err := st.Add(resource)
 	if _, initial := emitter.(*initialEvent); initial && err != nil {
 		current, exists, readErr := st.GetByKey(resource.ResourceKey())
-		if readErr == nil && exists && MatchesResource(current, resource) {
+		if readErr == nil && exists && store.MatchesResource(current, resource) {
 			return nil
 		}
 	}
@@ -184,7 +176,7 @@ func UpsertAndNotify(emitter Emitter, st cache.Store, event Event) error {
 			if !exists {
 				return st.Add(desired)
 			}
-			if MatchesResource(current, desired) {
+			if store.MatchesResource(current, desired) {
 				return nil
 			}
 			return st.Update(desired)
@@ -212,8 +204,8 @@ func RetryInitialWrite(emitter Emitter, write func() error) error {
 		if err := initial.ctx.Err(); err != nil {
 			return err
 		}
-		if err := write(); err == nil {
-			return nil
+		if err := write(); err == nil || errors.Is(err, store.ErrResourceChanged) {
+			return err
 		} else {
 			logger.Warnf("retrying initial subscriber write: %v", err)
 		}
@@ -230,6 +222,7 @@ func (b *eventBus) SendInitial(ctx context.Context, event Event) error {
 	states := slices.Clone(b.subscriberDir[eventKind(event)])
 	b.rwMutex.RUnlock()
 	for _, st := range states {
+	retrySubscriber:
 		for {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -248,6 +241,11 @@ func (b *eventBus) SendInitial(ctx context.Context, event Event) error {
 			}
 			for _, remove := range initial.afterChildren {
 				if removeErr := RetryInitialWrite(initial, remove); removeErr != nil {
+					// The subscriber must recompute the operation from fresh
+					// state, e.g. keep a newly merged runtime instance.
+					if errors.Is(removeErr, store.ErrResourceChanged) {
+						continue retrySubscriber
+					}
 					return removeErr
 				}
 			}

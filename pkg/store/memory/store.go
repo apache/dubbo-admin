@@ -39,6 +39,7 @@ import (
 type resourceStore struct {
 	rk          coremodel.ResourceKind
 	storeProxy  cache.Indexer
+	writeMu     sync.Mutex // Serialize writes with snapshot-checked deletion.
 	prefixTrees map[string]*radix.Tree
 	treesMu     sync.RWMutex
 }
@@ -74,6 +75,8 @@ func (rs *resourceStore) Start(_ runtime.Runtime, _ <-chan struct{}) error {
 }
 
 func (rs *resourceStore) Add(obj interface{}) error {
+	rs.writeMu.Lock()
+	defer rs.writeMu.Unlock()
 	if err := rs.storeProxy.Add(obj); err != nil {
 		return err
 	}
@@ -85,6 +88,8 @@ func (rs *resourceStore) Add(obj interface{}) error {
 }
 
 func (rs *resourceStore) Update(obj interface{}) error {
+	rs.writeMu.Lock()
+	defer rs.writeMu.Unlock()
 	r, ok := obj.(coremodel.Resource)
 	var oldRes coremodel.Resource
 	if ok {
@@ -108,6 +113,25 @@ func (rs *resourceStore) Update(obj interface{}) error {
 }
 
 func (rs *resourceStore) Delete(obj interface{}) error {
+	rs.writeMu.Lock()
+	defer rs.writeMu.Unlock()
+	return rs.deleteLocked(obj)
+}
+
+func (rs *resourceStore) DeleteIfUnchanged(resource coremodel.Resource) error {
+	rs.writeMu.Lock()
+	defer rs.writeMu.Unlock()
+	current, exists, err := rs.storeProxy.GetByKey(resource.ResourceKey())
+	if err != nil || !exists {
+		return err
+	}
+	if !store.MatchesResource(current, resource) {
+		return store.ErrResourceChanged
+	}
+	return rs.deleteLocked(current)
+}
+
+func (rs *resourceStore) deleteLocked(obj any) error {
 	if err := rs.storeProxy.Delete(obj); err != nil {
 		return err
 	}
@@ -134,6 +158,8 @@ func (rs *resourceStore) GetByKey(key string) (item interface{}, exists bool, er
 }
 
 func (rs *resourceStore) Replace(i []interface{}, s string) error {
+	rs.writeMu.Lock()
+	defer rs.writeMu.Unlock()
 	// Clear all trees before replace
 	rs.treesMu.Lock()
 	for indexName := range rs.prefixTrees {

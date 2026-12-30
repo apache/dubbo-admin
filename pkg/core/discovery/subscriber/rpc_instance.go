@@ -157,7 +157,8 @@ func (s *RPCInstanceEventSubscriber) processDelete(rpcInstanceRes *meshresource.
 		return nil
 	}
 	if meshresource.HasRuntimeInstanceSource(instanceRes) {
-		instanceRes = instanceRes.DeepCopyObject().(*meshresource.InstanceResource)
+		old := instanceRes
+		instanceRes = old.DeepCopyObject().(*meshresource.InstanceResource)
 		meshresource.ClearRPCInstanceFromInstance(instanceRes)
 		if err := s.instanceStore.Update(instanceRes); err != nil {
 			logger.Errorf("update instance resource failed after rpc delete, instance: %s, err: %s",
@@ -166,12 +167,14 @@ func (s *RPCInstanceEventSubscriber) processDelete(rpcInstanceRes *meshresource.
 		}
 		logger.Infof("instance lifecycle rpc source removed, keep instance by runtime source, instance: %s, rpc: %s, deployState: %s",
 			instanceRes.ResourceKey(), rpcInstanceRes.ResourceKey(), instanceRes.Spec.DeployState)
-		instanceUpdateEvent := events.NewResourceChangedEvent(cache.Updated, instanceRes, instanceRes)
+		instanceUpdateEvent := events.NewResourceChangedEvent(cache.Updated, old, instanceRes)
 		s.eventEmitter.Send(instanceUpdateEvent)
 		logger.Debugf("rpc instance delete trigger instance update event, event: %s", instanceUpdateEvent.String())
 		return nil
 	}
-	return events.DeleteAndNotify(s.eventEmitter, s.instanceStore, instanceRes)
+	// Keep the decision's snapshot independent of the memory store. A
+	// concurrent Pod merge must invalidate this deferred delete.
+	return events.DeleteAndNotify(s.eventEmitter, s.instanceStore, instanceRes.DeepCopyObject().(*meshresource.InstanceResource))
 }
 
 func (s *RPCInstanceEventSubscriber) checkAttributeEnough(rpcInstanceRes *meshresource.RPCInstanceResource) bool {

@@ -28,6 +28,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
@@ -270,9 +271,33 @@ func (gs *GormStore) Delete(obj interface{}) error {
 	if !ok {
 		return bizerror.NewAssertionError("Resource", reflect.TypeOf(obj).Name())
 	}
+	return gs.deleteResource(resource, false)
+}
 
+// DeleteIfUnchanged keeps the row locked through index cleanup and lease validation.
+func (gs *GormStore) DeleteIfUnchanged(resource model.Resource) error {
+	return gs.deleteResource(resource, true)
+}
+
+func (gs *GormStore) deleteResource(resource model.Resource, checkSnapshot bool) error {
 	db := gs.pool.GetDB()
 	return gs.write(db, func(tx *gorm.DB) error {
+		if checkSnapshot {
+			var row ResourceModel
+			result := tx.Scopes(TableScope(gs.kind.ToString())).Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("resource_key = ?", resource.ResourceKey()).Limit(1).Find(&row)
+			if result.Error != nil || result.RowsAffected == 0 {
+				// An absent row also covers a lost commit acknowledgement.
+				return result.Error
+			}
+			current, err := indexResource(&row)
+			if err != nil {
+				return err
+			}
+			if !store.MatchesResource(current, resource) {
+				return store.ErrResourceChanged
+			}
+		}
 		result := tx.Scopes(TableScope(gs.kind.ToString())).
 			Where("resource_key = ?", resource.ResourceKey()).
 			Delete(&ResourceModel{})
