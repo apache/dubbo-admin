@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"strings"
 
+	"k8s.io/utils/keymutex"
+
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 	"github.com/apache/dubbo-admin/pkg/common/constants"
 	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
@@ -111,13 +113,18 @@ func ensureBaselineHistory(ctx consolectx.Context, res coremodel.Resource) error
 	return nil
 }
 
+// Memory mode has no distributed lock. Use a bounded set of mutexes so
+// rule names from requests cannot grow a process-wide lock map indefinitely.
+var localRuleLocks = keymutex.NewHashed(256)
+
 func withRuleLock(ctx consolectx.Context, ruleRef RuleRef, fn func() error) error {
-	lockMgr := ctx.LockManager()
-	if lockMgr == nil {
-		return fn()
+	key := ruleLockKey(ruleRef)
+	if lockMgr := ctx.LockManager(); lockMgr != nil {
+		return lockMgr.WithLock(ctx.AppContext(), key, constants.DefaultLockTimeout, fn)
 	}
-	lockKey := ruleLockKey(ruleRef)
-	return lockMgr.WithLock(ctx.AppContext(), lockKey, constants.DefaultLockTimeout, fn)
+	localRuleLocks.LockKey(key)
+	defer localRuleLocks.UnlockKey(key)
+	return fn()
 }
 
 func ruleLockKey(ruleRef RuleRef) string {
@@ -140,13 +147,7 @@ func createRule(ctx consolectx.Context, res coremodel.Resource, opts RuleMutatio
 	}
 	ruleRef := RuleRef{Kind: res.ResourceKind(), Mesh: res.ResourceMesh(), Name: res.ResourceMeta().Name}
 	return withRuleLock(ctx, ruleRef, func() error {
-		if _, err := appendRuleHistory(ctx, res, versioning.OperationCreate, versioning.SourceAdmin, opts.Author, "", nil); err != nil {
-			return err
-		}
-		if err := ctx.ResourceManager().Add(res); err != nil {
-			return err
-		}
-		return nil
+		return persistRuleLocked(ctx, nil, res, opts.Author)
 	})
 }
 
@@ -162,17 +163,27 @@ func updateRule(ctx consolectx.Context, res coremodel.Resource, opts RuleMutatio
 			return err
 		}
 		opts.before(existing)
-		if err := ensureBaselineHistory(ctx, existing); err != nil {
-			return err
-		}
-		if _, err := appendRuleHistory(ctx, res, versioning.OperationUpdate, versioning.SourceAdmin, opts.Author, "", nil); err != nil {
-			return err
-		}
-		if err := ctx.ResourceManager().Update(res); err != nil {
-			return err
-		}
-		return nil
+		return persistRuleLocked(ctx, existing, res, opts.Author)
 	})
+}
+
+// persistRuleLocked writes a validated rule under its mutation lock. A nil
+// previous resource denotes creation. Keep history ahead of the registry write.
+func persistRuleLocked(ctx consolectx.Context, previous, res coremodel.Resource, author string) error {
+	op := versioning.OperationCreate
+	if previous != nil {
+		if err := ensureBaselineHistory(ctx, previous); err != nil {
+			return err
+		}
+		op = versioning.OperationUpdate
+	}
+	if _, err := appendRuleHistory(ctx, res, op, versioning.SourceAdmin, author, "", nil); err != nil {
+		return err
+	}
+	if previous == nil {
+		return ctx.ResourceManager().Add(res)
+	}
+	return ctx.ResourceManager().Update(res)
 }
 
 func deleteRule(ctx consolectx.Context, ruleRef RuleRef, opts RuleMutationOptions) (err error) {

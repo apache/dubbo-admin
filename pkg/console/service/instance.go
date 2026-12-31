@@ -181,8 +181,16 @@ func UpdateInstanceTrafficWithAudit(ctx consolectx.Context, mesh, appName, insta
 	if event != nil {
 		event.ErrorMessage = "traffic change failed"
 	}
-	name := appName + constants.ConditionRuleDotSuffix
-	rule, err := GetConditionRule(ctx, name, mesh)
+	ref := RuleRef{Kind: meshresource.ConditionRouteKind, Mesh: mesh, Name: appName + constants.ConditionRuleDotSuffix}
+	return withRuleLock(ctx, ref, func() error {
+		return setInstanceTrafficLocked(ctx, ref, appName, instanceIP, newDisabled, event)
+	})
+}
+
+// Each toggle replaces the whole rule, so read the latest conditions only
+// after taking the same lock as ordinary rule edits and rollbacks.
+func setInstanceTrafficLocked(ctx consolectx.Context, ref RuleRef, appName, instanceIP string, newDisabled bool, event *audit.AuditEvent) error {
+	rule, err := GetConditionRule(ctx, ref.Name, ref.Mesh)
 	if err != nil {
 		return err
 	}
@@ -192,12 +200,13 @@ func UpdateInstanceTrafficWithAudit(ctx consolectx.Context, mesh, appName, insta
 	}
 
 	if disabled != newDisabled {
+		var previous coremodel.Resource
 		if rule == nil || rule.Spec == nil {
-			rule = meshresource.NewConditionRouteResourceWithAttributes(name, mesh)
+			rule = meshresource.NewConditionRouteResourceWithAttributes(ref.Name, ref.Mesh)
 			rule.Spec = generateDefaultConditionV3(true, true, true, appName, constants.ScopeApplication)
 			rule.Spec.Conditions = []string{disableExpression(instanceIP)}
-			err = CreateConditionRule(ctx, rule)
 		} else {
+			previous = rule
 			// The memory store may return a shared pointer. Only edit a private copy.
 			rule = rule.DeepCopyObject().(*meshresource.ConditionRouteResource)
 			if newDisabled {
@@ -207,9 +216,11 @@ func UpdateInstanceTrafficWithAudit(ctx consolectx.Context, mesh, appName, insta
 					return isInstanceTrafficDisabled(condition, instanceIP)
 				})
 			}
-			err = UpdateConditionRule(ctx, rule)
 		}
-		if err != nil {
+		if err := meshresource.ValidateRule(rule); err != nil {
+			return err
+		}
+		if err := persistRuleLocked(ctx, previous, rule, ""); err != nil {
 			return err
 		}
 	}
