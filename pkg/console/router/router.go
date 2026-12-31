@@ -26,8 +26,8 @@ import (
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 )
 
-func InitRouter(r *gin.Engine, ctx consolectx.Context) error {
-	authHandler, err := handler.NewAuthHandler(ctx)
+func InitRouter(r *gin.Engine, ctx consolectx.Context, authRuntime *consoleauth.AuthRuntime) error {
+	authHandler, err := handler.NewAuthHandler(ctx, authRuntime)
 	if err != nil {
 		return err
 	}
@@ -41,7 +41,7 @@ func InitRouter(r *gin.Engine, ctx consolectx.Context) error {
 	}
 
 	protected := api.Group("")
-	protected.Use(consoleauth.RequireLogin())
+	protected.Use(authRuntime.SessionMiddleware(), consoleauth.RequireLogin())
 	protected.POST("/control-plane/istio/preview", handler.PreviewIstioConfiguration())
 	if err := handler.RegisterPlatform(protected.Group("/control-plane"), ctx.Config().Platform); err != nil {
 		return err

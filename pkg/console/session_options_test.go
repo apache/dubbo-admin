@@ -22,11 +22,12 @@ import (
 	"testing"
 
 	configauth "github.com/apache/dubbo-admin/pkg/config/console/auth"
+	"github.com/apache/dubbo-admin/pkg/console/auth"
 )
 
 func TestAdminSessionOptions(t *testing.T) {
 	cfg := &configauth.Config{ExpirationTime: 3600, SessionCookieSecure: true}
-	got := adminSessionOptions(cfg)
+	got := auth.CookieOptions(cfg)
 	if !got.HttpOnly || !got.Secure || got.SameSite != http.SameSiteLaxMode || got.Path != "/" || got.MaxAge != 3600 {
 		t.Fatalf("adminSessionOptions() = %+v", got)
 	}

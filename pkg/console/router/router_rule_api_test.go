@@ -26,8 +26,6 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/gin-contrib/sessions"
-	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 
@@ -56,11 +54,16 @@ type routerRuleAPITestContext struct {
 }
 
 func (c *routerRuleAPITestContext) ResourceManager() manager.ResourceManager { return c.rm }
-func (*routerRuleAPITestContext) CounterManager() counter.CounterManager     { return nil }
-func (c *routerRuleAPITestContext) Config() appcfg.AdminConfig               { return c.config }
-func (*routerRuleAPITestContext) AppContext() context.Context                { return context.Background() }
-func (*routerRuleAPITestContext) LockManager() lock.Lock                     { return nil }
-func (c *routerRuleAPITestContext) RuleVersioning() *versioning.Service      { return c.versioning }
+
+func (*routerRuleAPITestContext) CounterManager() counter.CounterManager { return nil }
+
+func (c *routerRuleAPITestContext) Config() appcfg.AdminConfig { return c.config }
+
+func (*routerRuleAPITestContext) AppContext() context.Context { return context.Background() }
+
+func (*routerRuleAPITestContext) LockManager() lock.Lock { return nil }
+
+func (c *routerRuleAPITestContext) RuleVersioning() *versioning.Service { return c.versioning }
 
 var _ consolectx.Context = (*routerRuleAPITestContext)(nil)
 
@@ -154,11 +157,13 @@ func TestRouterRuleAPIContractNormalizesScriptEnabled(t *testing.T) {
 	versionList := callRouterRuleAPI(t, router, sessionCookie, http.MethodGet, versionPath, nil)
 	var versionData struct {
 		Items []struct {
-			VersionNo int64 `json:"versionNo"`
+			VersionNo int64  `json:"versionNo"`
+			Author    string `json:"author"`
 		} `json:"items"`
 	}
 	require.NoError(t, json.Unmarshal(versionList.Data, &versionData))
 	require.Len(t, versionData.Items, 2)
+	require.Equal(t, "local:admin", versionData.Items[1].Author)
 	createVersion := versionData.Items[1].VersionNo
 
 	callRouterRuleAPI(t, router, sessionCookie, http.MethodGet,
@@ -301,6 +306,7 @@ func newRouterRuleAPI(t *testing.T) (*gin.Engine, *http.Cookie) {
 				User:           "admin",
 				Password:       "secret",
 				ExpirationTime: 3600,
+				SessionSecret:  "router-test-secret-with-32-bytes",
 				Providers:      map[string]configauth.ProviderConfig{},
 			}},
 			RuleVersioning: &versioningcfg.Config{MaxVersionsPerRule: 5},
@@ -309,9 +315,7 @@ func newRouterRuleAPI(t *testing.T) (*gin.Engine, *http.Cookie) {
 	}
 
 	router := gin.New()
-	router.Use(sessions.Sessions("session", cookie.NewStore([]byte("router-rule-api-test-secret"))))
-	router.Use(consoleauth.SessionMiddleware())
-	require.NoError(t, InitRouter(router, ctx))
+	require.NoError(t, InitRouter(router, ctx, consoleauth.NewMemoryRuntime(ctx.Config().Console.Auth)))
 
 	login := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewBufferString("user=admin&password=secret"))
 	login.Header.Set("Content-Type", "application/x-www-form-urlencoded")

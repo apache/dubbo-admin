@@ -24,8 +24,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gin-contrib/sessions"
-	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
 
 	"github.com/apache/dubbo-admin/pkg/config/app"
@@ -41,9 +39,7 @@ import (
 func TestInitRouterSeparatesPublicAndProtectedAuthRoutes(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	r.Use(sessions.Sessions("session", cookie.NewStore([]byte("test-secret"))))
-	r.Use(consoleauth.SessionMiddleware())
-	if err := InitRouter(r, routerTestContext{}); err != nil {
+	if err := InitRouter(r, routerTestContext{}, consoleauth.NewMemoryRuntime(routerTestContext{}.Config().Console.Auth)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -56,6 +52,10 @@ func TestInitRouterSeparatesPublicAndProtectedAuthRoutes(t *testing.T) {
 		t.Fatal("login did not set a session cookie")
 	}
 	assertRouterStatus(t, r, http.MethodGet, "/api/v1/auth/userinfo", nil, login.Result().Cookies()[0], http.StatusOK)
+	sid := login.Result().Cookies()[0]
+	assertRouterStatus(t, r, http.MethodPost, "/api/v1/auth/logout", nil, sid, http.StatusOK)
+	assertRouterStatus(t, r, http.MethodGet, "/api/v1/auth/userinfo", nil, sid, http.StatusUnauthorized)
+	assertRouterStatus(t, r, http.MethodGet, "/api/v1/meshes", nil, sid, http.StatusUnauthorized)
 }
 
 type routerTestContext struct {
@@ -63,15 +63,20 @@ type routerTestContext struct {
 }
 
 func (routerTestContext) ResourceManager() manager.ResourceManager { return nil }
-func (routerTestContext) CounterManager() counter.CounterManager   { return nil }
-func (routerTestContext) LockManager() lock.Lock                   { return nil }
-func (routerTestContext) AppContext() context.Context              { return context.Background() }
+
+func (routerTestContext) CounterManager() counter.CounterManager { return nil }
+
+func (routerTestContext) LockManager() lock.Lock { return nil }
+
+func (routerTestContext) AppContext() context.Context { return context.Background() }
+
 func (routerTestContext) Config() app.AdminConfig {
 	return app.AdminConfig{Console: &consoleconfig.Config{Auth: &configauth.Config{
 		Methods:        []string{configauth.MethodPassword},
 		User:           "admin",
 		Password:       "secret",
 		ExpirationTime: 3600,
+		SessionSecret:  "router-test-secret-with-32-bytes",
 		Providers:      map[string]configauth.ProviderConfig{},
 	}}}
 }

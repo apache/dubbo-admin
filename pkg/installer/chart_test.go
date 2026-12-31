@@ -23,6 +23,8 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -46,7 +48,7 @@ func (c helmLookup) GetClientFor(apiVersion, kind string) (dynamic.Namespaceable
 	return c.Resource(resourceID{API: apiVersion, Kind: kind}.resource()), !clusterScoped(kind), nil
 }
 
-func TestPlatformChart(t *testing.T) {
+func platformChart(t *testing.T) (helmLookup, func(map[string]any, bool) (string, error)) {
 	const system = "dubbo-system"
 	const apps = "dubbo-apps"
 	ctx := context.Background()
@@ -80,12 +82,41 @@ func TestPlatformChart(t *testing.T) {
 		files, err := engine.RenderWithClientProvider(c, vals, db)
 		return files["dubbo-admin/templates/platform.yaml"], err
 	}
+	return db, render
+}
+
+// The mounted paths are absolute inside the Linux container. Supply the
+// drive when running the host-side config validator on Windows.
+func validateRenderedConfig(cfg app.AdminConfig) error {
+	for i := range cfg.Platform {
+		target := &cfg.Platform[i]
+		for _, path := range []*string{&target.CAFile, &target.TokenFile} {
+			if strings.HasPrefix(*path, "/") && !filepath.IsAbs(*path) {
+				*path = filepath.VolumeName(os.TempDir()) + *path
+			}
+		}
+	}
+	return cfg.Validate()
+}
+
+func TestPlatformChart(t *testing.T) {
+	const system = "dubbo-system"
+	const apps = "dubbo-apps"
+	ctx := context.Background()
+	db, render := platformChart(t)
+	store := map[string]any{"type": "postgres", "secret": "admin-store"}
+	refDB := resourceID{"v1", "Secret", system, "admin-store"}
+	storeSecret := refDB.object()
+	storeSecret.Object["data"] = map[string]any{"DUBBO_ADMIN_STORE_ADDRESS": "dGVzdA=="}
+	if _, err := db.Resource(refDB.resource()).Namespace(system).Create(ctx, storeSecret, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	for _, opts := range []map[string]any{
 		{"apps": system}, {"typo": true},
 		{"metadataCenter": map[string]any{"mode": "zookeeper"}},
 		{"metadataCenter": map[string]any{"mode": "disabled", "secret": "orphan"}},
 		{"metadataCenter": map[string]any{"mode": "unknown"}},
-		{"profile": "production", "nacos": map[string]any{"mode": "disabled"}, "zookeeper": map[string]any{"mode": "managed"}},
+		{"profile": "production", "store": store, "nacos": map[string]any{"mode": "disabled"}, "zookeeper": map[string]any{"mode": "managed"}},
 		{"profile": "production", "replicas": 1, "nacos": map[string]any{"mode": "disabled"}},
 		{"grafana": map[string]any{"mode": "managed"}},
 		{"jaeger": map[string]any{"mode": "existing", "url": "http://user:pass@host"}},
@@ -133,10 +164,10 @@ func TestPlatformChart(t *testing.T) {
 			if err := configyaml.UnmarshalStrict([]byte(plain["dubbo-admin.yaml"]), &cfg); err != nil {
 				t.Fatal(err)
 			}
-			if err := cfg.Validate(); err != nil {
+			if err := validateRenderedConfig(cfg); err != nil {
 				t.Fatal(err)
 			}
-			if cfg.Console.Auth.Password != plain["password"] || len(cfg.Discovery) != 1 || len(cfg.Platform) != 1 {
+			if cfg.Store.Type != "memory" || cfg.Console.Auth.Password != plain["password"] || len(cfg.Discovery) != 1 || len(cfg.Platform) != 1 {
 				t.Fatal("invalid chart console")
 			}
 		}
@@ -187,7 +218,7 @@ func TestPlatformChart(t *testing.T) {
 		!strings.Contains(demo, "- -zookeeper") || !strings.Contains(demo, "dubbo-dashboards") {
 		t.Fatal("demo components", err)
 	}
-	production, err := render(map[string]any{"profile": "production", "nacos": map[string]any{"mode": "disabled"}}, true)
+	production, err := render(map[string]any{"profile": "production", "store": store, "nacos": map[string]any{"mode": "disabled"}}, true)
 	if err != nil || strings.Count(production, "replicas: 2") != 2 || !strings.Contains(production, "250m") || strings.Contains(production, "dubbo-zookeeper") {
 		t.Fatal("unexpected production settings", err)
 	}
@@ -227,7 +258,7 @@ func TestPlatformChart(t *testing.T) {
 	if data, err := render(metadataValues, true); err != nil || !strings.Contains(data, "- -metadata-secret") || !strings.Contains(data, "reports") || strings.Contains(data, "dGVzdA==") {
 		t.Fatal("metadata Secret reference", err)
 	}
-	zk := map[string]any{"profile": "production", "source": "zookeeper", "nacos": map[string]any{"mode": "disabled"},
+	zk := map[string]any{"profile": "production", "store": store, "source": "zookeeper", "nacos": map[string]any{"mode": "disabled"},
 		"zookeeper": map[string]any{"mode": "existing", "address": "zk.example.org:2181", "xdsSecret": "zk-xds", "traditional": false}}
 	for _, ns := range []string{system, apps} {
 		ref := resourceID{"v1", "Secret", ns, "zk-xds"}

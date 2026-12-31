@@ -47,10 +47,11 @@ func (f *mysqlStoreFactory) New(kind model.ResourceKind, cfg *storecfg.Config) (
 	if err != nil {
 		return nil, err
 	}
+	key := cfg.PoolKey()
 	pool, err := dbcommon.GetOrCreatePool(
 		mysql.Open(cfg.Address),
 		storecfg.MySQL,
-		cfg.Address,
+		key,
 		limits,
 	)
 	if err != nil {
@@ -58,5 +59,5 @@ func (f *mysqlStoreFactory) New(kind model.ResourceKind, cfg *storecfg.Config) (
 	}
 
 	// Create GormStore with the pool
-	return dbcommon.NewGormStore(kind, cfg.Address, pool), nil
+	return dbcommon.NewGormStore(kind, key, pool), nil
 }

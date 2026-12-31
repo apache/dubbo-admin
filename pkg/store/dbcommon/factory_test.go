@@ -40,7 +40,7 @@ func TestStoreFactoryPoolConfig(t *testing.T) {
 			cfg := storecfg.DefaultStoreConfig()
 			require.NoError(t, config.FromYAML([]byte("maxOpenConns: 17\nmaxIdleConns: 0\nconnMaxLifetime: 2h\nconnMaxIdleTime: 30s"), cfg))
 			cfg.Type, cfg.Address = driver, t.Name()
-			pool, err := dbcommon.GetOrCreatePool(sqlite.Open(":memory:"), driver, cfg.Address, nil)
+			pool, err := dbcommon.GetOrCreatePool(sqlite.Open(":memory:"), driver, cfg.PoolKey(), nil)
 			require.NoError(t, err)
 			defer pool.Close()
 			factory, err := store.FactoryRegistry().GetStoreFactory(driver)
@@ -52,7 +52,7 @@ func TestStoreFactoryPoolConfig(t *testing.T) {
 			require.Equal(t, 17, pool.Stats().MaxOpenConnections)
 			require.NoError(t, pool.Ping())
 			require.Zero(t, pool.Stats().Idle)
-			same, err := dbcommon.GetOrCreatePool(nil, driver, cfg.Address, &dbcommon.ConnectionPoolConfig{
+			same, err := dbcommon.GetOrCreatePool(nil, driver, cfg.PoolKey(), &dbcommon.ConnectionPoolConfig{
 				MaxOpenConns: 17, MaxIdleConns: 0, ConnMaxLifetime: 2 * time.Hour, ConnMaxIdleTime: 30 * time.Second,
 			})
 			require.NoError(t, err)

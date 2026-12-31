@@ -22,17 +22,16 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/gin-contrib/sessions"
-	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
+
+	configauth "github.com/apache/dubbo-admin/pkg/config/console/auth"
 )
 
 func TestSessionMiddlewareAndRequireLoginHaveSeparateResponsibilities(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	r.Use(sessions.Sessions("session", cookie.NewStore([]byte("test-secret"))))
-	r.Use(SessionMiddleware())
-
+	runtime := NewMemoryRuntime(&configauth.Config{SessionSecret: "test-secret", ExpirationTime: 3600})
+	r.Use(runtime.SessionMiddleware())
 	r.GET("/public", func(c *gin.Context) {
 		if _, ok := PrincipalFromContext(c); ok {
 			t.Fatal("anonymous request unexpectedly has a principal")
@@ -40,11 +39,7 @@ func TestSessionMiddlewareAndRequireLoginHaveSeparateResponsibilities(t *testing
 		c.Status(http.StatusNoContent)
 	})
 	r.POST("/login", func(c *gin.Context) {
-		session := sessions.Default(c)
-		if err := PutPrincipal(session, LocalPrincipal("admin")); err != nil {
-			t.Fatal(err)
-		}
-		if err := session.Save(); err != nil {
+		if err := runtime.Issue(c.Writer, c.Request, "", LocalPrincipal("admin")); err != nil {
 			t.Fatal(err)
 		}
 		c.Status(http.StatusNoContent)

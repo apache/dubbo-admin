@@ -198,6 +198,9 @@ func TestMetadataCenterOptions(t *testing.T) {
 		if tt.set != "" {
 			opts = []string{tt.set}
 		}
+		if tt.profile == "production" {
+			opts = append(opts, "store.type=postgres,store.secret=admin-store")
+		}
 		o, err := LoadOptions(tt.profile, "", opts)
 		if tt.want == "" {
 			if err == nil {

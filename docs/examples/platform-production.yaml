@@ -13,9 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Keep external dependencies optional. Supply their addresses and Secret names in another values file.
+# Create the store Secret in the Admin namespace before installing.
 profile: production
 replicas: 2
+store:
+  type: postgres # or mysql
+  secret: dubbo-admin-store # key DUBBO_ADMIN_STORE_ADDRESS
 requests:
   cpu: 250m
   memory: 256Mi

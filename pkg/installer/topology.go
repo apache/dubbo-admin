@@ -62,7 +62,7 @@ type sitePlan struct {
 	objects []*unstructured.Unstructured
 }
 
-func (f *flags) topology() ([]sitePlan, error) {
+func (f *flags) topology(action string) ([]sitePlan, error) {
 	if f.file == "" || f.kubecontext != "" {
 		return nil, fmt.Errorf("provide -f topology.yaml with two explicit contexts")
 	}
@@ -88,7 +88,8 @@ func (f *flags) topology() ([]sitePlan, error) {
 				return nil, err
 			}
 		}
-		o, err := parseOptions("", site.Values)
+		// Validate after assigning the console site below.
+		o, err := decodeOptions("", site.Values, true)
 		if err != nil {
 			return nil, fmt.Errorf("context %s: %w", site.Context, err)
 		}
@@ -116,7 +117,7 @@ func (f *flags) topology() ([]sitePlan, error) {
 	}
 	for i := range result {
 		result[i].options.Federation = &SiteOptions{Link: controller.Link{Local: sites[i], Remote: sites[1-i], Console: i == 0}}
-		if err = result[i].options.Validate(); err != nil {
+		if err = result[i].options.validate(usesStoredOptions(action)); err != nil {
 			return nil, err
 		}
 		addr, _ := netip.ParseAddrPort(sites[i].Gateway)
@@ -128,7 +129,7 @@ func (f *flags) topology() ([]sitePlan, error) {
 }
 
 func (f *flags) multi(ctx context.Context, action string, w io.Writer) error {
-	sites, err := f.topology()
+	sites, err := f.topology(action)
 	if err != nil {
 		return err
 	}
@@ -191,7 +192,7 @@ func (f *flags) multi(ctx context.Context, action string, w io.Writer) error {
 				s.options = *s.prior.Previous
 				s.options.Istio.Archive = archive
 			}
-			if action == "backup" || action == "restore" || action == "verify" || action == "status" || action == "diagnose" || action == "uninstall" {
+			if usesStoredOptions(action) {
 				s.options = local
 			}
 		}

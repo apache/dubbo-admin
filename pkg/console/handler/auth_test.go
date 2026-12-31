@@ -25,8 +25,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gin-contrib/sessions"
-	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
 
 	configauth "github.com/apache/dubbo-admin/pkg/config/console/auth"
@@ -37,14 +35,20 @@ type handlerProvider struct {
 	authenticated int
 }
 
-func (p *handlerProvider) ID() string                   { return "github" }
-func (p *handlerProvider) DisplayName() string          { return "GitHub" }
-func (p *handlerProvider) IconURL() string              { return "/admin/auth-providers/github.svg" }
-func (p *handlerProvider) NeedsNonce() bool             { return false }
+func (p *handlerProvider) ID() string { return "github" }
+
+func (p *handlerProvider) DisplayName() string { return "GitHub" }
+
+func (p *handlerProvider) IconURL() string { return "/admin/auth-providers/github.svg" }
+
+func (p *handlerProvider) NeedsNonce() bool { return false }
+
 func (p *handlerProvider) PostLoginRedirectURL() string { return "https://admin.example/admin/" }
+
 func (p *handlerProvider) AuthorizationURL(tx consoleauth.OAuthTransaction) string {
 	return "https://provider.example/authorize?state=" + url.QueryEscape(tx.State)
 }
+
 func (p *handlerProvider) Authenticate(_ context.Context, _, _, _ string) (consoleauth.Principal, error) {
 	p.authenticated++
 	return consoleauth.Principal{Subject: "github:123", Username: "octocat", Groups: []string{}, Roles: []string{}, AuthType: "oauth", Provider: "github"}, nil
@@ -139,6 +143,12 @@ func TestAuthHandlerOAuthCallbackConsumesTransaction(t *testing.T) {
 	cookie := login.Result().Cookies()[0]
 	redirect, _ := url.Parse(login.Header().Get("Location"))
 	callbackURL := "/api/v1/auth/providers/github/callback?code=valid&state=" + url.QueryEscape(redirect.Query().Get("state"))
+	for _, bad := range []string{callbackURL + "&state=again", callbackURL + "&code=again", callbackURL + "&error=abort", callbackURL + "wrong"} {
+		resp := doAuthRequest(router, http.MethodGet, bad, cookie)
+		if resp.Code != http.StatusBadRequest || provider.authenticated != 0 || len(resp.Result().Cookies()) != 0 {
+			t.Fatal("ambiguous callback was not rejected safely")
+		}
+	}
 	callback := doAuthRequest(router, http.MethodGet, callbackURL, cookie)
 	if callback.Code != http.StatusFound || callback.Header().Get("Location") != "https://admin.example/admin/" || provider.authenticated != 1 {
 		t.Fatalf("callback status = %d location = %q calls = %d body = %s", callback.Code, callback.Header().Get("Location"), provider.authenticated, callback.Body.String())
@@ -162,20 +172,25 @@ func TestWriteProviderErrorMapsFullTransactionStoreToTooManyRequests(t *testing.
 	}
 }
 
+func newAuthHandler(cfg *configauth.Config, service *consoleauth.Service) *AuthHandler {
+	cfg.SessionSecret = "handler-test-secret-longer-than-32-bytes"
+	if cfg.ExpirationTime == 0 {
+		cfg.ExpirationTime = 3600
+	}
+	return &AuthHandler{config: cfg, service: service, runtime: consoleauth.NewMemoryRuntime(cfg)}
+}
+
 func authTestRouter(authHandler *AuthHandler) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	store := cookie.NewStore([]byte("test-secret"))
-	store.Options(sessions.Options{Path: "/", MaxAge: 3600, HttpOnly: true, SameSite: http.SameSiteLaxMode})
-	r.Use(sessions.Sessions("session", store))
-	r.Use(consoleauth.SessionMiddleware())
+
 	auth := r.Group("/api/v1/auth")
 	auth.POST("/login", authHandler.Login)
-	auth.POST("/logout", authHandler.Logout)
+	auth.POST("/logout", authHandler.runtime.SessionMiddleware(), consoleauth.RequireLogin(), authHandler.Logout)
 	auth.GET("/providers", authHandler.Providers)
 	auth.GET("/providers/:provider/login", authHandler.ProviderLogin)
 	auth.GET("/providers/:provider/callback", authHandler.ProviderCallback)
-	auth.GET("/userinfo", authHandler.UserInfo)
+	auth.GET("/userinfo", authHandler.runtime.SessionMiddleware(), consoleauth.RequireLogin(), authHandler.UserInfo)
 	return r
 }
 

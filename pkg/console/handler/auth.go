@@ -20,9 +20,9 @@ package handler
 import (
 	"errors"
 	"net/http"
+	"net/url"
 	"slices"
 
-	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
@@ -35,6 +35,7 @@ import (
 type AuthHandler struct {
 	config  *configauth.Config
 	service *consoleauth.Service
+	runtime *consoleauth.AuthRuntime
 }
 
 type providersResponse struct {
@@ -42,17 +43,13 @@ type providersResponse struct {
 	Providers []consoleauth.PublicProvider `json:"providers"`
 }
 
-func NewAuthHandler(ctx consolectx.Context) (*AuthHandler, error) {
-	config := ctx.Config().Console.Auth
-	service, err := consoleauth.NewService(ctx.AppContext(), config.Providers, nil)
+func NewAuthHandler(ctx consolectx.Context, runtime *consoleauth.AuthRuntime) (*AuthHandler, error) {
+	cfg := ctx.Config().Console.Auth
+	service, err := consoleauth.NewServiceWithTransactionStore(ctx.AppContext(), cfg.Providers, nil, runtime.Transactions)
 	if err != nil {
 		return nil, err
 	}
-	return newAuthHandler(config, service), nil
-}
-
-func newAuthHandler(config *configauth.Config, service *consoleauth.Service) *AuthHandler {
-	return &AuthHandler{config: config, service: service}
+	return &AuthHandler{config: cfg, service: service, runtime: runtime}, nil
 }
 
 func (h *AuthHandler) Login(c *gin.Context) {
@@ -66,12 +63,11 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, model.NewBizErrorResp(bizerror.New(bizerror.Unauthorized, "username or password is not correct!")))
 		return
 	}
-	session := sessions.Default(c)
-	if err := consoleauth.PutPrincipal(session, consoleauth.LocalPrincipal(user)); err != nil {
-		writeSessionError(c, err)
-		return
+	previous, err := h.runtime.CurrentID(c.Request)
+	if err == nil {
+		err = h.runtime.Issue(c.Writer, c.Request, previous, consoleauth.LocalPrincipal(user))
 	}
-	if err := session.Save(); err != nil {
+	if err != nil {
 		writeSessionError(c, err)
 		return
 	}
@@ -79,12 +75,7 @@ func (h *AuthHandler) Login(c *gin.Context) {
 }
 
 func (h *AuthHandler) Logout(c *gin.Context) {
-	session := sessions.Default(c)
-	session.Clear()
-	session.Options(sessions.Options{
-		Path: "/", MaxAge: -1, Secure: h.config.SessionCookieSecure, HttpOnly: true, SameSite: http.SameSiteLaxMode,
-	})
-	if err := session.Save(); err != nil {
+	if err := h.runtime.Logout(c.Writer, c.Request); err != nil {
 		writeSessionError(c, err)
 		return
 	}
@@ -98,54 +89,49 @@ func (h *AuthHandler) Providers(c *gin.Context) {
 }
 
 func (h *AuthHandler) ProviderLogin(c *gin.Context) {
-	transaction, authorizationURL, err := h.service.Begin(c.Param("provider"))
+	previous, err := h.runtime.CurrentID(c.Request)
+	if err != nil {
+		writeSessionError(c, err)
+		return
+	}
+	tx, target, err := h.service.BeginContext(c.Request.Context(), c.Param("provider"))
 	if err != nil {
 		writeProviderError(c, err)
 		return
 	}
-	session := sessions.Default(c)
-	if err := consoleauth.PutOAuthTransaction(session, transaction); err != nil {
+	if err = h.runtime.SetReference(c.Writer, tx, previous); err != nil {
 		writeSessionError(c, err)
 		return
 	}
-	if err := session.Save(); err != nil {
-		writeSessionError(c, err)
-		return
-	}
-	c.Redirect(http.StatusFound, authorizationURL)
+	c.Redirect(http.StatusFound, target)
 }
 
 func (h *AuthHandler) ProviderCallback(c *gin.Context) {
-	session := sessions.Default(c)
-	transaction, err := consoleauth.ConsumeOAuthTransaction(session)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, model.NewBizErrorResp(bizerror.New(bizerror.InvalidArgument, err.Error())))
+	q, err := url.ParseQuery(c.Request.URL.RawQuery)
+	if err != nil || len(q["state"]) != 1 || len(q["code"]) != 1 || q.Has("error") {
+		writeProviderError(c, consoleauth.ErrStateMismatch)
 		return
 	}
-	// Clear the client-side transaction reference before contacting the Provider.
-	if err := session.Save(); err != nil {
-		writeSessionError(c, err)
-		return
-	}
-	principal, err := h.service.Complete(c.Request.Context(), c.Param("provider"), c.Query("state"), c.Query("code"), transaction)
+	tx, previous, err := h.runtime.Reference(c.Request)
 	if err != nil {
 		writeProviderError(c, err)
 		return
 	}
-	if err := consoleauth.PutPrincipal(session, principal); err != nil {
-		writeSessionError(c, err)
-		return
-	}
-	if err := session.Save(); err != nil {
-		writeSessionError(c, err)
-		return
-	}
-	redirectURL, err := h.service.PostLoginRedirectURL(transaction.ProviderID)
+	principal, err := h.service.Complete(c.Request.Context(), c.Param("provider"), q.Get("state"), q.Get("code"), tx)
 	if err != nil {
 		writeProviderError(c, err)
 		return
 	}
-	c.Redirect(http.StatusFound, redirectURL)
+	target, err := h.service.PostLoginRedirectURL(tx.ProviderID)
+	if err != nil {
+		writeProviderError(c, err)
+		return
+	}
+	if err = h.runtime.Issue(c.Writer, c.Request, previous, principal); err != nil {
+		writeSessionError(c, err)
+		return
+	}
+	c.Redirect(http.StatusFound, target)
 }
 
 func (h *AuthHandler) UserInfo(c *gin.Context) {
@@ -160,17 +146,32 @@ func (h *AuthHandler) UserInfo(c *gin.Context) {
 func writeProviderError(c *gin.Context, err error) {
 	status := http.StatusBadRequest
 	code := bizerror.InvalidArgument
-	if errors.Is(err, consoleauth.ErrProviderNotFound) {
+	message := "OAuth authentication failed"
+	switch {
+	case errors.Is(err, consoleauth.ErrStorage):
+		writeSessionError(c, err)
+		return
+	case errors.Is(err, consoleauth.ErrProviderNotFound):
 		status = http.StatusNotFound
 		code = bizerror.NotFoundError
-	} else if errors.Is(err, consoleauth.ErrTransactionStoreFull) {
+	case errors.Is(err, consoleauth.ErrTransactionStoreFull):
 		status = http.StatusTooManyRequests
+	case errors.Is(err, consoleauth.ErrTransactionGone):
+		message = consoleauth.ErrTransactionGone.Error()
 	}
-	c.JSON(status, model.NewBizErrorResp(bizerror.New(code, err.Error())))
+	c.JSON(status, model.NewBizErrorResp(bizerror.New(code, message)))
 }
 
 func writeSessionError(c *gin.Context, err error) {
-	c.JSON(http.StatusInternalServerError, model.NewBizErrorResp(bizerror.New(bizerror.SessionError, err.Error())))
+	if errors.Is(err, consoleauth.ErrNoPrincipal) {
+		writeUnauthorized(c)
+		return
+	}
+	status := http.StatusServiceUnavailable
+	if errors.Is(err, consoleauth.ErrSessionFull) {
+		status = http.StatusTooManyRequests
+	}
+	c.JSON(status, model.NewBizErrorResp(bizerror.New(bizerror.SessionError, consoleauth.ErrStorage.Error())))
 }
 
 func writeUnauthorized(c *gin.Context) {

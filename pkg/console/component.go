@@ -24,16 +24,11 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
-	"github.com/gin-contrib/sessions"
-	"github.com/gin-contrib/sessions/cookie"
-	ginzap "github.com/gin-contrib/zap"
 	"github.com/gin-gonic/gin"
 
 	ui "github.com/apache/dubbo-admin/app/dubbo-ui"
 	"github.com/apache/dubbo-admin/pkg/config/console"
-	configauth "github.com/apache/dubbo-admin/pkg/config/console/auth"
 	consoleauth "github.com/apache/dubbo-admin/pkg/console/auth"
 	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
 	"github.com/apache/dubbo-admin/pkg/console/router"
@@ -46,15 +41,16 @@ func init() {
 }
 
 type consoleWebServer struct {
-	Engine *gin.Engine
-	cfg    *console.Config
-	cs     consolectx.Context
+	Engine      *gin.Engine
+	cfg         *console.Config
+	cs          consolectx.Context
+	authRuntime *consoleauth.AuthRuntime
 }
 
 func (c *consoleWebServer) RequiredDependencies() []runtime.ComponentType {
 	return []runtime.ComponentType{
 		runtime.ResourceManager, // Console needs Manager for resource operations
-		// Note: No need to list ResourceStore explicitly as Manager already depends on it
+		runtime.ResourceStore,
 	}
 }
 
@@ -68,6 +64,11 @@ func (c *consoleWebServer) Order() int {
 
 func (c *consoleWebServer) Init(ctx runtime.BuilderContext) error {
 	c.cfg = ctx.Config().Console
+	var err error
+	c.authRuntime, err = initAuth(ctx)
+	if err != nil {
+		return err
+	}
 	r := gin.New()
 	// Admin UI
 	r.StaticFS("/admin", http.FS(ui.FS()))
@@ -83,33 +84,20 @@ func (c *consoleWebServer) Init(ctx runtime.BuilderContext) error {
 			"status": "UP",
 		})
 	})
-	store := cookie.NewStore([]byte(c.cfg.Auth.SessionSecret))
-	store.Options(adminSessionOptions(c.cfg.Auth))
-	r.Use(sessions.Sessions("session", store))
-	r.Use(consoleauth.SessionMiddleware())
-	r.Use(ginzap.Ginzap(logger.Logger(), time.RFC3339, true))
-	r.Use(ginzap.RecoveryWithZap(logger.Logger(), true))
+	installLogging(r)
 	c.Engine = r
 	gin.SetMode(string(c.cfg.GinMode))
 	return nil
 }
 
-func adminSessionOptions(cfg *configauth.Config) sessions.Options {
-	return sessions.Options{
-		Path:     "/",
-		MaxAge:   cfg.ExpirationTime,
-		Secure:   cfg.SessionCookieSecure,
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-	}
-}
-
 func (c *consoleWebServer) Start(coreRt runtime.Runtime, stop <-chan struct{}) error {
 	errChan := make(chan error)
 	c.cs = consolectx.NewConsoleContext(coreRt)
-	if err := router.InitRouter(c.Engine, c.cs); err != nil {
+	if err := router.InitRouter(c.Engine, c.cs, c.authRuntime); err != nil {
 		return err
 	}
+	stopCleanup := c.authRuntime.StartCleanup(coreRt.AppContext())
+	defer stopCleanup()
 	httpServer := c.startHttpServer(errChan)
 	select {
 	case <-stop:

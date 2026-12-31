@@ -54,14 +54,7 @@ import (
 // is needed. Only the in-cluster HTTPS origin and mounted identities are replaced.
 func TestStandaloneConsole(t *testing.T) { testConsole(t, "") }
 func testConsole(t *testing.T, registry string) {
-	binary := os.Getenv("DUBBO_ADMIN_BINARY")
-	if binary == "" {
-		t.Skip("set DUBBO_ADMIN_BINARY to an Admin executable with embedded UI")
-	}
-	binary, err := filepath.Abs(binary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	binary := adminBinary(t)
 	profile := "kubernetes"
 	sets := []string{"istio.mode=existing"}
 	if registry == "zookeeper" {
@@ -86,14 +79,6 @@ func testConsole(t *testing.T, registry string) {
 	objects, err := Render(ctx, opts, credentials)
 	if err != nil {
 		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	write := func(name string, data []byte) string {
-		file := filepath.Join(dir, name)
-		if err := os.WriteFile(file, data, 0600); err != nil {
-			t.Fatal(err)
-		}
-		return file
 	}
 	var platform *controller.Platform
 	if registry == "" && os.Getenv("DUBBO_BROWSER_TEST") == "1" {
@@ -129,83 +114,7 @@ func testConsole(t *testing.T, registry string) {
 		}
 	}))
 	defer peer.Close()
-	port := func() int {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer ln.Close()
-		return ln.Addr().(*net.TCPAddr).Port
-	}
-	console, diag := port(), port()
-	var config map[string]any
-	for _, obj := range objects {
-		if obj.GetName() != "dubbo-admin-config" {
-			continue
-		}
-		raw, _, _ := unstructured.NestedString(obj.Object, "data", "dubbo-admin.yaml")
-		content, err := base64.StdEncoding.DecodeString(raw)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = yaml.UnmarshalStrict(content, &config); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if config == nil {
-		t.Fatal("missing admin configuration")
-	}
-	config["console"].(map[string]any)["port"] = console
-	config["log"].(map[string]any)["outputPath"] = filepath.Join(dir, "log")
-	config["diagnostics"] = map[string]any{"serverPort": diag}
-	target := config["platform"].([]any)[0].(map[string]any)
-	target["endpoint"] = peer.URL
-	target["tokenFile"] = write("token", []byte("test-console-identity"))
-	target["caFile"] = write("ca", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: peer.Certificate().Raw}))
-	data, err := yaml.Marshal(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	command := exec.CommandContext(ctx, binary, "run", "-c", write("console.yaml", data))
-	command.Dir = filepath.Dir(binary)
-	var output bytes.Buffer
-	command.Stdout, command.Stderr = &output, &output
-	if err = command.Start(); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- command.Wait(); close(done) }()
-	defer func() {
-		cancel()
-		<-done
-		logs := output.String()
-		for _, v := range []string{credentials.Password, credentials.Session, "test-console-identity"} {
-			if strings.Contains(logs, v) {
-				t.Error("console logs exposed authentication data")
-				return
-			}
-		}
-	}()
-	origin := fmt.Sprintf("http://127.0.0.1:%d", console)
-	for {
-		select {
-		case err := <-done:
-			logData, _ := os.ReadFile(filepath.Join(dir, "log"))
-			// Only count safe markers. The log may contain dynamic config.
-			t.Fatalf("admin stopped early: %v, context %v, log bytes %d, config=%t, bootstrap=%t, startup=%t, error=%t", err, ctx.Err(), len(logData), bytes.Contains(logData, []byte("current config")), bytes.Contains(logData, []byte("bootstrap")), bytes.Contains(logData, []byte("starting Admin")), bytes.Contains(logData, []byte("ERROR")))
-		case <-ctx.Done():
-			t.Fatal("admin did not start")
-		case <-time.After(150 * time.Millisecond):
-		}
-		resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/ready", diag))
-		if err != nil {
-			continue
-		}
-		resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			break
-		}
-	}
+	origin := startAdmin(t, ctx, binary, peer, objects, credentials)
 	client, err := login(ctx, origin, credentials.Password)
 	if err != nil {
 		t.Fatal(err)
@@ -254,6 +163,119 @@ func testConsole(t *testing.T, registry string) {
 			t.Errorf("unexpected response for %s, status %d", path, response.StatusCode)
 		}
 	}
+}
+
+func adminBinary(t *testing.T) string {
+	t.Helper()
+	binary := os.Getenv("DUBBO_ADMIN_BINARY")
+	if binary == "" {
+		t.Skip("set DUBBO_ADMIN_BINARY to an Admin executable with embedded UI")
+	}
+	binary, err := filepath.Abs(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return binary
+}
+
+func adminConfigYAML(t *testing.T, objects []*unstructured.Unstructured) []byte {
+	t.Helper()
+	for _, obj := range objects {
+		if obj.GetName() != "dubbo-admin-config" {
+			continue
+		}
+		if plain, ok, _ := unstructured.NestedString(obj.Object, "stringData", "dubbo-admin.yaml"); ok {
+			return []byte(plain)
+		}
+		raw, _, _ := unstructured.NestedString(obj.Object, "data", "dubbo-admin.yaml")
+		content, err := base64.StdEncoding.DecodeString(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return content
+	}
+	t.Fatal("missing admin configuration")
+	return nil
+}
+
+func startAdmin(t *testing.T, ctx context.Context, binary string, peer *httptest.Server, objects []*unstructured.Unstructured, credentials Secrets) string {
+	t.Helper()
+	dir := t.TempDir()
+	write := func(name string, data []byte) string {
+		file := filepath.Join(dir, name)
+		if err := os.WriteFile(file, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return file
+	}
+	port := func() int {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		return ln.Addr().(*net.TCPAddr).Port
+	}
+	console, diag := port(), port()
+	var config map[string]any
+	if err := yaml.UnmarshalStrict(adminConfigYAML(t, objects), &config); err != nil {
+		t.Fatal(err)
+	}
+	config["console"].(map[string]any)["port"] = console
+	config["log"].(map[string]any)["outputPath"] = filepath.Join(dir, "log")
+	config["diagnostics"] = map[string]any{"serverPort": diag}
+	target := config["platform"].([]any)[0].(map[string]any)
+	target["endpoint"] = peer.URL
+	target["tokenFile"] = write("token", []byte("test-console-identity"))
+	target["caFile"] = write("ca", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: peer.Certificate().Raw}))
+	data, err := yaml.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	command := exec.CommandContext(ctx, binary, "run", "-c", write("console.yaml", data))
+	command.Dir = filepath.Dir(binary)
+	var output bytes.Buffer
+	command.Stdout, command.Stderr = &output, &output
+	if err = command.Start(); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- command.Wait(); close(done) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		logData, _ := os.ReadFile(filepath.Join(dir, "log"))
+		logs := output.String() + string(logData)
+		for _, v := range []string{credentials.Password, credentials.Session, "test-console-identity", os.Getenv("DUBBO_ADMIN_STORE_ADDRESS")} {
+			if v != "" && strings.Contains(logs, v) {
+				t.Error("console logs exposed authentication data")
+				return
+			}
+		}
+	})
+	origin := fmt.Sprintf("http://127.0.0.1:%d", console)
+	for {
+		select {
+		case err := <-done:
+			logData, _ := os.ReadFile(filepath.Join(dir, "log"))
+			// Only count safe markers. The log may contain dynamic config.
+			t.Fatalf("admin stopped early: %v, context %v, log bytes %d, config=%t, bootstrap=%t, startup=%t, error=%t", err, ctx.Err(), len(logData), bytes.Contains(logData, []byte("current config")), bytes.Contains(logData, []byte("bootstrap")), bytes.Contains(logData, []byte("starting Admin")), bytes.Contains(logData, []byte("ERROR")))
+		case <-ctx.Done():
+			t.Fatal("admin did not start")
+		case <-time.After(150 * time.Millisecond):
+		}
+		resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/ready", diag))
+		if err != nil {
+			continue
+		}
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			break
+		}
+	}
+	return origin
 }
 
 // Exercise the embedded UI, session and real policy implementation against

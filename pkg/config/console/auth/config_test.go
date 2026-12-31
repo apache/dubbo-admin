@@ -197,3 +197,13 @@ func validGitHubProvider(id string) ProviderConfig {
 		RedirectURL: "https://admin.example/api/v1/auth/providers/" + id + "/callback", PostLoginRedirectURL: "https://admin.example/admin/",
 	}
 }
+
+func TestLocalProviderNameReserved(t *testing.T) {
+	for _, id := range []string{"local", "LoCaL"} {
+		cfg := validConfig()
+		cfg.Providers = map[string]ProviderConfig{id: {}}
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "reserved") {
+			t.Fatal("missing reserved provider check")
+		}
+	}
+}

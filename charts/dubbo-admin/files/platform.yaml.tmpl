@@ -325,6 +325,8 @@ stringData:
       prometheus: {{.Prometheus.URL | quote}}
       grafana: {{.Grafana.URL | quote}}
 {{ end }}
+    store:
+      type: {{.Store.Type | quote}}
     console:
 {{ if and .Grafana.URL .Prometheus.URL }}
       metricDashboards:
@@ -487,8 +489,13 @@ spec:
       containers:
         - name: admin
           image: {{.Images.Admin | quote}}
-{{ if or .Zookeeper.Secret (and .Nacos.Traditional .Nacos.Secret) }}
+{{ if or .Store.Secret .Zookeeper.Secret (and .Nacos.Traditional .Nacos.Secret) }}
           env:
+{{ if .Store.Secret }}
+            - name: DUBBO_ADMIN_STORE_ADDRESS
+              valueFrom:
+                secretKeyRef: {name: {{.Store.Secret | quote}}, key: DUBBO_ADMIN_STORE_ADDRESS}
+{{ end }}
 {{ if .Zookeeper.Secret }}
             - name: ZOOKEEPER_USERNAME
               valueFrom:

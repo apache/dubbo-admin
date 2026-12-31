@@ -60,7 +60,11 @@ type Options struct {
 	Cluster            string       `json:"cluster"`
 	Network            string       `json:"network"`
 	Source             string       `json:"source"`
-	MetadataCenter     struct {
+	Store              struct {
+		Type   string `json:"type"`
+		Secret string `json:"secret"`
+	} `json:"store"`
+	MetadataCenter struct {
 		Mode   string `json:"mode"`
 		Secret string `json:"secret,omitempty"`
 	} `json:"metadataCenter"`
@@ -110,6 +114,14 @@ func LoadOptions(profile, file string, sets []string) (Options, error) {
 }
 
 func loadValues(profile string, files, sets []string, validate bool) (Options, error) {
+	o, err := readValues(profile, files, sets, validate)
+	if err != nil || !validate {
+		return o, err
+	}
+	return o, o.Validate()
+}
+
+func readValues(profile string, files, sets []string, resolve bool) (Options, error) {
 	var o Options
 	base := map[string]any{}
 	for _, file := range files {
@@ -134,12 +146,10 @@ func loadValues(profile string, files, sets []string, validate bool) (Options, e
 	if _, found := base["federation"]; found {
 		return o, fmt.Errorf("use the multicluster profile for federation")
 	}
-	return decodeOptions(profile, base, validate)
+	return decodeOptions(profile, base, resolve)
 }
-func parseOptions(profile string, base map[string]any) (Options, error) {
-	return decodeOptions(profile, base, true)
-}
-func decodeOptions(profile string, base map[string]any, validate bool) (Options, error) {
+
+func decodeOptions(profile string, base map[string]any, resolve bool) (Options, error) {
 	var o Options
 	if profile == "" {
 		profile = "default"
@@ -154,6 +164,7 @@ func decodeOptions(profile string, base map[string]any, validate bool) (Options,
 	o.Network = "local"
 	o.Source = "kubernetes"
 	o.MetadataCenter.Mode = "auto"
+	o.Store.Type = "memory"
 	if err := o.applyProfile(profile); err != nil {
 		return o, err
 	}
@@ -190,7 +201,7 @@ func decodeOptions(profile string, base map[string]any, validate bool) (Options,
 	if err := yaml.UnmarshalStrict(raw, &o); err != nil {
 		return o, err
 	}
-	if !validate {
+	if !resolve {
 		return o, nil
 	}
 	if o.Nacos.Mode == "managed" {
@@ -199,10 +210,30 @@ func decodeOptions(profile string, base map[string]any, validate bool) (Options,
 		}
 		o.Nacos.Address = "dubbo-nacos." + o.Namespace + ".svc:8848"
 	}
-	return o, o.Validate()
+	return o, nil
 }
 
 func (o Options) Validate() error {
+	return o.validate(false)
+}
+
+func (o Options) validate(allowMultiReplicaMemory bool) error {
+	console := o.Federation == nil || o.Federation.Link.Console
+	switch o.Store.Type {
+	case "memory":
+		if o.Store.Secret != "" {
+			return fmt.Errorf("store.secret requires store.type=mysql or postgres")
+		}
+		if console && o.Replicas > 1 && !allowMultiReplicaMemory {
+			return fmt.Errorf("multiple Admin replicas require store.type=mysql or postgres and store.secret")
+		}
+	case "mysql", "postgres":
+		if !console || len(validation.IsDNS1123Subdomain(o.Store.Secret)) != 0 {
+			return fmt.Errorf("store.secret must name an existing Secret at the console site")
+		}
+	default:
+		return fmt.Errorf("store.type must be memory, mysql or postgres")
+	}
 	if err := o.validateComponents(); err != nil {
 		return err
 	}
@@ -304,6 +335,9 @@ func (o *Options) defaultAddonImages() {
 
 // States written before profiles existed never included any optional component.
 func (o *Options) upgradeStoredDefaults() {
+	if o.Store.Type == "" {
+		o.Store.Type = "memory"
+	}
 	// Older releases ran the agent from the controller image. Preserve that
 	// exact reference for status and rollback, including private registries.
 	if o.Images.Agent == "" {
