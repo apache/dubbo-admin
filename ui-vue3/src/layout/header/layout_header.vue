@@ -51,6 +51,9 @@
               @click="globalSearch"
             ></a-button>
           </a-input-group>
+          <a-button v-if="meshFailed" data-testid="retry-mesh" @click="loadMeshes">{{
+            $t('retryMeshes')
+          }}</a-button>
           <a-form layout="inline">
             <a-form-item class="mesh-select-item" :label="$t('registryCenter')" inline>
               <a-select
@@ -107,7 +110,7 @@
                 </a-menu>
               </template>
             </a-dropdown>
-            <span class="username">{{ authState?.userinfo?.username }}</span>
+            <span class="username">{{ authenticatedUsername }}</span>
           </a-flex>
         </a-flex>
       </a-flex>
@@ -122,7 +125,7 @@ import {
   SearchOutlined,
   UserOutlined
 } from '@ant-design/icons-vue'
-import { type ComponentInternalInstance, onMounted } from 'vue'
+import type { ComponentInternalInstance } from 'vue'
 import { computed, getCurrentInstance, h, inject, reactive, ref, watch } from 'vue'
 import { PROVIDE_INJECT_KEY } from '@/base/enums/ProvideInject'
 import { changeLanguage, localeConfig } from '@/base/i18n'
@@ -138,12 +141,11 @@ import type { SelectOption } from '@/types/common.ts'
 import { searchApplications } from '@/api/service/app'
 import { searchInstances } from '@/api/service/instance'
 import { searchService } from '@/api/service/service'
-import { useRoute, useRouter } from 'vue-router'
-import { getAuthState, removeAuthState } from '@/utils/AuthUtil'
-import { logout } from '@/api/service/login'
+import { useRouter } from 'vue-router'
+import { authenticatedSubject, authenticatedUsername, principalSignal } from '@/utils/AuthUtil'
+import { useLogout } from '@/auth/session'
 import { useMeshStore } from '@/stores/mesh'
 import { meshesSearch } from '@/api/service/globalSearch'
-import { syncAuthenticatedPrincipal } from '@/auth/session'
 
 const {
   appContext: {
@@ -164,14 +166,11 @@ function resetTheme() {
   localStorage.removeItem(LOCAL_STORAGE_THEME)
   PRIMARY_COLOR.value = PRIMARY_COLOR_DEFAULT
 }
-function logoutHandle() {
-  removeAuthState()
-  logout().then(() => {
-    router.replace(`/login?redirect=${route.path}`)
-  })
-}
+const logoutHandle = useLogout()
 
-const meshes = ref([])
+const emit = defineEmits<{ (event: 'mesh-ready', ready: boolean): void }>()
+const meshFailed = ref(false)
+const meshes = ref<Array<{ id: string; name: string }>>([])
 const meshStore = useMeshStore()
 const refreshCurrentRoute: any = inject(PROVIDE_INJECT_KEY.LAYOUT_ROUTE_KEY)
 const changeMesh = (value: any) => {
@@ -179,18 +178,6 @@ const changeMesh = (value: any) => {
   refreshCurrentRoute()
 }
 
-onMounted(async () => {
-  try {
-    const principal = await syncAuthenticatedPrincipal()
-    authState.value = { state: true, userinfo: { username: principal.username } }
-  } catch {
-    // The global Admin request interceptor handles an expired session.
-  }
-  const { data } = await meshesSearch()
-  meshes.value = data
-})
-
-const authState = ref(getAuthState())
 watch(locale, (value) => {
   changeLanguage(value)
 })
@@ -219,6 +206,7 @@ const searchType = ref(searchTypeOptions[0].value)
 const keywords = ref('')
 
 const onSearch = async () => {
+  const signal = principalSignal()
   const params = {
     keywords: keywords.value
   }
@@ -228,6 +216,7 @@ const onSearch = async () => {
     const {
       data: { list }
     } = await searchFunc(params)
+    if (signal.aborted) return
 
     // Using map instead of forEach is more concise.
     candidates.value = list.map((item: any) => ({
@@ -267,8 +256,40 @@ watch(searchType, async () => {
 const candidates = ref<Array<SelectOption>>([])
 
 const inputChange = debounce(onSearch, 300)
+async function loadMeshes() {
+  const signal = principalSignal()
+  meshFailed.value = false
+  try {
+    const { data } = await meshesSearch(signal)
+    if (signal.aborted) return
+    if (!Array.isArray(data) || !data.length) {
+      meshFailed.value = true
+      return
+    }
+    meshes.value = data
+    if (!data.some((item) => item.id === meshStore.mesh)) meshStore.mesh = data[0].id
+    emit('mesh-ready', true)
+  } catch {
+    if (!signal.aborted) meshFailed.value = true
+  }
+}
+
+// Invalidate synchronously, including logout followed by login as the same user.
+watch(
+  authenticatedSubject,
+  (subject, previous) => {
+    emit('mesh-ready', false)
+    inputChange.cancel()
+    candidates.value = []
+    keywords.value = ''
+    meshes.value = []
+    meshFailed.value = false
+    if (previous) meshStore.mesh = ''
+    if (subject) void loadMeshes()
+  },
+  { immediate: true, flush: 'sync' }
+)
 const router = useRouter()
-const route = useRoute()
 const globalSearch = () => {
   router.replace(`/resources/${searchType.value}/list?query=${keywords.value}`)
 }

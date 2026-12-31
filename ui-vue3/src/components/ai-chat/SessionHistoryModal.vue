@@ -27,16 +27,16 @@
           class="cursor-pointer hover:bg-gray-100 rounded p-2"
         >
           <div
-            class="flex justify-between w-full"
+            class="flex justify-between items-center w-full"
             :data-session-id="session.session_id"
             :title="session.session_id"
             @click="loadSession(session.session_id)"
           >
             <div>
               <div class="font-medium">
-                {{ labels.session }} #{{ session.session_id ? session.session_id.slice(-8) : '' }}
+                {{ labels.session }} #{{ session.session_id?.slice(-8) }}
               </div>
-              <div class="text-gray-500 text-sm">
+              <div v-if="session.message_count != null" class="text-gray-500 text-sm">
                 {{
                   session.message_count
                     ? `${labels.messageCount}: ${session.message_count}`
@@ -44,18 +44,15 @@
                 }}
               </div>
             </div>
-            <div>
+            <div class="flex items-center gap-3">
               <div class="text-gray-500 text-sm">
-                {{ new Date(session.created_at).toLocaleString() }}
+                {{ new Date(session.updated_at || session.created_at).toLocaleString() }}
               </div>
-              <a-button
-                type="link"
-                size="small"
+              <DeleteButton
+                icon-only
+                :label="labels.deleteConversation + ' #' + (session.session_id?.slice(-8) ?? '')"
                 @click.stop="deleteSession(session.session_id)"
-                danger
-              >
-                <DeleteOutlined /> {{ labels.delete }}
-              </a-button>
+              />
             </div>
           </div>
         </a-list-item>
@@ -66,7 +63,7 @@
 
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { DeleteOutlined } from '@ant-design/icons-vue'
+import DeleteButton from './DeleteButton.vue'
 import type { AIChatLabels, Session } from './types'
 
 // 定义props

@@ -34,7 +34,11 @@ type RetryConfig = InternalAxiosRequestConfig & { _aiAuthRetried?: boolean }
 // same-origin request header required for mutations.
 const BASE_URL = '/api/v1'
 
-export const aiClient = axios.create({ baseURL: `${BASE_URL}/ai`, headers: { 'X-AI-Cookie': '1' } })
+export const aiClient = axios.create({
+  baseURL: `${BASE_URL}/ai`,
+  timeout: 30000,
+  headers: { 'X-AI-Cookie': '1' }
+})
 
 aiClient.interceptors.response.use(undefined, async (error) => {
   const config = error.config as RetryConfig | undefined
@@ -48,11 +52,30 @@ aiClient.interceptors.response.use(undefined, async (error) => {
     !config._aiAuthRetried
   ) {
     config._aiAuthRetried = true
-    await accessTokenManager.refresh()
+    const { signal } = config
+    if (signal?.aborted) throw new axios.CanceledError()
+    await waitForRefresh(accessTokenManager, signal instanceof AbortSignal ? signal : undefined)
+    if (signal?.aborted) throw new axios.CanceledError()
     return aiClient.request(config)
   }
   return Promise.reject(error)
 })
+
+// Cancel just this caller's wait. Other requests may still need the same refresh.
+async function waitForRefresh(manager: AccessTokenManager, signal?: AbortSignal | null) {
+  if (!signal) return manager.refresh()
+  signal.throwIfAborted()
+  let onAbort: () => void
+  const canceled = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+  try {
+    await Promise.race([manager.refresh(), canceled])
+  } finally {
+    signal.removeEventListener('abort', onAbort!)
+  }
+}
 
 export async function authenticatedFetch(
   input: RequestInfo | URL,
@@ -63,13 +86,15 @@ export async function authenticatedFetch(
   const headers = new Headers(init.headers)
   headers.set('X-AI-Cookie', '1')
   const options: RequestInit = { ...init, headers, credentials: 'same-origin', mode: 'same-origin' }
+  options.signal?.throwIfAborted()
   const response = await fetcher(input, options)
   if (
     manager.isEnabled() &&
     response.status === 401 &&
     response.headers.get('WWW-Authenticate')?.toLowerCase().includes('bearer')
   ) {
-    await manager.refresh()
+    await waitForRefresh(manager, options.signal)
+    options.signal?.throwIfAborted()
     return fetcher(input, options)
   }
   return response

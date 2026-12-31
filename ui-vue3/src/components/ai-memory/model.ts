@@ -41,6 +41,7 @@ export interface MemoryEditorDraft {
   projectRef?: string
   taskType?: TaskType
   expiry: string
+  originalExpiry?: string | null
   baseline: MemorySettings
   recordVersion?: number
   conflictCode?: string

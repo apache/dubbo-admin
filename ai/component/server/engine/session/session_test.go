@@ -87,3 +87,34 @@ func TestNewManagerWithLifecycleFillsZeroDefaults(t *testing.T) {
 		t.Fatalf("CleanupBatchSize = %d, want a positive default", manager.lifecycle.CleanupBatchSize)
 	}
 }
+
+func TestCreateSessionOnceScopesKeyAndHonorsDeletion(t *testing.T) {
+	backing := memorystore.NewMemoryStore(32)
+	m := NewManager(backing, backing)
+	defer m.Close()
+	ctx := context.Background()
+	access := testutils.TestAccess()
+	const key = "retry-1"
+	first, err := m.CreateSessionOnce(ctx, access, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"owner", "tenant"} {
+		other := testutils.TestAccess()
+		if field == "owner" {
+			other.Subject.UserID = "other"
+		} else {
+			other.Subject.TenantID = "other"
+		}
+		second, err := m.CreateSessionOnce(ctx, other, key)
+		if err != nil || second.ID == first.ID {
+			t.Fatalf("%s scopes not independent: %v", field, err)
+		}
+	}
+	if err := m.DeleteSession(ctx, access, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.CreateSessionOnce(ctx, access, key); err == nil {
+		t.Fatal("deleted session reopened")
+	}
+}

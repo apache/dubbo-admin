@@ -64,6 +64,8 @@ type MessageStore interface {
 	// completed turn returns ErrTurnNotFound.
 	ContextWindowForTurn(ctx context.Context, access security.AccessContext, sessionID string, turnID uint64, completedLimit int) ([]*ai.Message, error)
 	WindowMemoryForTurn(ctx context.Context, access security.AccessContext, sessionID string, turnID uint64) ([]*ai.Message, error)
+	// ChatHistory returns completed exchanges only, without compiler or tool context.
+	ChatHistory(ctx context.Context, access security.AccessContext, sessionID string) ([]ChatTurn, error)
 	AllMemory(ctx context.Context, access security.AccessContext, sessionID string) ([]*ai.Message, error)
 	NextTurnForTurn(ctx context.Context, access security.AccessContext, sessionID string, turnID uint64) error
 	AbortTurnForTurn(ctx context.Context, access security.AccessContext, sessionID string, turnID uint64) error

@@ -65,6 +65,7 @@ func TestSingleLoopTerminalHooks(t *testing.T) {
 		{name: "panic", prompt: &panicPrompt{}, special: hooks.EventInteractionError},
 		{name: "nil response", prompt: &stubPrompt{}, special: hooks.EventInteractionError},
 		{name: "empty answer", prompt: &stubPrompt{resp: textResp("")}, special: hooks.EventInteractionDegrade, fallback: true},
+		{name: "whitespace answer", prompt: &stubPrompt{resp: textResp(" \n\t ")}, special: hooks.EventInteractionDegrade, fallback: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

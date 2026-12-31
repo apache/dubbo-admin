@@ -16,6 +16,7 @@
  */
 
 import request from '@/base/http/request'
+import { principalSignal } from '@/utils/AuthUtil'
 import { accessTokenManager } from '@/auth/accessToken'
 
 export interface AuthProvider {
@@ -60,7 +61,12 @@ export const getAuthProviders = (): Promise<{ data: AuthConfiguration }> =>
   request({ url: '/auth/providers', method: 'get' })
 
 export const getUserInfo = (): Promise<{ data: Principal }> =>
-  request({ url: '/auth/userinfo', method: 'get' })
+  request({ url: '/auth/userinfo', method: 'get', signal: principalSignal() })
 
 export const issueAccessToken = (): Promise<{ data: boolean }> =>
-  request({ url: '/auth/token', method: 'post', headers: { 'X-AI-Cookie': '1' } })
+  request({
+    url: '/auth/token',
+    method: 'post',
+    signal: principalSignal(),
+    headers: { 'X-AI-Cookie': '1' }
+  })

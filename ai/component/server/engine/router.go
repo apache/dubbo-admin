@@ -331,7 +331,7 @@ func corsMiddleware(allowedOrigins []string) gin.HandlerFunc {
 		if c.Writer.Header().Get("Access-Control-Allow-Origin") != "" {
 			c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 			c.Header("Access-Control-Allow-Headers", "Origin, Content-Type, Content-Length, Accept-Encoding, X-CSRF-Token, Authorization, Idempotency-Key, traceparent, tracestate, baggage")
-			c.Header("Access-Control-Expose-Headers", "X-Trace-ID, X-Interaction-ID, WWW-Authenticate")
+			c.Header("Access-Control-Expose-Headers", "X-Trace-ID, X-Interaction-ID, X-Chat-Message-ID, X-Chat-Completed-Turns, WWW-Authenticate")
 		}
 
 		if c.Request.Method == "OPTIONS" {

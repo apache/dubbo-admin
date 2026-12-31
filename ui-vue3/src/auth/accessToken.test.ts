@@ -19,6 +19,30 @@ import { describe, expect, it, vi } from 'vitest'
 import { AccessTokenManager } from './accessToken'
 
 describe('cookie renewal', () => {
+  it('does not forget a new renewal when an old login finishes refreshing', async () => {
+    let finish!: () => void
+    const old = new Promise<void>((resolve) => {
+      finish = resolve
+    })
+    const issue = vi.fn().mockReturnValueOnce(old).mockResolvedValue(undefined)
+    const manager = new AccessTokenManager(issue)
+    const first = manager.refresh()
+    manager.clear()
+    let finishNew!: () => void
+    issue.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finishNew = resolve
+      })
+    )
+    const next = manager.refresh()
+    finish()
+    await first
+    expect(manager.refresh()).toBe(next)
+    finishNew()
+    await next
+    expect(issue).toHaveBeenCalledTimes(2)
+  })
+
   it('shares pending renewal and retries after a failed issuance', async () => {
     const issue = vi.fn().mockRejectedValueOnce(new Error('timeout')).mockResolvedValue(undefined)
     const manager = new AccessTokenManager(issue)

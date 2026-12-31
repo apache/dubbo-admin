@@ -18,6 +18,7 @@
 import { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { accessTokenManager } from '@/auth/accessToken'
+import { removeAuthState, updateAuthState } from '@/utils/AuthUtil'
 import { aiClient } from './aiTransport'
 import { aiService } from './ai'
 import { aiMemoryService } from './aiMemory'
@@ -54,6 +55,85 @@ describe('authenticated AI transport', () => {
     await aiMemoryService.options()
 
     expect(seen).toEqual(['1', '1'])
+  })
+
+  it('cancels session requests during renewal without interrupting another caller', async () => {
+    accessTokenManager.setEnabled(true)
+    let finish!: () => void
+    const renewal = new Promise<void>((resolve) => {
+      finish = resolve
+    })
+    const refresh = vi.spyOn(accessTokenManager, 'refresh').mockReturnValue(renewal)
+    let renewed = false
+    const seen: string[] = []
+    aiClient.defaults.adapter = async (config) => {
+      seen.push(config.method + ' ' + config.url)
+      if (!renewed) {
+        const response = respond(config, 401, {}, { 'www-authenticate': 'Bearer' })
+        throw new AxiosError('Unauthorized', AxiosError.ERR_BAD_REQUEST, config, null, response)
+      }
+      return respond(config, 200, { data: { sessions: [] } })
+    }
+
+    const drawer = new AbortController()
+    const canceled = vi.fn()
+    const pending = [
+      aiService.createSession(drawer.signal),
+      aiService.getSessions!(drawer.signal),
+      aiService.getSessionInfo!('old', drawer.signal),
+      aiService.deleteSession!('old', drawer.signal)
+    ].map((request) => request.catch(canceled))
+    const other = aiService.getSessions!()
+    try {
+      await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(5))
+      drawer.abort()
+      await vi.waitFor(() => expect(canceled).toHaveBeenCalledTimes(4))
+    } finally {
+      renewed = true
+      finish()
+    }
+    await Promise.all(pending)
+    await expect(other).resolves.toEqual([])
+    expect(seen).toEqual([
+      'post /sessions',
+      'get /sessions',
+      'get /sessions/old',
+      'delete /sessions/old',
+      'get /sessions',
+      'get /sessions'
+    ])
+  })
+
+  it('does not retry memory writes under a different principal', async () => {
+    accessTokenManager.setEnabled(true)
+    updateAuthState(true, 'admin', 'alice')
+    let finish!: () => void
+    const refresh = vi.spyOn(accessTokenManager, 'refresh').mockReturnValue(
+      new Promise<void>((resolve) => {
+        finish = resolve
+      })
+    )
+    const seen: string[] = []
+    aiClient.defaults.adapter = async (config) => {
+      seen.push(config.url!)
+      if (seen.length === 1) {
+        const response = respond(config, 401, {}, { 'www-authenticate': 'Bearer' })
+        throw new AxiosError('Unauthorized', AxiosError.ERR_BAD_REQUEST, config, null, response)
+      }
+      return respond(config, 200, { data: {} })
+    }
+    try {
+      const pending = aiMemoryService.clear({ generation: 1, state_version: 2, enabled: true })
+      await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce())
+      updateAuthState(true, 'admin', 'bob')
+      finish()
+      await expect(pending).rejects.toBeDefined()
+      await aiMemoryService.options()
+      expect(seen).toEqual(['/memories/clear', '/memory-options'])
+    } finally {
+      finish()
+      removeAuthState()
+    }
   })
 
   it('renews the cookie once and retries a challenged Memory request', async () => {

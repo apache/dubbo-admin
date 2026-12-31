@@ -93,22 +93,18 @@ func (chans *Channels) SetTraceID(traceID string) { chans.traceID = traceID }
 
 func (chans *Channels) TraceID() string { return chans.traceID }
 
-// Send assigns the next content-block index to the feedback and forwards it to
-// the consumer. Sends for one interaction run sequentially (the strategy drives
-// its steps on a single goroutine), so the counter needs no locking and never
-// bleeds across sessions.
+// Send keeps all text fragments and their closing event on the same block.
 func (chans *Channels) Send(sf *schema.StreamFeedback) {
 	sf.SetIndex(chans.nextIndex)
-	chans.nextIndex++
+	if sf.IsDone() && !sf.IsFinal() {
+		chans.nextIndex++
+	}
 	chans.UserRespChan <- sf
 }
 
-// EmitProgress streams a pre-rendered progress line to the consumer. A nil
-// Channels is a no-op, so steps can run without a consumer (e.g. tests). The
-// wording is owned by each strategy; this only handles delivery.
-func EmitProgress(chans *Channels, text string) {
-	if chans == nil {
-		return
+// EmitProgress lets clients localize the transient tool status.
+func EmitProgress(chans *Channels) {
+	if chans != nil {
+		chans.Send(schema.StreamProgress())
 	}
-	chans.Send(schema.NewStreamFeedback(text))
 }

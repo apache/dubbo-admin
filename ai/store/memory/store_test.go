@@ -30,9 +30,38 @@ import (
 	"dubbo-admin-ai/security"
 	conversationstore "dubbo-admin-ai/store"
 	storetest "dubbo-admin-ai/store/test"
+	"dubbo-admin-ai/testutils"
 
 	"github.com/firebase/genkit/go/ai"
 )
+
+func TestMemoryStore_ChatHistoryExcludesUnfinishedResults(t *testing.T) {
+	s := NewMemoryStore()
+	ctx := context.Background()
+	access := testutils.TestAccess()
+	session := testutils.TestSession("chat", time.Now())
+	if err := s.Create(ctx, access, session); err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.PrepareInteraction(ctx, access, session.ID, "request", "hash", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddHistoryToTurn(ctx, access, session.ID, p.TurnID, ai.NewUserMessage(ai.NewTextPart("question"))); err != nil {
+		t.Fatal(err)
+	}
+	// A completed turn alone does not make an unfinished interaction result public.
+	if err := s.CompleteInteraction(ctx, access, session.ID, p.InteractionID, p.TurnID, "private"); err != nil {
+		t.Fatal(err)
+	}
+	interaction := s.interactions[p.InteractionID]
+	interaction.Status = conversationstore.InteractionStatusFailed
+	s.interactions[p.InteractionID] = interaction
+	turns, err := s.ChatHistory(ctx, access, session.ID)
+	if err != nil || len(turns) != 0 {
+		t.Fatalf("history = %#v, err = %v", turns, err)
+	}
+}
 
 func TestMemoryStore_ExplicitMemoryQuotaRelease(t *testing.T) {
 	storetest.RunExplicitMemoryQuotaReleaseTests(t, func() conversationstore.BackendStore {

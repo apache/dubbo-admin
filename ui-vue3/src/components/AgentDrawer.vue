@@ -20,26 +20,38 @@
     v-model:open="localOpen"
     :service="aiService"
     :collect-context="collectMatchContext"
+    :matches-context="matchesContext"
+    :is-context-invalid="() => contextInvalidated"
     :format-error="formatError"
     :labels="labels"
     :suggestions="suggestions"
     @request-accepted="consumeAcceptedMatchContext"
-    @session-changed="matchContext = {}"
+    @restore-context="restoreMatchContext"
   >
     <template #context>
-      <MemoryMatchSelector v-model="matchContext" :active="localOpen" />
+      <MemoryMatchSelector
+        :model-value="matchContext"
+        :active="localOpen"
+        @update:model-value="setMatchContext"
+        @invalidated="contextInvalidated = true"
+      />
     </template>
   </AiChatDrawer>
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { aiService } from '@/api/service/ai'
 import { type AIChatRequestContext, type MatchContext } from '@/api/service/aiMemory'
 import { chatErrorKey } from './ai-chat/errors'
 import MemoryMatchSelector from './ai-memory/MemoryMatchSelector.vue'
-import { AiChatDrawer, type AIChatLabels, type ChatSuggestion } from './ai-chat'
+import {
+  AiChatDrawer,
+  DEFAULT_AI_CHAT_LABELS,
+  type AIChatLabels,
+  type ChatSuggestion
+} from './ai-chat'
 
 const props = withDefaults(
   defineProps<{
@@ -61,46 +73,11 @@ const formatError = (error: unknown) => {
   return key ? t(key) : undefined
 }
 const matchContext = ref<MatchContext>({})
+const contextInvalidated = ref(false)
 
-const labels: Partial<AIChatLabels> = {
-  title: 'Dubbo Admin AI',
-  welcomeMessage:
-    '我是Dubbo Admin的AI小助手，你可以问我任何关于kubernetes的问题，我尽量给你提供最准确的答案。',
-  welcomeTagline: '✨ 奇思妙想和创新的火花',
-  inputTokens: '输入 Tokens',
-  outputTokens: '输出 Tokens',
-  totalTokens: '总 Tokens',
-  newChat: '新对话',
-  history: '对话历史',
-  clearHistory: '清空历史',
-  placeholder: '输入你的问题，Shift + Enter 换行',
-  thinking: '正在思考...',
-  errorTitle: '出现错误',
-  retry: '重试',
-  historyTitle: '对话历史',
-  emptyHistory: '暂无对话历史',
-  session: '会话',
-  messageCount: '消息数',
-  newSession: '新会话',
-  delete: '删除',
-  createSessionFailed: '创建会话失败',
-  createSessionUnavailable: '无法创建会话，请稍后再试',
-  sessionDeleted: '会话已删除',
-  deleteSessionFailed: '删除会话失败',
-  noRetryMessage: '没有可重试的消息',
-  waitForResponse: '请等待当前消息处理完成',
-  messageTooLarge: '消息不能超过 8 MiB，请缩短内容或拆分后发送。',
-  unknownStreamError: '处理消息时发生未知错误',
-  parseStreamError: '解析服务器响应时发生错误',
-  requestFailed: '发送消息失败，请稍后重试',
-  networkError: '网络连接失败，请检查网络后重试',
-  serverError: '服务器响应错误，请稍后重试',
-  persistenceDegraded: '回答已生成，但保存过程中发生异常。请核对历史记录后继续。',
-  processingError: '抱歉，处理消息时发生错误，请稍后再试。',
-  historyCleared: '历史记录已清空',
-  newChatCreated: '已创建新对话',
-  loadSessionFailed: '加载会话失败'
-}
+const labels = computed<Partial<AIChatLabels>>(() =>
+  Object.fromEntries(Object.keys(DEFAULT_AI_CHAT_LABELS).map((key) => [key, t('aiChat.' + key)]))
+)
 
 const suggestions: ChatSuggestion[] = [
   {
@@ -129,25 +106,37 @@ const suggestions: ChatSuggestion[] = [
   }
 ]
 
-const collectMatchContext = (): AIChatRequestContext => ({
-  matchContext: { ...matchContext.value }
-})
-const consumeAcceptedMatchContext = (context: unknown) => {
+// A selector update must not change the serialized request just because the
+// user picked the two fields in a different order.
+function collectMatchContext(): AIChatRequestContext {
+  const { projectRef, taskType } = matchContext.value
+  return { matchContext: { projectRef, taskType } }
+}
+
+function setMatchContext(value: MatchContext) {
+  contextInvalidated.value = false
+  matchContext.value = value
+}
+
+function restoreMatchContext(context?: unknown) {
+  setMatchContext((context as AIChatRequestContext | undefined)?.matchContext ?? {})
+}
+function matchesContext(context: unknown) {
   const accepted = (context as AIChatRequestContext | undefined)?.matchContext
-  if (!accepted) return
-  if (
+  return (
+    !!accepted &&
     accepted.projectRef === matchContext.value.projectRef &&
     accepted.taskType === matchContext.value.taskType
-  ) {
-    matchContext.value = {}
-  }
+  )
+}
+const consumeAcceptedMatchContext = (context: unknown) => {
+  if (matchesContext(context)) matchContext.value = {}
 }
 
 watch(
   () => props.agentDrawerOpen,
   (open) => {
     localOpen.value = open
-    if (!open) matchContext.value = {}
   },
   { immediate: true }
 )

@@ -57,7 +57,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch, nextTick } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { AIChatLabels, ChatMessage, ChatSuggestion } from './types'
 import MessageItem from './MessageItem.vue'
 import SuggestionCard from './SuggestionCard.vue'
@@ -79,32 +79,40 @@ const emit = defineEmits<{
   (e: 'suggestionClick', suggestion: string): void
 }>()
 
+const lastMessage = computed(() => props.messages[props.messages.length - 1])
+
 // Only the trailing error can be retried. Requiring retry state as well keeps
 // historical error bubbles inert after a Session switch clears that state.
 const canRetry = (message: ChatMessage) =>
-  message === props.messages[props.messages.length - 1] &&
-  message.type === 'error' &&
-  Boolean(props.lastUserMessage)
+  message === lastMessage.value && message.type === 'error' && Boolean(props.lastUserMessage)
 
 // 消息滚动容器的引用
 const messagesScrollContainer = ref<HTMLElement | null>(null)
-
-// 滚动到底部的函数
-const scrollToBottom = async () => {
-  await nextTick() // 确保 DOM 更新完成
-  if (messagesScrollContainer.value) {
-    messagesScrollContainer.value.scrollTo({
-      top: messagesScrollContainer.value.scrollHeight,
-      behavior: 'smooth'
-    })
-  }
+let followLatest = true
+watch(messagesScrollContainer, (element, _, onCleanup) => {
+  if (!element) return
+  element.addEventListener('scroll', trackScroll)
+  onCleanup(() => element.removeEventListener('scroll', trackScroll))
+})
+function trackScroll() {
+  const el = messagesScrollContainer.value
+  if (el) followLatest = el.scrollHeight - el.scrollTop - el.clientHeight < 48
 }
-
-// 监听消息列表变化，自动滚动到底部
+function scrollToBottom() {
+  const el = messagesScrollContainer.value
+  if (!el || !props.messages.length || !followLatest) return
+  el.scrollTop = el.scrollHeight
+}
+watch([() => props.isAiThinking, () => props.isLoading], scrollToBottom, { flush: 'post' })
+// Resume following on submit or when loading a different conversation.
+// Streaming content updates must not pull a reader away from earlier messages.
 watch(
-  () => props.messages,
-  scrollToBottom,
-  { deep: true } // 深度监听，捕获消息内容的变化
+  [() => props.messages.length, () => props.messages[0]?.id, () => lastMessage.value?.id],
+  () => {
+    followLatest = true
+    scrollToBottom()
+  },
+  { flush: 'post' }
 )
 
 // 重试上一条消息
@@ -118,7 +126,21 @@ const handleSuggestionClick = (suggestion: string) => {
 }
 
 // 定义暴露给父组件的方法
+// Snapshot before Vue patches the list. Reconciling this conversation
+// may add a row from another tab or remove a retry placeholder.
+function captureReadingPosition() {
+  const el = messagesScrollContainer.value
+  if (!el || followLatest) return
+  const top = el.scrollTop
+  return () => {
+    if (messagesScrollContainer.value !== el) return
+    followLatest = false
+    el.scrollTop = top
+  }
+}
+
 defineExpose({
+  captureReadingPosition,
   scrollToBottom
 })
 </script>

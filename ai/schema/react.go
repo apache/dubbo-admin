@@ -102,15 +102,18 @@ func AccumulateUsage(dist *ai.GenerationUsage, src ...*ai.GenerationUsage) {
 	}
 }
 
-// StreamFeedback carries one chunk of streaming output. Its content-block
-// `index` is assigned by the owning Channels at send time (see Channels.Send),
-// keeping it per-interaction and free of the cross-session interference and
-// data races a shared global counter would cause.
+// StreamProgress is a transient status, never a fragment of the public answer.
+func StreamProgress() *StreamFeedback       { return &StreamFeedback{progress: true} }
+func (sf *StreamFeedback) IsProgress() bool { return sf.progress }
+
+// StreamFeedback carries one chunk of streaming output. Channels.Send assigns
+// the index per interaction. Status updates do not consume a content index.
 type StreamFeedback struct {
-	index int
-	done  bool
-	final *Observation
-	text  string
+	progress bool
+	index    int
+	done     bool
+	final    *Observation
+	text     string
 }
 
 func StreamEnd() *StreamFeedback {

@@ -179,8 +179,10 @@ import {
   type MemoryLoadResult,
   type MemoryRefreshState
 } from './model'
+import { principalSignal } from '@/utils/AuthUtil'
 import MemoryEditor from './MemoryEditor.vue'
 
+const owner = principalSignal()
 const props = defineProps<{ open: boolean; options: MemoryOptions }>()
 const emit = defineEmits<{ (event: 'close'): void; (event: 'changed'): void }>()
 const { t } = useI18n()
@@ -225,6 +227,8 @@ watch(
   { immediate: true }
 )
 async function load(cursor = ''): Promise<MemoryLoadResult> {
+  // A canceled mutation must not start a follow-up read under a new login.
+  if (owner.aborted) return 'superseded'
   const version = ++requestVersion
   loading.value = true
   try {

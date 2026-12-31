@@ -26,8 +26,8 @@
   >
     <a-alert v-if="error" type="error" :message="error" show-icon class="mb-3" />
     <a-alert v-if="conflict" type="warning" :message="conflictMessage" class="mb-3">
-      <template #action>
-        <a-space>
+      <template #description>
+        <a-space wrap class="conflict-actions">
           <a-button
             v-if="refreshState === 'failed'"
             size="small"
@@ -169,11 +169,16 @@ const category = ref<MemoryCategory>(
   props.draft?.category || (props.record ? categoryOf(props.record) || 'language' : 'language')
 )
 const value = ref(props.draft?.value ?? props.record?.value ?? '')
-const projectRef = ref(props.draft?.projectRef ?? props.record?.applicability.projectRef)
-const taskType = ref<TaskType | undefined>(
-  props.draft?.taskType ?? props.record?.applicability.taskType
+const projectRef = ref(
+  props.draft ? props.draft.projectRef : props.record?.applicability.projectRef
 )
-const expiry = ref(props.draft?.expiry ?? toLocalDate(props.record?.expires_at))
+const taskType = ref<TaskType | undefined>(
+  props.draft ? props.draft.taskType : props.record?.applicability.taskType
+)
+// The picker has minute precision. A value-only edit must round-trip the
+// original timestamp, including seconds, across conflict draft restoration.
+const originalExpiry = props.draft ? props.draft.originalExpiry : props.record?.expires_at
+const expiry = ref(props.draft?.expiry ?? toLocalDate(originalExpiry))
 const busy = ref(false)
 const conflictCode = ref(props.draft?.conflictCode || '')
 const error = ref('')
@@ -215,6 +220,7 @@ function draftSnapshot(): MemoryEditorDraft {
     projectRef: projectRef.value,
     taskType: taskType.value,
     expiry: expiry.value,
+    originalExpiry,
     baseline: { ...baseline.value },
     recordVersion: recordVersion.value,
     conflictCode: conflictCode.value || undefined
@@ -238,10 +244,12 @@ function retryLatest() {
 async function save() {
   if (busy.value || conflict.value) return
   error.value = ''
+  const unchanged = expiry.value === toLocalDate(originalExpiry)
+  const expiresAt = unchanged ? originalExpiry : expiry.value
   if (
     !value.value.trim() ||
     (category.value === 'background' && !projectRef.value) ||
-    (expiry.value && new Date(expiry.value).getTime() <= Date.now())
+    (expiresAt && !(Date.parse(expiresAt) > Date.now()))
   ) {
     error.value = t('aiMemory.validation')
     return
@@ -263,7 +271,7 @@ async function save() {
         ...(props.record?.source_session_id
           ? { source_session_id: props.record.source_session_id }
           : {}),
-        expires_at: expiry.value ? new Date(expiry.value).toISOString() : null
+        expires_at: !expiresAt ? null : unchanged ? expiresAt : new Date(expiresAt).toISOString()
       },
       props.record?.id
     )
@@ -283,6 +291,11 @@ async function save() {
 }
 </script>
 <style scoped>
+.conflict-actions :deep(.ant-btn) {
+  height: auto;
+  white-space: normal;
+}
+
 .expiry-input {
   width: 100%;
   padding: 5px 10px;

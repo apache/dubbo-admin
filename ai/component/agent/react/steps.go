@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"dubbo-admin-ai/component/agent"
@@ -217,7 +218,7 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 		lctx, cancel := withTimeout(ctx, ra.callTimeout)
 		defer cancel()
 		return executeModelCall(lctx, s, prompt, modelMessages, func(resp *ai.ModelResponse, err error) {
-			if err == nil && forceAnswer && resp.Text() == "" {
+			if err == nil && forceAnswer && strings.TrimSpace(resp.Text()) == "" {
 				s.FallbackUsed = true
 				s.FallbackReason = hooks.FallbackReasonEmptyResponse
 			}
@@ -230,7 +231,7 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 	if !forceAnswer {
 		if reqs := resp.ToolRequests(); len(reqs) > 0 {
 			runtime.GetLogger().Debug("react: model requested tools", "count", len(reqs))
-			agent.EmitProgress(chans, "🔍 分析问题并调用工具中...\n")
+			agent.EmitProgress(chans)
 			if ra.compiler != nil {
 				if err := ra.execCanonicalTools(ctx, state, s, reqs); err != nil {
 					return false, err
@@ -249,7 +250,7 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 		}
 	}
 	answer := resp.Text()
-	if answer == "" {
+	if strings.TrimSpace(answer) == "" {
 		if !forceAnswer {
 			runtime.GetLogger().Warn("react: empty model response, retrying", "iteration", s.Iteration)
 			return false, nil
