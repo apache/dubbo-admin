@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
-	"strings"
 	"sync"
 
 	"github.com/armon/go-radix"
@@ -311,7 +310,7 @@ func (rs *resourceStore) addToTrees(resource coremodel.Resource) {
 		for _, v := range values {
 			// Key format: "indexValue/resourceKey"
 			key := v + "/" + resource.ResourceKey()
-			tree.Insert(key, struct{}{})
+			tree.Insert(key, len(v))
 		}
 	}
 }
@@ -353,12 +352,10 @@ func (rs *resourceStore) getKeysByPrefix(indexName, prefix string) ([]string, er
 
 	var keys []string
 	tree.WalkPrefix(prefix, func(k string, v interface{}) bool {
-		// Key format: "indexValue/resourceKey"
-		// Key format: "indexValue/resourceKey"
-		// Use Index (first "/") because resourceKey itself contains "/" (mesh/name)
-		idx := strings.Index(k, "/")
-		if idx >= 0 && idx < len(k)-1 {
-			keys = append(keys, k[idx+1:])
+		// Both the index value (app/service) and resource key (mesh/name)
+		// can contain slashes. Only match within the indexed part.
+		if end := v.(int); len(prefix) <= end {
+			keys = append(keys, k[end+1:])
 		}
 		return false // Continue walking
 	})

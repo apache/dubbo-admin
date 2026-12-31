@@ -21,10 +21,12 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
@@ -184,7 +186,7 @@ func (gs *GormStore) Add(obj interface{}) error {
 		)
 	}
 
-	m, err := FromResource(resource)
+	m, err := gs.storageModel(resource)
 	if err != nil {
 		return err
 	}
@@ -211,7 +213,7 @@ func (gs *GormStore) Update(obj interface{}) error {
 		return fmt.Errorf("resource kind mismatch: expected %s, got %s", gs.kind, resource.ResourceKind())
 	}
 
-	m, err := FromResource(resource)
+	m, err := gs.storageModel(resource)
 	if err != nil {
 		return err
 	}
@@ -369,7 +371,7 @@ func (gs *GormStore) Replace(list []interface{}, _ string) error {
 				return bizerror.NewAssertionError("Resource", reflect.TypeOf(obj).Name())
 			}
 
-			m, err := FromResource(resource)
+			m, err := gs.storageModel(resource)
 			if err != nil {
 				return err
 			}
@@ -451,7 +453,7 @@ func (gs *GormStore) IndexKeys(indexName, indexedValue string) ([]string, error)
 		return nil, fmt.Errorf("index %s does not exist", indexName)
 	}
 
-	return gs.indexKeysWhere(indexName, "index_value = ?", indexedValue)
+	return gs.indexKeysFromDB(indexName, indexedValue, false)
 }
 
 func (gs *GormStore) indexKeysWhere(indexName, predicate, value string) ([]string, error) {
@@ -477,7 +479,28 @@ func (gs *GormStore) ListIndexFuncValues(indexName string) []string {
 		logger.Errorf("failed to list index func values for %s: %v", indexName, err)
 		return []string{}
 	}
-	return values
+	var full []string
+	short := values[:0]
+	for _, v := range values {
+		if _, bounded := serviceIndexPrefix(indexName, v); bounded {
+			full = append(full, v)
+		} else {
+			short = append(short, v)
+		}
+	}
+	if len(full) == 0 {
+		return values
+	}
+	expanded, err := gs.expandServiceIndex(indexName, full)
+	if err != nil {
+		logger.Errorf("failed to expand service index %s: %v", indexName, err)
+		return nil
+	}
+	for _, value := range expanded {
+		short = append(short, value)
+	}
+	slices.Sort(short)
+	return slices.Compact(short)
 }
 
 func (gs *GormStore) ByIndex(indexName, indexedValue string) ([]interface{}, error) {
@@ -614,7 +637,7 @@ func (gs *GormStore) getKeysByIndexes(indexes []index.IndexCondition) ([]string,
 		case index.Equals:
 			keys, err = gs.IndexKeys(condition.IndexName, condition.Value)
 		case index.HasPrefix:
-			keys, err = gs.getKeysByPrefixFromDB(condition.IndexName, condition.Value)
+			keys, err = gs.indexKeysFromDB(condition.IndexName, condition.Value, true)
 		default:
 			return nil, bizerror.New(bizerror.InvalidArgument, "operator not yet supported: "+string(condition.Operator))
 		}
@@ -650,8 +673,72 @@ func (gs *GormStore) getKeysByIndexes(indexes []index.IndexCondition) ([]string,
 // Use a single explicit escape character across MySQL, PostgreSQL and SQLite.
 var prefixEscaper = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_", "\\", "!\\")
 
-func (gs *GormStore) getKeysByPrefixFromDB(indexName, prefix string) ([]string, error) {
-	return gs.indexKeysWhere(indexName, "index_value LIKE ? ESCAPE '!'", prefixEscaper.Replace(prefix)+"%")
+// Store a searchable prefix for long service indexes. A full-width match
+// is only a candidate: different versions or groups may share that prefix.
+func serviceIndexPrefix(name, value string) (key string, fullWidth bool) {
+	switch name {
+	case index.ByServiceName, index.ByServiceProviderServiceName, index.ByServiceConsumerServiceName,
+		index.ByServiceProviderServiceKey, index.ByServiceConsumerServiceKey,
+		index.ByServiceProviderAppName, index.ByServiceConsumerAppName,
+		index.ByRPCInstanceAppName, index.ByInstanceAppNameIndex, index.ByInstanceNameIndex:
+		size := utf8.RuneCountInString(value)
+		if size > 255 {
+			return string([]rune(value)[:255]), true
+		}
+		return value, size == 255
+	}
+	return value, false
+}
+
+func (gs *GormStore) indexKeysFromDB(name, value string, prefix bool) ([]string, error) {
+	var keys []string
+	if key, fullWidth := serviceIndexPrefix(name, value); fullWidth {
+		expanded, err := gs.expandServiceIndex(name, []string{key})
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range expanded {
+			if v == value || (prefix && strings.HasPrefix(v, value)) {
+				keys = append(keys, k)
+			}
+		}
+		return keys, nil
+	}
+	if prefix {
+		return gs.indexKeysWhere(name, "index_value LIKE ? ESCAPE '!'", prefixEscaper.Replace(value)+"%")
+	}
+	return gs.indexKeysWhere(name, "index_value = ?", value)
+}
+
+// Each application name, service name or identity index has one value per resource. Read only
+// the rows sharing the requested prefixes, including exact 255-character names.
+func (gs *GormStore) expandServiceIndex(name string, prefixes []string) (map[string]string, error) {
+	db := gs.pool.GetDB()
+	keys := db.Model(&ResourceIndexModel{}).Select("resource_key").
+		Where("resource_kind = ? AND index_name = ? AND index_value IN ?", gs.kind.ToString(), name, prefixes)
+	var rows []ResourceModel
+	if err := db.Scopes(TableScope(gs.kind.ToString())).Where("resource_key IN (?)", keys).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	indexFunc := gs.GetIndexers()[name]
+	if indexFunc == nil {
+		return nil, fmt.Errorf("index %s does not exist", name)
+	}
+	result := make(map[string]string, len(rows))
+	for _, row := range rows {
+		r, err := indexResource(&row)
+		if err != nil {
+			return nil, err
+		}
+		values, err := indexFunc(r)
+		if err != nil {
+			return nil, err
+		}
+		if len(values) > 0 {
+			result[row.ResourceKey] = values[0]
+		}
+	}
+	return result, nil
 }
 
 // IndexExists checks if an indexer with the given name exists

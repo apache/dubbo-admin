@@ -41,7 +41,6 @@ import (
 	"github.com/apache/dubbo-admin/pkg/core/logger"
 	"github.com/apache/dubbo-admin/pkg/core/manager"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
-	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
 )
 
 const genericInvokeInstanceName = "dubbo-admin-generic-invoke"
@@ -534,7 +533,7 @@ func getGenericInvokeInstance(
 	instanceRes, exists, err := manager.GetByKey[*meshresource.InstanceResource](
 		ctx.ResourceManager(),
 		meshresource.InstanceKind,
-		coremodel.BuildResourceKey(mesh, instanceName),
+		meshresource.RegistryResourceKey(mesh, instanceName),
 	)
 	if err != nil {
 		logger.Errorf("get instance failed, mesh=%s, instance=%s, cause: %v", mesh, instanceName, err)
@@ -693,7 +692,7 @@ func findRPCInstanceByInstance(
 	rpcInstanceRes, exists, err := manager.GetByKey[*meshresource.RPCInstanceResource](
 		ctx.ResourceManager(),
 		meshresource.RPCInstanceKind,
-		coremodel.BuildResourceKey(instanceRes.Mesh, rpcInstanceName),
+		meshresource.RegistryResourceKey(instanceRes.Mesh, rpcInstanceName),
 	)
 	if err != nil {
 		logger.Errorf("get rpc instance failed, mesh=%s, instance=%s, cause: %v",

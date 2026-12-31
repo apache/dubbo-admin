@@ -32,7 +32,6 @@ import (
 	"github.com/apache/dubbo-admin/pkg/console/model"
 	"github.com/apache/dubbo-admin/pkg/core/manager"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
-	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
 )
 
 func GetAppDashboard(baseURL *url.URL, req *model.AppDashboardReq) (string, error) {
@@ -198,7 +197,7 @@ func GetInstanceTraceDashboardVariables(ctx consolectx.Context, req *model.Insta
 }
 
 func getInstanceDashboardResource(ctx consolectx.Context, req *model.InstanceDashboardReq) (*meshresource.InstanceResource, error) {
-	resKey := coremodel.BuildResourceKey(req.Mesh, req.InstanceName)
+	resKey := meshresource.RegistryResourceKey(req.Mesh, req.InstanceName)
 	res, exists, err := manager.GetByKey[*meshresource.InstanceResource](ctx.ResourceManager(), meshresource.InstanceKind, resKey)
 	if err != nil {
 		return nil, err

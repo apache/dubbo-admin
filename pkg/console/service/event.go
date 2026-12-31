@@ -52,6 +52,10 @@ func ListApplicationEvents(ctx consolectx.Context, req *model.EventQueryReq) (*m
 
 	filtered := filterEventsByNames(resources, matchNames)
 
+	return pageEvents(filtered, req), nil
+}
+
+func pageEvents(filtered []*meshresource.LifecycleEventResource, req *model.EventQueryReq) *model.EventListResp {
 	offset := req.PageOffset
 	if offset < 0 {
 		offset = 0
@@ -63,20 +67,9 @@ func ListApplicationEvents(ctx consolectx.Context, req *model.EventQueryReq) (*m
 	if pageSize <= 0 {
 		pageSize = defaultPageSize
 	}
-	end := offset + pageSize
-	if end > len(filtered) {
-		end = len(filtered)
-	}
-	paged := filtered[offset:end]
+	paged := filtered[offset : offset+min(pageSize, len(filtered)-offset)]
 
-	return toEventListResp(&coremodel.PageData[*meshresource.LifecycleEventResource]{
-		Pagination: coremodel.Pagination{
-			Total:      len(filtered),
-			PageOffset: req.PageOffset,
-			PageSize:   req.PageSize,
-		},
-		Data: paged,
-	}), nil
+	return toEventListResp(coremodel.NewPageData(len(filtered), req.PageOffset, req.PageSize, paged))
 }
 
 // resolveAppEventNames returns all InvolvedObjName values that could match
@@ -132,6 +125,13 @@ func resolveAppEventNames(ctx consolectx.Context, req *model.EventQueryReq) []st
 	return names
 }
 
+func eventObjectName(event *meshresource.LifecycleEventResource) string {
+	if full := event.Annotations[meshresource.ZKMetadataEventObject]; full != "" {
+		return full
+	}
+	return event.Spec.InvolvedObjName
+}
+
 // filterEventsByNames returns events whose InvolvedObjName matches any of the
 // given names, supporting both exact match and prefix match.
 // Prefix candidates end with "/" (registry: appName/...) or "-" (K8s pod: appName-hash-hash).
@@ -141,7 +141,7 @@ func filterEventsByNames(resources []*meshresource.LifecycleEventResource, match
 		if r.Spec == nil {
 			continue
 		}
-		n := r.Spec.InvolvedObjName
+		n := eventObjectName(r)
 		for _, candidate := range matchNames {
 			if strings.HasSuffix(candidate, "/") || strings.HasSuffix(candidate, "-") {
 				if strings.HasPrefix(n, candidate) {
@@ -181,31 +181,7 @@ func ListInstanceEvents(ctx consolectx.Context, req *model.EventQueryReq) (*mode
 
 	filtered := filterEventsByNames(resources, matchNames)
 
-	offset := req.PageOffset
-	if offset < 0 {
-		offset = 0
-	}
-	if offset > len(filtered) {
-		offset = len(filtered)
-	}
-	pageSize := req.PageSize
-	if pageSize <= 0 {
-		pageSize = defaultPageSize
-	}
-	end := offset + pageSize
-	if end > len(filtered) {
-		end = len(filtered)
-	}
-	paged := filtered[offset:end]
-
-	return toEventListResp(&coremodel.PageData[*meshresource.LifecycleEventResource]{
-		Pagination: coremodel.Pagination{
-			Total:      len(filtered),
-			PageOffset: req.PageOffset,
-			PageSize:   req.PageSize,
-		},
-		Data: paged,
-	}), nil
+	return pageEvents(filtered, req), nil
 }
 
 // resolveInstanceEventNames returns the set of InvolvedObjName values that
@@ -259,11 +235,29 @@ func ListServiceEvents(ctx consolectx.Context, req *model.EventQueryReq) (*model
 	}
 
 	if req.ServiceName != "" && req.AppName != "" {
+		name := req.AppName + "/" + req.ServiceName
+		prefix := meshresource.EventObjectIndexPrefix(name)
 		conditions = append(conditions, index.IndexCondition{
 			IndexName: index.ByLifecycleEventInvolvedObjName,
-			Value:     req.AppName + "/" + req.ServiceName,
+			Value:     prefix,
 			Operator:  index.HasPrefix,
 		})
+		if prefix != name {
+			// Distinct long names can share an index prefix. Match the
+			// original name before computing the total and slicing the page.
+			events, err := manager.ListByIndexes[*meshresource.LifecycleEventResource](
+				ctx.ResourceManager(), meshresource.LifecycleEventKind, conditions)
+			if err != nil {
+				return nil, err
+			}
+			matches := events[:0]
+			for _, event := range events {
+				if event.Spec != nil && strings.HasPrefix(eventObjectName(event), name) {
+					matches = append(matches, event)
+				}
+			}
+			return pageEvents(matches, req), nil
+		}
 	}
 
 	pageData, err := manager.PageListByIndexes[*meshresource.LifecycleEventResource](

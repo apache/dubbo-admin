@@ -72,7 +72,7 @@ func GetServiceTabDistribution(ctx consolectx.Context, req *model.ServiceTabDist
 		}, nil
 	}
 	appResKeys := slice.Map(pageData.Data, func(_ int, item *meshresource.ServiceConsumerMetadataResource) string {
-		return coremodel.BuildResourceKey(req.Mesh, item.Spec.ConsumerAppName)
+		return meshresource.RegistryResourceKey(req.Mesh, item.Spec.ConsumerAppName)
 	})
 	appResList, err := manager.GetByKeys[*meshresource.ApplicationResource](
 		ctx.ResourceManager(), meshresource.ApplicationKind, appResKeys)
@@ -797,7 +797,8 @@ func isArgumentRoute(condition string) bool {
 }
 
 func GetServiceDetail(ctx consolectx.Context, req *model.ServiceDetailReq) (*model.ServiceDetailResp, error) {
-	serviceKey := coremodel.BuildResourceKey(req.Mesh, meshresource.BuildServiceIdentityKey(req.ServiceName, req.Version, req.Group))
+	identity := meshresource.BuildServiceIdentityKey(req.ServiceName, req.Version, req.Group)
+	serviceKey := meshresource.RegistryResourceKey(req.Mesh, identity)
 	serviceRes, exists, err := manager.GetByKey[*meshresource.ServiceResource](
 		ctx.ResourceManager(),
 		meshresource.ServiceKind,
@@ -933,13 +934,4 @@ func GraphServices(ctx consolectx.Context, req *model.ServiceGraphReq) (*model.G
 		Nodes: nodes,
 		Edges: edges,
 	}, nil
-}
-
-func sortedKeys(items map[string]struct{}) []string {
-	keys := make([]string, 0, len(items))
-	for key := range items {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	return keys
 }

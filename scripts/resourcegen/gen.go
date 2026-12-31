@@ -159,7 +159,11 @@ func New{{.Name}}ResourceWithAttributes(name string, mesh string) *{{.Name}}Reso
 			APIVersion: "v1alpha1",
 		},
 		ObjectMeta: metav1.ObjectMeta{
+{{- if and (eq $.Package "mesh") (eq .Name "RPCInstance") }}
+			Name:   ZKMetadataName(mesh, name),
+{{- else }}
 			Name:   name,
+{{- end }}
 			Labels: map[string]string{},
 		},
 		Mesh: mesh,
