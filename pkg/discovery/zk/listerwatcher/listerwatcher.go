@@ -19,6 +19,7 @@ package listerwatcher
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/dubbogo/go-zookeeper/zk"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -39,10 +40,16 @@ type ToUpsertResourceFunc func(mesh, nodePath, nodeData string) coremodel.Resour
 
 type ToDeleteResourceFunc func(mesh, nodePath string) coremodel.Resource
 
+type connection interface {
+	zkwatcher.Connection
+	Get(string) ([]byte, *zk.Stat, error)
+	Close()
+}
+
 type ListerWatcher[T coremodel.Resource] struct {
 	basePath             string
 	rk                   coremodel.ResourceKind
-	conn                 *zk.Conn
+	conn                 connection
 	cfg                  *discoverycfg.Config
 	zkAddress            string
 	toUpsertResourceFunc ToUpsertResourceFunc
@@ -50,6 +57,8 @@ type ListerWatcher[T coremodel.Resource] struct {
 	newResourceFunc      coremodel.NewResourceFunc
 	newResListFunc       coremodel.NewResourceListFunc
 	watcher              *zkwatcher.RecursiveWatcher
+	watcherMu            sync.Mutex
+	stopOnce             sync.Once
 	resultChan           chan watch.Event
 	stopChan             chan struct{}
 }
@@ -146,6 +155,21 @@ func (lw *ListerWatcher[T]) listRecursively(path string) ([]coremodel.Resource, 
 
 func (lw *ListerWatcher[T]) Watch(_ metav1.ListOptions) (watch.Interface, error) {
 	watcher := zkwatcher.NewRecursiveWatcher(lw.conn, lw.basePath)
+	if err := watcher.StartAsync(); err != nil {
+		// A failed attempt may have started data watches. Stop only those
+		// workers so the reflector can retry List/Watch on this connection.
+		watcher.Stop()
+		return nil, err
+	}
+	lw.watcherMu.Lock()
+	defer lw.watcherMu.Unlock()
+	select {
+	case <-lw.stopChan:
+		watcher.Stop()
+		return nil, zk.ErrConnectionClosed
+	default:
+		lw.watcher = watcher
+	}
 	go func() {
 		for {
 			select {
@@ -162,12 +186,6 @@ func (lw *ListerWatcher[T]) Watch(_ metav1.ListOptions) (watch.Interface, error)
 
 		}
 	}()
-	err := watcher.StartAsync()
-	lw.watcher = watcher
-	if err != nil {
-		lw.Stop()
-		return nil, err
-	}
 	return lw, nil
 }
 
@@ -181,9 +199,12 @@ func (lw *ListerWatcher[T]) handleEvent(event zkwatcher.ZookeeperEvent) {
 			return
 		}
 		logger.Infof("%s added, rsKey: %s", lw.rk, res.ResourceKey())
-		lw.resultChan <- watch.Event{
+		select {
+		case lw.resultChan <- watch.Event{
 			Type:   watch.Added,
 			Object: res,
+		}:
+		case <-lw.stopChan:
 		}
 	case zkwatcher.NodeChanged:
 		res := lw.toUpsertResourceFunc(lw.mesh(), event.Path, event.Data)
@@ -193,9 +214,12 @@ func (lw *ListerWatcher[T]) handleEvent(event zkwatcher.ZookeeperEvent) {
 			return
 		}
 		logger.Infof("%s modified, rsKey: %s", lw.rk, res.ResourceKey())
-		lw.resultChan <- watch.Event{
+		select {
+		case lw.resultChan <- watch.Event{
 			Type:   watch.Modified,
 			Object: res,
+		}:
+		case <-lw.stopChan:
 		}
 	case zkwatcher.NodeDeleted:
 		res := lw.toDeleteResourceFunc(lw.mesh(), event.Path)
@@ -205,9 +229,12 @@ func (lw *ListerWatcher[T]) handleEvent(event zkwatcher.ZookeeperEvent) {
 			return
 		}
 		logger.Infof("%s deleted, rsKey: %s", lw.rk, res.ResourceKey())
-		lw.resultChan <- watch.Event{
+		select {
+		case lw.resultChan <- watch.Event{
 			Type:   watch.Deleted,
 			Object: res,
+		}:
+		case <-lw.stopChan:
 		}
 	default:
 		logger.Warnf("unknown event type, event: %v", event)
@@ -234,12 +261,15 @@ func (lw *ListerWatcher[T]) TransformFunc() cache.TransformFunc {
 }
 
 func (lw *ListerWatcher[T]) Stop() {
-	if lw.watcher != nil {
-		lw.watcher.Stop()
-	}
-	close(lw.stopChan)
-	close(lw.resultChan)
-	lw.conn.Close()
+	lw.stopOnce.Do(func() {
+		close(lw.stopChan)
+		lw.watcherMu.Lock()
+		if lw.watcher != nil {
+			lw.watcher.Stop()
+		}
+		lw.watcherMu.Unlock()
+		lw.conn.Close()
+	})
 }
 
 func (lw *ListerWatcher[T]) ResultChan() <-chan watch.Event {

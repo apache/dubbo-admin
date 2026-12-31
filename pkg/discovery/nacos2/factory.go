@@ -19,12 +19,14 @@ package nacos2
 
 import (
 	"fmt"
+	"sync/atomic"
 
 	dubbogocom "dubbo.apache.org/dubbo-go/v3/common"
-	dubbogoconstant "dubbo.apache.org/dubbo-go/v3/common/constant"
 	dubbogonacos "dubbo.apache.org/dubbo-go/v3/remoting/nacos"
+	nacos "github.com/nacos-group/nacos-sdk-go/v2/clients"
 	nacosconfigclient "github.com/nacos-group/nacos-sdk-go/v2/clients/config_client"
 	nacosnamingclient "github.com/nacos-group/nacos-sdk-go/v2/clients/naming_client"
+	"github.com/nacos-group/nacos-sdk-go/v2/vo"
 
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 	"github.com/apache/dubbo-admin/pkg/common/constants"
@@ -51,6 +53,18 @@ func (f *Factory) Support(d discoverycfg.Type) bool {
 	return d == discoverycfg.Nacos2
 }
 
+// The rule watchers of one mesh share one SDK client.
+type sharedConfigClient struct {
+	nacosconfigclient.IConfigClient
+	remaining atomic.Int32
+}
+
+func (c *sharedConfigClient) CloseClient() {
+	if c.remaining.Add(-1) == 0 {
+		c.IConfigClient.CloseClient()
+	}
+}
+
 func (f *Factory) NewListWatchers(
 	cfg *discoverycfg.Config) ([]controller.ResourceListerWatcher, error) {
 	nacosConfigClient, nacosNamingClient, err := f.initNacosClients(cfg)
@@ -59,6 +73,8 @@ func (f *Factory) NewListWatchers(
 	}
 	listerWatchers, err := f.initListerWatchers(cfg, nacosConfigClient, nacosNamingClient)
 	if err != nil {
+		nacosConfigClient.CloseClient()
+		nacosNamingClient.CloseClient()
 		return nil, err
 	}
 	return listerWatchers, nil
@@ -70,34 +86,48 @@ func (f *Factory) initNacosClients(
 	if cfg.Properties.PlatformNacos != nil {
 		return clients.PlatformNacosClients(cfg)
 	}
-	cfgCenterUrl, err := dubbogocom.NewURL(cfg.Address.ConfigCenter)
+	// The URL-based constructors pool clients by name. A stopped watcher
+	// closes its SDK client, so each term must own a fresh pair.
+	configParams, err := nacosParams(cfg.Address.ConfigCenter)
 	if err != nil {
 		return nil, nil, err
 	}
-	cfgCenterUrl.AddParam(dubbogoconstant.ClientNameKey, cfg.ID)
-	nacosConfigClient, err := dubbogonacos.NewNacosConfigClientByUrl(cfgCenterUrl)
-	if err != nil {
-		return nil, nil, bizerror.Wrap(err, bizerror.NacosError,
-			fmt.Sprintf("cannot create nacos config client for %s %s", cfg.ID, cfg.Address))
-	}
-	registryUrl, err := dubbogocom.NewURL(cfg.Address.Registry)
+	registryParams, err := nacosParams(cfg.Address.Registry)
 	if err != nil {
 		return nil, nil, err
 	}
-	registryUrl.AddParam(dubbogoconstant.ClientNameKey, cfg.ID)
-	namingClient, err := dubbogonacos.NewNacosClientByURL(registryUrl)
+	configClient, err := nacos.NewConfigClient(configParams)
 	if err != nil {
 		return nil, nil, bizerror.Wrap(err, bizerror.NacosError,
-			fmt.Sprintf("cannot create nacos naming client for %s %s", cfg.ID, cfg.Address))
+			fmt.Sprintf("cannot create nacos config client for %s", cfg.ID))
 	}
-	return nacosConfigClient.Client(), namingClient.Client(), nil
+	namingClient, err := nacos.NewNamingClient(registryParams)
+	if err != nil {
+		configClient.CloseClient()
+		return nil, nil, bizerror.Wrap(err, bizerror.NacosError,
+			fmt.Sprintf("cannot create nacos naming client for %s", cfg.ID))
+	}
+	return configClient, namingClient, nil
+}
+
+func nacosParams(address string) (vo.NacosClientParam, error) {
+	url, err := dubbogocom.NewURL(address)
+	if err != nil {
+		return vo.NacosClientParam{}, err
+	}
+	servers, config, err := dubbogonacos.GetNacosConfig(url)
+	if err != nil {
+		return vo.NacosClientParam{}, err
+	}
+	return vo.NacosClientParam{ServerConfigs: servers, ClientConfig: &config}, nil
 }
 
 func (f *Factory) initListerWatchers(
 	cfg *discoverycfg.Config,
-	nacosConfigClient nacosconfigclient.IConfigClient,
+	configClient nacosconfigclient.IConfigClient,
 	namingClient nacosnamingclient.INamingClient) ([]controller.ResourceListerWatcher, error) {
 	nacosServiceLW := listerwatcher.NewNacosServiceListerWatcher(cfg, namingClient)
+	nacosConfigClient := &sharedConfigClient{IConfigClient: configClient}
 	dynamicConfigLW, err := listerwatcher.NewConfigListerWatcher(
 		meshresource.DynamicConfigKind,
 		cfg,
@@ -182,8 +212,7 @@ func (f *Factory) initListerWatchers(
 	if err != nil {
 		return nil, err
 	}
-	return []controller.ResourceListerWatcher{
-		nacosServiceLW,
+	configWatchers := []controller.ResourceListerWatcher{
 		dynamicConfigLW,
 		conditionRouteLW,
 		tagRouteLW,
@@ -191,5 +220,7 @@ func (f *Factory) initListerWatchers(
 		scriptRouteLW,
 		serviceProviderMetadataLW,
 		serviceProviderMappingLW,
-	}, nil
+	}
+	nacosConfigClient.remaining.Store(int32(len(configWatchers)))
+	return append([]controller.ResourceListerWatcher{nacosServiceLW}, configWatchers...), nil
 }

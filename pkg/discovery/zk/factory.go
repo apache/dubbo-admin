@@ -65,6 +65,7 @@ func (f *Factory) NewListWatchers(config *discoverycfg.Config) ([]controller.Res
 		config,
 	)
 	if err != nil {
+		mappingLw.Stop()
 		return nil, err
 	}
 	// Keep the config watcher connected to the configured config-center
@@ -78,6 +79,8 @@ func (f *Factory) NewListWatchers(config *discoverycfg.Config) ([]controller.Res
 		config.Address.ConfigCenter,
 	)
 	if err != nil {
+		rpcInstanceLW.Stop()
+		mappingLw.Stop()
 		return nil, err
 	}
 	metadataLW, err := listerwatcher.NewListerWatcher(
@@ -88,6 +91,9 @@ func (f *Factory) NewListWatchers(config *discoverycfg.Config) ([]controller.Res
 		config,
 	)
 	if err != nil {
+		configLW.Stop()
+		rpcInstanceLW.Stop()
+		mappingLw.Stop()
 		return nil, err
 	}
 

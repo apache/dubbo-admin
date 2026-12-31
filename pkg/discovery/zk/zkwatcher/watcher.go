@@ -18,6 +18,7 @@
 package zkwatcher
 
 import (
+	"errors"
 	"sync"
 	"time"
 
@@ -46,17 +47,24 @@ type ZookeeperEvent struct {
 	LeafNode bool
 }
 
+// Connection is the subset of the ZooKeeper client used for recursive watches.
+type Connection interface {
+	Children(string) ([]string, *zk.Stat, error)
+	ChildrenW(string) ([]string, *zk.Stat, *zk.Watcher, error)
+	GetW(string) ([]byte, *zk.Stat, *zk.Watcher, error)
+}
+
 // RecursiveWatcher recursive watcher
 type RecursiveWatcher struct {
-	conn      *zk.Conn
+	conn      Connection
 	basePath  string
 	eventChan chan ZookeeperEvent
 	stopChan  chan struct{}
-	mu        sync.Mutex
+	stopOnce  sync.Once
 }
 
 // NewRecursiveWatcher create a new recursive watcher
-func NewRecursiveWatcher(conn *zk.Conn, basePath string) *RecursiveWatcher {
+func NewRecursiveWatcher(conn Connection, basePath string) *RecursiveWatcher {
 	return &RecursiveWatcher{
 		conn:      conn,
 		basePath:  basePath,
@@ -74,9 +82,10 @@ func (rw *RecursiveWatcher) StartAsync() error {
 
 // Stop watching
 func (rw *RecursiveWatcher) Stop() {
-	logger.Infof("Stop watching path: %s", rw.basePath)
-	close(rw.stopChan)
-	close(rw.eventChan)
+	rw.stopOnce.Do(func() {
+		logger.Infof("Stop watching path: %s", rw.basePath)
+		close(rw.stopChan)
+	})
 }
 
 // EventChan return event channel
@@ -86,26 +95,26 @@ func (rw *RecursiveWatcher) EventChan() <-chan ZookeeperEvent {
 
 // watchPathRecursively watch path recursively
 func (rw *RecursiveWatcher) watchPathRecursively(path string) error {
-	// Watch data changes for the current path
-	go rw.watchDataChanges(path)
-
 	// Get children of current path and watch
 	children, _, err := rw.conn.Children(path)
 	if err != nil {
 		logger.Errorf("Failed to get children of path: %s, cause: %v", path, err)
 		return err
 	}
-	// Watch children list changes
+	// Do not leave a data watch on the connection if startup failed.
+	go rw.watchDataChanges(path)
 	go rw.watchChildrenChanges(path)
 
-	// Recursively watch child nodes
+	// Keep watching siblings of a failed subtree on live additions. During
+	// startup any incomplete subtree must fail the whole List/Watch attempt.
+	var watchErr error
 	for _, child := range children {
 		childPath := path + "/" + child
 		if err := rw.watchPathRecursively(childPath); err != nil {
-			logger.Errorf("Failed to watch subpath %s: %v", childPath, err)
+			watchErr = errors.Join(watchErr, err)
 		}
 	}
-	return nil
+	return watchErr
 }
 
 // watchDataChanges watch node data changes
@@ -126,11 +135,15 @@ func (rw *RecursiveWatcher) watchDataChanges(path string) {
 			time.Sleep(time.Second)
 			continue
 		}
-		rw.eventChan <- ZookeeperEvent{
+		select {
+		case rw.eventChan <- ZookeeperEvent{
 			Type:     NodeCreated,
 			Path:     path,
 			Data:     string(data),
 			LeafNode: stat.NumChildren == 0,
+		}:
+		case <-rw.stopChan:
+			return
 		}
 
 		select {
@@ -144,10 +157,13 @@ func (rw *RecursiveWatcher) watchDataChanges(path string) {
 			} else if event.Type == zk.EventNodeDeleted {
 				// Node deleted, stop watching
 				logger.Debugf("node deleted: %s", path)
-				rw.eventChan <- ZookeeperEvent{
+				select {
+				case rw.eventChan <- ZookeeperEvent{
 					Type:     NodeDeleted,
 					Path:     path,
 					LeafNode: stat.NumChildren == 0,
+				}:
+				case <-rw.stopChan:
 				}
 				return
 			}

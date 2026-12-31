@@ -27,6 +27,8 @@ type Config struct {
 
 	// Port of Diagnostic Server for checking health and readiness of the Control Plane
 	ServerPort uint32 `json:"serverPort"`
+	// EnablePprof exposes profiling handlers on the diagnostics port.
+	EnablePprof bool `json:"enablePprof" yaml:"enablePprof"`
 }
 
 var _ = &Config{}
@@ -40,6 +42,7 @@ func (c *Config) Validate() error {
 
 func DefaultDiagnosticsConfig() *Config {
 	return &Config{
-		ServerPort: 5680,
+		ServerPort:  5680,
+		EnablePprof: false,
 	}
 }

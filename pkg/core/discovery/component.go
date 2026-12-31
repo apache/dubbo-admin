@@ -22,9 +22,12 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/duke-git/lancet/v2/slice"
+	"gorm.io/gorm"
 
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 	"github.com/apache/dubbo-admin/pkg/config/discovery"
@@ -55,14 +58,52 @@ var _ Component = &discoveryComponent{}
 
 type Informers []controller.Informer
 
+// The reflector stops successful watches. An informer that never reaches
+// Watch (including a failed initial List) still owns its registry client.
+type ownedInformer struct {
+	controller.Informer
+	stop     func()
+	stopOnce sync.Once
+}
+
+func (i *ownedInformer) Run(stop <-chan struct{}) {
+	defer i.close()
+	i.Informer.Run(stop)
+}
+
+func (i *ownedInformer) close() {
+	i.stopOnce.Do(i.stop)
+}
+
+func releaseInformers(groups map[string]Informers) {
+	for _, group := range groups {
+		for _, informer := range group {
+			if owned, ok := informer.(*ownedInformer); ok {
+				owned.close()
+			}
+		}
+	}
+}
+
+type discoveryTerm struct {
+	stopOnce  sync.Once
+	stop      chan struct{}
+	informers map[string]Informers
+	started   atomic.Bool
+}
+
 type discoveryComponent struct {
 	configs             []*discovery.Config
 	informers           map[string]Informers
 	subscribers         []events.Subscriber
-	subscriptionMgr     events.SubscriptionManager
+	eventBus            events.EventBus
+	storeRouter         store.Router
+	active              atomic.Pointer[discoveryTerm]
 	leaderElection      *leader.LeaderElection
 	needsLeaderElection bool
 	subscribed          atomic.Bool
+	started             atomic.Bool
+	stop                <-chan struct{}
 }
 
 func (d *discoveryComponent) RequiredDependencies() []runtime.ComponentType {
@@ -97,7 +138,7 @@ func (d *discoveryComponent) Init(ctx runtime.BuilderContext) error {
 	if !ok {
 		return bizerror.NewAssertionError("EventBus", reflect.TypeOf(eventBusComponent).Name())
 	}
-	d.subscriptionMgr = eventBus
+	d.eventBus = eventBus
 	storeComponent, err := ctx.GetActivatedComponent(runtime.ResourceStore)
 	if err != nil {
 		return bizerror.New(bizerror.UnknownError,
@@ -108,40 +149,35 @@ func (d *discoveryComponent) Init(ctx runtime.BuilderContext) error {
 		return bizerror.NewAssertionError("store.Router", reflect.TypeOf(storeComponent).Name())
 	}
 	d.configs = ctx.Config().Discovery
-	for _, cfg := range d.configs {
-		informers, err := d.initInformers(cfg, storeRouter, eventBus)
-		if err != nil {
-			return err
-		}
-		d.informers[cfg.ID] = informers
-	}
-	err = d.initSubscribes(storeRouter, eventBus, ctx.Config().Engine)
-	if err != nil {
+	d.storeRouter = storeRouter
+	if err := d.initSubscribes(storeRouter, eventBus, ctx.Config().Engine); err != nil {
 		return err
 	}
-
-	// Memory store runs single-replica; leader election is not needed.
 	if ctx.Config().Store.Type == storecfg.Memory {
+		if err := d.buildInformers(d.informers, nil); err != nil {
+			releaseInformers(d.informers)
+			return err
+		}
 		return nil
 	}
 
+	// A database-backed discovery instance must participate in election.
+	// Falling back to standalone mode would bypass the shared sync marker.
 	dbSrc, ok := storeComponent.(leader.DBSource)
 	if !ok {
-		return nil
+		return fmt.Errorf("discovery: missing database source")
 	}
 	db, hasDB := dbSrc.GetDB()
-	if !hasDB {
-		return nil
+	if !hasDB || db == nil {
+		return fmt.Errorf("discovery: missing database for leader election")
 	}
 	holderID, err := leader.GenerateHolderID()
 	if err != nil {
-		logger.Warnf("discovery: failed to generate holder ID, skipping leader election: %v", err)
-		return nil
+		return fmt.Errorf("discovery: generate holder ID: %w", err)
 	}
-	le := leader.NewLeaderElection(db, runtime.ResourceDiscovery, holderID)
+	le := leader.NewLeaderElection(db, runtime.ResourceDiscovery, holderID, leader.WithSyncCheck(d.localSynced))
 	if err := le.EnsureTable(); err != nil {
-		logger.Warnf("discovery: failed to ensure leader lease table: %v", err)
-		return nil
+		return fmt.Errorf("discovery: initialize lease table: %w", err)
 	}
 	d.leaderElection = le
 	d.needsLeaderElection = true
@@ -150,65 +186,216 @@ func (d *discoveryComponent) Init(ctx runtime.BuilderContext) error {
 }
 
 func (d *discoveryComponent) Start(_ runtime.Runtime, ch <-chan struct{}) error {
+	d.stop = ch
+	d.started.Store(true)
 	if !d.needsLeaderElection {
-		return d.startBusinessLogic(ch)
+		if err := d.subscribe(); err != nil {
+			releaseInformers(d.informers)
+			return err
+		}
+		runInformers(d.informers, ch)
+		return nil
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-
 	go func() {
 		<-ch
 		cancel()
 	}()
-
-	var leaderStopCh chan struct{}
-
-	d.leaderElection.RunLeaderElection(ctx, ch,
-		func() { // onStartLeading: create a fresh stopCh for this leadership term
-			leaderStopCh = make(chan struct{})
-			logger.Infof("discovery: became leader, starting business logic")
-			if err := d.startBusinessLogic(leaderStopCh); err != nil {
-				logger.Errorf("discovery: failed to start business logic: %v", err)
-			}
-		},
-		func() { // onStopLeading: stop informers from the current term
-			logger.Warnf("discovery: lost leadership, stopping business logic")
-			if leaderStopCh != nil {
-				close(leaderStopCh)
-				leaderStopCh = nil
-			}
-		},
-	)
-
+	d.leaderElection.RunLeaderElection(ctx, ch, d.startTerm, d.stopTerm)
 	return nil
 }
 
-// startBusinessLogic starts subscribers and informers using the provided stopCh.
-// When stopCh is closed all informer goroutines will exit.
-func (d *discoveryComponent) startBusinessLogic(stopCh <-chan struct{}) error {
-	// 1. subscribe resource changed events (only once for the process lifetime)
+func (d *discoveryComponent) startTerm() {
 	if !d.subscribed.Load() {
-		for _, sub := range d.subscribers {
-			err := d.subscriptionMgr.Subscribe(sub)
-			if err != nil {
-				return bizerror.Wrap(err, bizerror.EventError,
-					fmt.Sprintf("subscriber %s can not subscribe resource changed events", sub.Name()))
+		if err := d.subscribe(); err != nil {
+			logger.Errorf("discovery: subscribe: %v", err)
+			return
+		}
+	}
+	term := &discoveryTerm{stop: make(chan struct{}), informers: make(map[string]Informers)}
+	d.active.Store(term)
+	if d.leaderElection != nil {
+		go d.watchExpiry(term)
+	}
+	// Registry initialization may block. Keep renewals independent and
+	// publish each term's informers only to that term.
+	go func() {
+		defer func() {
+			if !term.started.Load() {
+				releaseInformers(term.informers)
+			}
+		}()
+		for {
+			if err := d.buildInformers(term.informers, term); err == nil {
+				break
+			} else {
+				logger.Errorf("discovery: initialize informers: %v", err)
+			}
+			select {
+			case <-term.stop:
+				return
+			case <-time.After(time.Second):
 			}
 		}
-		d.subscribed.Store(true)
-	}
-	// 2. start informers
-	for name, informers := range d.informers {
-		for _, informer := range informers {
-			go informer.Run(stopCh)
+		select {
+		case <-term.stop:
+			return
+		default:
 		}
-		logger.Infof("resource discovery %s has started successfully", name)
+		runInformers(term.informers, term.stop)
+		term.started.Store(true)
+	}()
+}
+
+func (term *discoveryTerm) cancel() {
+	term.stopOnce.Do(func() { close(term.stop) })
+}
+
+func (term *discoveryTerm) stopped() bool {
+	select {
+	case <-term.stop:
+		return true
+	default:
+		return false
+	}
+}
+
+// A database driver can block Renew past its deadline. Stop this term
+// independently, without clearing a later term or waiting for the driver.
+func (d *discoveryComponent) watchExpiry(term *discoveryTerm) {
+	timer := time.NewTimer(time.Until(d.leaderElection.Deadline()))
+	defer timer.Stop()
+	for {
+		select {
+		case <-term.stop:
+			return
+		case <-d.stop:
+			term.cancel()
+			return
+		case <-timer.C:
+			remaining := time.Until(d.leaderElection.Deadline())
+			if remaining <= 0 {
+				term.cancel()
+				return
+			}
+			timer.Reset(remaining)
+		}
+	}
+}
+
+func (d *discoveryComponent) stopTerm() {
+	if term := d.active.Swap(nil); term != nil {
+		term.cancel()
+	}
+}
+
+func (d *discoveryComponent) termOptions(term *discoveryTerm) controller.Options {
+	options := controller.Options{RequireInitialSync: true}
+	if term == nil || d.leaderElection == nil {
+		return options
+	}
+	active := func() bool {
+		return d.active.Load() == term && !term.stopped() && d.leaderElection.IsLeader()
+	}
+	options.ActiveCheck = active
+	options.WriteGuard = func(tx *gorm.DB) error {
+		if !active() {
+			return context.Canceled
+		}
+		if err := d.leaderElection.CheckWrite(tx); err != nil {
+			return err
+		}
+		// The same holder may have reacquired while the row lock was pending.
+		if !active() {
+			return context.Canceled
+		}
+		return nil
+	}
+	return options
+}
+
+func (d *discoveryComponent) IsReady(ctx context.Context) (bool, error) {
+	if !d.started.Load() {
+		return false, nil
+	}
+	select {
+	case <-d.stop:
+		return false, nil
+	default:
+	}
+	if !d.needsLeaderElection {
+		return d.localSynced(), nil
+	}
+	// A blocked renewal may leave the old term running past expiry. Do
+	// not use peer readiness until the election loop has stopped it.
+	if d.active.Load() != nil || d.leaderElection.IsLeader() {
+		return d.localSynced() && d.leaderElection.IsLeader(), nil
+	}
+	valid, err := d.leaderElection.HasSyncedPeer(ctx)
+	return valid && d.active.Load() == nil && !d.leaderElection.IsLeader(), err
+}
+
+func (d *discoveryComponent) localSynced() bool {
+	if !d.subscribed.Load() {
+		return false
+	}
+	informers := d.informers
+	term := d.active.Load()
+	if d.needsLeaderElection {
+		if term == nil || term.stopped() || !term.started.Load() {
+			return false
+		}
+		informers = term.informers
+	}
+	// Mock and platform-only configurations have no informers to wait for.
+	for _, group := range informers {
+		for _, informer := range group {
+			if !informer.HasSynced() {
+				return false
+			}
+		}
+	}
+	return d.active.Load() == term
+}
+
+func (d *discoveryComponent) subscribe() error {
+	for _, sub := range d.subscribers {
+		if err := d.eventBus.Subscribe(sub); err != nil {
+			return bizerror.Wrap(err, bizerror.EventError,
+				fmt.Sprintf("subscriber %s can not subscribe resource changed events", sub.Name()))
+		}
+	}
+	d.subscribed.Store(true)
+	return nil
+}
+
+func (d *discoveryComponent) buildInformers(groups map[string]Informers, term *discoveryTerm) error {
+	for _, cfg := range d.configs {
+		if _, exists := groups[cfg.ID]; exists {
+			continue
+		}
+		group, err := d.initInformers(cfg, d.storeRouter, d.eventBus, term)
+		if err != nil {
+			return err
+		}
+		groups[cfg.ID] = group
 	}
 	return nil
 }
 
-func (d *discoveryComponent) initInformers(cfg *discovery.Config, storeRouter store.Router, eventBus events.EventBus) (Informers, error) {
+func runInformers(groups map[string]Informers, stop <-chan struct{}) {
+	for _, group := range groups {
+		for _, informer := range group {
+			go informer.Run(stop)
+		}
+	}
+}
+
+func (d *discoveryComponent) initInformers(cfg *discovery.Config, storeRouter store.Router, eventBus events.EventBus,
+	term *discoveryTerm) (Informers, error) {
+	options := d.termOptions(term)
 	factory, err := ListWatcherFactoryRegistry().GetListWatcherFactory(cfg.Type)
 	if err != nil {
 		return nil, err
@@ -221,10 +408,18 @@ func (d *discoveryComponent) initInformers(cfg *discovery.Config, storeRouter st
 	for i, lw := range lwList {
 		resourceStore, err := storeRouter.ResourceKindRoute(lw.ResourceKind())
 		if err != nil {
+			for _, watcher := range lwList {
+				if closer, ok := watcher.(interface{ Stop() }); ok {
+					closer.Stop()
+				}
+			}
 			return nil, fmt.Errorf("cannot find store for resource kind %s", lw.ResourceKind())
 		}
-		informerStore := &meshScopedStore{ResourceStore: resourceStore, mesh: cfg.ID}
-		informer := controller.NewInformerWithOptions(lw, eventBus, informerStore, keyFunc, controller.Options{ResyncPeriod: 0})
+		informerStore := &meshScopedStore{ResourceStore: store.GuardWrites(resourceStore, options.WriteGuard), mesh: cfg.ID}
+		informer := controller.NewInformerWithOptions(lw, eventBus, informerStore, keyFunc, options)
+		if closer, ok := lw.(interface{ Stop() }); ok {
+			informer = &ownedInformer{Informer: informer, stop: closer.Stop}
+		}
 		informers[i] = informer
 	}
 	return informers, nil
@@ -242,11 +437,10 @@ type meshKeyLister interface {
 	ListMeshKeys(mesh string) ([]string, error)
 }
 
-// ListKeys returns the keys of this mesh without scanning other meshes. It
-// cannot report errors, and an empty result would skip deleting this mesh's
-// stale objects on relist, so a failed lookup falls back to scanning all objects.
+// ListKeys preserves the best-effort cache.Store API for callers outside
+// discovery sync. Discovery's queue uses ListKeysWithError directly.
 func (s *meshScopedStore) ListKeys() []string {
-	keys, err := s.meshKeys()
+	keys, err := s.ListKeysWithError()
 	if err == nil {
 		return keys
 	}
@@ -261,7 +455,7 @@ func (s *meshScopedStore) ListKeys() []string {
 	return keys
 }
 
-func (s *meshScopedStore) meshKeys() ([]string, error) {
+func (s *meshScopedStore) ListKeysWithError() ([]string, error) {
 	if lister, ok := s.ResourceStore.(meshKeyLister); ok {
 		return lister.ListMeshKeys(s.mesh)
 	}

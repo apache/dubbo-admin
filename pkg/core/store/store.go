@@ -18,11 +18,14 @@
 package store
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
 	"strings"
 
+	"gorm.io/gorm"
 	. "k8s.io/client-go/tools/cache"
 
 	"github.com/apache/dubbo-admin/pkg/core/resource/model"
@@ -41,6 +44,54 @@ type ResourceStore interface {
 	ListByIndexes(indexes []index.IndexCondition) ([]model.Resource, error)
 	// PageListByIndexes list resources by index conditions pageable
 	PageListByIndexes(indexes []index.IndexCondition, pq model.PageReq) (*model.PageData[model.Resource], error)
+}
+
+// ConditionalDeleter atomically verifies a deferred delete's original snapshot.
+// ErrResourceChanged asks the caller to re-evaluate the deletion on fresh data.
+type ConditionalDeleter interface {
+	DeleteIfUnchanged(model.Resource) error
+}
+
+// ConditionalUpdater updates only if the snapshot still exists and matches.
+// A changed or deleted row returns ErrResourceChanged so callers can re-merge.
+type ConditionalUpdater interface {
+	UpdateIfUnchanged(snapshot, desired model.Resource) error
+}
+
+var ErrResourceChanged = errors.New("resource changed before conditional write")
+
+// MatchesResource compares the persisted representation. A JSON round trip can turn
+// empty protobuf maps into nil without changing the stored resource.
+func MatchesResource(current any, desired model.Resource) bool {
+	have, err := json.Marshal(current)
+	if err != nil {
+		return false
+	}
+	want, err := json.Marshal(desired)
+	return err == nil && bytes.Equal(have, want)
+}
+
+// WriteGuard validates that a resource write still belongs to the active
+// discovery term. Implementations may validate the transaction while it is
+// open and return an error to roll the write back.
+type WriteGuard func(*gorm.DB) error
+
+// guardedStore is implemented by database-backed stores that can scope writes
+// to a discovery term. Memory stores intentionally remain unchanged.
+type guardedStore interface {
+	WithWriteGuard(WriteGuard) ResourceStore
+}
+
+// GuardWrites returns a store view that validates writes with guard when the
+// underlying store supports transactional fencing.
+func GuardWrites(st ResourceStore, guard WriteGuard) ResourceStore {
+	if guard == nil {
+		return st
+	}
+	if scoped, ok := st.(guardedStore); ok {
+		return scoped.WithWriteGuard(guard)
+	}
+	return st
 }
 
 // ManagedResourceStore includes both functional interfaces and lifecycle interfaces

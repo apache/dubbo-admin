@@ -18,9 +18,12 @@
 package discovery
 
 import (
+	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -146,7 +149,7 @@ func startCatalogInformer(t *testing.T, mesh string) (store.ResourceStore, catal
 	registry = newDiscoveryFactoryRegistry()
 	t.Cleanup(func() { registry = oldRegistry })
 	RegisterListWatcherFactory(&catalogTestFactory{lw: lw})
-	informers, err := (&discoveryComponent{}).initInformers(&discoverycfg.Config{ID: mesh, Type: "catalog-test"}, router, bus)
+	informers, err := (&discoveryComponent{}).initInformers(&discoverycfg.Config{ID: mesh, Type: "catalog-test"}, router, bus, nil)
 	require.NoError(t, err)
 
 	var releaseOnce sync.Once
@@ -175,6 +178,64 @@ func ingestCatalogZKMetadata(t *testing.T, bus *catalogTestBus, router catalogTe
 	e := nextCatalogEvent(t, bus.ch)
 	require.Equal(t, cache.Added, e.Type())
 	return e.NewObj()
+}
+
+func TestDiscoveryReadiness(t *testing.T) {
+	logger.Init(&logcfg.Config{Level: logcfg.LevelError, OutputPath: filepath.Join(t.TempDir(), "test.log")})
+	ctx := context.Background()
+	d := &discoveryComponent{informers: make(map[string]Informers)}
+	check := func() bool {
+		ready, err := d.IsReady(ctx)
+		require.NoError(t, err)
+		return ready
+	}
+	require.False(t, check())
+
+	bus := &catalogTestBus{ch: make(chan events.Event, 2)}
+	var release []func()
+	stop := make(chan struct{})
+	shutdown := sync.OnceFunc(func() { close(stop) })
+	for _, mesh := range []string{"one", "two"} {
+		rs := memory.NewMemoryResourceStore(meshresource.ServiceProviderMetadataKind)
+		require.NoError(t, rs.Init(nil))
+		lw := &catalogTestLW{
+			listStarted:  make(chan struct{}),
+			allowList:    make(chan struct{}),
+			watchStarted: make(chan struct{}),
+			watcher:      watch.NewRaceFreeFake(),
+		}
+		informer := controller.NewInformerWithOptions(lw, bus, rs, keyFunc, controller.Options{})
+		d.informers[mesh] = Informers{informer}
+		unblock := sync.OnceFunc(func() { close(lw.allowList) })
+		release = append(release, unblock)
+		t.Cleanup(func() {
+			shutdown()
+			unblock()
+			require.Eventually(t, informer.IsStopped, 5*time.Second, time.Millisecond)
+		})
+	}
+	require.NoError(t, d.Start(nil, stop))
+	require.False(t, check())
+	release[0]()
+	require.Eventually(t, d.informers["one"][0].HasSynced, 5*time.Second, time.Millisecond)
+	require.False(t, check())
+	release[1]()
+	require.Eventually(t, check, 5*time.Second, time.Millisecond)
+	shutdown()
+	require.False(t, check())
+	require.False(t, d.informers["one"][0].HasSynced())
+}
+
+func TestDiscoveryWithoutInformers(t *testing.T) {
+	for _, informers := range []map[string]Informers{nil, {"mock": {}}} {
+		d := &discoveryComponent{informers: informers}
+		stop := make(chan struct{})
+		require.NoError(t, d.Start(nil, stop))
+		ready, err := d.IsReady(context.Background())
+		require.NoError(t, err)
+		require.True(t, ready)
+		close(stop)
+	}
 }
 
 func TestDiscoveryInformerCleanupReleasesBlockedList(t *testing.T) {
@@ -241,7 +302,7 @@ func TestDiscoveryInformerKeepsLateZKMetadata(t *testing.T) {
 	registry = newDiscoveryFactoryRegistry()
 	t.Cleanup(func() { registry = oldRegistry })
 	RegisterListWatcherFactory(&catalogTestFactory{lw: lw})
-	informers, err := (&discoveryComponent{}).initInformers(&discoverycfg.Config{ID: "nacos-local", Type: "catalog-test"}, router, bus)
+	informers, err := (&discoveryComponent{}).initInformers(&discoverycfg.Config{ID: "nacos-local", Type: "catalog-test"}, router, bus, nil)
 	require.NoError(t, err)
 	stop := make(chan struct{})
 	done := make(chan struct{})
@@ -329,7 +390,7 @@ func TestDiscoveryInformerRelistDeletesStaleSameMesh(t *testing.T) {
 	t.Cleanup(func() { registry = oldRegistry })
 	RegisterListWatcherFactory(&catalogTestFactory{lw: lw})
 	bus := &catalogTestBus{ch: make(chan events.Event, 20)}
-	informers, err := (&discoveryComponent{}).initInformers(&discoverycfg.Config{ID: "mesh", Type: "catalog-test"}, catalogTestRouter{meshresource.ServiceProviderMetadataKind: providerStore}, bus)
+	informers, err := (&discoveryComponent{}).initInformers(&discoverycfg.Config{ID: "mesh", Type: "catalog-test"}, catalogTestRouter{meshresource.ServiceProviderMetadataKind: providerStore}, bus, nil)
 	require.NoError(t, err)
 	stop := make(chan struct{})
 	done := make(chan struct{})
@@ -450,4 +511,70 @@ func eventKeys(es []events.Event, typ cache.DeltaType) []string {
 		}
 	}
 	return keys
+}
+
+type initialStore struct {
+	store.ResourceStore
+	failed   chan struct{}
+	attempts atomic.Int32
+}
+
+func (s *initialStore) Add(obj any) error {
+	if s.attempts.Add(1) == 1 {
+		close(s.failed)
+		return fmt.Errorf("transient initial write failure")
+	}
+	return s.ResourceStore.Add(obj)
+}
+
+type initialBus struct {
+	catalogTestBus
+	delivered chan struct{}
+	release   chan struct{}
+}
+
+func (b *initialBus) SendInitial(ctx context.Context, event events.Event) error {
+	close(b.delivered)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-b.release:
+		return nil
+	}
+}
+
+func TestDiscoveryRetriesInitialWriteAndWaitsForDelivery(t *testing.T) {
+	logger.Init(&logcfg.Config{Level: logcfg.LevelError, OutputPath: os.DevNull})
+	rs := memory.NewMemoryResourceStore(meshresource.ServiceProviderMetadataKind)
+	require.NoError(t, rs.Init(nil))
+	st := &initialStore{ResourceStore: rs, failed: make(chan struct{})}
+	bus := &initialBus{delivered: make(chan struct{}), release: make(chan struct{})}
+	obj := meshresource.NewServiceProviderMetadataResourceWithAttributes("provider", "mesh")
+	lw := &cache.ListWatch{
+		ListFunc: func(metav1.ListOptions) (k8sruntime.Object, error) {
+			return meshresource.NewServiceProviderMetadataResourceListWithItems(obj), nil
+		},
+		WatchFunc: func(metav1.ListOptions) (watch.Interface, error) { return watch.NewRaceFreeFake(), nil },
+	}
+	informer := controller.NewInformerWithOptions(lw, bus, st, keyFunc, controller.Options{RequireInitialSync: true})
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		informer.Run(stop)
+	}()
+	t.Cleanup(func() {
+		close(stop)
+		awaitCatalogSignal(t, done, "informer shutdown")
+	})
+	awaitCatalogSignal(t, st.failed, "failed initial Add")
+	require.False(t, informer.HasSynced())
+	awaitCatalogSignal(t, bus.delivered, "retried initial Add")
+	require.False(t, informer.HasSynced())
+	close(bus.release)
+	require.Eventually(t, informer.HasSynced, 5*time.Second, time.Millisecond)
+	require.Equal(t, int32(2), st.attempts.Load())
+	_, found, err := rs.GetByKey(obj.ResourceKey())
+	require.NoError(t, err)
+	require.True(t, found)
 }

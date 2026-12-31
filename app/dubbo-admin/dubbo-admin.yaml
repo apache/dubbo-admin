@@ -26,6 +26,12 @@ log:
   # [Optional] max age for a log file, default is 3, unit is `day`. [Optional]
   maxAge: 3
 
+# [Optional] Diagnostics server for readiness and liveness probes.
+diagnostics:
+  serverPort: 5680
+  # Expose /debug/pprof/ only when profiling is needed.
+  enablePprof: false
+
 # [Optional] config for observability.
 observability:
   # [Optional] config for grafana and prometheus.

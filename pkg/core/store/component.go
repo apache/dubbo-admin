@@ -18,12 +18,17 @@
 package store
 
 import (
+	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
+	"sync/atomic"
 
 	"gorm.io/gorm"
 
+	storecfg "github.com/apache/dubbo-admin/pkg/config/store"
 	"github.com/apache/dubbo-admin/pkg/core/leader"
 	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
 	"github.com/apache/dubbo-admin/pkg/core/runtime"
@@ -36,6 +41,29 @@ func init() {
 type Router interface {
 	ResourceRoute(coremodel.Resource) (ResourceStore, error)
 	ResourceKindRoute(k coremodel.ResourceKind) (ResourceStore, error)
+}
+
+// GuardRouter scopes dynamically routed writes to the same guard as the source event.
+func GuardRouter(router Router, guard WriteGuard) Router {
+	if guard == nil {
+		return router
+	}
+	return guardedRouter{router, guard}
+}
+
+type guardedRouter struct {
+	Router
+	guard WriteGuard
+}
+
+func (r guardedRouter) ResourceRoute(resource coremodel.Resource) (ResourceStore, error) {
+	st, err := r.Router.ResourceRoute(resource)
+	return GuardWrites(st, r.guard), err
+}
+
+func (r guardedRouter) ResourceKindRoute(kind coremodel.ResourceKind) (ResourceStore, error) {
+	st, err := r.Router.ResourceKindRoute(kind)
+	return GuardWrites(st, r.guard), err
 }
 
 // poolProvider is an internal interface for stores that provide DB access
@@ -55,7 +83,11 @@ var _ Component = &storeComponent{}
 // storeComponent combine the stores and route Resource a request to an appropriate store
 type storeComponent struct {
 	// stores every resource corresponds to a ResourceStore
-	stores map[coremodel.ResourceKind]ManagedResourceStore
+	stores    map[coremodel.ResourceKind]ManagedResourceStore
+	storeType storecfg.Type
+	sqlDB     *sql.DB
+	stop      <-chan struct{}
+	started   atomic.Bool
 }
 
 // Compile-time check that storeComponent implements leader.DBSource interface
@@ -99,6 +131,14 @@ func (sc *storeComponent) Init(ctx runtime.BuilderContext) error {
 			return err
 		}
 	}
+	sc.storeType = cfg.Type
+	// All resource kinds share a pool. Resolve its handle once during bootstrap.
+	if db, ok := sc.GetDB(); ok && db != nil {
+		sc.sqlDB, err = db.DB()
+		if err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -108,7 +148,32 @@ func (sc *storeComponent) Start(rt runtime.Runtime, ch <-chan struct{}) error {
 			return err
 		}
 	}
+	sc.stop = ch
+	sc.started.Store(true)
 	return nil
+}
+
+// CheckHealth checks the active store without touching any resource data.
+func (sc *storeComponent) CheckHealth(ctx context.Context) error {
+	if !sc.started.Load() || len(sc.stores) == 0 {
+		return errors.New("store not initialized")
+	}
+	select {
+	case <-sc.stop:
+		return errors.New("store stopped")
+	default:
+	}
+	switch sc.storeType {
+	case storecfg.Memory:
+		return ctx.Err()
+	case storecfg.MySQL, storecfg.Postgres:
+		if sc.sqlDB == nil {
+			return errors.New("store database not initialized")
+		}
+		return sc.sqlDB.PingContext(ctx)
+	default:
+		return errors.New("unsupported store type")
+	}
 }
 
 func (sc *storeComponent) ResourceRoute(r coremodel.Resource) (ResourceStore, error) {

@@ -28,6 +28,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
@@ -42,6 +43,7 @@ import (
 // It uses GORM for database operations and persists all indices to the resource_indices table
 // This implementation is database-agnostic and works with any GORM-supported database
 type GormStore struct {
+	guard    store.WriteGuard
 	pool     *ConnectionPool // Shared connection pool with reference counting
 	kind     model.ResourceKind
 	address  string
@@ -157,6 +159,24 @@ func (gs *GormStore) Start(_ runtime.Runtime, stopCh <-chan struct{}) error {
 	return nil
 }
 
+// WithWriteGuard scopes only this view's writes, leaving the shared store
+// and writes from unrelated components unchanged.
+func (gs *GormStore) WithWriteGuard(guard store.WriteGuard) store.ResourceStore {
+	return &GormStore{pool: gs.pool, kind: gs.kind, address: gs.address, indexers: gs.GetIndexers(), guard: guard}
+}
+
+func (gs *GormStore) write(db *gorm.DB, apply func(*gorm.DB) error) error {
+	if gs.guard == nil {
+		return db.Transaction(apply)
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := apply(tx); err != nil {
+			return err
+		}
+		return gs.guard(tx)
+	})
+}
+
 // Add inserts a new resource into the database
 func (gs *GormStore) Add(obj interface{}) error {
 	resource, ok := obj.(model.Resource)
@@ -189,7 +209,7 @@ func (gs *GormStore) Add(obj interface{}) error {
 		return err
 	}
 
-	return db.Transaction(func(tx *gorm.DB) error {
+	return gs.write(db, func(tx *gorm.DB) error {
 		if err := tx.Scopes(TableScope(gs.kind.ToString())).Create(m).Error; err != nil {
 			return err
 		}
@@ -206,7 +226,14 @@ func (gs *GormStore) Update(obj interface{}) error {
 	if !ok {
 		return bizerror.NewAssertionError("Resource", reflect.TypeOf(obj).Name())
 	}
+	return gs.updateResource(resource, nil)
+}
 
+func (gs *GormStore) UpdateIfUnchanged(snapshot, desired model.Resource) error {
+	return gs.updateResource(desired, snapshot)
+}
+
+func (gs *GormStore) updateResource(resource, snapshot model.Resource) error {
 	if resource.ResourceKind() != gs.kind {
 		return fmt.Errorf("resource kind mismatch: expected %s, got %s", gs.kind, resource.ResourceKind())
 	}
@@ -217,7 +244,16 @@ func (gs *GormStore) Update(obj interface{}) error {
 	}
 
 	db := gs.pool.GetDB()
-	return db.Transaction(func(tx *gorm.DB) error {
+	return gs.write(db, func(tx *gorm.DB) error {
+		if snapshot != nil {
+			exists, err := gs.checkSnapshot(tx, resource.ResourceKey(), snapshot)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				return store.ErrResourceChanged
+			}
+		}
 		result := tx.Scopes(TableScope(gs.kind.ToString())).Model(&ResourceModel{}).
 			Where("resource_key = ?", resource.ResourceKey()).
 			Updates(map[string]interface{}{
@@ -230,7 +266,8 @@ func (gs *GormStore) Update(obj interface{}) error {
 			return result.Error
 		}
 
-		if result.RowsAffected == 0 {
+		// A locked row can report zero changed rows for a no-op MySQL update.
+		if result.RowsAffected == 0 && snapshot == nil {
 			return store.ErrorResourceNotFound(
 				resource.ResourceKind().ToString(),
 				resource.ResourceMeta().Name,
@@ -251,9 +288,42 @@ func (gs *GormStore) Delete(obj interface{}) error {
 	if !ok {
 		return bizerror.NewAssertionError("Resource", reflect.TypeOf(obj).Name())
 	}
+	return gs.deleteResource(resource, false)
+}
 
+// DeleteIfUnchanged keeps the row locked through index cleanup and lease validation.
+func (gs *GormStore) DeleteIfUnchanged(resource model.Resource) error {
+	return gs.deleteResource(resource, true)
+}
+
+// checkSnapshot holds the row lock through the write and index maintenance.
+// Absence is success for a replayed delete, but a conflict for a merge.
+func (gs *GormStore) checkSnapshot(tx *gorm.DB, key string, snapshot model.Resource) (bool, error) {
+	var row ResourceModel
+	result := tx.Scopes(TableScope(gs.kind.ToString())).Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("resource_key = ?", key).Limit(1).Find(&row)
+	if result.Error != nil || result.RowsAffected == 0 {
+		return false, result.Error
+	}
+	current, err := indexResource(&row)
+	if err != nil {
+		return false, err
+	}
+	if !store.MatchesResource(current, snapshot) {
+		return false, store.ErrResourceChanged
+	}
+	return true, nil
+}
+
+func (gs *GormStore) deleteResource(resource model.Resource, checkSnapshot bool) error {
 	db := gs.pool.GetDB()
-	return db.Transaction(func(tx *gorm.DB) error {
+	return gs.write(db, func(tx *gorm.DB) error {
+		if checkSnapshot {
+			exists, err := gs.checkSnapshot(tx, resource.ResourceKey(), resource)
+			if err != nil || !exists {
+				return err
+			}
+		}
 		result := tx.Scopes(TableScope(gs.kind.ToString())).
 			Where("resource_key = ?", resource.ResourceKey()).
 			Delete(&ResourceModel{})
@@ -342,7 +412,7 @@ func (gs *GormStore) GetByKey(key string) (item interface{}, exists bool, err er
 // Replace atomically replaces all resources in the database with the provided list
 func (gs *GormStore) Replace(list []interface{}, _ string) error {
 	db := gs.pool.GetDB()
-	return db.Transaction(func(tx *gorm.DB) error {
+	return gs.write(db, func(tx *gorm.DB) error {
 		// Delete all existing records for this resource kind
 		if err := tx.Scopes(TableScope(gs.kind.ToString())).
 			Delete(&ResourceModel{}, "1=1").Error; err != nil {
