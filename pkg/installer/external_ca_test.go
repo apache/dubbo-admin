@@ -33,7 +33,7 @@ func TestExternalCAOwnershipAndRotation(t *testing.T) {
 		t.Fatal("must pre-create the Istio namespace")
 	}
 	f := flags{file: "../../docs/examples/platform-multicluster.yaml", profile: "multicluster", sets: []string{"istio.existingNamespace=true,istio.existingCACerts=true"}}
-	sites, err := f.topology()
+	sites, err := f.topology("install")
 	if err != nil {
 		t.Fatal(err)
 	}

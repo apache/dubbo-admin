@@ -126,6 +126,16 @@ func renderRedacted(w io.Writer, objects []*unstructured.Unstructured) error {
 	return nil
 }
 
+// These commands use the saved installation, so an old values file can
+// identify the target even if its replicas would now require a shared store.
+func usesStoredOptions(action string) bool {
+	switch action {
+	case "backup", "restore", "verify", "status", "diagnose", "uninstall":
+		return true
+	}
+	return false
+}
+
 func (f *flags) execute(parent context.Context, action string, w io.Writer) error {
 	if _, err := startupModes(f.startup); err != nil {
 		return err
@@ -144,8 +154,11 @@ func (f *flags) execute(parent context.Context, action string, w io.Writer) erro
 		}
 		return f.multi(ctx, action, w)
 	}
-	o, err := loadValues(f.profile, f.files, f.sets, true)
+	o, err := readValues(f.profile, f.files, f.sets, true)
 	if err != nil {
+		return err
+	}
+	if err := o.validate(usesStoredOptions(action)); err != nil {
 		return err
 	}
 	if f.dryRun || action == "manifest" {

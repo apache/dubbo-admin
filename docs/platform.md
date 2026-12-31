@@ -268,6 +268,8 @@ Inspect the local and imported revisions, active leases and client coverage in t
 
 ## Maintenance
 
+If an older installation ran multiple Admin replicas without a shared store, you can still use its original values or topology file for `status`, `diagnose`, `verify`, `backup`, `restore` and `uninstall`. These commands use the saved installation settings. Configure shared storage before upgrading. Rollback to a multi-replica configuration without shared storage is blocked.
+
 Run `upgrade` with the complete intended settings. `rollback` restores the previous compatible settings. `uninstall --yes` requires removing managed applications first. It retains namespaces, Secrets, platform records and CRDs. Back up persistent state, external registries and issuer keys with your cluster backup process. Restrict access to backups as strictly as access to the live Secrets.
 
 Monitor certificate expiry with `status`. Reapply the same installation settings before expiry. The installer renews managed leaf certificates within 30 days and intermediates within 60 days. Root rotation requires coordinated trust distribution, backups and an explicit operator procedure. Preserve the same installation and service identities when restoring governance state.

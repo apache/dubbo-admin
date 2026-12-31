@@ -72,7 +72,7 @@ func TestAdminStoreValidation(t *testing.T) {
 
 func TestStoreOnConsoleSiteOnly(t *testing.T) {
 	f := flags{profile: "multicluster", file: "../../docs/examples/platform-multicluster.yaml"}
-	sites, err := f.topology()
+	sites, err := f.topology("install")
 	if err != nil {
 		t.Fatal(err)
 	}

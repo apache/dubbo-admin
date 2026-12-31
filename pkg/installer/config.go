@@ -114,6 +114,14 @@ func LoadOptions(profile, file string, sets []string) (Options, error) {
 }
 
 func loadValues(profile string, files, sets []string, validate bool) (Options, error) {
+	o, err := readValues(profile, files, sets, validate)
+	if err != nil || !validate {
+		return o, err
+	}
+	return o, o.Validate()
+}
+
+func readValues(profile string, files, sets []string, resolve bool) (Options, error) {
 	var o Options
 	base := map[string]any{}
 	for _, file := range files {
@@ -138,11 +146,7 @@ func loadValues(profile string, files, sets []string, validate bool) (Options, e
 	if _, found := base["federation"]; found {
 		return o, fmt.Errorf("use the multicluster profile for federation")
 	}
-	o, err := decodeOptions(profile, base, validate)
-	if err != nil || !validate {
-		return o, err
-	}
-	return o, o.Validate()
+	return decodeOptions(profile, base, resolve)
 }
 
 func decodeOptions(profile string, base map[string]any, resolve bool) (Options, error) {

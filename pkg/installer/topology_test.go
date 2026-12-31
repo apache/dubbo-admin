@@ -22,12 +22,17 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"fmt"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/apache/dubbo-admin/pkg/controlplane/controller"
@@ -35,7 +40,7 @@ import (
 
 func TestTwoSitesAndPeerTrust(t *testing.T) {
 	f := flags{profile: "multicluster", file: "../../docs/examples/platform-multicluster.yaml"}
-	sites, err := f.topology()
+	sites, err := f.topology("install")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +150,7 @@ func TestTwoSitesAndPeerTrust(t *testing.T) {
 }
 
 func TestFederationRenewal(t *testing.T) {
-	sites, err := (&flags{profile: "multicluster", file: "../../docs/examples/platform-multicluster.yaml"}).topology()
+	sites, err := (&flags{profile: "multicluster", file: "../../docs/examples/platform-multicluster.yaml"}).topology("install")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,4 +198,85 @@ func TestFederationRenewal(t *testing.T) {
 	if _, _, err = m.roots(ctx, o); err == nil {
 		t.Fatal("aliased trust anchors accepted")
 	}
+}
+
+func TestLegacyMultiReplicaCLI(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	data, err := os.ReadFile("../../docs/examples/platform-multicluster.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := strings.Replace(string(data), "cluster: cluster-a", "cluster: cluster-a\n      replicas: 2", 1)
+	multi := write("multi.yaml", legacy)
+	single := write("single.yaml", "profile: production\nnacos:\n  mode: disabled\n")
+
+	// Stop at the installation lookup. The CLI must reach it before deciding
+	// how to handle existing state, without contacting a real cluster.
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/v1/namespaces/kube-system":
+			fmt.Fprint(w, `{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"kube-system","uid":"site-a"}}`)
+		case "GET /api/v1/namespaces/dubbo-system/configmaps/dubbo-installation":
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404}`)
+		default:
+			t.Errorf("unexpected API request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer api.Close()
+	kubeconfig := write("kubeconfig", fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: local
+  cluster: {server: %s}
+contexts:
+- name: cluster-a
+  context: {cluster: local}
+current-context: cluster-a
+`, api.URL))
+	run := func(file, action, want string, extra ...string) {
+		t.Helper()
+		cmd := &cobra.Command{Use: "dubbo-admin", SilenceErrors: true, SilenceUsage: true}
+		cmd.AddCommand(Commands()...)
+		cmd.SetOut(io.Discard)
+		args := []string{action, "-f", file}
+		if action != "manifest" {
+			args = append(args, "--kubeconfig", kubeconfig)
+		}
+		cmd.SetArgs(append(args, extra...))
+		if err := cmd.ExecuteContext(t.Context()); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s %s %v: got %v, want %q", action, filepath.Base(file), extra, err, want)
+		}
+	}
+	for _, file := range []string{multi, single} {
+		lookup := "no installation found in dubbo-system"
+		if file == multi {
+			lookup = "no installation on cluster-a"
+		}
+		run(file, "uninstall", lookup, "--yes")
+		run(file, "restore", lookup, "--yes", "--snapshot", filepath.Join(dir, "snapshot"))
+		for _, action := range []string{"backup", "status", "verify", "diagnose"} {
+			run(file, action, lookup)
+		}
+		for _, action := range []string{"install", "upgrade", "rollback", "manifest"} {
+			run(file, action, "multiple Admin replicas require")
+		}
+		for _, action := range []string{"install", "upgrade"} {
+			run(file, action, "multiple Admin replicas require", "--dry-run")
+		}
+		run(file, "backup", "store.secret requires", "--set", "store.secret=orphan")
+	}
+	run(multi, "uninstall", "review both contexts")
+	run(single, "uninstall", "review status and pass --yes")
+	run(multi, "backup", "require independent clusters", "--set", "network=shared")
 }
