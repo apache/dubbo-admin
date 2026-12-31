@@ -264,6 +264,53 @@ func (s *slowAddStore) Add(obj any) error {
 	return s.ResourceStore.Add(obj)
 }
 
+func TestFirstWatchRetryWaitsForRelistDelivery(t *testing.T) {
+	logger.Init(&logcfg.Config{Level: logcfg.LevelError, OutputPath: os.DevNull})
+	st := &slowAddStore{syncStore(t, mesh.RPCInstanceKind), make(chan struct{}), make(chan struct{})}
+	bus := &initialBus{
+		catalogTestBus: catalogTestBus{ch: make(chan events.Event, 1)},
+		delivered:      make(chan struct{}), release: make(chan struct{}),
+	}
+	rpc := mesh.ToRPCInstance("mesh", "orders", "10.0.0.1", 20880, nil)
+	var lists atomic.Int32
+	watching := make(chan struct{})
+	lw := &cache.ListWatch{
+		ListFunc: func(metav1.ListOptions) (k8sruntime.Object, error) {
+			if lists.Add(1) == 1 {
+				return mesh.NewRPCInstanceResourceListWithItems(), nil
+			}
+			return mesh.NewRPCInstanceResourceListWithItems(rpc), nil
+		},
+		WatchFunc: func(metav1.ListOptions) (watch.Interface, error) {
+			if lists.Load() == 1 {
+				return nil, errors.New("first watch failed")
+			}
+			close(watching)
+			return watch.NewRaceFreeFake(), nil
+		},
+	}
+	scoped := &meshScopedStore{ResourceStore: st, mesh: "mesh"}
+	informer := controller.NewInformerWithOptions(lw, bus, scoped, keyFunc, controller.Options{RequireInitialSync: true})
+	stop := make(chan struct{})
+	go informer.Run(stop)
+	resume := sync.OnceFunc(func() { close(st.release) })
+	t.Cleanup(func() {
+		resume()
+		close(stop)
+		require.Eventually(t, informer.IsStopped, 5*time.Second, time.Millisecond)
+	})
+	awaitCatalogSignal(t, watching, "second Watch")
+	awaitCatalogSignal(t, st.entered, "relisted Add")
+	require.Never(t, informer.HasSynced, 150*time.Millisecond, time.Millisecond)
+	resume()
+	awaitCatalogSignal(t, bus.delivered, "relisted subscriber")
+	require.Never(t, informer.HasSynced, 150*time.Millisecond, time.Millisecond)
+	close(bus.release)
+	require.Eventually(t, informer.HasSynced, 5*time.Second, time.Millisecond)
+	require.Equal(t, []string{rpc.ResourceKey()}, st.ListKeys())
+	require.Empty(t, bus.ch)
+}
+
 func TestRelistWaitsForInFlightAdd(t *testing.T) {
 	bus := syncBus(t)
 	st := &slowAddStore{syncStore(t, mesh.RPCInstanceKind), make(chan struct{}), make(chan struct{})}

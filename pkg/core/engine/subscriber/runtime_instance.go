@@ -96,6 +96,18 @@ func (s *RuntimeInstanceEventSubscriber) ProcessEvent(event events.Event) error 
 
 // processUpsert when runtime instance added or updated, we should add/update the corresponding instance resource
 func (s *RuntimeInstanceEventSubscriber) processUpsert(rtInstanceRes *meshresource.RuntimeInstanceResource) error {
+	// Discovery may remove or replace the RPC source after our lookup.
+	// Rebuild the merge from fresh data, bounding retries under contention.
+	for attempt := 0; attempt < 5; attempt++ {
+		err := s.tryUpsert(rtInstanceRes)
+		if !errors.Is(err, store.ErrResourceChanged) {
+			return err
+		}
+	}
+	return store.ErrResourceChanged
+}
+
+func (s *RuntimeInstanceEventSubscriber) tryUpsert(rtInstanceRes *meshresource.RuntimeInstanceResource) error {
 	instanceResource, err := s.getRelatedInstance(rtInstanceRes)
 	if err != nil {
 		return err
@@ -104,9 +116,15 @@ func (s *RuntimeInstanceEventSubscriber) processUpsert(rtInstanceRes *meshresour
 	// so we should merge the runtime info into it
 	if instanceResource != nil {
 		// Memory stores share object pointers with outstanding discovery events.
-		instanceResource = instanceResource.DeepCopyObject().(*meshresource.InstanceResource)
+		snapshot := instanceResource
+		instanceResource = snapshot.DeepCopyObject().(*meshresource.InstanceResource)
 		meshresource.MergeRuntimeInstanceIntoInstance(rtInstanceRes, instanceResource)
-		if err = s.instanceStore.Update(instanceResource); err != nil {
+		if updater, ok := s.instanceStore.(store.ConditionalUpdater); ok {
+			err = updater.UpdateIfUnchanged(snapshot, instanceResource)
+		} else {
+			err = s.instanceStore.Update(instanceResource)
+		}
+		if err != nil {
 			return err
 		}
 		logger.Infof("instance lifecycle merged runtime source, instance: %s, runtime: %s, deployState: %s, hasRPCSource: %t",

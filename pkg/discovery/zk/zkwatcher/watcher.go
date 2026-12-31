@@ -18,6 +18,7 @@
 package zkwatcher
 
 import (
+	"errors"
 	"sync"
 	"time"
 
@@ -104,14 +105,16 @@ func (rw *RecursiveWatcher) watchPathRecursively(path string) error {
 	go rw.watchDataChanges(path)
 	go rw.watchChildrenChanges(path)
 
-	// Recursively watch child nodes
+	// Keep watching siblings of a failed subtree on live additions. During
+	// startup any incomplete subtree must fail the whole List/Watch attempt.
+	var watchErr error
 	for _, child := range children {
 		childPath := path + "/" + child
 		if err := rw.watchPathRecursively(childPath); err != nil {
-			logger.Errorf("Failed to watch subpath %s: %v", childPath, err)
+			watchErr = errors.Join(watchErr, err)
 		}
 	}
-	return nil
+	return watchErr
 }
 
 // watchDataChanges watch node data changes

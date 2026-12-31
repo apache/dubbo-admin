@@ -226,7 +226,14 @@ func (gs *GormStore) Update(obj interface{}) error {
 	if !ok {
 		return bizerror.NewAssertionError("Resource", reflect.TypeOf(obj).Name())
 	}
+	return gs.updateResource(resource, nil)
+}
 
+func (gs *GormStore) UpdateIfUnchanged(snapshot, desired model.Resource) error {
+	return gs.updateResource(desired, snapshot)
+}
+
+func (gs *GormStore) updateResource(resource, snapshot model.Resource) error {
 	if resource.ResourceKind() != gs.kind {
 		return fmt.Errorf("resource kind mismatch: expected %s, got %s", gs.kind, resource.ResourceKind())
 	}
@@ -238,6 +245,15 @@ func (gs *GormStore) Update(obj interface{}) error {
 
 	db := gs.pool.GetDB()
 	return gs.write(db, func(tx *gorm.DB) error {
+		if snapshot != nil {
+			exists, err := gs.checkSnapshot(tx, resource.ResourceKey(), snapshot)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				return store.ErrResourceChanged
+			}
+		}
 		result := tx.Scopes(TableScope(gs.kind.ToString())).Model(&ResourceModel{}).
 			Where("resource_key = ?", resource.ResourceKey()).
 			Updates(map[string]interface{}{
@@ -250,7 +266,8 @@ func (gs *GormStore) Update(obj interface{}) error {
 			return result.Error
 		}
 
-		if result.RowsAffected == 0 {
+		// A locked row can report zero changed rows for a no-op MySQL update.
+		if result.RowsAffected == 0 && snapshot == nil {
 			return store.ErrorResourceNotFound(
 				resource.ResourceKind().ToString(),
 				resource.ResourceMeta().Name,
@@ -279,23 +296,32 @@ func (gs *GormStore) DeleteIfUnchanged(resource model.Resource) error {
 	return gs.deleteResource(resource, true)
 }
 
+// checkSnapshot holds the row lock through the write and index maintenance.
+// Absence is success for a replayed delete, but a conflict for a merge.
+func (gs *GormStore) checkSnapshot(tx *gorm.DB, key string, snapshot model.Resource) (bool, error) {
+	var row ResourceModel
+	result := tx.Scopes(TableScope(gs.kind.ToString())).Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("resource_key = ?", key).Limit(1).Find(&row)
+	if result.Error != nil || result.RowsAffected == 0 {
+		return false, result.Error
+	}
+	current, err := indexResource(&row)
+	if err != nil {
+		return false, err
+	}
+	if !store.MatchesResource(current, snapshot) {
+		return false, store.ErrResourceChanged
+	}
+	return true, nil
+}
+
 func (gs *GormStore) deleteResource(resource model.Resource, checkSnapshot bool) error {
 	db := gs.pool.GetDB()
 	return gs.write(db, func(tx *gorm.DB) error {
 		if checkSnapshot {
-			var row ResourceModel
-			result := tx.Scopes(TableScope(gs.kind.ToString())).Clauses(clause.Locking{Strength: "UPDATE"}).
-				Where("resource_key = ?", resource.ResourceKey()).Limit(1).Find(&row)
-			if result.Error != nil || result.RowsAffected == 0 {
-				// An absent row also covers a lost commit acknowledgement.
-				return result.Error
-			}
-			current, err := indexResource(&row)
-			if err != nil {
+			exists, err := gs.checkSnapshot(tx, resource.ResourceKey(), resource)
+			if err != nil || !exists {
 				return err
-			}
-			if !store.MatchesResource(current, resource) {
-				return store.ErrResourceChanged
 			}
 		}
 		result := tx.Scopes(TableScope(gs.kind.ToString())).

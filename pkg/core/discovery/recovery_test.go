@@ -200,23 +200,116 @@ func (s *pausedRPCSubscriber) ProcessEvent(event events.Event) error {
 	return s.Subscriber.ProcessEvent(event)
 }
 
+func instanceStores(t *testing.T, backend string) (store.ResourceStore, store.ResourceStore) {
+	t.Helper()
+	if backend == "memory" {
+		return syncStore(t, mesh.InstanceKind), syncStore(t, mesh.ApplicationKind)
+	}
+	rpcs, _ := rpcDatabase(t)
+	pool := rpcs.Pool().(*dbcommon.ConnectionPool)
+	instances := dbcommon.NewGormStore(mesh.InstanceKind, t.Name(), pool)
+	apps := dbcommon.NewGormStore(mesh.ApplicationKind, t.Name(), pool)
+	require.NoError(t, instances.Init(nil))
+	require.NoError(t, apps.Init(nil))
+	return instances, apps
+}
+
+type afterInstanceRead struct {
+	store.ResourceStore
+	store.ConditionalUpdater
+	afterRead func()
+}
+
+func (s *afterInstanceRead) GetByKey(key string) (any, bool, error) {
+	obj, found, err := s.ResourceStore.GetByKey(key)
+	if found && s.afterRead != nil {
+		run := s.afterRead
+		s.afterRead = nil
+		run()
+	}
+	return obj, found, err
+}
+
+func ordersPod() *mesh.RuntimeInstanceResource {
+	pod := mesh.NewRuntimeInstanceResourceWithAttributes("orders-pod", "mesh")
+	pod.Spec.AppName, pod.Spec.Ip, pod.Spec.RpcPort = "orders", "10.0.0.1", 20880
+	pod.Spec.SourceEngineType, pod.Spec.WorkloadName = string(engine.Kubernetes), "orders-pod"
+	return pod
+}
+
+func TestRuntimeMergeAfterRPCChange(t *testing.T) {
+	for _, backend := range []string{"gorm", "memory"} {
+		t.Run(backend, func(t *testing.T) {
+			bus := syncBus(t)
+			instances, _ := instanceStores(t, backend)
+			rpc := mesh.ToRPCInstance("mesh", "orders", "10.0.0.1", 20880, nil)
+			rpc.Spec.RegisterTime = "original"
+			require.NoError(t, instances.Add(mesh.FromRPCInstance(rpc)))
+			st := &afterInstanceRead{ResourceStore: instances, ConditionalUpdater: instances.(store.ConditionalUpdater)}
+			st.afterRead = func() {
+				rpc.Spec.RegisterTime = "new registration"
+				require.NoError(t, instances.Update(mesh.FromRPCInstance(rpc)))
+			}
+			pod := ordersPod()
+			runtimeSub := enginesub.NewRuntimeInstanceEventSubscriber(st, bus)
+			require.NoError(t, runtimeSub.ProcessEvent(events.NewResourceChangedEvent(cache.Updated, nil, pod)))
+			obj, found, err := instances.GetByKey(rpc.ResourceKey())
+			require.NoError(t, err)
+			require.True(t, found)
+			instance := obj.(*mesh.InstanceResource)
+			require.Equal(t, "orders-pod", instance.Spec.WorkloadName)
+			require.Equal(t, "new registration", instance.Spec.RegisterTime)
+		})
+	}
+}
+
+func TestRuntimeMergeAfterDeferredInstanceDelete(t *testing.T) {
+	for _, backend := range []string{"gorm", "memory"} {
+		t.Run(backend, func(t *testing.T) {
+			bus := syncBus(t)
+			instances, apps := instanceStores(t, backend)
+			rpc := mesh.ToRPCInstance("mesh", "orders", "10.0.0.1", 20880, nil)
+			rpc.Spec.RegisterTime = "registered"
+			require.NoError(t, instances.Add(mesh.FromRPCInstance(rpc)))
+			app := subscriber.BuildAppResource("mesh", "orders", 1)
+			require.NoError(t, apps.Add(app))
+			require.NoError(t, bus.Subscribe(subscriber.NewInstanceEventSubscriber(apps, instances, bus)))
+			require.NoError(t, bus.Subscribe(subscriber.NewRPCInstanceEventSubscriber(instances, nil, bus, &engine.Config{})))
+			// Commit discovery's delete between Engine's read and merge.
+			st := &afterInstanceRead{ResourceStore: instances, ConditionalUpdater: instances.(store.ConditionalUpdater)}
+			st.afterRead = func() {
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				require.NoError(t, bus.(events.InitialEmitter).SendInitial(ctx, events.NewResourceChangedEvent(cache.Deleted, rpc, nil)))
+				require.Empty(t, instances.ListKeys())
+				obj, found, err := apps.GetByKey(app.ResourceKey())
+				require.NoError(t, err)
+				require.True(t, found)
+				require.Zero(t, obj.(*mesh.ApplicationResource).Spec.InstanceCount)
+			}
+			pod := ordersPod()
+			runtimeSub := enginesub.NewRuntimeInstanceEventSubscriber(st, bus)
+			require.NoError(t, runtimeSub.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, pod)))
+			require.Nil(t, st.afterRead)
+			obj, found, err := instances.GetByKey(rpc.ResourceKey())
+			require.NoError(t, err)
+			require.True(t, found)
+			instance := obj.(*mesh.InstanceResource)
+			require.Equal(t, "orders-pod", instance.Spec.WorkloadName)
+			require.False(t, mesh.HasRPCInstanceSource(instance))
+			require.Eventually(t, func() bool {
+				current, ok, err := apps.GetByKey(app.ResourceKey())
+				return err == nil && ok && current.(*mesh.ApplicationResource).Spec.InstanceCount == 1
+			}, 5*time.Second, time.Millisecond)
+		})
+	}
+}
+
 func TestRuntimeMergeDuringDeferredInstanceDelete(t *testing.T) {
 	for _, backend := range []string{"gorm", "memory"} {
 		t.Run(backend, func(t *testing.T) {
 			bus := syncBus(t)
-			var instances, apps store.ResourceStore
-			if backend == "gorm" {
-				rpcs, _ := rpcDatabase(t)
-				pool := rpcs.Pool().(*dbcommon.ConnectionPool)
-				instanceStore := dbcommon.NewGormStore(mesh.InstanceKind, t.Name(), pool)
-				appStore := dbcommon.NewGormStore(mesh.ApplicationKind, t.Name(), pool)
-				require.NoError(t, instanceStore.Init(nil))
-				require.NoError(t, appStore.Init(nil))
-				instances, apps = instanceStore, appStore
-			} else {
-				instances = syncStore(t, mesh.InstanceKind)
-				apps = syncStore(t, mesh.ApplicationKind)
-			}
+			instances, apps := instanceStores(t, backend)
 			rpc := mesh.ToRPCInstance("mesh", "orders", "10.0.0.1", 20880, nil)
 			rpc.Spec.RegisterTime = "registered"
 			require.NoError(t, instances.Add(mesh.FromRPCInstance(rpc)))
@@ -237,9 +330,7 @@ func TestRuntimeMergeDuringDeferredInstanceDelete(t *testing.T) {
 				done <- bus.(events.InitialEmitter).SendInitial(ctx, events.NewResourceChangedEvent(cache.Deleted, rpc, nil))
 			}()
 			awaitCatalogSignal(t, paused.entered, "instance count update")
-			pod := mesh.NewRuntimeInstanceResourceWithAttributes("orders-pod", "mesh")
-			pod.Spec.AppName, pod.Spec.Ip, pod.Spec.RpcPort = "orders", "10.0.0.1", 20880
-			pod.Spec.SourceEngineType, pod.Spec.WorkloadName = string(engine.Kubernetes), "orders-pod"
+			pod := ordersPod()
 			runtimeSub := enginesub.NewRuntimeInstanceEventSubscriber(instances, bus)
 			require.NoError(t, runtimeSub.ProcessEvent(events.NewResourceChangedEvent(cache.Added, nil, pod)))
 			resume()

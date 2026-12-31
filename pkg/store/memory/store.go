@@ -39,7 +39,7 @@ import (
 type resourceStore struct {
 	rk          coremodel.ResourceKind
 	storeProxy  cache.Indexer
-	writeMu     sync.Mutex // Serialize writes with snapshot-checked deletion.
+	writeMu     sync.Mutex // Serialize writes with snapshot checks.
 	prefixTrees map[string]*radix.Tree
 	treesMu     sync.RWMutex
 }
@@ -90,11 +90,29 @@ func (rs *resourceStore) Add(obj interface{}) error {
 func (rs *resourceStore) Update(obj interface{}) error {
 	rs.writeMu.Lock()
 	defer rs.writeMu.Unlock()
+	return rs.updateLocked(obj, nil)
+}
+
+func (rs *resourceStore) UpdateIfUnchanged(snapshot, desired coremodel.Resource) error {
+	rs.writeMu.Lock()
+	defer rs.writeMu.Unlock()
+	return rs.updateLocked(desired, snapshot)
+}
+
+func (rs *resourceStore) updateLocked(obj any, snapshot coremodel.Resource) error {
 	r, ok := obj.(coremodel.Resource)
 	var oldRes coremodel.Resource
 	if ok {
 		// Fetch old resource before mutating the store
 		oldObj, exists, err := rs.storeProxy.Get(r)
+		if snapshot != nil {
+			if err != nil {
+				return err
+			}
+			if !exists || !store.MatchesResource(oldObj, snapshot) {
+				return store.ErrResourceChanged
+			}
+		}
 		if exists && err == nil {
 			oldRes, _ = oldObj.(coremodel.Resource)
 		}

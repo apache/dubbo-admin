@@ -52,7 +52,13 @@ type ConditionalDeleter interface {
 	DeleteIfUnchanged(model.Resource) error
 }
 
-var ErrResourceChanged = errors.New("resource changed before deferred deletion")
+// ConditionalUpdater updates only if the snapshot still exists and matches.
+// A changed or deleted row returns ErrResourceChanged so callers can re-merge.
+type ConditionalUpdater interface {
+	UpdateIfUnchanged(snapshot, desired model.Resource) error
+}
+
+var ErrResourceChanged = errors.New("resource changed before conditional write")
 
 // MatchesResource compares the persisted representation. A JSON round trip can turn
 // empty protobuf maps into nil without changing the stored resource.

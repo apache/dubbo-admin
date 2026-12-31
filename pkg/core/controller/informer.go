@@ -265,6 +265,45 @@ func (q *checkedQueue) confirmUpsert(resource model.Resource, writeErr error) er
 	return writeErr
 }
 
+// DeltaFIFO counts only its first Replace towards HasSynced. Track the keys
+// of every list before the first successful Watch, including missing keys
+// that Replace turns into tombstones. Both callbacks run under the FIFO lock,
+// so an earlier Pop cannot clear a later list's work.
+type initialKnownObjects struct {
+	cache.KeyListerGetter
+	track func(...string)
+}
+
+func (k initialKnownObjects) ListKeys() []string {
+	keys := k.KeyListerGetter.ListKeys()
+	k.track(keys...)
+	return keys
+}
+
+func (s *informer) trackInitial(keys ...string) {
+	s.startedLock.Lock()
+	defer s.startedLock.Unlock()
+	if !s.watchStarted {
+		for _, key := range keys {
+			s.pending[key] = true
+		}
+	}
+}
+
+func (s *informer) transformInitial(obj any) (any, error) {
+	if s.transform != nil {
+		var err error
+		obj, err = s.transform(obj)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if resource, ok := obj.(model.Resource); ok {
+		s.trackInitial(resource.ResourceKey())
+	}
+	return obj, nil
+}
+
 // A successful List can drain before the first Watch has even started.
 // Keep client-go's context-aware methods when observing watch establishment.
 func (s *informer) discoveryListWatch() cache.ListerWatcher {
@@ -307,15 +346,20 @@ func (s *informer) Run(stopCh <-chan struct{}) {
 			Logger:                &zapLogr,
 			KeyFunction:           s.keyFunc,
 		}
-		var fifo cache.Queue
 		if lister, ok := s.indexer.(checkedKeyLister); ok && s.requireInitialSync {
 			queue := &checkedQueue{checkedKeyLister: lister, known: make(map[string]struct{})}
 			options.KnownObjects = queue
-			queue.DeltaFIFO = cache.NewDeltaFIFOWithOptions(options)
 			s.inventory = queue
-			fifo = queue
-		} else {
-			fifo = cache.NewDeltaFIFOWithOptions(options)
+		}
+		if s.requireInitialSync {
+			options.KnownObjects = initialKnownObjects{options.KnownObjects, s.trackInitial}
+			options.Transformer = s.transformInitial
+		}
+		deltas := cache.NewDeltaFIFOWithOptions(options)
+		var fifo cache.Queue = deltas
+		if s.inventory != nil {
+			s.inventory.DeltaFIFO = deltas
+			fifo = s.inventory
 		}
 
 		// We turn off the resync mechanism because we don't want to re-list all objects.
@@ -420,7 +464,8 @@ func (s *informer) HandleDeltas(obj interface{}, isInInitialList bool) error {
 			s.startedLock.Unlock()
 			continue
 		}
-		if waitForDelivery {
+		// A single Pop can contain multiple list attempts for the same key.
+		if waitForDelivery && i == len(deltas)-1 {
 			s.startedLock.Lock()
 			delete(s.pending, key)
 			s.startedLock.Unlock()
