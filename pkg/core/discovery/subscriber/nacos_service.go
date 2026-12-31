@@ -144,6 +144,8 @@ func (n *NacosServiceEventSubscriber) processConsumerMetadata(old, current *mesh
 		if next := desired[key]; next != nil {
 			delete(desired, key)
 			if eventType == cache.Sync && coremodel.Equal(prev.Spec, next.Spec) {
+				// The metadata may have been saved before the application write failed.
+				n.emitter.Send(events.NewResourceChangedEvent(cache.Sync, prev, prev))
 				continue
 			}
 			if err := st.Update(next); err != nil {
@@ -248,6 +250,9 @@ func (n *NacosServiceEventSubscriber) syncRPCInstances(old, current *meshresourc
 		for key, item := range desired {
 			if previous := existing[key]; previous != nil {
 				if (eventType == cache.Sync || attempt > 1) && coremodel.Equal(previous.Spec, item.Spec) {
+					if eventType == cache.Sync && attempt == 1 {
+						n.emitter.Send(events.NewResourceChangedEvent(cache.Sync, previous, previous))
+					}
 					continue
 				}
 				if err := st.Update(item); err != nil {

@@ -84,7 +84,7 @@ func (s *RPCInstanceEventSubscriber) ProcessEvent(event events.Event) error {
 			logger.Errorf(errStr)
 			return bizerror.New(bizerror.EventError, errStr)
 		}
-		processErr = s.processUpsert(newObj)
+		processErr = s.processUpsert(newObj, event.Type() == cache.Sync)
 	case cache.Deleted:
 		if oldObj == nil {
 			errStr := "process rpc instance delete event, but old obj is nil, skipped processing"
@@ -101,7 +101,7 @@ func (s *RPCInstanceEventSubscriber) ProcessEvent(event events.Event) error {
 	return nil
 }
 
-func (s *RPCInstanceEventSubscriber) processUpsert(rpcInstanceRes *meshresource.RPCInstanceResource) error {
+func (s *RPCInstanceEventSubscriber) processUpsert(rpcInstanceRes *meshresource.RPCInstanceResource, resync bool) error {
 	// If the conditions follow are not met, we cannot identify it as a dubbo instance, so we skip it
 	if !s.checkAttributeEnough(rpcInstanceRes) {
 		logger.Warnf("cannot identify rpc instance %s as a dubbo instance, skipped updating instance", rpcInstanceRes.Name)
@@ -114,7 +114,13 @@ func (s *RPCInstanceEventSubscriber) processUpsert(rpcInstanceRes *meshresource.
 	// if instance resource exists, that is to say the runtime instance exists and has been watched by engine
 	// We should merge the rpc info into it
 	if instanceRes != nil {
+		// Merge into a copy so a failed write cannot mutate a cached instance.
+		previous := instanceRes
+		instanceRes = previous.DeepCopyObject().(*meshresource.InstanceResource)
 		meshresource.MergeRPCInstanceIntoInstance(rpcInstanceRes, instanceRes)
+		if resync && coremodel.Equal(previous.Spec, instanceRes.Spec) {
+			return nil
+		}
 		if err := s.instanceStore.Update(instanceRes); err != nil {
 			return err
 		}

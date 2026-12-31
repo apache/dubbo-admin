@@ -31,6 +31,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/apache/dubbo-admin/pkg/config/discovery"
+	"github.com/apache/dubbo-admin/pkg/config/engine"
 	"github.com/apache/dubbo-admin/pkg/core/controller"
 	"github.com/apache/dubbo-admin/pkg/core/discovery/subscriber"
 	"github.com/apache/dubbo-admin/pkg/core/events"
@@ -93,7 +94,8 @@ func TestServiceListRejectsPartialSnapshot(t *testing.T) {
 
 type failFirstAdd struct {
 	store.ResourceStore
-	failed bool
+	failed  bool
+	updates int
 }
 
 func (s *failFirstAdd) Add(obj interface{}) error {
@@ -102,6 +104,11 @@ func (s *failFirstAdd) Add(obj interface{}) error {
 		return errors.New("temporary write failure")
 	}
 	return s.ResourceStore.Add(obj)
+}
+
+func (s *failFirstAdd) Update(obj interface{}) error {
+	s.updates++
+	return s.ResourceStore.Update(obj)
 }
 
 type namingEvents chan events.Event
@@ -439,14 +446,38 @@ func TestNamingUnchangedPollRepairsDerivedResources(t *testing.T) {
 				require.ErrorContains(t, sub.ProcessEvent(first), "temporary write failure")
 			}
 			require.Empty(t, r.stores[tc.kind].ListKeys())
-			for i := 0; i < 2; i++ {
+			// The intermediate row can also succeed while its subscriber fails.
+			kind := meshresource.InstanceKind
+			if tc.kind == meshresource.ServiceConsumerMetadataKind {
+				kind = meshresource.ApplicationKind
+			}
+			base := memory.NewMemoryResourceStore(kind)
+			require.NoError(t, base.Init(nil))
+			target := &failFirstAdd{ResourceStore: base}
+			out := make(namingEvents, 4)
+			var downstream events.Subscriber = subscriber.NewRPCInstanceEventSubscriber(target, nil, out, &engine.Config{})
+			if kind == meshresource.ApplicationKind {
+				downstream = subscriber.NewServiceConsumerMetadataEventSubscriber(target, out)
+			}
+			for i := 0; i < 3; i++ {
 				require.NoError(t, process(cache.Deltas{{Type: cache.Updated, Object: service}}, false))
 				require.Len(t, raw, 1)
 				require.NoError(t, sub.ProcessEvent(<-raw))
+				require.Len(t, r.stores[tc.kind].ListKeys(), 1)
+				require.Len(t, derived, 1)
+				e := <-derived
+				if i == 0 {
+					require.Equal(t, cache.Added, e.Type())
+					require.ErrorContains(t, downstream.ProcessEvent(e), "temporary write failure")
+					continue
+				}
+				require.Equal(t, cache.Sync, e.Type())
+				require.NoError(t, downstream.ProcessEvent(e))
+				require.Len(t, target.ListKeys(), 1)
 			}
-			require.Len(t, r.stores[tc.kind].ListKeys(), 1)
-			require.Len(t, derived, 1)
-			require.Equal(t, cache.Added, (<-derived).Type())
+			require.Zero(t, target.updates, "a healthy snapshot must not rewrite the projection")
+			require.Len(t, out, 1)
+			require.Equal(t, cache.Added, (<-out).Type())
 		})
 	}
 }

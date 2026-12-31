@@ -33,6 +33,8 @@ import (
 
 	"github.com/apache/dubbo-admin/pkg/config/discovery"
 	"github.com/apache/dubbo-admin/pkg/core/controller"
+	"github.com/apache/dubbo-admin/pkg/core/discovery/subscriber"
+	"github.com/apache/dubbo-admin/pkg/core/events"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	"github.com/apache/dubbo-admin/pkg/core/store"
 	"github.com/apache/dubbo-admin/pkg/store/memory"
@@ -364,16 +366,76 @@ func TestConfigInformerRetriesFailedDeletion(t *testing.T) {
 	require.Eventually(t, func() bool { return s.calls.Load() >= 2 && len(s.ListKeys()) == 0 }, 5*time.Second, 10*time.Millisecond)
 }
 
+func TestConfigRetriesFailedServiceDeletion(t *testing.T) {
+	item := model.ConfigItem{DataId: "a", Content: `{"canonicalName":"Orders"}`}
+	client := &configPages{listeners: map[string]vo.ConfigParam{}, pages: []model.ConfigPage{{TotalCount: 1, PageItems: []model.ConfigItem{item}}}}
+	lw, err := NewConfigListerWatcher(meshresource.ServiceProviderMetadataKind, &discovery.Config{ID: "mesh"}, client, meshresource.ToServiceProviderMetadataResource, true, "*", "dubbo")
+	require.NoError(t, err)
+	lw.resultChan = make(chan watch.Event, 4)
+	providers := memory.NewMemoryResourceStore(lw.ResourceKind())
+	services := memory.NewMemoryResourceStore(meshresource.ServiceKind)
+	require.NoError(t, providers.Init(nil))
+	require.NoError(t, services.Init(nil))
+	target := &failFirstDeleteStore{ResourceStore: services}
+	raw, out := make(namingEvents, 4), make(namingEvents, 4)
+	sub := subscriber.NewServiceProviderMetadataEventSubscriber(nil, target, providers, out)
+	inf := controller.NewInformerWithOptions(lw, raw, providers, controller.ResourceKeyFunc, controller.Options{})
+	process := inf.(interface{ HandleDeltas(interface{}, bool) error }).HandleDeltas
+	poll := func(typ cache.DeltaType) {
+		require.NoError(t, lw.fetchAndProcessConfigs())
+		require.Len(t, lw.resultChan, 1)
+		require.NoError(t, process(cache.Deltas{{Type: typ, Object: (<-lw.resultChan).Object}}, false))
+		require.Len(t, raw, 1)
+	}
+	poll(cache.Updated)
+	require.NoError(t, sub.ProcessEvent(<-raw))
+	require.Len(t, services.ListKeys(), 1)
+	client.pages = []model.ConfigPage{{}}
+	poll(cache.Deleted)
+	failed := (<-raw).(*events.ResourceChangedEvent)
+	require.ErrorContains(t, sub.ProcessEvent(failed), "temporary delete failure")
+	require.Empty(t, providers.ListKeys())
+	require.Len(t, services.ListKeys(), 1)
+	require.NotNil(t, failed.OnFailure)
+	failed.OnFailure()
+	client.pages = nil
+	require.Error(t, lw.fetchAndProcessConfigs())
+	require.Empty(t, raw)
+	client.pages = []model.ConfigPage{{}}
+	require.NoError(t, lw.fetchAndProcessConfigs())
+	require.Len(t, raw, 1)
+	require.NoError(t, sub.ProcessEvent(<-raw))
+	require.Empty(t, services.ListKeys())
+	require.NoError(t, lw.fetchAndProcessConfigs())
+	require.Empty(t, raw)
+	require.EqualValues(t, 2, target.calls.Load())
+}
+
 func TestConfigRetrySkipsRepublishedKey(t *testing.T) {
 	item := model.ConfigItem{DataId: "new", Content: `{"canonicalName":"Orders"}`}
 	client := &configPages{listeners: map[string]vo.ConfigParam{}, pages: []model.ConfigPage{{TotalCount: 1, PageItems: []model.ConfigItem{item}}}}
 	lw, err := NewConfigListerWatcher(meshresource.ServiceProviderMetadataKind, &discovery.Config{ID: "mesh"}, client, meshresource.ToServiceProviderMetadataResource, true, "*", "dubbo")
 	require.NoError(t, err)
 	lw.resultChan = make(chan watch.Event, 4)
-	lw.RetryDelete(meshresource.ToServiceProviderMetadataResource("mesh", "old", item.Content))
+	old := meshresource.ToServiceProviderMetadataResource("mesh", "old", item.Content)
+	lw.RetryDelete(old)
+	lw.RetryNotification(old, func() { t.Fatal("stale notification replayed after replacement") })
 	require.NoError(t, lw.fetchAndProcessConfigs())
 	require.Len(t, lw.resultChan, 1)
-	require.Equal(t, watch.Modified, (<-lw.resultChan).Type)
+	replacement := <-lw.resultChan
+	require.Equal(t, watch.Modified, replacement.Type)
+
+	base := memory.NewMemoryResourceStore(lw.ResourceKind())
+	require.NoError(t, base.Init(nil))
+	inf := controller.NewInformerWithOptions(lw, make(namingEvents, 1), &failFirstAdd{ResourceStore: base}, controller.ResourceKeyFunc, controller.Options{})
+	process := inf.(interface{ HandleDeltas(interface{}, bool) error }).HandleDeltas
+	delta := cache.Deltas{{Type: cache.Updated, Object: replacement.Object}}
+	require.Error(t, process(delta, false))
+	_, pending := lw.pendingReplay.Load(old.ResourceKey())
+	require.True(t, pending)
+	require.NoError(t, process(delta, false))
+	_, pending = lw.pendingReplay.Load(old.ResourceKey())
+	require.False(t, pending)
 	client.pages = []model.ConfigPage{{}}
 	require.NoError(t, lw.fetchAndProcessConfigs())
 	require.Len(t, lw.resultChan, 1)

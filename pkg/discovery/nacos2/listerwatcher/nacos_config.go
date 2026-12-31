@@ -49,6 +49,7 @@ type ConfigListerWatcher[T coremodel.Resource] struct {
 	mu             sync.Mutex
 	owners         map[string][]*configWatch
 	failedDeletes  sync.Map // ResourceKey -> coremodel.Resource
+	pendingReplay  sync.Map // ResourceKey -> replay after the source row was deleted
 	scheduler      *gocron.Scheduler
 	newResListFunc coremodel.NewResourceListFunc
 	toResourceFunc meshresource.ToRuleResourceFunc
@@ -230,8 +231,26 @@ func (lw *ConfigListerWatcher[T]) fetchAndProcessConfigs() error {
 		}
 		return true
 	})
+	// Once the source row is gone, DeltaFIFO suppresses a repeated delete.
+	// Only replay the downstream notification, and only while unowned.
+	lw.pendingReplay.Range(func(key, _ any) bool {
+		if len(lw.owners[key.(string)]) == 0 {
+			if replay, ok := lw.pendingReplay.LoadAndDelete(key); ok {
+				replay.(func())()
+			}
+		}
+		return true
+	})
 	lw.mu.Unlock()
 	return errors.Join(failures...)
+}
+
+func (lw *ConfigListerWatcher[T]) RetryNotification(res coremodel.Resource, replay func()) {
+	lw.pendingReplay.Store(res.ResourceKey(), replay)
+}
+
+func (lw *ConfigListerWatcher[T]) ForgetNotification(res coremodel.Resource) {
+	lw.pendingReplay.Delete(res.ResourceKey())
 }
 
 // RetryDelete runs on the informer consumer. It must not acquire the
