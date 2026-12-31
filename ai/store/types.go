@@ -79,10 +79,12 @@ type Interaction struct {
 // PreparedInteraction is returned by the atomic request preflight. Replayed
 // interactions are already complete and must not invoke the model again.
 type PreparedInteraction struct {
-	InteractionID string
-	TurnID        uint64
-	Replayed      bool
-	Result        string
+	// CompletedTurns counts earlier completed turns when this attempt starts. Omitted on replay.
+	CompletedTurns int64
+	InteractionID  string
+	TurnID         uint64
+	Replayed       bool
+	Result         string
 }
 
 type DerivedArtifact struct {

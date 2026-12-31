@@ -92,6 +92,9 @@ paths:
               description: Stable interaction ID reused by idempotent retries
               schema:
                 type: string
+            X-Chat-Completed-Turns:
+              description: 本次请求开始前会话中已完成的轮数。用于定位仅在本地保留的回答。重放已完成的回答或未启用交互存储时省略。
+              schema: { type: integer, minimum: 0 }
             X-Chat-Message-ID:
               description: 与会话历史中用户消息的 id 一致。使用同一幂等键重试失败的请求或重放已完成的回答时保持不变。未启用交互存储时省略。
               schema: { type: string }

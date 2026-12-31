@@ -143,6 +143,9 @@ func (h *AgentHandler) StreamChat(c *gin.Context) {
 		// The drawer can reconcile a replay with a concurrent history read
 		// without disclosing request keys or comparing question text.
 		c.Header("X-Chat-Message-ID", chatMessageID(prepared.InteractionID, prepared.TurnID, "user"))
+		if !prepared.Replayed {
+			c.Header("X-Chat-Completed-Turns", fmt.Sprint(prepared.CompletedTurns))
+		}
 		handlerOwnsInteraction = !prepared.Replayed
 		defer func() {
 			if !handlerOwnsInteraction {

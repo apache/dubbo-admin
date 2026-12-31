@@ -46,6 +46,7 @@ export type ChatReply =
   | {
       stream: ReadableStream<Uint8Array>
       userMessageId: string
+      completedTurns?: number
     }
 
 /**

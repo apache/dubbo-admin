@@ -34,14 +34,14 @@ describe('aiService.sendChatMessage', () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       body: stream,
-      headers: new Headers({ 'X-Chat-Message-ID': '12-user' })
+      headers: new Headers({ 'X-Chat-Message-ID': '12-user', 'X-Chat-Completed-Turns': '1' })
     })
     vi.stubGlobal('fetch', fetchMock)
 
     const { signal } = new AbortController()
     expect(
       await aiService.sendChatMessage('hello', 'session-1', context, 'request-1', signal)
-    ).toEqual({ stream, userMessageId: '12-user' })
+    ).toEqual({ stream, userMessageId: '12-user', completedTurns: 1 })
     expect(fetchMock.mock.calls[0][1].signal).toBe(signal)
 
     const request = fetchMock.mock.calls[0][1] as RequestInit

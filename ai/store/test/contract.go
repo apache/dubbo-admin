@@ -580,6 +580,9 @@ func RunStoreContractTests(t *testing.T, newStore func() conversationstore.Backe
 		if err != nil || retried.InteractionID != failed.InteractionID || retried.TurnID == failed.TurnID {
 			t.Fatalf("PrepareInteraction(retry failed) = %#v, %v", retried, err)
 		}
+		if first.CompletedTurns != 0 || failed.CompletedTurns != 1 || retried.CompletedTurns != 1 {
+			t.Fatalf("completed turns before first, follow-up and retry = %d, %d, %d", first.CompletedTurns, failed.CompletedTurns, retried.CompletedTurns)
+		}
 		if err := s.BackendStore.FailInteraction(ctx, s.access, session.ID, retried.InteractionID, retried.TurnID); err != nil {
 			t.Fatal(err)
 		}

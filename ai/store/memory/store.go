@@ -825,7 +825,7 @@ func (m *MemoryStore) PrepareInteraction(ctx context.Context, access security.Ac
 		history.active[interaction.TurnID] = &turn{id: interaction.TurnID, interactionID: interaction.ID, status: conversationstore.InteractionStatusRunning, createdAt: now}
 		m.interactions[interaction.ID] = interaction
 		m.activeInteractions[sessionID] = interaction.ID
-		return &conversationstore.PreparedInteraction{InteractionID: interaction.ID, TurnID: interaction.TurnID}, nil
+		return &conversationstore.PreparedInteraction{InteractionID: interaction.ID, TurnID: interaction.TurnID, CompletedTurns: int64(len(history.history))}, nil
 	}
 	if err := m.releaseExpiredInteractionLocked(sessionID, "", now); err != nil {
 		return nil, err
@@ -851,7 +851,7 @@ func (m *MemoryStore) PrepareInteraction(ctx context.Context, access security.Ac
 	m.interactions[interaction.ID] = interaction
 	m.idempotency[lookup] = interaction.ID
 	m.activeInteractions[sessionID] = interaction.ID
-	return &conversationstore.PreparedInteraction{InteractionID: interaction.ID, TurnID: interaction.TurnID}, nil
+	return &conversationstore.PreparedInteraction{InteractionID: interaction.ID, TurnID: interaction.TurnID, CompletedTurns: int64(len(history.history))}, nil
 }
 
 // releaseExpiredInteractionLocked guards both new requests and retries. The

@@ -1960,6 +1960,76 @@ describe('Drafts and history across tabs and retries', () => {
     )
   })
 
+  it.each([false, true])(
+    'keeps a partial answer across a follow-up and refresh until history confirms it (saved=%s)',
+    async (saved) => {
+      const service = historyService()
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode(
+              'event: content_block_delta\ndata: {"delta":{"type":"text_delta","text":"partial A1"}}\n\n' +
+                'event: error\ndata: {"error":{"message":"failed to complete turn"}}\n\n'
+            )
+          )
+          controller.close()
+        }
+      })
+      service.sendChatMessage
+        .mockResolvedValueOnce({ userMessageId: '1-user', stream })
+        .mockResolvedValueOnce(reply(2))
+      const wrapper = mountConversation(service)
+      try {
+        await send(wrapper, 'Q1')
+        await send(wrapper, 'Q2')
+        expect(rows(wrapper)[1].content).toContain('partial A1')
+        const history = [...(saved ? pair(1, 'Q1') : []), ...pair(2, 'Q2')]
+        service.getSessionInfo.mockResolvedValue({
+          data: { session_id: 'first', messages: history }
+        })
+        notify()
+        await flushPromises()
+        expect(service.getSessionInfo).toHaveBeenCalled()
+        expect(rows(wrapper).map((m) => m.content)).toEqual([
+          'Q1',
+          saved ? 'answer 1' : expect.stringContaining('partial A1'),
+          'Q2',
+          'answer 2'
+        ])
+      } finally {
+        wrapper.unmount()
+      }
+    }
+  )
+
+  it('orders a local answer after a saved turn even when the gateway lost its headers', async () => {
+    vi.spyOn(message, 'warning').mockImplementation(vi.fn())
+    const service = historyService()
+    service.sendChatMessage
+      .mockRejectedValueOnce(new AIAPIError('REQUEST_FAILED', 502))
+      .mockResolvedValueOnce({ ...reply(2, true), completedTurns: 1 })
+    const wrapper = mountConversation(service)
+    try {
+      await send(wrapper, 'Q1')
+      await send(wrapper, 'Q2')
+      // Another tab submitted the same question later. Its answer still belongs last.
+      const history = [...pair(1, 'Q1'), ...pair(3, 'Q1')]
+      service.getSessionInfo.mockResolvedValue({ data: { session_id: 'first', messages: history } })
+      notify()
+      await flushPromises()
+      expect(rows(wrapper).map((m) => m.content)).toEqual([
+        'Q1',
+        'answer 1',
+        'Q2',
+        'answer 2',
+        'Q1',
+        'answer 3'
+      ])
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it.each([true, false])(
     'orders local answers after an interrupted turn only if history confirms it (saved=%s)',
     async (saved) => {

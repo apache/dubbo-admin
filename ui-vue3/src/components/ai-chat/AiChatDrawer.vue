@@ -563,7 +563,9 @@ function prepareTurn(text: string): PendingTurn {
     return previous
   }
   // An answer retained after a failed write may never reach server history.
-  const localPairs = localAnswers.get(currentSessionId.value)?.length ?? 0
+  const localPairs =
+    localAnswers.get(currentSessionId.value)?.filter(({ answer }) => answer.type !== 'error')
+      .length ?? 0
   return {
     text,
     contextJSON,
@@ -667,6 +669,19 @@ function replyFailure(error: unknown, aborted: boolean, timedOut: boolean): stri
   return detail.includes('HTTP error') ? labels.serverError : detail
 }
 
+function retainAnswer(turn: PendingTurn, answer: ChatMessage) {
+  if (!turn.question || turn.detached) return
+  const id = currentSessionId.value
+  const retained = localAnswers.get(id) ?? []
+  retained.push({
+    question: turn.question,
+    answer,
+    position: turn.completedBefore,
+    precedingIds: precedingQuestionIds(messages.value.slice(0, -2))
+  })
+  localAnswers.set(id, retained)
+}
+
 async function sendMessage(replay?: PendingTurn) {
   const inputMsg = replay?.text ?? chatInputRef.value?.inputMessage ?? ''
   if (!inputMsg.trim() || isLoading.value || lifetime.signal.aborted) return
@@ -692,6 +707,10 @@ async function sendMessage(replay?: PendingTurn) {
   // Each pending turn has at most one trailing error. Reuse its user node.
   const retry = turn === pendingTurn.value
   if (retry) messages.value.pop()
+  else if (pendingTurn.value?.partial) {
+    // A new question retires the retry action, not the text already received.
+    retainAnswer(pendingTurn.value, messages.value[messages.value.length - 1])
+  }
   pendingTurn.value = turn
   isLoading.value = true
   if (!currentSessionId.value) {
@@ -764,7 +783,11 @@ async function sendMessage(replay?: PendingTurn) {
       reply.signal.throwIfAborted()
     }
     resetWatchdog()
-    if ('userMessageId' in response) turn.userMessageId = response.userMessageId
+    if ('userMessageId' in response) {
+      turn.userMessageId = response.userMessageId
+      // A gateway can lose the preceding response before we receive its ID.
+      if (response.completedTurns !== undefined) turn.completedBefore = response.completedTurns * 2
+    }
     const alreadySaved = retry && isCompleted(messages.value, turn.userMessageId)
     if (alreadySaved && messages.value[messages.value.length - 2]?.id === turn.question.id) {
       // A replay can identify an optimistic question even if the follow-up GET fails.
@@ -806,17 +829,7 @@ async function sendMessage(replay?: PendingTurn) {
       messages.value[messages.value.length - 1] = aiMessage
       throttledScrollToBottom()
     }
-    if (!persisted && !alreadySaved) {
-      const id = currentSessionId.value
-      const retained = localAnswers.get(id) ?? []
-      retained.push({
-        question: turn.question,
-        answer: aiMessage,
-        position: (visiblePairCount() - 1) * 2,
-        precedingIds: precedingQuestionIds(messages.value.slice(0, -2))
-      })
-      localAnswers.set(id, retained)
-    }
+    if (!persisted && !alreadySaved) retainAnswer(turn, aiMessage)
     pendingTurn.value = undefined
     announceChange()
   } catch (error) {

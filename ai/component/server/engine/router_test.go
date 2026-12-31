@@ -65,7 +65,7 @@ func TestCORSMiddlewareAllowsTracePropagationHeaders(t *testing.T) {
 		}
 	}
 	exposed := response.Header().Get("Access-Control-Expose-Headers")
-	for _, header := range []string{"X-Trace-ID", "X-Interaction-ID", "WWW-Authenticate"} {
+	for _, header := range []string{"X-Trace-ID", "X-Interaction-ID", "X-Chat-Message-ID", "X-Chat-Completed-Turns", "WWW-Authenticate"} {
 		if !strings.Contains(exposed, header) {
 			t.Fatalf("Access-Control-Expose-Headers = %q, missing %q", exposed, header)
 		}

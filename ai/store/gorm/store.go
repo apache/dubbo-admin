@@ -1276,7 +1276,7 @@ func (s *GormStore) PrepareInteraction(ctx context.Context, access security.Acce
 			if claimed.RowsAffected != 1 {
 				return conversationstore.ErrSessionBusy
 			}
-			prepared = conversationstore.PreparedInteraction{InteractionID: existing.ID, TurnID: turn.ID}
+			prepared = conversationstore.PreparedInteraction{InteractionID: existing.ID, TurnID: turn.ID, CompletedTurns: completedTurnCount}
 			return nil
 		}
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -1317,7 +1317,7 @@ func (s *GormStore) PrepareInteraction(ctx context.Context, access security.Acce
 		if result.RowsAffected != 1 {
 			return conversationstore.ErrSessionBusy
 		}
-		prepared = conversationstore.PreparedInteraction{InteractionID: interactionID, TurnID: turn.ID}
+		prepared = conversationstore.PreparedInteraction{InteractionID: interactionID, TurnID: turn.ID, CompletedTurns: completedTurnCount}
 		return nil
 	})
 	if err != nil {

@@ -96,7 +96,13 @@ export const aiService: ChatService<AIChatRequestContext> = {
     }
 
     const userMessageId = response.headers?.get('X-Chat-Message-ID')
-    return userMessageId ? { stream: response.body, userMessageId } : response.body
+    if (!userMessageId) return response.body
+    const count = response.headers.get('X-Chat-Completed-Turns')
+    return {
+      stream: response.body,
+      userMessageId,
+      completedTurns: count && /^\d+$/.test(count) ? Number(count) : undefined
+    }
   }
 }
 

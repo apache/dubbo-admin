@@ -74,15 +74,15 @@ export function reconcileHistory(
     const id = keys[row.role === 'user' ? 0 : 1]
     return id === row.id ? row : { ...row, id, serverId: row.id }
   })
-  // A storage warning can mean either a repaired write or an unsaved
-  // answer. Retain only unconfirmed pairs, even across a session switch.
+  // A partial or local-only answer is superseded by its completed pair.
   const remaining = local.filter(({ question }) => !saved.has(question.serverId ?? question.id))
-  // Only confirmed predecessors advance the insertion point. Earlier local
-  // pairs also take up two rows each, even if they share the same predecessor.
+  // Positions count server rows. Account for earlier unconfirmed pairs once,
+  // and use confirmed IDs when the server did not report a turn count.
   let historyEnd = 0
   remaining.forEach(({ question, answer, position, precedingIds }, index) => {
     for (const id of precedingIds) historyEnd = Math.max(historyEnd, saved.get(id) ?? 0)
-    messages.splice(Math.max(position, historyEnd + index * 2), 0, question, answer)
+    historyEnd = Math.max(historyEnd, position)
+    messages.splice(historyEnd + index * 2, 0, question, answer)
   })
   return { messages, remaining }
 }

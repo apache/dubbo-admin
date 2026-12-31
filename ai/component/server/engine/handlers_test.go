@@ -235,6 +235,9 @@ func TestStreamChatRequiresAndEnforcesIdempotencyKey(t *testing.T) {
 	if id := first.Header().Get("X-Chat-Message-ID"); !strings.HasSuffix(id, "-user") || strings.Contains(id, "request-1") {
 		t.Fatalf("missing history message ID or exposed request key: %q", id)
 	}
+	if got := first.Header().Get("X-Chat-Completed-Turns"); got != "0" {
+		t.Fatalf("expected no earlier completed turns, got %q", got)
+	}
 	retry := send("request-1")
 	if retry.Code != http.StatusConflict || !strings.Contains(retry.Body.String(), "INTERACTION_IN_PROGRESS") {
 		t.Fatalf("retry response = %d %s", retry.Code, retry.Body.String())
@@ -792,7 +795,7 @@ func TestOpenAPIChatResponseHeaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	headers := doc.Paths["/ai/chat/stream"].Post.Responses["200"].Headers
-	for _, name := range []string{"X-Chat-Message-ID", "X-Interaction-ID"} {
+	for _, name := range []string{"X-Chat-Message-ID", "X-Chat-Completed-Turns", "X-Interaction-ID"} {
 		if _, ok := headers[name]; !ok {
 			t.Errorf("streaming response missing %s", name)
 		}

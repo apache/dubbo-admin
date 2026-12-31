@@ -523,8 +523,8 @@ describe('MVP real HTTP and Provider user flows', () => {
         headers: { 'X-AI-Cookie': '1', 'Idempotency-Key': 'another-tab' },
         body: { sessionID: id, message: 'question from another tab' }
       })
-        .its('status')
-        .should('eq', 200)
+        .its('headers.x-chat-completed-turns')
+        .should('eq', '1')
       cy.get(testID('new-chat')).click()
       cy.get(testID('chat-history')).click()
       cy.get('[data-session-id="' + id + '"]').click()
