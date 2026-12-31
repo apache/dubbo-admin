@@ -40,6 +40,7 @@ import (
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
 	"github.com/apache/dubbo-admin/pkg/core/store"
+	"github.com/apache/dubbo-admin/pkg/core/store/index"
 	"github.com/apache/dubbo-admin/pkg/store/memory"
 )
 
@@ -73,7 +74,7 @@ func (l *catalogTestLW) Watch(_ metav1.ListOptions) (watch.Interface, error) {
 
 type relistTestLW struct {
 	watchStarted chan int
-	watchers     [2]*watch.RaceFreeFakeWatcher
+	watchers     []*watch.RaceFreeFakeWatcher
 	watchCount   int
 }
 
@@ -92,6 +93,10 @@ func (l *relistTestLW) Watch(_ metav1.ListOptions) (watch.Interface, error) {
 	}
 	l.watchStarted <- i
 	return l.watchers[i], nil
+}
+
+func (l *relistTestLW) Invalidate(err error) {
+	l.watchers[l.watchCount].Error(&metav1.Status{Status: metav1.StatusFailure, Reason: metav1.StatusReasonExpired, Code: 410, Message: err.Error()})
 }
 
 type catalogTestRouter map[coremodel.ResourceKind]store.ResourceStore
@@ -235,7 +240,7 @@ func TestDiscoveryInformerKeepsLateZKMetadata(t *testing.T) {
 	bus := &catalogTestBus{ch: make(chan events.Event, 20)}
 	lw := &relistTestLW{
 		watchStarted: make(chan int, 2),
-		watchers:     [2]*watch.RaceFreeFakeWatcher{watch.NewRaceFreeFake(), watch.NewRaceFreeFake()},
+		watchers:     []*watch.RaceFreeFakeWatcher{watch.NewRaceFreeFake(), watch.NewRaceFreeFake()},
 	}
 	oldRegistry := registry
 	registry = newDiscoveryFactoryRegistry()
@@ -316,20 +321,36 @@ func TestDiscoveryInformerWatchAddUpdateDelete(t *testing.T) {
 	require.False(t, exists)
 }
 
+type unavailableMeshStore struct {
+	store.ResourceStore
+	reads int
+}
+
+func (s *unavailableMeshStore) ListMeshKeys(mesh string) ([]string, error) {
+	s.reads++
+	if s.reads == 2 {
+		return nil, fmt.Errorf("database unavailable during relist")
+	}
+	return s.IndexKeys(index.ByMeshIndex, mesh)
+}
+
+// A failed SQL full scan also looks like an empty list.
+func (s *unavailableMeshStore) List() []interface{} { return nil }
+
 func TestDiscoveryInformerRelistDeletesStaleSameMesh(t *testing.T) {
 	logger.Init(&logcfg.Config{Level: logcfg.LevelError, OutputPath: filepath.Join(t.TempDir(), "test.log")})
 	providerStore := memory.NewMemoryResourceStore(meshresource.ServiceProviderMetadataKind)
 	require.NoError(t, providerStore.Init(nil))
 	lw := &relistTestLW{
-		watchStarted: make(chan int, 2),
-		watchers:     [2]*watch.RaceFreeFakeWatcher{watch.NewRaceFreeFake(), watch.NewRaceFreeFake()},
+		watchStarted: make(chan int, 3),
+		watchers:     []*watch.RaceFreeFakeWatcher{watch.NewRaceFreeFake(), watch.NewRaceFreeFake(), watch.NewRaceFreeFake()},
 	}
 	oldRegistry := registry
 	registry = newDiscoveryFactoryRegistry()
 	t.Cleanup(func() { registry = oldRegistry })
 	RegisterListWatcherFactory(&catalogTestFactory{lw: lw})
 	bus := &catalogTestBus{ch: make(chan events.Event, 20)}
-	informers, err := (&discoveryComponent{}).initInformers(&discoverycfg.Config{ID: "mesh", Type: "catalog-test"}, catalogTestRouter{meshresource.ServiceProviderMetadataKind: providerStore}, bus)
+	informers, err := (&discoveryComponent{}).initInformers(&discoverycfg.Config{ID: "mesh", Type: "catalog-test"}, catalogTestRouter{meshresource.ServiceProviderMetadataKind: &unavailableMeshStore{ResourceStore: providerStore}}, bus)
 	require.NoError(t, err)
 	stop := make(chan struct{})
 	done := make(chan struct{})
@@ -361,6 +382,8 @@ func TestDiscoveryInformerRelistDeletesStaleSameMesh(t *testing.T) {
 	// An expired watch forces a fresh list that no longer contains the object.
 	lw.watchers[0].Error(&metav1.Status{Status: metav1.StatusFailure, Reason: metav1.StatusReasonExpired, Code: 410})
 	awaitWatch(1)
+	// The first relist cannot enumerate stored keys. Retry without a second disconnect.
+	awaitWatch(2)
 	e = nextCatalogEvent(t, bus.ch)
 	require.Equal(t, cache.Deleted, e.Type())
 	require.Equal(t, stale.ResourceKey(), e.OldObj().ResourceKey())

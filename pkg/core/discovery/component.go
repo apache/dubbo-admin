@@ -224,6 +224,9 @@ func (d *discoveryComponent) initInformers(cfg *discovery.Config, storeRouter st
 			return nil, fmt.Errorf("cannot find store for resource kind %s", lw.ResourceKind())
 		}
 		informerStore := &meshScopedStore{ResourceStore: resourceStore, mesh: cfg.ID}
+		if watcher, ok := lw.(interface{ Invalidate(error) }); ok {
+			informerStore.onListError = watcher.Invalidate
+		}
 		informer := controller.NewInformerWithOptions(lw, eventBus, informerStore, keyFunc, controller.Options{ResyncPeriod: 0})
 		informers[i] = informer
 	}
@@ -233,7 +236,8 @@ func (d *discoveryComponent) initInformers(cfg *discovery.Config, storeRouter st
 // Each discovery list covers one mesh, although resource stores contain all meshes.
 type meshScopedStore struct {
 	store.ResourceStore
-	mesh string
+	mesh        string
+	onListError func(error)
 }
 
 // meshKeyLister lists the keys of one mesh from the stored resources, for
@@ -243,10 +247,20 @@ type meshKeyLister interface {
 }
 
 // ListKeys returns the keys of this mesh without scanning other meshes. It
-// cannot report errors, and an empty result would skip deleting this mesh's
-// stale objects on relist, so a failed lookup falls back to scanning all objects.
+// cannot return an error to DeltaFIFO. Invalidate a retryable watch when a
+// database lookup fails: a failed full scan also looks like an empty mesh.
 func (s *meshScopedStore) ListKeys() []string {
-	keys, err := s.meshKeys()
+	var keys []string
+	var err error
+	if lister, ok := s.ResourceStore.(meshKeyLister); ok {
+		keys, err = lister.ListMeshKeys(s.mesh)
+		if err != nil && s.onListError != nil {
+			s.onListError(fmt.Errorf("list keys for mesh %s: %w", s.mesh, err))
+			return nil
+		}
+	} else {
+		keys, err = s.IndexKeys(index.ByMeshIndex, s.mesh)
+	}
 	if err == nil {
 		return keys
 	}
@@ -259,13 +273,6 @@ func (s *meshScopedStore) ListKeys() []string {
 		}
 	}
 	return keys
-}
-
-func (s *meshScopedStore) meshKeys() ([]string, error) {
-	if lister, ok := s.ResourceStore.(meshKeyLister); ok {
-		return lister.ListMeshKeys(s.mesh)
-	}
-	return s.IndexKeys(index.ByMeshIndex, s.mesh)
 }
 
 func (s *meshScopedStore) GetByKey(key string) (interface{}, bool, error) {
