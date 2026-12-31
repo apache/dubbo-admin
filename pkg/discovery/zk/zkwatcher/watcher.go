@@ -191,10 +191,11 @@ func (rw *RecursiveWatcher) watchRoot() error {
 // Each registration points to one node generation. Events already in flight
 // for a removed subtree cannot update a later node with the same path.
 type watchedNode struct {
-	path     string
-	stat     *zk.Stat
-	children map[string]*watchedNode
-	removed  chan struct{}
+	path      string
+	stat      *zk.Stat
+	children  map[string]*watchedNode
+	removed   chan struct{}
+	listeners sync.WaitGroup
 }
 
 type watchChange struct {
@@ -253,8 +254,10 @@ func (rw *RecursiveWatcher) emit(event ZookeeperEvent) {
 
 func (rw *RecursiveWatcher) listen(node *watchedNode, w *zk.Watcher, childWatch bool) {
 	rw.workers.Add(1)
+	node.listeners.Add(1)
 	go func() {
 		defer rw.workers.Done()
+		defer node.listeners.Done()
 		select {
 		case <-rw.stopChan:
 			rw.conn.RemoveWatcher(w)
@@ -364,6 +367,9 @@ func (rw *RecursiveWatcher) reconcileChildren(node *watchedNode, children []stri
 
 func (rw *RecursiveWatcher) removeSubtree(node *watchedNode) {
 	close(node.removed)
+	// RemoveWatcher matches by path and type. Finish the old generation's
+	// cleanup before a new registration can reuse a closed watch's path.
+	node.listeners.Wait()
 	for _, child := range node.children {
 		rw.removeSubtree(child)
 	}

@@ -769,6 +769,59 @@ func TestInformerProcessesConsecutiveTopologyChanges(t *testing.T) {
 	}, time.Second, time.Millisecond)
 }
 
+type delayedRemoval struct {
+	*fakeConnection
+	started chan struct{}
+	release chan struct{}
+}
+
+func (c *delayedRemoval) RemoveWatcher(w *zk.Watcher) bool {
+	if w.Wpt.Path == "/dubbo/old" && w.Wpt.WType == zk.WatchTypeData {
+		select {
+		case c.started <- struct{}{}:
+			<-c.release
+		case <-c.release:
+		}
+	}
+	return c.fakeConnection.RemoveWatcher(w)
+}
+
+func TestSamePathRecreationWaitsForWatchRemoval(t *testing.T) {
+	c := &delayedRemoval{newFakeConnection(), make(chan struct{}), make(chan struct{})}
+	lw := newTestListerWatcher(c.fakeConnection)
+	lw.conn = c
+	defer lw.Close()
+	_, err := lw.List(metav1.ListOptions{})
+	require.NoError(t, err)
+	w, err := lw.Watch(metav1.ListOptions{})
+	require.NoError(t, err)
+	release := sync.OnceFunc(func() { close(c.release) })
+	defer release()
+
+	c.mu.Lock()
+	c.nodes["/dubbo"] = fakeNode{children: []string{"kept"}, cversion: 1}
+	delete(c.nodes, "/dubbo/old")
+	c.mu.Unlock()
+	c.fire("/dubbo", zk.WatchTypeChild, &zk.Event{Type: zk.EventNodeChildrenChanged})
+	receive(t, c.started)
+	// The client has closed the old channel, but RemoveWatcher has yet to
+	// inspect the path. Registering a new watch now would revive that path.
+	c.fire("/dubbo/old", zk.WatchTypeData, &zk.Event{Type: zk.EventNodeDeleted})
+	c.mu.Lock()
+	c.nodes["/dubbo/old"] = fakeNode{data: "new", czxid: 2}
+	c.nodes["/dubbo"] = fakeNode{children: []string{"kept", "old"}, cversion: 2}
+	c.mu.Unlock()
+	c.fire("/dubbo", zk.WatchTypeChild, &zk.Event{Type: zk.EventNodeChildrenChanged})
+	select {
+	case e := <-w.ResultChan():
+		t.Fatalf("published %s before old watch cleanup", e.Type)
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	require.Equal(t, watch.Deleted, receive(t, w.ResultChan()).Type)
+	require.Equal(t, watch.Added, receive(t, w.ResultChan()).Type)
+}
+
 func TestWatchListFallsBackWithoutConsumingSnapshot(t *testing.T) {
 	lw := newTestListerWatcher(newFakeConnection())
 	defer lw.Close()

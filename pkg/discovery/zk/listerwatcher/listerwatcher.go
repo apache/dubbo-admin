@@ -204,6 +204,16 @@ func (lw *ListerWatcher[T]) TransformFunc() cache.TransformFunc {
 	return nil
 }
 
+// Invalidate makes the reflector retry List with its usual backoff when
+// the previous mesh keys could not be read during snapshot reconciliation.
+func (lw *ListerWatcher[T]) Invalidate(err error) {
+	lw.mu.Lock()
+	defer lw.mu.Unlock()
+	if lw.stream != nil {
+		lw.stream.watcher.Invalidate(err)
+	}
+}
+
 // Stop stops the current watch, leaving the connection available for the next List.
 func (lw *ListerWatcher[T]) Stop() {
 	lw.mu.Lock()
