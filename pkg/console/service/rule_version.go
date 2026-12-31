@@ -21,9 +21,12 @@ import (
 	"fmt"
 	"strings"
 
+	"k8s.io/utils/keymutex"
+
 	"github.com/apache/dubbo-admin/pkg/common/bizerror"
 	"github.com/apache/dubbo-admin/pkg/common/constants"
 	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
+	"github.com/apache/dubbo-admin/pkg/core/audit"
 	"github.com/apache/dubbo-admin/pkg/core/lock"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
@@ -32,6 +35,7 @@ import (
 
 type RuleMutationOptions struct {
 	Author string
+	Audit  *audit.AuditEvent
 }
 
 type RuleRef struct {
@@ -109,13 +113,18 @@ func ensureBaselineHistory(ctx consolectx.Context, res coremodel.Resource) error
 	return nil
 }
 
+// Memory mode has no distributed lock. Use a bounded set of mutexes so
+// rule names from requests cannot grow a process-wide lock map indefinitely.
+var localRuleLocks = keymutex.NewHashed(256)
+
 func withRuleLock(ctx consolectx.Context, ruleRef RuleRef, fn func() error) error {
-	lockMgr := ctx.LockManager()
-	if lockMgr == nil {
-		return fn()
+	key := ruleLockKey(ruleRef)
+	if lockMgr := ctx.LockManager(); lockMgr != nil {
+		return lockMgr.WithLock(ctx.AppContext(), key, constants.DefaultLockTimeout, fn)
 	}
-	lockKey := ruleLockKey(ruleRef)
-	return lockMgr.WithLock(ctx.AppContext(), lockKey, constants.DefaultLockTimeout, fn)
+	localRuleLocks.LockKey(key)
+	defer localRuleLocks.UnlockKey(key)
+	return fn()
 }
 
 func ruleLockKey(ruleRef RuleRef) string {
@@ -131,23 +140,19 @@ func ruleLockKey(ruleRef RuleRef) string {
 	}
 }
 
-func createRule(ctx consolectx.Context, res coremodel.Resource, opts RuleMutationOptions) error {
+func createRule(ctx consolectx.Context, res coremodel.Resource, opts RuleMutationOptions) (err error) {
+	defer func() { opts.result(err, res) }()
 	if err := meshresource.ValidateRule(res); err != nil {
 		return err
 	}
 	ruleRef := RuleRef{Kind: res.ResourceKind(), Mesh: res.ResourceMesh(), Name: res.ResourceMeta().Name}
 	return withRuleLock(ctx, ruleRef, func() error {
-		if _, err := appendRuleHistory(ctx, res, versioning.OperationCreate, versioning.SourceAdmin, opts.Author, "", nil); err != nil {
-			return err
-		}
-		if err := ctx.ResourceManager().Add(res); err != nil {
-			return err
-		}
-		return nil
+		return persistRuleLocked(ctx, nil, res, opts.Author)
 	})
 }
 
-func updateRule(ctx consolectx.Context, res coremodel.Resource, opts RuleMutationOptions) error {
+func updateRule(ctx consolectx.Context, res coremodel.Resource, opts RuleMutationOptions) (err error) {
+	defer func() { opts.result(err, res) }()
 	if err := meshresource.ValidateRule(res); err != nil {
 		return err
 	}
@@ -157,20 +162,32 @@ func updateRule(ctx consolectx.Context, res coremodel.Resource, opts RuleMutatio
 		if err != nil {
 			return err
 		}
-		if err := ensureBaselineHistory(ctx, existing); err != nil {
-			return err
-		}
-		if _, err := appendRuleHistory(ctx, res, versioning.OperationUpdate, versioning.SourceAdmin, opts.Author, "", nil); err != nil {
-			return err
-		}
-		if err := ctx.ResourceManager().Update(res); err != nil {
-			return err
-		}
-		return nil
+		opts.before(existing)
+		return persistRuleLocked(ctx, existing, res, opts.Author)
 	})
 }
 
-func deleteRule(ctx consolectx.Context, ruleRef RuleRef, opts RuleMutationOptions) error {
+// persistRuleLocked writes a validated rule under its mutation lock. A nil
+// previous resource denotes creation. Keep history ahead of the registry write.
+func persistRuleLocked(ctx consolectx.Context, previous, res coremodel.Resource, author string) error {
+	op := versioning.OperationCreate
+	if previous != nil {
+		if err := ensureBaselineHistory(ctx, previous); err != nil {
+			return err
+		}
+		op = versioning.OperationUpdate
+	}
+	if _, err := appendRuleHistory(ctx, res, op, versioning.SourceAdmin, author, "", nil); err != nil {
+		return err
+	}
+	if previous == nil {
+		return ctx.ResourceManager().Add(res)
+	}
+	return ctx.ResourceManager().Update(res)
+}
+
+func deleteRule(ctx consolectx.Context, ruleRef RuleRef, opts RuleMutationOptions) (err error) {
+	defer func() { opts.result(err, nil) }()
 	return withRuleLock(ctx, ruleRef, func() error {
 		resourceKey := coremodel.BuildResourceKey(ruleRef.Mesh, ruleRef.Name)
 		snapshot, exists, err := ctx.ResourceManager().GetByKey(ruleRef.Kind, resourceKey)
@@ -180,6 +197,7 @@ func deleteRule(ctx consolectx.Context, ruleRef RuleRef, opts RuleMutationOption
 		if !exists || snapshot == nil {
 			return nil
 		}
+		opts.before(snapshot)
 		if err := ensureBaselineHistory(ctx, snapshot); err != nil {
 			return err
 		}
@@ -246,6 +264,11 @@ type RollbackResult struct {
 }
 
 func RollbackRuleVersion(ctx consolectx.Context, ruleRef RuleRef, targetVersionNo int64, reason string, author string) (*RollbackResult, error) {
+	return RollbackRuleVersionWithOptions(ctx, ruleRef, targetVersionNo, reason, RuleMutationOptions{Author: author})
+}
+
+func RollbackRuleVersionWithOptions(ctx consolectx.Context, ruleRef RuleRef, targetVersionNo int64, reason string, opts RuleMutationOptions) (*RollbackResult, error) {
+	author := opts.Author
 	svc := ruleVersioning(ctx)
 	if svc == nil {
 		return nil, versioning.ErrVersionStoreError
@@ -273,6 +296,7 @@ func RollbackRuleVersion(ctx consolectx.Context, ruleRef RuleRef, targetVersionN
 			return err
 		}
 		if exists {
+			opts.before(current)
 			hash, _, err := versioning.NormalizeResource(current)
 			if err != nil {
 				return err
@@ -300,6 +324,9 @@ func RollbackRuleVersion(ctx consolectx.Context, ruleRef RuleRef, targetVersionN
 			return err
 		}
 
+		if opts.Audit != nil {
+			opts.Audit.AfterSnapshot = ruleSnapshot(res, targetVersionNo)
+		}
 		result = &RollbackResult{
 			RolledBackFromVersionNo: rolledBackFromVersionNo,
 			Source:                  string(versioning.SourceRollback),

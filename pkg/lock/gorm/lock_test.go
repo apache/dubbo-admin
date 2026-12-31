@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/sqlite"
@@ -98,6 +99,43 @@ func TestTryLock(t *testing.T) {
 	assert.True(t, acquired, "second lock should be acquired after first is released")
 
 	_ = lock2.Unlock(ctx, "test-key")
+}
+
+func TestLockRetriesOnlyMySQLDeadlocks(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		number                    uint16
+		failures, attempts, calls int
+	}{
+		{"transient", 1213, 1, 2, 1},
+		{"persistent", 1213, 5, 4, 0},
+		{"other error", 1146, 1, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupTestDB(t)
+			injected := &mysql.MySQLError{Number: tc.number}
+			attempts, calls := 0, 0
+			require.NoError(t, db.Callback().Create().Before("gorm:create").Register("test:lock_error", func(tx *gorm.DB) {
+				attempts++
+				if attempts <= tc.failures {
+					tx.AddError(injected)
+				}
+			}))
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			err := gormlock.NewGormLockFromDB(db).WithLock(ctx, "retry", 5*time.Second, func() error {
+				calls++
+				return nil
+			})
+			if tc.calls == 0 {
+				require.ErrorIs(t, err, injected)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.attempts, attempts)
+			require.Equal(t, tc.calls, calls)
+		})
+	}
 }
 
 func TestConcurrentLockAttempts(t *testing.T) {

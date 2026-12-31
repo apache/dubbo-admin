@@ -19,9 +19,11 @@ package gorm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -80,12 +82,18 @@ func (g *GormLock) Lock(ctx context.Context, key string, ttl time.Duration) erro
 	ticker := time.NewTicker(constants.DefaultLockRetryInterval)
 	defer ticker.Stop()
 
+	// Concurrent expiry checks and inserts for a missing key can deadlock
+	// in InnoDB. Retry only the rolled-back acquisition, never the callback.
+	const maxDeadlockRetries = 3
+	retries := 0
 	for {
 		acquired, err := g.TryLock(ctx, key, ttl)
 		if err != nil {
-			return fmt.Errorf("failed to try lock: %w", err)
-		}
-		if acquired {
+			if retries >= maxDeadlockRetries || !errors.Is(err, &mysql.MySQLError{Number: 1213}) {
+				return fmt.Errorf("failed to try lock: %w", err)
+			}
+			retries++
+		} else if acquired {
 			return nil
 		}
 

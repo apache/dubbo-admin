@@ -23,6 +23,7 @@ import (
 	consoleauth "github.com/apache/dubbo-admin/pkg/console/auth"
 	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
 	"github.com/apache/dubbo-admin/pkg/console/handler"
+	"github.com/apache/dubbo-admin/pkg/console/middleware"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 )
 
@@ -56,6 +57,10 @@ func InitRouter(r *gin.Engine, ctx consolectx.Context) error {
 	// access to the traditional registry. Keep that authority explicit.
 	protected.GET("/meshes", handler.ListMeshes(ctx))
 	protected.Use(handler.TraditionalAccess(ctx.Config()))
+	auditService := consolectx.AuditServiceFromContext(ctx)
+	protected.Use(middleware.Audit(auditService))
+	protected.GET("/audit/logs", handler.ListAuditLogs(auditService))
+	protected.GET("/audit/logs/:id", handler.GetAuditLog(auditService, ctx.Config()))
 	{
 		prometheus := protected.Group("/promQL")
 		prometheus.GET("/query", handler.PromQL(ctx))

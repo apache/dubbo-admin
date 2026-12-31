@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/duke-git/lancet/v2/convertor"
@@ -32,6 +33,7 @@ import (
 	"github.com/apache/dubbo-admin/pkg/common/constants"
 	consolectx "github.com/apache/dubbo-admin/pkg/console/context"
 	"github.com/apache/dubbo-admin/pkg/console/model"
+	"github.com/apache/dubbo-admin/pkg/core/audit"
 	"github.com/apache/dubbo-admin/pkg/core/logger"
 	"github.com/apache/dubbo-admin/pkg/core/manager"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
@@ -172,78 +174,76 @@ func GetInstanceMetrics(ctx consolectx.Context, req *model.MetricsReq) ([]*model
 }
 
 func UpdateInstanceTrafficStatus(ctx consolectx.Context, mesh string, appName string, instanceIP string, newDisabled bool) error {
-	conditionRuleName := appName + constants.ConditionRuleDotSuffix
-	conditionRuleRes, err := GetConditionRule(ctx, conditionRuleName, mesh)
+	return UpdateInstanceTrafficWithAudit(ctx, mesh, appName, instanceIP, newDisabled, nil)
+}
+
+func UpdateInstanceTrafficWithAudit(ctx consolectx.Context, mesh, appName, instanceIP string, newDisabled bool, event *audit.AuditEvent) error {
+	if event != nil {
+		event.ErrorMessage = "traffic change failed"
+	}
+	ref := RuleRef{Kind: meshresource.ConditionRouteKind, Mesh: mesh, Name: appName + constants.ConditionRuleDotSuffix}
+	return withRuleLock(ctx, ref, func() error {
+		return setInstanceTrafficLocked(ctx, ref, appName, instanceIP, newDisabled, event)
+	})
+}
+
+// Each toggle replaces the whole rule, so read the latest conditions only
+// after taking the same lock as ordinary rule edits and rollbacks.
+func setInstanceTrafficLocked(ctx consolectx.Context, ref RuleRef, appName, instanceIP string, newDisabled bool, event *audit.AuditEvent) error {
+	rule, err := GetConditionRule(ctx, ref.Name, ref.Mesh)
 	if err != nil {
-		logger.Errorf("get condition rule for %s failed, cause: %s", appName, err)
 		return err
 	}
-	// if no condition rule for application exists
-	if conditionRuleRes == nil || conditionRuleRes.Spec == nil {
-		// if disable traffic is false, and rule doesn't exist, directly return
-		if !newDisabled {
-			return nil
+	disabled := trafficDisabled(rule, instanceIP)
+	if event != nil {
+		event.BeforeSnapshot = fmt.Sprintf(`{"trafficDisable":%t}`, disabled)
+	}
+
+	if disabled != newDisabled {
+		var previous coremodel.Resource
+		if rule == nil || rule.Spec == nil {
+			rule = meshresource.NewConditionRouteResourceWithAttributes(ref.Name, ref.Mesh)
+			rule.Spec = generateDefaultConditionV3(true, true, true, appName, constants.ScopeApplication)
+			rule.Spec.Conditions = []string{disableExpression(instanceIP)}
+		} else {
+			previous = rule
+			// The memory store may return a shared pointer. Only edit a private copy.
+			rule = rule.DeepCopyObject().(*meshresource.ConditionRouteResource)
+			if newDisabled {
+				rule.Spec.Conditions = append(rule.Spec.Conditions, disableExpression(instanceIP))
+			} else {
+				rule.Spec.Conditions = slices.DeleteFunc(rule.Spec.Conditions, func(condition string) bool {
+					return isInstanceTrafficDisabled(condition, instanceIP)
+				})
+			}
 		}
-		conditionRoute := generateDefaultConditionV3(true, true, true, appName, constants.ScopeApplication)
-		conditionRoute.Conditions = append(conditionRoute.Conditions, disableExpression(instanceIP))
-		resName := appName + constants.ConditionRuleDotSuffix
-		conditionRuleRes = meshresource.NewConditionRouteResourceWithAttributes(resName, mesh)
-		conditionRuleRes.Spec = conditionRoute
-		err := CreateConditionRule(ctx, conditionRuleRes)
-		if err != nil {
-			logger.Errorf("create condition rule for app %s failed, cause: %s", appName, err)
+		if err := meshresource.ValidateRule(rule); err != nil {
 			return err
 		}
-		return nil
-	}
-	// otherwise, checkout condition one by one
-	for i, condition := range conditionRuleRes.Spec.Conditions {
-		oldDisabled := isInstanceTrafficDisabled(condition, instanceIP)
-		// if user needs to disable traffic and instance's traffic is already disabled, skip updating, directly return
-		if newDisabled && oldDisabled {
-			logger.Warnf("The instance %s has been disabled, skip updating condition rule", instanceIP)
-			return nil
-		}
-		// if user needs to enable traffic while instance's traffic is disabled, update condition rule
-		if !newDisabled && oldDisabled {
-			conditionRuleRes.Spec.Conditions = append(conditionRuleRes.Spec.Conditions[:i], conditionRuleRes.Spec.Conditions[i+1:]...)
-			if err = UpdateConditionRule(ctx, conditionRuleRes); err != nil {
-				logger.Errorf("update condition rule for app %s failed, cause: %s", appName, err)
-				return err
-			}
-			return nil
+		if err := persistRuleLocked(ctx, previous, rule, ""); err != nil {
+			return err
 		}
 	}
-	// if user needs to enable traffic while instance's traffic is already enabled, directly return
-	if !newDisabled {
-		logger.Warnf("the instance %s has been enabled, skip updating condition rule", instanceIP)
-		return nil
-	}
-	// else user needs ato disable traffic, add a disable condition
-	conditionRuleRes.Spec.Conditions = append(conditionRuleRes.Spec.Conditions, disableExpression(instanceIP))
-	if err := UpdateConditionRule(ctx, conditionRuleRes); err != nil {
-		logger.Errorf("update condition rule for app %s failed, cause: %s", appName, err)
-		return err
+	if event != nil {
+		event.Status = audit.StatusSuccess
+		event.AfterSnapshot = fmt.Sprintf(`{"trafficDisable":%t}`, trafficDisabled(rule, instanceIP))
 	}
 	return nil
 }
 
 func GetInstanceTrafficStatus(ctx consolectx.Context, mesh string, appName string, instanceIP string) (bool, error) {
-	resName := appName + constants.ConditionRuleDotSuffix
-	res, err := GetConditionRule(ctx, resName, mesh)
+	res, err := GetConditionRule(ctx, appName+constants.ConditionRuleDotSuffix, mesh)
 	if err != nil {
 		logger.Errorf("get condition rule for %s failed, cause: %s", appName, err)
 		return true, err
 	}
-	if res == nil {
-		return false, nil
-	}
-	disabled := false
-	slice.ForEachWithBreak(res.Spec.Conditions, func(_ int, condition string) bool {
-		disabled = isInstanceTrafficDisabled(condition, instanceIP)
-		return disabled
+	return trafficDisabled(res, instanceIP), nil
+}
+
+func trafficDisabled(rule *meshresource.ConditionRouteResource, instanceIP string) bool {
+	return rule != nil && rule.Spec != nil && slices.ContainsFunc(rule.Spec.Conditions, func(condition string) bool {
+		return isInstanceTrafficDisabled(condition, instanceIP)
 	})
-	return disabled, nil
 }
 
 func disableExpression(instanceIP string) string {
