@@ -63,10 +63,13 @@ type Subscriber interface {
 type Subscribers []Subscriber
 
 type ResourceChangedEvent struct {
-	typ     cache.DeltaType
-	oldObj  model.Resource
-	newObj  model.Resource
-	context map[string]string
+	// OnFailure schedules source reconciliation when a subscriber rejects an
+	// event or its queue is full. It may run concurrently and must not block.
+	OnFailure func() `json:"-"`
+	typ       cache.DeltaType
+	oldObj    model.Resource
+	newObj    model.Resource
+	context   map[string]string
 }
 
 var _ Event = &ResourceChangedEvent{}

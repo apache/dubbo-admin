@@ -20,6 +20,7 @@ package controller
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"sync"
 	"time"
@@ -219,7 +220,7 @@ func (s *informer) ShouldResync() bool {
 }
 
 // HandleDeltas is called for each delta when pop out from queue.
-func (s *informer) HandleDeltas(obj interface{}, _ bool) error {
+func (s *informer) HandleDeltas(obj interface{}, initial bool) error {
 	s.blockDeltas.Lock()
 	defer s.blockDeltas.Unlock()
 
@@ -227,21 +228,49 @@ func (s *informer) HandleDeltas(obj interface{}, _ bool) error {
 	if !ok {
 		return errors.New("object given as Process argument is not Deltas")
 	}
+	err := s.applyDeltas(deltas, initial)
+	// DeltaFIFO drops the entire batch on failure. A final deletion will
+	// never appear in another poll, even if an earlier write failed.
+	if err != nil && deltas.Newest().Type == cache.Deleted {
+		if retry, ok := s.listerWatcher.(interface{ RetryDelete(model.Resource) }); ok {
+			if res, convErr := s.toResource(deltas.Newest().Object); convErr == nil {
+				retry.RetryDelete(res)
+			}
+		}
+	}
+	return err
+}
+
+func (s *informer) applyDeltas(deltas cache.Deltas, initial bool) error {
 	// from oldest to newest
 	for _, d := range deltas {
 		resource, err := s.toResource(d.Object)
 		if err != nil {
-			logger.Errorf("object from ListWatcher is not conformed to Resource, obj: %v, err: %v", obj, err)
+			logger.Errorf("cannot convert informer delta: %v", err)
 			return err
 		}
 		switch d.Type {
 		case cache.Sync, cache.Replaced, cache.Added, cache.Updated:
 			if old, exists, err := s.indexer.Get(resource); err == nil && exists {
+				// Only suppress a repeat once the store contains the desired state.
+				// Initial delivery still rebuilds downstream resources on restart.
+				previous := old.(model.Resource)
+				if filter, ok := s.listerWatcher.(interface{ SkipUnchanged(cache.DeltaType) bool }); ok &&
+					!initial && filter.SkipUnchanged(d.Type) &&
+					model.Equal(previous.ResourceSpec(), resource.ResourceSpec()) &&
+					maps.Equal(previous.ResourceMeta().Labels, resource.ResourceMeta().Labels) &&
+					maps.Equal(previous.ResourceMeta().Annotations, resource.ResourceMeta().Annotations) {
+					// An unchanged poll can still repair dropped downstream events.
+					if d.Type == cache.Updated {
+						s.EmitEvent(cache.Sync, previous, previous)
+					}
+					continue
+				}
 				if err := s.indexer.Update(resource); err != nil {
 					logger.Errorf("failed to update resource in informer, cause: %v, resource: %s,", err, resource.String())
 					return err
 				}
-				s.EmitEvent(cache.Updated, old.(model.Resource), resource)
+				s.EmitEvent(cache.Updated, previous, resource)
 			} else {
 				if err := s.indexer.Add(resource); err != nil {
 					logger.Errorf("failed to add resource to informer, cause %v, resource: %s,", err, resource.String())
@@ -290,6 +319,20 @@ func (s *informer) toResource(obj interface{}) (model.Resource, error) {
 // EmitEvent emits an event to the event bus.
 func (s *informer) EmitEvent(typ cache.DeltaType, oldObj model.Resource, newObj model.Resource) {
 	event := events.NewResourceChangedEvent(typ, oldObj, newObj)
+	if source, ok := s.listerWatcher.(interface {
+		RetryNotification(model.Resource, func())
+		ForgetNotification(model.Resource)
+	}); ok {
+		if typ == cache.Deleted {
+			// DeltaFIFO drops duplicate deletes once the raw row is gone.
+			event.OnFailure = func() {
+				source.RetryNotification(oldObj, func() { s.EmitEvent(typ, oldObj, nil) })
+			}
+		} else if newObj != nil {
+			// Only a persisted replacement supersedes a pending deletion.
+			source.ForgetNotification(newObj)
+		}
+	}
 	s.emitter.Send(event)
 }
 

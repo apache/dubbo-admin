@@ -24,6 +24,7 @@ import (
 	"github.com/nacos-group/nacos-sdk-go/v2/model"
 	"github.com/nacos-group/nacos-sdk-go/v2/vo"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/watch"
 
 	"github.com/apache/dubbo-admin/pkg/config/discovery"
 )
@@ -35,7 +36,7 @@ type groupProbe struct {
 
 func (p *groupProbe) GetAllServicesInfo(param vo.GetAllServiceInfoParam) (model.ServiceList, error) {
 	p.groups = append(p.groups, param.GroupName)
-	return model.ServiceList{Doms: []string{"orders"}}, nil
+	return model.ServiceList{Count: 1, Doms: []string{"orders"}}, nil
 }
 func (p *groupProbe) GetService(param vo.GetServiceParam) (model.Service, error) {
 	p.groups = append(p.groups, param.GroupName)
@@ -71,5 +72,33 @@ func TestPlatformNacosGroups(t *testing.T) {
 	cfg.Properties.PlatformNacos = nil
 	if len(lw.toNacosServiceResource("orders", instances).Spec.Instances) != 2 {
 		t.Fatal("changed existing discovery")
+	}
+}
+
+func TestRegistryNacosGroups(t *testing.T) {
+	for _, tc := range []struct{ query, want string }{
+		{"", "DEFAULT_GROUP"},
+		{"?registry.group=REG", "REG"},
+		{", b:8848?group=MULTI", "MULTI"},
+		{"?group=ORDERS&registry.group=REG", "ORDERS"},
+		{"?nacos.group=NATIVE&group=ORDERS", "NATIVE"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			cfg := &discovery.Config{ID: "mesh", Address: discovery.AddressConfig{Registry: "nacos://localhost:8848" + tc.query}}
+			probe := &groupProbe{}
+			lw := NewNacosServiceListerWatcher(cfg, probe)
+			lw.resultChan = make(chan watch.Event, 1)
+			if _, err := lw.List(metav1.ListOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := lw.fetchAndProcessService(); err != nil {
+				t.Fatal(err)
+			}
+			for _, group := range probe.groups {
+				if group != tc.want {
+					t.Fatalf("expected %q for list, get and subscribe, got %v", tc.want, probe.groups)
+				}
+			}
+		})
 	}
 }

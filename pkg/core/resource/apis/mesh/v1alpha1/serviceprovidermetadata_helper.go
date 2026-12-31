@@ -19,6 +19,7 @@ package v1alpha1
 
 import (
 	"encoding/json"
+	"strings"
 
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
 	"github.com/apache/dubbo-admin/pkg/common/constants"
@@ -31,6 +32,9 @@ func ToServiceProviderMetadataResource(mesh, name, data string) coremodel.Resour
 	err := json.Unmarshal([]byte(data), metadataSpec)
 	if err != nil {
 		logger.Errorf("cannot unmarshal service provider metadata %s in %s, cause: %s, raw content:\n %s,", name, mesh, err, data)
+		return nil
+	}
+	if strings.TrimSpace(metadataSpec.CanonicalName) == "" {
 		return nil
 	}
 	metadataSpec.ServiceName = metadataSpec.CanonicalName
