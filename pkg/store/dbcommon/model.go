@@ -19,6 +19,7 @@ package dbcommon
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 	"unicode"
@@ -154,15 +155,15 @@ func resourceForStorage(r model.Resource) model.Resource {
 	}
 	if longName && version == nil {
 		annotations[longInstanceName] = *name
-		*name = meshresource.ZKMetadataName("", "", value)
+		*name = meshresource.ZKMetadataName("", value)
 	} else if longName {
 		full, _ := json.Marshal([3]string{*name, *version, *group})
 		annotations[longServiceIdentity] = string(full)
-		*name, *version, *group = meshresource.ZKMetadataName("", "", value), "", ""
+		*name, *version, *group = meshresource.ZKMetadataName("", value), "", ""
 	}
 	if longApp {
 		annotations[longApplicationName] = *app
-		*app = meshresource.ZKMetadataName("", "", *app)
+		*app = meshresource.ZKMetadataName("", *app)
 	}
 	return r
 }
@@ -180,11 +181,11 @@ func (rm *ResourceModel) ToResource() (model.Resource, error) {
 	}
 	annotations := resource.ResourceMeta().Annotations
 	name, version, group, app := indexedFields(resource)
-	if full, ok := annotations[longApplicationName]; ok && app != nil && *app == meshresource.ZKMetadataName("", "", full) {
+	if full, ok := annotations[longApplicationName]; ok && app != nil && *app == meshresource.ZKMetadataName("", full) {
 		*app = full
 		delete(annotations, longApplicationName)
 	}
-	if full, ok := annotations[longInstanceName]; ok && name != nil && version == nil && *name == meshresource.ZKMetadataName("", "", full) {
+	if full, ok := annotations[longInstanceName]; ok && name != nil && version == nil && *name == meshresource.ZKMetadataName("", full) {
 		*name = full
 		delete(annotations, longInstanceName)
 	}
@@ -199,14 +200,23 @@ func (rm *ResourceModel) ToResource() (model.Resource, error) {
 	return resource, nil
 }
 
-// MySQL creates indexed strings without an explicit size as varchar(191).
-// Only this search column is bounded. The key and JSON retain their identity.
 func (gs *GormStore) storageModel(resource model.Resource) (*ResourceModel, error) {
 	row, err := FromResource(resource)
-	if err == nil && gs.pool.GetDB().Dialector.Name() == "mysql" && utf8.RuneCountInString(row.Name) > 191 {
-		row.Name = string([]rune(row.Name)[:191])
+	if err != nil {
+		return nil, err
 	}
-	return row, err
+	switch gs.pool.GetDB().Dialector.Name() {
+	case "postgres":
+		if n := utf8.RuneCountInString(row.ResourceKey); n > 255 {
+			return nil, fmt.Errorf("PostgreSQL %s key length %d exceeds 255 characters", row.ResourceKind, n)
+		}
+	case "mysql":
+		// Only the indexed search column is bounded. The key and JSON retain their identity.
+		if utf8.RuneCountInString(row.Name) > 191 {
+			row.Name = string([]rune(row.Name)[:191])
+		}
+	}
+	return row, nil
 }
 
 // FromResource converts a Resource object to a database model

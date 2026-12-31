@@ -179,7 +179,7 @@ func (s *ServiceProviderMetadataEventSubscriber) syncService(mesh, serviceName, 
 		providers = append(providers, res)
 	}
 
-	name := meshresource.ZKMetadataName(mesh, "", serviceKey)
+	name := meshresource.ZKMetadataName(mesh, serviceKey)
 	rawOldRes, exists, err := s.serviceStore.GetByKey(coremodel.BuildResourceKey(mesh, name))
 	if err != nil {
 		return err

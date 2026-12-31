@@ -25,31 +25,28 @@ import (
 	coremodel "github.com/apache/dubbo-admin/pkg/core/resource/model"
 )
 
-// ZKMetadataName bounds mesh/name for older stores while preserving the
-// timestamp prefix used to order events. Paths and service identities stay
-// in the resource spec, independent of the name used for storage.
-func ZKMetadataName(mesh, prefix, name string) string {
-	remaining := 255 - utf8.RuneCountInString(coremodel.BuildResourceKey(mesh, prefix))
-	if utf8.RuneCountInString(name) > remaining {
-		sum := sha256.Sum256([]byte(name))
-		// Preserve every existing key that fits. For very long mesh IDs the
-		// remaining space still accommodates a 128-bit identifier.
-		if remaining < len("zk:")+sha256.Size*2 {
-			return prefix + fmt.Sprintf("zk:%x", sum[:16])
-		}
-		name = fmt.Sprintf("zk:%x", sum)
+// ZKMetadataName preserves existing keys that fit in older stores. The full
+// path or service identity stays in the spec, independent of the storage name.
+func ZKMetadataName(mesh, name string) string {
+	remaining := 255 - utf8.RuneCountInString(coremodel.BuildResourceKey(mesh, ""))
+	if utf8.RuneCountInString(name) <= remaining {
+		return name
 	}
-	return prefix + name
+	sum := sha256.Sum256([]byte(name))
+	if remaining < len("zk:")+sha256.Size*2 {
+		return fmt.Sprintf("zk:%x", sum[:16])
+	}
+	return fmt.Sprintf("zk:%x", sum)
 }
 
 // RegistryResourceKey maps an application or instance name to its storage key.
 // The full registry name stays in the resource spec and in console responses.
 func RegistryResourceKey(mesh, name string) string {
-	return coremodel.BuildResourceKey(mesh, ZKMetadataName(mesh, "", name))
+	return coremodel.BuildResourceKey(mesh, ZKMetadataName(mesh, name))
 }
 
 func ToZKMetadataResource(mesh, nodePath, nodeData string) *ZKMetadataResource {
-	res := NewZKMetadataResourceWithAttributes(ZKMetadataName(mesh, "", nodePath), mesh)
+	res := NewZKMetadataResourceWithAttributes(ZKMetadataName(mesh, nodePath), mesh)
 	res.Spec.NodePath = nodePath
 	res.Spec.NodeData = nodeData
 	return res

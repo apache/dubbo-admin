@@ -37,7 +37,7 @@ func ToServiceConsumerMetadataByRawData(mesh string, data string) coremodel.Reso
 	if res == nil {
 		return nil
 	}
-	res.Name = ZKMetadataName(mesh, "", res.Name)
+	res.Name = ZKMetadataName(mesh, res.Name)
 	return res
 }
 

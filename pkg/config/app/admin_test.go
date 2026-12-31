@@ -122,7 +122,7 @@ discovery:
 	require.ErrorContains(t, err, "sessionSecret")
 }
 
-func TestZooKeeperMySQLMeshLength(t *testing.T) {
+func TestZooKeeperMeshLengthByStore(t *testing.T) {
 	t.Setenv(configauth.SessionSecretEnvVar, strings.Repeat("s", 32))
 	cfg := DefaultAdminConfig()
 	cfg.Console = console.DefaultConsoleConfig()
@@ -134,5 +134,11 @@ func TestZooKeeperMySQLMeshLength(t *testing.T) {
 	zk.ID += "x"
 	require.ErrorContains(t, cfg.Validate(), "191")
 	cfg.Store.Type = store.Postgres
+	for _, length := range []int{200, 221, 222} {
+		zk.ID = strings.Repeat("界", length)
+		require.NoError(t, cfg.Validate())
+	}
+	cfg.Store.Type = store.Memory
+	zk.ID = strings.Repeat("界", 300)
 	require.NoError(t, cfg.Validate())
 }

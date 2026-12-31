@@ -108,7 +108,7 @@ func (s *InstanceEventSubscriber) ProcessEvent(event events.Event) error {
 }
 
 func BuildAppResource(mesh string, name string, instanceCount int64) *meshresource.ApplicationResource {
-	appRes := meshresource.NewApplicationResourceWithAttributes(meshresource.ZKMetadataName(mesh, "", name), mesh)
+	appRes := meshresource.NewApplicationResourceWithAttributes(meshresource.ZKMetadataName(mesh, name), mesh)
 	appRes.Spec = &meshproto.Application{
 		Name:          name,
 		InstanceCount: instanceCount,

@@ -1787,7 +1787,7 @@ func TestServiceIndexSharedPrefix(t *testing.T) {
 	var input []interface{}
 	for _, name := range []string{prefix, prefix + "AB", prefix + "AC"} {
 		key := meshresource.BuildServiceIdentityKey(name, "v1", "retail")
-		r := meshresource.NewServiceResourceWithAttributes(meshresource.ZKMetadataName("mesh", "", key), "mesh")
+		r := meshresource.NewServiceResourceWithAttributes(meshresource.ZKMetadataName("mesh", key), "mesh")
 		r.Spec.Name, r.Spec.Version, r.Spec.Group = name, "v1", "retail"
 		input = append(input, r)
 	}

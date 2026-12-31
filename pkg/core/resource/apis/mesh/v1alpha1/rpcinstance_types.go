@@ -115,7 +115,7 @@ func NewRPCInstanceResourceWithAttributes(name string, mesh string) *RPCInstance
 			APIVersion: "v1alpha1",
 		},
 		ObjectMeta: metav1.ObjectMeta{
-			Name:   ZKMetadataName(mesh, "", name),
+			Name:   ZKMetadataName(mesh, name),
 			Labels: map[string]string{},
 		},
 		Mesh: mesh,

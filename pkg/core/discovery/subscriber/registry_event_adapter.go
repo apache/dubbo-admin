@@ -18,9 +18,12 @@
 package subscriber
 
 import (
+	"crypto/rand"
+	"encoding/base32"
 	"fmt"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
@@ -30,6 +33,30 @@ import (
 	"github.com/apache/dubbo-admin/pkg/core/store"
 )
 
+// Keep the sortable time prefix across clock regressions. The process suffix
+// separates concurrent writers without embedding business fields in the key.
+type zkEventClock struct {
+	last   atomic.Int64
+	writer string
+}
+
+func newZKEventClock() *zkEventClock {
+	var id [8]byte
+	rand.Read(id[:])
+	return &zkEventClock{writer: base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(id[:])}
+}
+
+func (c *zkEventClock) next(now time.Time) string {
+	for {
+		prev := c.last.Load()
+		ns := max(now.UnixNano(), prev+1)
+		if c.last.CompareAndSwap(prev, ns) {
+			return fmt.Sprintf("%019d-%s", ns, c.writer)
+		}
+	}
+}
+
+var zkEvents = newZKEventClock()
 var registryEventNameSanitizer = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
 
 // RegistryEventInput carries the data needed to record a registry-side event
@@ -80,25 +107,20 @@ func RecordRegistryEvent(storeRouter store.Router, input RegistryEventInput) {
 		involvedObjName = input.AppName
 	}
 
-	nameSeed := strings.Join([]string{
-		input.SourceType,
-		input.Category,
-		input.Action,
-		input.AppName,
-		input.ServiceName,
-		input.InstanceName,
-		input.InstanceIP,
-	}, "-")
-	sanitized := registryEventNameSanitizer.ReplaceAllString(nameSeed, "-")
-	sanitized = strings.Trim(sanitized, "-")
-	if sanitized == "" {
-		sanitized = "event"
-	}
-	prefix := fmt.Sprintf("%d-", now.UnixNano())
-	eventName := prefix + sanitized
 	zkMetadata := input.SourceType == "zookeeper" && input.Category == "metadata"
+	var eventName string
 	if zkMetadata {
-		eventName = meshresource.ZKMetadataName(input.Mesh, prefix, sanitized)
+		eventName = zkEvents.next(now)
+	} else {
+		seed := strings.Join([]string{
+			input.SourceType, input.Category, input.Action, input.AppName,
+			input.ServiceName, input.InstanceName, input.InstanceIP,
+		}, "-")
+		sanitized := strings.Trim(registryEventNameSanitizer.ReplaceAllString(seed, "-"), "-")
+		if sanitized == "" {
+			sanitized = "event"
+		}
+		eventName = fmt.Sprintf("%d-%s", now.UnixNano(), sanitized)
 	}
 
 	eventType := "normal"

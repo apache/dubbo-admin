@@ -113,6 +113,24 @@ func TestPostgresZKMetadataRollback(t *testing.T) {
 	require.ElementsMatch(t, []string{old.ResourceKey(), second.ResourceKey()}, keys)
 }
 
+func TestPostgresZKMetadataKeyLimit(t *testing.T) {
+	nodes := NewGormStore(meshresource.ZKMetadataKind, "", &ConnectionPool{db: postgresZKTestDB(t)})
+	require.NoError(t, nodes.Init(nil))
+	// A stable short name needs 35 characters, independent of event IDs.
+	for _, n := range []int{219, 220, 221} {
+		mesh := strings.Repeat("界", n)
+		long := meshresource.ToZKMetadataResource(mesh, "/dubbo/metadata/"+strings.Repeat("长", 255), "")
+		if n == 219 {
+			require.NoError(t, nodes.Add(long))
+		} else {
+			require.ErrorContains(t, nodes.Add(long), fmt.Sprintf("key length %d exceeds 255", n+36))
+		}
+		// A rejected write must not abort the transaction or prevent shorter keys.
+		short := meshresource.ToZKMetadataResource(mesh, "/dubbo/metadata/a/provider/b", "")
+		require.NoError(t, nodes.Add(short))
+	}
+}
+
 type eventStoreRouter struct {
 	store.Router
 	events *GormStore
@@ -148,6 +166,40 @@ func TestPostgresZKMetadataEventIndex(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, results, 3)
 	}
+}
+
+func TestPostgresRegistryEventKeyLimit(t *testing.T) {
+	tx := postgresZKTestDB(t)
+	events := NewGormStore(meshresource.LifecycleEventKind, "", &ConnectionPool{db: tx})
+	require.NoError(t, events.Init(nil))
+	mesh := strings.Repeat("界", 221)
+	legacy := meshresource.NewLifecycleEventResourceWithAttributes("1600000000000000000-old", mesh)
+	legacy.Spec.InvolvedObjName = "shop/Orders"
+	require.NoError(t, events.Add(legacy))
+	subscriber.RecordRegistryEvent(eventStoreRouter{events: events}, subscriber.RegistryEventInput{
+		Mesh: mesh, SourceType: "zookeeper", Category: "metadata", Action: "updated",
+		AppName: "shop", ServiceName: "Orders", Message: "updated",
+	})
+	keys, err := events.IndexKeys(index.ByMeshIndex, mesh)
+	require.NoError(t, err)
+	require.Len(t, keys, 2)
+	require.NoError(t, tx.Where("resource_kind = ?", meshresource.LifecycleEventKind.ToString()).Delete(&ResourceIndexModel{}).Error)
+	reopened := NewGormStore(meshresource.LifecycleEventKind, "", &ConnectionPool{db: tx})
+	require.NoError(t, reopened.Init(nil))
+	page, err := reopened.PageListByIndexes([]index.IndexCondition{
+		{IndexName: index.ByMeshIndex, Value: mesh, Operator: index.Equals},
+		{IndexName: index.ByLifecycleEventInvolvedObjName, Value: "shop/Orders", Operator: index.Equals},
+	}, coremodel.PageReq{PageOffset: 1, PageSize: 1})
+	require.NoError(t, err)
+	require.Equal(t, 2, page.Total)
+	require.Len(t, page.Data, 1)
+	event := page.Data[0].(*meshresource.LifecycleEventResource)
+	require.Equal(t, "updated", event.Spec.Message)
+	require.Equal(t, 255, utf8.RuneCountInString(event.ResourceKey()))
+
+	event.Mesh += "x"
+	require.ErrorContains(t, reopened.Add(event), "LifecycleEvent key length 256 exceeds 255")
+	require.NoError(t, reopened.Delete(legacy))
 }
 
 type discardServiceEvents struct{}

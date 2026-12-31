@@ -25,7 +25,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/apache/dubbo-admin/pkg/config/discovery"
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 )
 
@@ -79,6 +78,12 @@ func TestZKMetadataKeys(t *testing.T) {
 	deleted := toDeleteZKMetadataResource(mesh, long).(*meshresource.ZKMetadataResource)
 	require.Equal(t, first.ResourceKey(), deleted.ResourceKey())
 	require.Equal(t, long, deleted.Spec.NodePath)
+
+	longMesh := strings.Repeat("界", 219)
+	compact := toUpsertZKMetadataResource(longMesh, long, "v1")
+	require.Equal(t, 255, utf8.RuneCountInString(compact.ResourceKey()))
+	require.Equal(t, compact.ResourceKey(), toDeleteZKMetadataResource(longMesh, long).ResourceKey())
+	require.NotEqual(t, compact.ResourceKey(), toUpsertZKMetadataResource(longMesh, path+"2", "v1").ResourceKey())
 }
 
 func TestZKServiceMetadataKeys(t *testing.T) {
@@ -97,16 +102,6 @@ func TestZKServiceMetadataKeys(t *testing.T) {
 	require.Equal(t, service, consumer.Spec.ServiceName)
 	require.Equal(t, provider.ResourceKey(), meshresource.ToServiceProviderMetadataRes(mesh, definition).ResourceKey())
 	require.NotEqual(t, provider.ResourceKey(), meshresource.ToServiceProviderMetadataRes(mesh, strings.ReplaceAll(definition, app, app+"b")).ResourceKey())
-}
-
-func TestZKMetadataEventNameKeepsTimestamp(t *testing.T) {
-	const prefix = "1700000000000000000-"
-	require.Equal(t, prefix+"event", meshresource.ZKMetadataName("mesh", prefix, "event"))
-	long := strings.Repeat("a", 240)
-	name := meshresource.ZKMetadataName("mesh", prefix, long)
-	require.True(t, strings.HasPrefix(name, prefix))
-	require.LessOrEqual(t, len("mesh/"+name), 255)
-	require.NotEqual(t, name, meshresource.ZKMetadataName("mesh", prefix, long+"2"))
 }
 
 func TestRegistryInstanceKeysMatchAcrossSources(t *testing.T) {
@@ -129,18 +124,4 @@ func TestRegistryInstanceKeysMatchAcrossSources(t *testing.T) {
 			require.Equal(t, name, instance.Spec.Name)
 		}
 	}
-}
-
-func TestZKMetadataKeyIncludesMeshAndTimestamp(t *testing.T) {
-	const prefix = "1700000000000000000-"
-	mesh := strings.Repeat("界", 199)
-	cfg := discovery.Config{Type: discovery.Zookeeper, ID: mesh, Name: "zookeeper", Address: discovery.AddressConfig{Registry: "zookeeper://127.0.0.1:2181"}}
-	require.NoError(t, cfg.Validate())
-	long := strings.Repeat("x", 300)
-	name := meshresource.ZKMetadataName(mesh, prefix, long)
-	require.True(t, strings.HasPrefix(name, prefix+"zk:"))
-	require.LessOrEqual(t, utf8.RuneCountInString(mesh+"/"+name), 255)
-	require.NotEqual(t, name, meshresource.ZKMetadataName(mesh, prefix, long+"y"))
-	cfg.ID += "x"
-	require.Error(t, cfg.Validate())
 }
