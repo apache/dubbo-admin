@@ -29,8 +29,8 @@ jobs:
     runs-on: ubuntu-latest
     if: github.repository == 'apache/dubbo-admin'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Install YAML parser
@@ -51,7 +51,7 @@ jobs:
     runs-on: ubuntu-latest
     if: github.repository == 'apache/dubbo-admin'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check License Header
         uses: apache/skywalking-eyes/header@main
         env:
@@ -73,9 +73,9 @@ jobs:
           - ubuntu-latest
     if: github.repository == 'apache/dubbo-admin'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '18'
           cache: 'yarn'
@@ -91,7 +91,7 @@ jobs:
       - name: Copy Dist Directory
         run: cp -r ui-vue3/dist/ app/dubbo-ui/
       - name: Setup Go ${{ matrix.go_version }}
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
