@@ -21,7 +21,10 @@ MAKEFLAGS += --warn-undefined-variables
 MAKEFLAGS += --no-builtin-rules
 MAKEFLAGS += --no-print-directory
 
-.PHONY: help test test-router-rule-chain-e2e fmt clean lint
+.PHONY: help test test-router-rule-chain-e2e fmt clean lint build-k6
+
+K6_VERSION ?= v1.0.0
+K6_BIN ?= bin/k6-dubbo
 
 help:
 	@echo "Available commands:"
@@ -30,6 +33,7 @@ help:
 	@echo "  clean      - Clean test generate files"
 	@echo "  fmt        - Format code"
 	@echo "  lint       - Run golangci-lint"
+	@echo "  build-k6   - Build custom k6 binary with xk6-dubbo extension into $(K6_BIN)"
 
 # Run unit tests
 test: clean
@@ -56,3 +60,12 @@ lint: install-golangci-lint
 
 install-golangci-lint:
 	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.4.0
+
+install-xk6:
+	go install go.k6.io/xk6/cmd/xk6@v1.5.1
+
+build-k6:
+	mkdir -p $(dir $(K6_BIN))
+	xk6 build $(K6_VERSION) \
+		--with github.com/apache/dubbo-admin/tools/xk6-dubbo=./tools/xk6-dubbo \
+		--output $(K6_BIN)
