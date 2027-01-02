@@ -159,20 +159,27 @@ func TestAdminArgumentValidation(t *testing.T) {
 	}
 }
 
-func TestExactIDs(t *testing.T) {
-	for _, n := range []string{"9007199254740993", "9007199254740993.0", "9007199254740993e0"} {
-		args, err := decodeArgsJSON([]string{"Order", "long"}, `[{"items":[{"userId":`+n+`}]},`+n+`]`)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got := args[0].(map[string]any)["items"].([]any)[0].(map[string]any)["userId"]
-		if got != int64(9007199254740993) || args[1] != got {
-			t.Fatalf("%s became %#v", n, args)
+func TestGenericObjectMatchesAdmin(t *testing.T) {
+	args, err := decodeArgsJSON([]string{"Order"}, `[{"items":[{"qty":42,"id":"9007199254740993"}]}]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := args[0].(map[string]any)["items"].([]any)[0].(map[string]any)
+	if item["qty"] != float64(42) || item["id"] != "9007199254740993" {
+		t.Fatalf("unexpected item: %#v", item)
+	}
+}
+
+func TestExactLong(t *testing.T) {
+	for _, number := range []string{"9007199254740993", "9007199254740993.0", "9007199254740993e0"} {
+		args, err := decodeArgsJSON([]string{"long"}, "["+number+"]")
+		if err != nil || args[0] != int64(9007199254740993) {
+			t.Fatalf("%s became %#v, error: %v", number, args, err)
 		}
 	}
-	for _, raw := range []string{`[{"id":9223372036854775808}]`, `[{"id":9223372036854775808.0}]`} {
-		if _, err := decodeArgsJSON([]string{"Order"}, raw); err == nil {
-			t.Fatal(raw)
+	for _, number := range []string{"9223372036854775808", "9223372036854775808.0"} {
+		if _, err := decodeArgsJSON([]string{"long"}, "["+number+"]"); err == nil {
+			t.Fatal(number)
 		}
 	}
 }

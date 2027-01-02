@@ -18,11 +18,11 @@
 package dubbo
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
 	"math/big"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -226,69 +226,11 @@ func parseBoundedInt64Raw(raw json.RawMessage, minValue, maxValue int64) (int64,
 }
 
 func decodeJSONValue(raw json.RawMessage) (any, error) {
-	var v any
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if err := dec.Decode(&v); err != nil {
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
 		return nil, err
 	}
-	return normalizeNumbers(v)
-}
-
-// Keep integer tokens exact even when no nested field schema is available.
-func normalizeNumbers(value any) (any, error) {
-	switch v := value.(type) {
-	case json.Number:
-		if !strings.ContainsAny(string(v), ".eE") {
-			return v.Int64()
-		}
-		r, err := decimalValue(string(v), 512)
-		if err != nil {
-			return nil, err
-		}
-		if r.IsInt() {
-			if !r.Num().IsInt64() {
-				return nil, fmt.Errorf("integer outside int64 range")
-			}
-			return r.Num().Int64(), nil
-		}
-		return v.Float64()
-	case []any:
-		for i, item := range v {
-			n, err := normalizeNumbers(item)
-			if err != nil {
-				return nil, fmt.Errorf("element %d: %w", i, err)
-			}
-			v[i] = n
-		}
-	case map[string]any:
-		for k, item := range v {
-			n, err := normalizeNumbers(item)
-			if err != nil {
-				return nil, fmt.Errorf("field %q: %w", k, err)
-			}
-			v[k] = n
-		}
-	}
 	return value, nil
-}
-
-// Bound work before expanding an exponent into an exact rational.
-func decimalValue(text string, maxExponent int) (*big.Rat, error) {
-	if len(text) > 512 || strings.ContainsAny(text, "/xXpP_") {
-		return nil, fmt.Errorf("invalid decimal")
-	}
-	if i := strings.IndexAny(text, "eE"); i >= 0 {
-		exp, err := strconv.Atoi(text[i+1:])
-		if err != nil || exp < -maxExponent || exp > maxExponent {
-			return nil, fmt.Errorf("decimal exponent out of range")
-		}
-	}
-	r, ok := new(big.Rat).SetString(text)
-	if !ok {
-		return nil, fmt.Errorf("invalid decimal")
-	}
-	return r, nil
 }
 
 func parseInt64Raw(raw json.RawMessage) (int64, error) {
@@ -321,25 +263,46 @@ func parseJSONStringRaw(raw json.RawMessage) (string, bool, error) {
 	return value, true, nil
 }
 
+var genericInvokeDecimalPattern = regexp.MustCompile(`^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$`)
+
 func parseInt64Text(text string) (int64, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return 0, fmt.Errorf("empty value")
 	}
-	if len(text) > 64 {
+
+	const (
+		maxNumericTextLen = 64
+		maxExponent       = 64
+	)
+	if len(text) > maxNumericTextLen {
 		return 0, fmt.Errorf("integer value is too long")
 	}
-	if strings.ContainsAny(text, ".eE") {
-		r, err := decimalValue(text, 64)
-		if err != nil {
-			return 0, err
-		}
-		if !r.IsInt() || !r.Num().IsInt64() {
-			return 0, fmt.Errorf("expected exact int64")
-		}
-		return r.Num().Int64(), nil
+	if !genericInvokeDecimalPattern.MatchString(text) {
+		return 0, fmt.Errorf("invalid integer value %q", text)
 	}
-	return strconv.ParseInt(text, 10, 64)
+	if !strings.ContainsAny(text, ".eE") {
+		return strconv.ParseInt(text, 10, 64)
+	}
+
+	if index := strings.IndexAny(text, "eE"); index >= 0 {
+		exp, err := strconv.ParseInt(text[index+1:], 10, 64)
+		if err != nil || exp < -maxExponent || exp > maxExponent {
+			return 0, fmt.Errorf("invalid integer exponent in %q", text)
+		}
+	}
+
+	value, ok := new(big.Rat).SetString(text)
+	if !ok {
+		return 0, fmt.Errorf("invalid integer value %q", text)
+	}
+	if !value.IsInt() {
+		return 0, fmt.Errorf("value %q is not an integer", text)
+	}
+	if !value.Num().IsInt64() {
+		return 0, fmt.Errorf("value %q out of int64 range", text)
+	}
+	return value.Num().Int64(), nil
 }
 
 func parseFloat64Text(text string) (float64, error) {
