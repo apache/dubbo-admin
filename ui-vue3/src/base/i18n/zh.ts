@@ -889,6 +889,14 @@ const words: I18nType = {
     copyFailed: '复制失败'
   },
   debugDomain: {
+    mode: '调用模式',
+    nativeIdl: '原生 IDL 调用（请求的 generic={mode} 未生效）',
+    directMode: '普通调用 (false)',
+    undeclared: '未声明',
+    invalidMode: '不支持的调用模式',
+    modeUnknown: '实例未声明泛化模式，支持情况未确认',
+    modeMismatch: '当前调用模式与实例声明不一致',
+    directLimit: '非 IDL 普通调用仅支持无参方法或非 null 的 java.lang.String 参数',
     methodList: '方法列表',
     filterMethodPlaceholder: '筛选方法名...',
     noMatchedMethod: '无匹配方法',

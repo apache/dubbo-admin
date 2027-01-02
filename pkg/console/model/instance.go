@@ -54,6 +54,13 @@ func NewSearchPaginationResult() *SearchPaginationResult {
 	return &SearchPaginationResult{}
 }
 
+type ServiceProviderInstanceResp struct {
+	*SearchInstanceResp
+	Generic             string `json:"generic,omitempty"`
+	Serialization       string `json:"serialization,omitempty"`
+	PreferSerialization string `json:"preferSerialization,omitempty"`
+}
+
 type SearchInstanceResp struct {
 	Ip               string                 `json:"ip"`
 	Name             string                 `json:"name"`
