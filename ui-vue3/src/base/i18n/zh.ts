@@ -683,6 +683,7 @@ const words: I18nType = {
   },
   debugDomain: {
     mode: '调用模式',
+    nativeIdl: '原生 IDL 调用（请求的 generic={mode} 未生效）',
     directMode: '普通调用 (false)',
     undeclared: '未声明',
     invalidMode: '不支持的调用模式',

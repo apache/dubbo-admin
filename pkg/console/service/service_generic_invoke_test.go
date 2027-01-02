@@ -19,14 +19,17 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
+	"dubbo.apache.org/dubbo-go/v3/filter/generic/generalizer"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/protocol/result"
 	meshproto "github.com/apache/dubbo-admin/api/mesh/v1alpha1"
@@ -34,6 +37,7 @@ import (
 	meshresource "github.com/apache/dubbo-admin/pkg/core/resource/apis/mesh/v1alpha1"
 	hessian "github.com/apache/dubbo-go-hessian2"
 	"github.com/stretchr/testify/require"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
 
 // Capture the invocation after the real SDK reference and filter chain.
@@ -105,17 +109,28 @@ func TestGenericInvokeSDKModes(t *testing.T) {
 	}
 }
 
-func TestDirectInvokeDubboHessian2(t *testing.T) {
+type gsonRequest struct {
+	ID int64 `json:"id"`
+}
+
+func (gsonRequest) JavaClassName() string { return "example.Request" }
+
+func TestInvokeDubboHessian2(t *testing.T) {
 	const serviceName = "example.DirectEcho"
 	port := reserveLocalTCPPort(t)
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	url, err := common.NewURL("dubbo://" + addr + "/" + serviceName + "?interface=" + serviceName + "&serialization=hessian2")
 	require.NoError(t, err)
 
-	// Export a real Dubbo server and return what it decoded over the wire.
+	// Capture the first business argument after Dubbo/Hessian2 decoding.
+	received := make(chan hessian.Object, 1)
 	exporter := extension.GetProtocol("dubbo").Export(&captureInvokeInvoker{
 		BaseInvoker: base.NewBaseInvoker(url),
 		invoke: func(_ *common.URL, inv base.Invocation) result.Result {
+			if inv.MethodName() == constant.Generic {
+				received <- inv.Arguments()[2].([]hessian.Object)[0]
+				return &result.RPCResult{Rest: "ok"}
+			}
 			return &result.RPCResult{Rest: map[string]any{"method": inv.MethodName(), "values": inv.Arguments()}}
 		},
 	})
@@ -135,6 +150,34 @@ func TestDirectInvokeDubboHessian2(t *testing.T) {
 	require.Equal(t, "dubbo", resp.Protocol)
 	require.Equal(t, "hessian2", resp.Serialization)
 	require.Equal(t, map[string]any{"method": "echo", "values": []any{"hello"}}, resp.RawResult)
+
+	for _, tc := range []struct {
+		mode, typ, raw string
+		decoder        generalizer.Generalizer
+		want           any
+	}{
+		{"gson", "example.Request", `{"id":9223372036854775807}`,
+			generalizer.GetGsonGeneralizer(), &gsonRequest{ID: 9223372036854775807}},
+		{"protobuf-json", "grpc.health.v1.HealthCheckRequest", `{"service":"test"}`,
+			generalizer.GetProtobufJsonGeneralizer(), &healthpb.HealthCheckRequest{Service: "test"}},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			provider := meshresource.NewServiceProviderMetadataResourceWithAttributes("provider", "mesh")
+			provider.Spec.ServiceName = serviceName
+			provider.Spec.Methods = []*meshproto.Method{{Name: "echo", ParameterTypes: []string{tc.typ}, ReturnType: "java.lang.String"}}
+			ctx := invokeTestCatalog(t, "dubbo", int64(port), provider)
+			resp, err := InvokeServiceGeneric(ctx, model.ServiceGenericInvokeReq{
+				BaseServiceReq: model.BaseServiceReq{Mesh: "mesh", ServiceName: serviceName},
+				InstanceName:   "instance", MethodName: "echo", Signature: tc.typ + "->java.lang.String",
+				Generic: tc.mode, Args: []json.RawMessage{json.RawMessage(tc.raw)}, TimeoutMs: 3000,
+			})
+			require.NoError(t, err)
+			require.Equal(t, "ok", resp.RawResult)
+			got, err := tc.decoder.Realize(<-received, reflect.TypeOf(tc.want).Elem())
+			require.NoError(t, err)
+			require.EqualExportedValues(t, tc.want, got)
+		})
+	}
 }
 
 func TestGenericInvokeReportsAttemptedTransport(t *testing.T) {

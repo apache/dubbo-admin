@@ -254,7 +254,12 @@
                 </div>
 
                 <div v-if="invocationInfo" class="invocation-info">
-                  <span>{{ t('debugDomain.mode') }} · generic={{ invocationInfo.generic }}</span>
+                  <span v-if="invocationInfo.nativeIdl">
+                    {{ t('debugDomain.nativeIdl', { mode: invocationInfo.generic }) }}
+                  </span>
+                  <span v-else
+                    >{{ t('debugDomain.mode') }} · generic={{ invocationInfo.generic }}</span
+                  >
                   <span v-if="invocationInfo.protocol">protocol={{ invocationInfo.protocol }}</span>
                   <span v-if="invocationInfo.serialization"
                     >serialization={{ invocationInfo.serialization }}</span
@@ -429,6 +434,7 @@ const providerHint = computed(() => {
 })
 const invocationInfo = ref<{
   generic: ServiceGenericMode
+  nativeIdl?: boolean
   protocol?: string
   serialization?: string
 } | null>(null)
@@ -808,6 +814,7 @@ async function handleInvoke() {
     if (res.data && typeof res.data === 'object') {
       invocationInfo.value = {
         generic: requestedGeneric,
+        nativeIdl: res.data.nativeIdl,
         protocol: res.data.protocol,
         serialization: res.data.serialization
       }
@@ -821,6 +828,7 @@ async function handleInvoke() {
   } catch (e: any) {
     invocationInfo.value = {
       generic: requestedGeneric,
+      nativeIdl: e?.data?.nativeIdl,
       protocol: e?.data?.protocol,
       serialization: e?.data?.serialization
     }

@@ -132,6 +132,9 @@ func idlInvokeContext(ctx context.Context, req model.ServiceGenericInvokeReq) (c
 	var pairs []string
 	for key, value := range req.Attachments {
 		key = strings.ToLower(strings.TrimSpace(key))
+		if key == constant.GenericKey {
+			continue
+		}
 		if key == "" {
 			return nil, bizerror.New(bizerror.InvalidArgument, "attachment key must not be empty")
 		}
@@ -230,7 +233,7 @@ func invokeIDLService(ctx context.Context, req model.ServiceGenericInvokeReq, ta
 	}
 	output := dynamicpb.NewMessage(method.Output())
 	// IDL uses native Triple protobuf regardless of the requested generic mode.
-	resp := &model.ServiceGenericInvokeResp{Generic: req.Generic, Protocol: constant.TriProtocol, Serialization: "protobuf"}
+	resp := &model.ServiceGenericInvokeResp{Generic: req.Generic, NativeIDL: true, Protocol: constant.TriProtocol, Serialization: "protobuf"}
 	if err = cc.Invoke(invokeCtx, "/"+string(svc.FullName())+"/"+string(method.Name()), input, output); err != nil {
 		return resp, idlCallError(ctx, "IDL unary invocation failed", err)
 	}

@@ -694,6 +694,7 @@ const words: I18nType = {
   },
   debugDomain: {
     mode: 'Invocation mode',
+    nativeIdl: 'Native IDL (requested generic={mode} was not applied)',
     directMode: 'Direct (false)',
     undeclared: 'Undeclared',
     invalidMode: 'Unsupported invocation mode',

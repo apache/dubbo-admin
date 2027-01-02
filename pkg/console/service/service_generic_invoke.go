@@ -398,7 +398,13 @@ func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvoke
 		)
 	}
 	var decodedArgs []any
-	if !idl {
+	if !idl && (req.Generic == dubboconstant.GenericSerializationGson || req.Generic == dubboconstant.GenericSerializationProtobufJson) {
+		// Explicit $invoke forwards JSON documents verbatim. Avoid rounding numbers through float64.
+		decodedArgs = make([]any, len(req.Args))
+		for i, raw := range req.Args {
+			decodedArgs[i] = string(raw)
+		}
+	} else if !idl {
 		// CallUnary infers the wire signature from Go values, losing Java type distinctions.
 		if req.Generic == "false" {
 			for i, typ := range parameterTypes {

@@ -272,7 +272,8 @@ func (s *ServiceGenericInvokeReq) Validate() error {
 }
 
 type ServiceGenericInvokeResp struct {
-	Generic       string `json:"generic"`
+	Generic       string `json:"generic"` // Requested mode, ignored for native IDL.
+	NativeIDL     bool   `json:"nativeIdl,omitempty"`
 	Protocol      string `json:"protocol,omitempty"`
 	Serialization string `json:"serialization,omitempty"`
 

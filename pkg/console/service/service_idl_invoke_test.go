@@ -76,6 +76,10 @@ func TestMain(m *testing.M) {
 }
 
 func idlCatalog(t *testing.T, port int64, provider *meshresource.ServiceProviderMetadataResource) *testContext {
+	return invokeTestCatalog(t, "tri", port, provider)
+}
+
+func invokeTestCatalog(t *testing.T, protocol string, port int64, provider *meshresource.ServiceProviderMetadataResource) *testContext {
 	t.Helper()
 	stores := map[coremodel.ResourceKind]store.ResourceStore{}
 	for _, kind := range []coremodel.ResourceKind{meshresource.InstanceKind, meshresource.RPCInstanceKind, meshresource.ServiceProviderMetadataKind} {
@@ -91,7 +95,7 @@ func idlCatalog(t *testing.T, port int64, provider *meshresource.ServiceProvider
 	rpc := meshresource.NewRPCInstanceResourceWithAttributes(meshresource.BuildInstanceResName("app", "127.0.0.1", port), "mesh")
 	rpc.Spec.AppName = "app"
 	rpc.Spec.Ip = "127.0.0.1"
-	rpc.Spec.Endpoints = []*meshproto.Endpoint{{Protocol: "tri", Port: port}}
+	rpc.Spec.Endpoints = []*meshproto.Endpoint{{Protocol: protocol, Port: port}}
 	require.NoError(t, stores[meshresource.RPCInstanceKind].Add(rpc))
 	require.NoError(t, stores[meshresource.ServiceProviderMetadataKind].Add(provider))
 	return &testContext{rm: manager.NewResourceManager(&testRouter{stores: stores}, nil), stores: stores}
@@ -528,10 +532,14 @@ func TestIDLGroupVersionAndAttachments(t *testing.T) {
 	provider.Spec.Group, provider.Spec.Version = "group-a", "version-b"
 	require.NoError(t, ctx.stores[meshresource.ServiceProviderMetadataKind].Add(provider))
 	req.Group, req.Version = provider.Spec.Group, provider.Spec.Version
-	req.Attachments = map[string]string{" X-E2E-Echo ": "ok"}
-	_, err = InvokeServiceGeneric(ctx, req)
+	req.Generic = "gson"
+	req.Attachments = map[string]string{" X-E2E-Echo ": "ok", "generic": "bean", " GeNeRiC ": "true"}
+	resp, err := InvokeServiceGeneric(ctx, req)
 	require.NoError(t, err)
 	md := <-entered
+	require.Empty(t, md.Get(constant.GenericKey))
+	require.True(t, resp.NativeIDL)
+	require.Equal(t, "gson", resp.Generic)
 	require.Equal(t, []string{"ok"}, md.Get("x-e2e-echo"))
 	require.Equal(t, []string{"group-a"}, md.Get(triple_protocol.TripleServiceGroup))
 	require.Equal(t, []string{"version-b"}, md.Get(triple_protocol.TripleServiceVersion))

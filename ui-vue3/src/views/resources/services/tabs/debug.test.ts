@@ -146,6 +146,18 @@ describe('service debug invocation mode', () => {
     wrapper.unmount()
   })
 
+  it.each([true, false])('labels native IDL calls when success is %s', async (success) => {
+    const data = { generic: 'gson', nativeIdl: true, protocol: 'tri', serialization: 'protobuf' }
+    if (success) api.serviceGenericInvokeAPI.mockResolvedValueOnce({ data })
+    else api.serviceGenericInvokeAPI.mockRejectedValueOnce({ data })
+    const wrapper = await renderDebug()
+    await wrapper.get('select[aria-label="debugDomain.mode"]').setValue('gson')
+    await wrapper.get('.invoke-btn').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.invocation-info').text()).toContain('debugDomain.nativeIdl')
+    wrapper.unmount()
+  })
+
   it('labels failed non-generic calls and keeps their attempted transport', async () => {
     api.serviceGenericInvokeAPI.mockRejectedValueOnce({
       code: 'InternalError',
