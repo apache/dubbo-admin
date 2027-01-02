@@ -44,6 +44,9 @@ func decodeArgsJSON(parameterTypes []string, argsJSON string) ([]hessian.Object,
 
 	decoded := make([]hessian.Object, len(rawArgs))
 	for index, arg := range rawArgs {
+		if strings.TrimSpace(parameterTypes[index]) == "" {
+			return nil, fmt.Errorf("missing parameter type at index %d", index)
+		}
 		val, err := decodeArg(parameterTypes[index], arg)
 		if err != nil {
 			return nil, fmt.Errorf("invalid argument at index %d for type %s: %w", index, strings.TrimSpace(parameterTypes[index]), err)
@@ -56,9 +59,6 @@ func decodeArgsJSON(parameterTypes []string, argsJSON string) ([]hessian.Object,
 func decodeArg(parameterType string, raw json.RawMessage) (any, error) {
 	if isNullRawMessage(raw) {
 		return nil, nil
-	}
-	if parameterType == "" {
-		return decodeJSONValue(raw)
 	}
 
 	if elementType, isArray := splitArrayType(parameterType); isArray {

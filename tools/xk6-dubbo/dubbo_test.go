@@ -69,6 +69,17 @@ func TestDecodeArgsJSON(t *testing.T) {
 		}
 	})
 
+	t.Run("missing parameter type", func(t *testing.T) {
+		for _, name := range []string{"", " \t "} {
+			for _, raw := range []string{`[1,42]`, `[1,null]`} {
+				_, err := decodeArgsJSON([]string{"int", name}, raw)
+				if err == nil || !strings.Contains(err.Error(), "missing parameter type at index 1") {
+					t.Errorf("type %q, args %s: expected missing type error, got %v", name, raw, err)
+				}
+			}
+		}
+	})
+
 	t.Run("empty args", func(t *testing.T) {
 		args, err := decodeArgsJSON(nil, "[]")
 		if err != nil {
