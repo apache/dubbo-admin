@@ -388,13 +388,23 @@ func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvoke
 			fieldErr,
 		)
 	}
-	var decodedArgs []any
+	var argsForTarget func(string) ([]any, error)
 	if !idl {
-		decodedArgs, err = decodeProviderArgs(providerMethodDetail(resolvedMethod, provider), req.Args, isGoProvider(provider.Parameters))
+		detail := providerMethodDetail(resolvedMethod, provider)
+		d := argumentDecoder{goProvider: isGoProvider(provider.Parameters)}
+		decodedArgs, err := d.decodeArgs(detail, req.Args)
 		if err != nil {
 			return nil, fmt.Errorf(
 				"%w: %w", bizerror.New(bizerror.InvalidArgument, "invalid generic invoke arguments"), err,
 			)
+		}
+		// Only re-decode affected unsigned values when the selected target uses Hessian2.
+		argsForTarget = func(serialization string) ([]any, error) {
+			if d.needsHessianCheck && strings.EqualFold(serialization, dubboconstant.Hessian2Serialization) {
+				d.hessian2 = true
+				return d.decodeArgs(detail, req.Args)
+			}
+			return decodedArgs, nil
 		}
 	}
 
@@ -441,23 +451,21 @@ func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvoke
 		return &model.ServiceGenericInvokeResp{ElapsedMs: time.Since(startedAt).Milliseconds(), RawResult: result}, nil
 	}
 
-	hessianArgs := make([]hessian.Object, len(decodedArgs))
-	for i, arg := range decodedArgs {
-		hessianArgs[i] = arg
-	}
-
 	startedAt := time.Now()
-	result, err := invokeGenericServiceWithTargets(callCtx, req, targets, genericInvocation{
+	result, err := invokeGenericServiceWithTargets(callCtx, req, targets, argsForTarget, genericInvocation{
 		ServiceName:    req.ServiceName,
 		Group:          req.Group,
 		Version:        req.Version,
 		MethodName:     req.MethodName,
 		ParameterTypes: parameterTypes,
-		Args:           hessianArgs,
 		Timeout:        timeout,
 	})
 	elapsedMs := time.Since(startedAt).Milliseconds()
 	if err != nil {
+		var fieldErr *GenericInvokeArgumentError
+		if errors.As(err, &fieldErr) {
+			return nil, fmt.Errorf("%w: %w", bizerror.New(bizerror.InvalidArgument, "invalid generic invoke arguments"), err)
+		}
 		logger.Errorf("generic invoke failed, service=%s, method=%s, instance=%s, cause: %v",
 			req.ServiceName, req.MethodName, req.InstanceName, err)
 		return nil, bizerror.New(bizerror.InternalError, "generic invoke failed, please check server logs")
@@ -632,6 +640,7 @@ func invokeGenericServiceWithTargets(
 	callCtx context.Context,
 	req model.ServiceGenericInvokeReq,
 	targets []*genericInvokeTarget,
+	argsForTarget func(string) ([]any, error),
 	invocation genericInvocation,
 ) (any, error) {
 	var lastErr error
@@ -642,6 +651,14 @@ func invokeGenericServiceWithTargets(
 
 		// Copy the base invocation so each attempt can override transport-specific fields safely.
 		attemptInvocation := invocation
+		args, err := argsForTarget(target.serialization)
+		if err != nil {
+			return nil, err
+		}
+		attemptInvocation.Args = make([]hessian.Object, len(args))
+		for i, arg := range args {
+			attemptInvocation.Args[i] = arg
+		}
 		attemptInvocation.Protocol = target.protocol
 		attemptInvocation.Serialization = target.serialization
 		attemptInvocation.URL = fmt.Sprintf("%s://%s:%d", target.protocol, target.instance.Spec.GetIp(), target.port)

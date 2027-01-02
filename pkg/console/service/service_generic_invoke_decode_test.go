@@ -26,6 +26,7 @@ import (
 	"strings"
 	"testing"
 
+	"dubbo.apache.org/dubbo-go/v3/filter/generic/generalizer"
 	hessian "github.com/apache/dubbo-go-hessian2"
 	javabig "github.com/dubbogo/gost/math/big"
 	"github.com/stretchr/testify/require"
@@ -38,6 +39,10 @@ import (
 	"github.com/apache/dubbo-admin/pkg/core/store"
 	memoryst "github.com/apache/dubbo-admin/pkg/store/memory"
 )
+
+func decodeProviderArgs(detail *model.ServiceMethodDetailResp, args []json.RawMessage, goProvider bool) ([]any, error) {
+	return (&argumentDecoder{goProvider: goProvider}).decodeArgs(detail, args)
+}
 
 func TestGenericInvokeScalars(t *testing.T) {
 	for _, tc := range []struct {
@@ -215,6 +220,9 @@ func TestGenericInvokeProviderOverloads(t *testing.T) {
 	meta := meshresource.NewServiceProviderMetadataResourceWithAttributes("app", "mesh")
 	meta.Spec.ServiceName, meta.Spec.ProviderAppName = "Service", "app"
 	meta.Spec.Methods = []*meshproto.Method{user, number, dynamic}
+	for _, typ := range []string{"uint64", "uint", "map[string][]uint64", "uint32", "[]uint32", "map[string][]uint32"} {
+		meta.Spec.Methods = append(meta.Spec.Methods, &meshproto.Method{Name: "echo", ParameterTypes: []string{typ}, ReturnType: "void"})
+	}
 	meta.Spec.Types = []*meshproto.Type{
 		{Type: "User", Properties: map[string]string{"profile": "Profile", "roles": "java.util.Map<java.lang.String,Role[]>"}},
 		{Type: "Profile", Properties: map[string]string{"id": "long"}},
@@ -241,6 +249,14 @@ func TestGenericInvokeProviderOverloads(t *testing.T) {
 		_, err := InvokeServiceGeneric(ctx, req)
 		return err
 	}
+	require.ErrorContains(t, invoke("uint64->void", "[9223372036854775808]"), "Hessian2")
+	if strconv.IntSize == 64 {
+		require.ErrorContains(t, invoke("uint->void", "[18446744073709551615]"), "Hessian2")
+	}
+	var nested *GenericInvokeArgumentError
+	require.ErrorAs(t, invoke("map[string][]uint64->void", `[{"ids":[18446744073709551615]}]`), &nested)
+	require.Equal(t, `arg0["ids"][0]`, nested.Field)
+	require.Empty(t, calls)
 	for _, id := range []string{"9223372036854775809", "9.223372036854775809e18", "9223372036854775809.0"} {
 		err := invoke("java.util.Map->void", `[{"id":`+id+`}]`)
 		require.Empty(t, calls, "unexpected RPC for id %s", id)
@@ -272,6 +288,25 @@ func TestGenericInvokeProviderOverloads(t *testing.T) {
 	require.NoError(t, invoke("java.util.Map->void", `[{"price":0.1}]`))
 	require.Len(t, calls, 4)
 	require.Equal(t, map[string]any{"price": 0.1}, calls[3].Args[0])
+
+	for _, tc := range []struct {
+		typ, raw string
+		want     any
+	}{
+		{"uint64", "9223372036854775807", uint64(math.MaxInt64)},
+		{"uint32", "4294967295", uint32(math.MaxUint32)},
+		{"[]uint32", "[2147483648,4294967295]", []uint32{1 << 31, math.MaxUint32}},
+		{"map[string][]uint32", `{"ids":[4294967295]}`, map[string][]uint32{"ids": {math.MaxUint32}}},
+	} {
+		require.NoError(t, invoke(tc.typ+"->void", "["+tc.raw+"]"))
+		encoder := hessian.NewEncoder()
+		require.NoError(t, encoder.Encode(calls[len(calls)-1].Args))
+		wire, err := hessian.NewDecoder(encoder.Buffer()).Decode()
+		require.NoError(t, err)
+		got, err := generalizer.GetMapGeneralizer().Realize(wire.([]hessian.Object)[0], reflect.TypeOf(tc.want))
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got)
+	}
 }
 
 func decodeGenericInvokeArgs(types []string, args []json.RawMessage) ([]any, error) {

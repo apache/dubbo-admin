@@ -37,15 +37,17 @@ import (
 )
 
 type argumentDecoder struct {
-	types      map[string]model.ServiceMethodTypeResp
-	goProvider bool
+	types             map[string]model.ServiceMethodTypeResp
+	goProvider        bool
+	hessian2          bool
+	needsHessianCheck bool
 }
 
-func decodeProviderArgs(detail *model.ServiceMethodDetailResp, args []json.RawMessage, goProvider bool) ([]any, error) {
+func (d *argumentDecoder) decodeArgs(detail *model.ServiceMethodDetailResp, args []json.RawMessage) ([]any, error) {
 	if len(detail.ParameterTypes) != len(args) {
 		return nil, fmt.Errorf("parameter types count %d does not match args count %d", len(detail.ParameterTypes), len(args))
 	}
-	d := argumentDecoder{types: make(map[string]model.ServiceMethodTypeResp, len(detail.Types)), goProvider: goProvider}
+	d.types = make(map[string]model.ServiceMethodTypeResp, len(detail.Types))
 	for _, def := range detail.Types {
 		d.types[def.Type] = def
 	}
@@ -190,7 +192,7 @@ func parseInt64Text(text string) (int64, error) {
 	return n.Int64(), nil
 }
 
-func decodeScalar(typ string, target reflect.Type, value any) (any, error) {
+func (d *argumentDecoder) decodeScalar(typ string, target reflect.Type, value any) (any, error) {
 	if reflect.TypeOf(value) == target {
 		return value, nil
 	}
@@ -218,6 +220,12 @@ func decodeScalar(typ string, target reflect.Type, value any) (any, error) {
 		n, err := parseIntegerText(text)
 		if err != nil || !n.IsUint64() || out.OverflowUint(n.Uint64()) {
 			return nil, fmt.Errorf("outside %s wire range", typ)
+		}
+		if !n.IsInt64() {
+			if d.hessian2 {
+				return nil, fmt.Errorf("exceeds Hessian2 maximum %d", math.MaxInt64)
+			}
+			d.needsHessianCheck = true
 		}
 		out.SetUint(n.Uint64())
 	case reflect.Float32, reflect.Float64:
@@ -267,7 +275,7 @@ func containerTypes(typ string, items []string) (key, elem string) {
 	return "", ""
 }
 
-func (d argumentDecoder) decode(path, typ string, value any) (any, error) {
+func (d *argumentDecoder) decode(path, typ string, value any) (any, error) {
 	typ = strings.TrimSpace(typ)
 	if isJavaChar(typ) {
 		if value == nil && typ != "char" {
@@ -289,7 +297,7 @@ func (d argumentDecoder) decode(path, typ string, value any) (any, error) {
 		if value == nil && typ != "" && (strings.HasPrefix(typ, "java.lang.") || typ[0] >= 'A' && typ[0] <= 'Z') {
 			return nil, nil
 		}
-		v, err := decodeScalar(typ, target, value)
+		v, err := d.decodeScalar(typ, target, value)
 		if err != nil {
 			return nil, argumentError(path, typ, value, err.Error())
 		}
@@ -390,7 +398,7 @@ func (d argumentDecoder) decode(path, typ string, value any) (any, error) {
 	return fields, nil
 }
 
-func (d argumentDecoder) decodeArray(path, typ, elem string, value any) (any, error) {
+func (d *argumentDecoder) decodeArray(path, typ, elem string, value any) (any, error) {
 	values, ok := value.([]any)
 	if !ok {
 		return nil, argumentError(path, typ, value, "array required")
@@ -415,16 +423,23 @@ func (d argumentDecoder) decodeArray(path, typ, elem string, value any) (any, er
 	}
 	// Keep primitive arrays typed on the wire. Boxed arrays may contain nulls.
 	if t := d.scalarType(elem); t != nil && !slices.ContainsFunc(values, func(v any) bool { return v == nil }) {
+		// Hessian2 maps []uint32 to a signed 32-bit array.
+		if t.Kind() == reflect.Uint32 {
+			d.needsHessianCheck = true
+			if d.hessian2 {
+				t = reflect.TypeFor[int64]()
+			}
+		}
 		array := reflect.MakeSlice(reflect.SliceOf(t), len(values), len(values))
 		for i, item := range values {
-			array.Index(i).Set(reflect.ValueOf(item))
+			array.Index(i).Set(reflect.ValueOf(item).Convert(t))
 		}
 		return array.Interface(), nil
 	}
 	return values, nil
 }
 
-func (d argumentDecoder) decodeMap(path, keyType, elem string, fields map[string]any) (any, error) {
+func (d *argumentDecoder) decodeMap(path, keyType, elem string, fields map[string]any) (any, error) {
 	keysAreStrings := d.scalarType(keyType) == reflect.TypeFor[string]()
 	var typed map[any]any
 	if !keysAreStrings {
