@@ -57,7 +57,12 @@ func decodeArgsJSON(parameterTypes []string, argsJSON string) ([]hessian.Object,
 }
 
 func decodeArg(parameterType string, raw json.RawMessage) (any, error) {
+	parameterType = strings.TrimSpace(parameterType)
 	if isNullRawMessage(raw) {
+		switch parameterType {
+		case "byte", "short", "int", "long", "float", "double", "boolean", "char":
+			return nil, fmt.Errorf("null is not allowed for primitive type %s", parameterType)
+		}
 		return nil, nil
 	}
 
@@ -66,6 +71,18 @@ func decodeArg(parameterType string, raw json.RawMessage) (any, error) {
 	}
 
 	switch parameterType {
+	case "java.lang.String", "String":
+		var value string
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, fmt.Errorf("expected JSON string: %w", err)
+		}
+		return value, nil
+	case "boolean", "java.lang.Boolean":
+		var value bool
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, fmt.Errorf("expected JSON boolean: %w", err)
+		}
+		return value, nil
 	case "byte", "java.lang.Byte":
 		return decodeInt8Raw(raw)
 	case "short", "java.lang.Short":
@@ -167,6 +184,9 @@ func decodeFloat32Raw(raw json.RawMessage) (float32, error) {
 	if err != nil {
 		return 0, err
 	}
+	if math.Abs(v) > math.MaxFloat32 {
+		return 0, fmt.Errorf("value %v out of float32 range", v)
+	}
 	return float32(v), nil
 }
 
@@ -222,7 +242,7 @@ func normalizeNumbers(value any) (any, error) {
 		if !strings.ContainsAny(string(v), ".eE") {
 			return v.Int64()
 		}
-		r, err := decimalValue(string(v))
+		r, err := decimalValue(string(v), 512)
 		if err != nil {
 			return nil, err
 		}
@@ -254,13 +274,13 @@ func normalizeNumbers(value any) (any, error) {
 }
 
 // Bound work before expanding an exponent into an exact rational.
-func decimalValue(text string) (*big.Rat, error) {
+func decimalValue(text string, maxExponent int) (*big.Rat, error) {
 	if len(text) > 512 || strings.ContainsAny(text, "/xXpP_") {
 		return nil, fmt.Errorf("invalid decimal")
 	}
 	if i := strings.IndexAny(text, "eE"); i >= 0 {
 		exp, err := strconv.Atoi(text[i+1:])
-		if err != nil || exp < -512 || exp > 512 {
+		if err != nil || exp < -maxExponent || exp > maxExponent {
 			return nil, fmt.Errorf("decimal exponent out of range")
 		}
 	}
@@ -306,8 +326,11 @@ func parseInt64Text(text string) (int64, error) {
 	if text == "" {
 		return 0, fmt.Errorf("empty value")
 	}
+	if len(text) > 64 {
+		return 0, fmt.Errorf("integer value is too long")
+	}
 	if strings.ContainsAny(text, ".eE") {
-		r, err := decimalValue(text)
+		r, err := decimalValue(text, 64)
 		if err != nil {
 			return 0, err
 		}

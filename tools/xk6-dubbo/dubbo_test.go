@@ -137,6 +137,28 @@ func TestFormatErrorMessage(t *testing.T) {
 	}
 }
 
+func TestAdminArgumentValidation(t *testing.T) {
+	for _, test := range []struct{ parameterType, raw string }{
+		{"int", "null"},
+		{"boolean", "null"},
+		{"String", "42"},
+		{"java.lang.String[]", "[false]"},
+		{"java.lang.Boolean", `"true"`},
+		{"boolean[]", "[null]"},
+		{"float", "3.5e38"},
+		{"long", "0e65"},
+		{"long", `"` + strings.Repeat("0", 65) + `"`},
+	} {
+		if _, err := decodeArgsJSON([]string{test.parameterType}, "["+test.raw+"]"); err == nil {
+			t.Errorf("accepted %s for %s", test.raw, test.parameterType)
+		}
+	}
+	args, err := decodeArgsJSON([]string{" String ", "boolean", "java.lang.Long", "long"}, `["42",true,null,1e2]`)
+	if err != nil || args[0] != "42" || args[1] != true || args[2] != nil || args[3] != int64(100) {
+		t.Fatalf("unexpected arguments: %#v, error: %v", args, err)
+	}
+}
+
 func TestExactIDs(t *testing.T) {
 	for _, n := range []string{"9007199254740993", "9007199254740993.0", "9007199254740993e0"} {
 		args, err := decodeArgsJSON([]string{"Order", "long"}, `[{"items":[{"userId":`+n+`}]},`+n+`]`)
