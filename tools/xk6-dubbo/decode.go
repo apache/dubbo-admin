@@ -18,9 +18,11 @@
 package dubbo
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
 	"strconv"
 	"strings"
 
@@ -205,10 +207,68 @@ func parseBoundedInt64Raw(raw json.RawMessage, minValue, maxValue int64) (int64,
 
 func decodeJSONValue(raw json.RawMessage) (any, error) {
 	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&v); err != nil {
 		return nil, err
 	}
-	return v, nil
+	return normalizeNumbers(v)
+}
+
+// Keep integer tokens exact even when no nested field schema is available.
+func normalizeNumbers(value any) (any, error) {
+	switch v := value.(type) {
+	case json.Number:
+		if !strings.ContainsAny(string(v), ".eE") {
+			return v.Int64()
+		}
+		r, err := decimalValue(string(v))
+		if err != nil {
+			return nil, err
+		}
+		if r.IsInt() {
+			if !r.Num().IsInt64() {
+				return nil, fmt.Errorf("integer outside int64 range")
+			}
+			return r.Num().Int64(), nil
+		}
+		return v.Float64()
+	case []any:
+		for i, item := range v {
+			n, err := normalizeNumbers(item)
+			if err != nil {
+				return nil, fmt.Errorf("element %d: %w", i, err)
+			}
+			v[i] = n
+		}
+	case map[string]any:
+		for k, item := range v {
+			n, err := normalizeNumbers(item)
+			if err != nil {
+				return nil, fmt.Errorf("field %q: %w", k, err)
+			}
+			v[k] = n
+		}
+	}
+	return value, nil
+}
+
+// Bound work before expanding an exponent into an exact rational.
+func decimalValue(text string) (*big.Rat, error) {
+	if len(text) > 512 || strings.ContainsAny(text, "/xXpP_") {
+		return nil, fmt.Errorf("invalid decimal")
+	}
+	if i := strings.IndexAny(text, "eE"); i >= 0 {
+		exp, err := strconv.Atoi(text[i+1:])
+		if err != nil || exp < -512 || exp > 512 {
+			return nil, fmt.Errorf("decimal exponent out of range")
+		}
+	}
+	r, ok := new(big.Rat).SetString(text)
+	if !ok {
+		return nil, fmt.Errorf("invalid decimal")
+	}
+	return r, nil
 }
 
 func parseInt64Raw(raw json.RawMessage) (int64, error) {
@@ -247,11 +307,14 @@ func parseInt64Text(text string) (int64, error) {
 		return 0, fmt.Errorf("empty value")
 	}
 	if strings.ContainsAny(text, ".eE") {
-		v, err := parseFloat64Text(text)
+		r, err := decimalValue(text)
 		if err != nil {
 			return 0, err
 		}
-		return int64FromFloat(v)
+		if !r.IsInt() || !r.Num().IsInt64() {
+			return 0, fmt.Errorf("expected exact int64")
+		}
+		return r.Num().Int64(), nil
 	}
 	return strconv.ParseInt(text, 10, 64)
 }
@@ -269,19 +332,6 @@ func parseFloat64Text(text string) (float64, error) {
 		return 0, fmt.Errorf("invalid numeric value")
 	}
 	return v, nil
-}
-
-func int64FromFloat(v float64) (int64, error) {
-	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0, fmt.Errorf("invalid numeric value")
-	}
-	if math.Trunc(v) != v {
-		return 0, fmt.Errorf("value %v is not an integer", v)
-	}
-	if v < math.MinInt64 || v > math.MaxInt64 {
-		return 0, fmt.Errorf("value %v out of range", v)
-	}
-	return int64(v), nil
 }
 
 func isNullRawMessage(raw json.RawMessage) bool {

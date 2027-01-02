@@ -111,3 +111,21 @@ func TestFormatErrorMessage(t *testing.T) {
 		t.Fatalf("expected truncated message of length %d ending with ..., got len=%d (%q)", maxErrorMsgRunes, len([]rune(got)), got)
 	}
 }
+
+func TestExactIDs(t *testing.T) {
+	for _, n := range []string{"9007199254740993", "9007199254740993.0", "9007199254740993e0"} {
+		args, err := decodeArgsJSON([]string{"Order", "long"}, `[{"items":[{"userId":`+n+`}]},`+n+`]`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := args[0].(map[string]any)["items"].([]any)[0].(map[string]any)["userId"]
+		if got != int64(9007199254740993) || args[1] != got {
+			t.Fatalf("%s became %#v", n, args)
+		}
+	}
+	for _, raw := range []string{`[{"id":9223372036854775808}]`, `[{"id":9223372036854775808.0}]`} {
+		if _, err := decodeArgsJSON([]string{"Order"}, raw); err == nil {
+			t.Fatal(raw)
+		}
+	}
+}
