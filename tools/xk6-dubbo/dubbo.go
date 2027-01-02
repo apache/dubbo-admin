@@ -180,20 +180,25 @@ func getOrCreateGenericService(cfg ClientConfig) (*generic.GenericService, error
 		return nil, fmt.Errorf("create dubbo client: %w", err)
 	}
 
-	svc, err := cli.NewGenericService(
-		serviceName,
-		client.WithURL(targetURL),
-		client.WithVersion(cfg.Version),
-		client.WithGroup(cfg.Group),
-		client.WithProtocol(protocol),
-		client.WithSerialization(serialization),
-	)
+	opts := loadTestReferenceOptions(targetURL, protocol, serialization, cfg.Group, cfg.Version)
+	svc, err := cli.NewGenericService(serviceName, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("create generic service: %w", err)
 	}
 
 	clientPool[poolKey] = svc
 	return svc, nil
+}
+
+func loadTestReferenceOptions(targetURL, protocol, serialization, group, version string) []client.ReferenceOption {
+	return []client.ReferenceOption{
+		client.WithURL(targetURL),
+		client.WithRetries(0),
+		client.WithVersion(version),
+		client.WithGroup(group),
+		client.WithProtocol(protocol),
+		client.WithSerialization(serialization),
+	}
 }
 
 // NewClient initializes or reuses a Dubbo generic client.

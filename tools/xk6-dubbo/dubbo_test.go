@@ -23,8 +23,22 @@ import (
 	"strings"
 	"testing"
 
+	"dubbo.apache.org/dubbo-go/v3/client"
+	"dubbo.apache.org/dubbo-go/v3/global"
 	protocolbase "dubbo.apache.org/dubbo-go/v3/protocol/base"
 )
+
+func TestLoadTestReferenceDisablesRetries(t *testing.T) {
+	for _, protocol := range []string{"dubbo", "tri"} {
+		opts := &client.ReferenceOptions{Reference: &global.ReferenceConfig{Retries: "2"}}
+		for _, apply := range loadTestReferenceOptions("localhost:20880", protocol, "hessian2", "", "") {
+			apply(opts)
+		}
+		if opts.Reference.Retries != "0" {
+			t.Errorf("%s: expected zero retries, got %q", protocol, opts.Reference.Retries)
+		}
+	}
+}
 
 func TestDecodeArgsJSON(t *testing.T) {
 	t.Run("primitives and objects", func(t *testing.T) {
