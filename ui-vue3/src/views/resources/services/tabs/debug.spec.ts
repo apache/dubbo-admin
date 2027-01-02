@@ -20,6 +20,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ServiceMethodDetail } from '@/types/api'
 import ServiceDebugTab from './debug.vue'
 
+const { request } = vi.hoisted(() => ({ request: vi.fn() }))
+vi.mock('@/base/http/request', () => ({ default: request }))
+
 const api = vi.hoisted(() => ({
   getServiceProviderInstancesAPI: vi.fn(),
   getServiceMethodsAPI: vi.fn(),
@@ -46,7 +49,8 @@ vi.mock('@/components/editor/MonacoEditor.vue', () => ({
 
 const editorStub = {
   props: ['modelValue', 'editorId'],
-  template: '<textarea :data-editor="editorId" :value="modelValue" />'
+  template:
+    '<textarea :data-editor="editorId" :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)" />'
 }
 const stubs = Object.fromEntries(
   [
@@ -112,6 +116,7 @@ async function mountDetail(parameterTypes: string[], types: ServiceMethodDetail[
     serviceName: 'org.apache.dubbo.samples.UserService',
     methodName: 'query',
     signature: detail.signature,
+    providerAppName: 'provider',
     group: undefined,
     version: undefined
   })
@@ -140,6 +145,10 @@ describe('ServiceDebugTab request templates', () => {
 
   it('keeps zero for int', async () => {
     expect(await requestTemplate(['int'])).toEqual([0])
+  })
+
+  it('fills fixed Go arrays and keeps slices empty', async () => {
+    expect(await requestTemplate(['[3]int32', '[]int32'])).toEqual([[0, 0, 0], []])
   })
 
   it.each(['char[]', 'java.lang.String[]'])(
@@ -205,6 +214,19 @@ describe('ServiceDebugTab request templates', () => {
     }
   )
 
+  it('preserves uint64 digits when formatting and submitting the request', async () => {
+    const mounted = await mountDetail(['uint64'])
+    const editor = mounted.get<HTMLTextAreaElement>('[data-editor="requestEditor-0"]')
+    await editor.setValue('[18446744073709551615]')
+    await mounted.get('.pane-actions .text-action').trigger('click')
+    expect(editor.element.value).toBe('[\n  18446744073709551615\n]')
+    api.serviceGenericInvokeAPI.mockResolvedValue({ data: { rawResult: null } })
+    await mounted.get('.invoke-btn').trigger('click')
+    expect(api.serviceGenericInvokeAPI).toHaveBeenCalledWith(
+      expect.objectContaining({ args: editor.element.value })
+    )
+  })
+
   it('passes the selected signature and generated args to invoke and displays rawResult', async () => {
     const mounted = await mountDetail(['java.lang.String'])
     const result = { id: '1001', name: 'Alice', age: 18 }
@@ -219,7 +241,7 @@ describe('ServiceDebugTab request templates', () => {
       serviceName: 'org.apache.dubbo.samples.UserService',
       methodName: 'query',
       signature: 'java.lang.String->org.apache.demo.UserDTO',
-      args: [''],
+      args: JSON.stringify([''], null, 2),
       group: undefined,
       version: undefined,
       timeoutMs: 3000,
@@ -261,6 +283,7 @@ describe('ServiceDebugTab request templates', () => {
         serviceName: 'org.apache.dubbo.samples.UserService',
         methodName: 'query',
         signature: detail.signature,
+        providerAppName: 'provider',
         group: undefined,
         version: undefined
       })
@@ -275,7 +298,11 @@ describe('ServiceDebugTab request templates', () => {
       await mounted.get('.invoke-btn').trigger('click')
       await flushPromises()
       expect(api.serviceGenericInvokeAPI).toHaveBeenLastCalledWith(
-        expect.objectContaining({ methodName: 'query', signature: detail.signature, args })
+        expect.objectContaining({
+          methodName: 'query',
+          signature: detail.signature,
+          args: JSON.stringify(args, null, 2)
+        })
       )
       expect(
         JSON.parse(
@@ -286,4 +313,92 @@ describe('ServiceDebugTab request templates', () => {
     expect(api.getServiceMethodDetailAPI).toHaveBeenCalledTimes(3)
     expect(api.serviceGenericInvokeAPI).toHaveBeenCalledTimes(3)
   })
+})
+
+it('retains quoted and numeric tokens and rejects invalid editor JSON before posting', async () => {
+  const { serviceGenericInvokeAPI } =
+    await vi.importActual<typeof import('@/api/service/service')>('@/api/service/service')
+  const envelope = {
+    mesh: 'mesh',
+    instanceName: 'instance',
+    serviceName: 'Service',
+    methodName: 'echo',
+    signature: 'long->void'
+  }
+  for (const args of [
+    '["9223372036854775807"]',
+    '[9223372036854775807]',
+    '{"id":9223372036854775806.9}'
+  ]) {
+    await serviceGenericInvokeAPI({ ...envelope, args })
+    const { data, headers } = request.mock.lastCall![0]
+    expect(data).toContain('"args":' + (args.startsWith('[') ? args : `[${args}]`))
+    expect(headers['Content-Type']).toBe('application/json')
+  }
+  expect(() => serviceGenericInvokeAPI({ ...envelope, args: '[1], "args": []' })).toThrow(
+    SyntaxError
+  )
+  expect(request).toHaveBeenCalledTimes(3)
+})
+
+it('binds the template, submission and field errors to the active overload', async () => {
+  const methods = ['long', 'User'].map((type) => ({
+    methodName: 'echo',
+    parameterTypes: [type],
+    signature: type + '->void'
+  }))
+  const types = [
+    { type: 'User', properties: { profile: 'Profile', role: 'Role', ids: 'map[string]int64' } },
+    { type: 'Profile', properties: { id: 'long' } },
+    { type: 'Role', enums: ['ADMIN', 'USER'] }
+  ]
+  let resolveFirst!: (res: unknown) => void
+  const delayed = new Promise((resolve) => {
+    resolveFirst = resolve
+  })
+  const reason = 'user.profile.id: expected long, got missing (required field)'
+  request.mockImplementation(({ url, params }) => {
+    if (url.endsWith('/methods')) return { data: methods }
+    if (url.endsWith('/provider-instances')) return { data: [{ name: 'instance', appName: 'app' }] }
+    if (url.endsWith('/detail')) {
+      if (params.signature === methods[0].signature) return delayed
+      return { data: { ...methods[1], types } }
+    }
+    return Promise.reject({ code: 'InvalidArgument', message: reason })
+  })
+  const service =
+    await vi.importActual<typeof import('@/api/service/service')>('@/api/service/service')
+  for (const name of Object.keys(api) as (keyof typeof api)[]) {
+    api[name].mockImplementation(service[name])
+  }
+  const wrapper = mountDebug()
+  await flushPromises()
+  expect(wrapper.findAll('.method-name').map((item) => item.text())).toEqual([
+    'echo(long)',
+    'echo(User)'
+  ])
+  await wrapper.findAll('.method-item')[1].trigger('click')
+  await flushPromises()
+  resolveFirst({ data: { ...methods[0], types: [] } })
+  await flushPromises()
+  const editor = wrapper.get<HTMLTextAreaElement>('[data-editor="requestEditor-1"]')
+  expect(JSON.parse(editor.element.value)).toEqual([
+    { profile: { id: '0' }, role: 'ADMIN', ids: {} }
+  ])
+  expect(request).toHaveBeenCalledWith(
+    expect.objectContaining({
+      params: expect.objectContaining({ providerAppName: 'app', signature: methods[1].signature })
+    })
+  )
+  const args = '[{"profile":{},"role":"ADMIN","ids":{}}]'
+  await editor.setValue(args)
+  await wrapper.get('.invoke-btn').trigger('click')
+  await flushPromises()
+  expect(JSON.parse(request.mock.lastCall![0].data)).toMatchObject({
+    signature: 'User->void',
+    args: JSON.parse(args)
+  })
+  expect(
+    wrapper.get<HTMLTextAreaElement>('[data-editor="responseEditor-1"]').element.value
+  ).toContain(reason)
 })

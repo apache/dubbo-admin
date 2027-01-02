@@ -35,6 +35,9 @@ const (
 )
 
 func (e *GenericInvokeArgumentError) Error() string {
+	if e.Kind == ArgumentErrorType && e.Cause != nil {
+		return e.Cause.Error()
+	}
 	msg := fmt.Sprintf(
 		"%s: expected %s, actual %s",
 		e.Field,

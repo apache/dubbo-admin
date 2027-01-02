@@ -278,6 +278,14 @@ func ceilTimeoutToMillisecond(timeout time.Duration) time.Duration {
 	return timeout
 }
 
+func isGoProvider(parameters map[string]string) bool {
+	if language := strings.ToLower(parameters["language"]); language != "" {
+		return language == "go" || language == "golang"
+	}
+	release := strings.ToLower(parameters["release"])
+	return strings.HasPrefix(release, "dubbo-golang-") || strings.HasPrefix(release, "dubbo-go-")
+}
+
 func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvokeReq) (*model.ServiceGenericInvokeResp, error) {
 	instanceRes, err := getGenericInvokeInstance(ctx, req.Mesh, req.InstanceName)
 	if err != nil {
@@ -289,21 +297,23 @@ func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvoke
 		return nil, err
 	}
 	selectedMetadata := make([]*meshresource.ServiceProviderMetadataResource, 0, len(metadataList))
-	hessianMetadata := make([]*meshresource.ServiceProviderMetadataResource, 0, len(metadataList))
-	unboundIDLMetadata := make([]*meshresource.ServiceProviderMetadataResource, 0)
+	var legacyHessian, unboundIDLMetadata []*meshresource.ServiceProviderMetadataResource
+	app := instanceRes.Spec.AppName
 	for _, metadata := range metadataList {
 		if metadata == nil || metadata.Spec == nil {
 			continue
 		}
-		bound := instanceRes.Spec.AppName != "" && metadata.Spec.ProviderAppName != "" && metadata.Spec.ProviderAppName == instanceRes.Spec.AppName
-		if bound {
+		if app != "" && metadata.Spec.ProviderAppName == app {
 			selectedMetadata = append(selectedMetadata, metadata)
+			continue
 		}
 		mode := strings.TrimSpace(metadata.Spec.Parameters[dubboconstant.IDLMode])
 		switch {
 		case mode == "" || strings.EqualFold(mode, dubboconstant.NONIDL):
-			hessianMetadata = append(hessianMetadata, metadata)
-		case !bound && strings.EqualFold(mode, dubboconstant.IDL):
+			if app == "" || metadata.Spec.ProviderAppName == "" {
+				legacyHessian = append(legacyHessian, metadata)
+			}
+		case strings.EqualFold(mode, dubboconstant.IDL):
 			unboundIDLMetadata = append(unboundIDLMetadata, metadata)
 		}
 	}
@@ -311,13 +321,13 @@ func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvoke
 	if err != nil {
 		return nil, err
 	}
-	methodMetadata := hessianMetadata
-	if idl {
-		methodMetadata = selectedMetadata
+	methodMetadata := selectedMetadata
+	if len(methodMetadata) == 0 {
+		methodMetadata = legacyHessian
 	}
-	resolvedMethod := findMethod(methodMetadata, req.MethodName, req.Signature)
+	resolvedMethod, provider := findProviderMethod(methodMetadata, "", req.MethodName, req.Signature)
 	if resolvedMethod == nil {
-		if !idl && findMethod(unboundIDLMetadata, req.MethodName, req.Signature) != nil {
+		if unbound, _ := findProviderMethod(unboundIDLMetadata, "", req.MethodName, req.Signature); !idl && unbound != nil {
 			return nil, bizerror.New(bizerror.InvalidArgument, "IDL provider metadata is not bound to the selected instance")
 		}
 		bizErr := bizerror.New(
@@ -378,13 +388,23 @@ func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvoke
 			fieldErr,
 		)
 	}
-	var decodedArgs []any
+	var argsForTarget func(string) ([]any, error)
 	if !idl {
-		decodedArgs, err = decodeGenericInvokeArgs(parameterTypes, req.Args)
+		detail := providerMethodDetail(resolvedMethod, provider)
+		d := argumentDecoder{goProvider: isGoProvider(provider.Parameters)}
+		decodedArgs, err := d.decodeArgs(detail, req.Args)
 		if err != nil {
 			return nil, fmt.Errorf(
 				"%w: %w", bizerror.New(bizerror.InvalidArgument, "invalid generic invoke arguments"), err,
 			)
+		}
+		// Only re-decode affected unsigned values when the selected target uses Hessian2.
+		argsForTarget = func(serialization string) ([]any, error) {
+			if d.needsHessianCheck && strings.EqualFold(serialization, dubboconstant.Hessian2Serialization) {
+				d.hessian2 = true
+				return d.decodeArgs(detail, req.Args)
+			}
+			return decodedArgs, nil
 		}
 	}
 
@@ -431,23 +451,21 @@ func InvokeServiceGeneric(ctx consolectx.Context, req model.ServiceGenericInvoke
 		return &model.ServiceGenericInvokeResp{ElapsedMs: time.Since(startedAt).Milliseconds(), RawResult: result}, nil
 	}
 
-	hessianArgs := make([]hessian.Object, len(decodedArgs))
-	for i, arg := range decodedArgs {
-		hessianArgs[i] = arg
-	}
-
 	startedAt := time.Now()
-	result, err := invokeGenericServiceWithTargets(callCtx, req, targets, genericInvocation{
+	result, err := invokeGenericServiceWithTargets(callCtx, req, targets, argsForTarget, genericInvocation{
 		ServiceName:    req.ServiceName,
 		Group:          req.Group,
 		Version:        req.Version,
 		MethodName:     req.MethodName,
 		ParameterTypes: parameterTypes,
-		Args:           hessianArgs,
 		Timeout:        timeout,
 	})
 	elapsedMs := time.Since(startedAt).Milliseconds()
 	if err != nil {
+		var fieldErr *GenericInvokeArgumentError
+		if errors.As(err, &fieldErr) {
+			return nil, fmt.Errorf("%w: %w", bizerror.New(bizerror.InvalidArgument, "invalid generic invoke arguments"), err)
+		}
 		logger.Errorf("generic invoke failed, service=%s, method=%s, instance=%s, cause: %v",
 			req.ServiceName, req.MethodName, req.InstanceName, err)
 		return nil, bizerror.New(bizerror.InternalError, "generic invoke failed, please check server logs")
@@ -622,6 +640,7 @@ func invokeGenericServiceWithTargets(
 	callCtx context.Context,
 	req model.ServiceGenericInvokeReq,
 	targets []*genericInvokeTarget,
+	argsForTarget func(string) ([]any, error),
 	invocation genericInvocation,
 ) (any, error) {
 	var lastErr error
@@ -632,6 +651,14 @@ func invokeGenericServiceWithTargets(
 
 		// Copy the base invocation so each attempt can override transport-specific fields safely.
 		attemptInvocation := invocation
+		args, err := argsForTarget(target.serialization)
+		if err != nil {
+			return nil, err
+		}
+		attemptInvocation.Args = make([]hessian.Object, len(args))
+		for i, arg := range args {
+			attemptInvocation.Args[i] = arg
+		}
 		attemptInvocation.Protocol = target.protocol
 		attemptInvocation.Serialization = target.serialization
 		attemptInvocation.URL = fmt.Sprintf("%s://%s:%d", target.protocol, target.instance.Spec.GetIp(), target.port)
